@@ -90,7 +90,8 @@ class ForwardService {
               source: messageListStore,
               conversationID: excludeConversationID ?? '',
               single: true,
-              needReadReceipt: config.enableReadReceipt));
+              needReadReceipt: config.enableReadReceipt,
+              previewConfig: config is ChatMessageListConfig ? config : null));
     }
     // Single message: skip type selection, directly show forward target selector
     //
@@ -155,7 +156,8 @@ class ForwardService {
               source: messageListStore,
               conversationID: sourceConversationID ?? '',
               single: false,
-              needReadReceipt: config.enableReadReceipt));
+              needReadReceipt: config.enableReadReceipt,
+              previewConfig: config is ChatMessageListConfig ? config : null));
     }
 
     // Select target conversations

@@ -282,8 +282,8 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
       final items = [...original];
       if (widget.messageStickyConfig case final sticky?) {
         // 取消动作按所点消息匹配，兼容旧版本留下的置顶记录。
-        final unpin = sticky.groupPinnedMessageIds.contains(message.msgID)
-            ? sticky.unpinGroupMessage
+        final unpin = sticky.pinnedMessageIds.contains(message.msgID)
+            ? sticky.unpinMessage
             : null;
         if (unpin != null || StickyMessageEvent.canPin(message)) {
           items.add(MessageMenuItem(
@@ -751,10 +751,10 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
     final subtitle = widget.subtitle?.trim();
     if (subtitle == null || subtitle.isEmpty) return title;
     final hasOrganizationMenu = widget.organizationOptions.length >= 2;
-    final subtitleColor = hasOrganizationMenu ||
-            Theme.of(context).brightness == Brightness.dark
-        ? colors.textSecondary
-        : colors.textTertiary;
+    final subtitleColor =
+        hasOrganizationMenu || Theme.of(context).brightness == Brightness.dark
+            ? colors.textSecondary
+            : colors.textTertiary;
     final description = ExtendedText(formatChatDisplayLabel(subtitle),
         textAlign: TextAlign.center,
         maxLines: 1,

@@ -32,9 +32,9 @@ class MergedMessageDetailPage extends StatefulWidget {
     required MessageInfo message,
     required this.messageListStore,
     this.config,
-  }) : message = message,
-       messages = null,
-       title = null;
+  })  : message = message,
+        messages = null,
+        title = null;
 
   /// 直接展示调用方持有的消息，撤回筛选与来源状态仍由调用方负责。
   const MergedMessageDetailPage.preview({
@@ -43,9 +43,9 @@ class MergedMessageDetailPage extends StatefulWidget {
     required String title,
     required this.messageListStore,
     this.config,
-  }) : messages = messages,
-       title = title,
-       message = null;
+  })  : messages = messages,
+        title = title,
+        message = null;
 
   @override
   State<MergedMessageDetailPage> createState() =>
@@ -58,7 +58,8 @@ class _MergedMessageDetailPageState extends State<MergedMessageDetailPage> {
   List<MessageInfo> _downloadedMessages = [];
 
   /// 待转发集合直接追随调用方更新，已发送记录始终使用原下载包。
-  List<MessageInfo> get _mergedMessages => widget.messages ?? _downloadedMessages;
+  List<MessageInfo> get _mergedMessages =>
+      widget.messages ?? _downloadedMessages;
   bool _isLoading = true;
 
   /// 下载失败与成功空包分开呈现，允许用户显式重试。
@@ -78,7 +79,8 @@ class _MergedMessageDetailPageState extends State<MergedMessageDetailPage> {
   });
 
   /// 复用来源消息布局与媒体能力；只读详情不提供发送、长按菜单或回执操作。
-  ChatMessageListConfig get _config => ChatMessageListConfig(
+  ChatMessageListConfig _recordConfig({bool isGroup = false}) =>
+      ChatMessageListConfig(
         enableReadReceipt: false,
         isSupportCopy: false,
         isSupportDelete: false,
@@ -89,18 +91,22 @@ class _MergedMessageDetailPageState extends State<MergedMessageDetailPage> {
         videoPlayIcon: widget.config?.videoPlayIcon,
         fileDownloader: widget.config?.fileDownloader,
         fileIconBuilder: widget.config?.fileIconBuilder,
+        customContentBuilder: widget.config?.customContentBuilder,
+        useStandaloneCardLayout: widget.config?.useStandaloneCardLayout,
+        mergedReplyQuotes: widget.config?.mergedReplyQuotes,
         alignment: widget.config?.alignment,
         isShowLeftAvatar: widget.config?.isShowLeftAvatar,
         isShowRightAvatar: widget.config?.isShowRightAvatar ?? true,
-        isShowLeftNickname: widget.config?.isShowLeftNickname,
-        isShowRightNickname: widget.config?.isShowRightNickname,
+        // 发送前后都以包内原消息决定群昵称，外层目标会话可能是单聊。
+        isShowLeftNickname: isGroup,
+        isShowRightNickname: isGroup,
         isShowTimeMessage: widget.config?.isShowTimeMessage,
         isShowTimeInBubble: widget.config?.isShowTimeInBubble,
         isShowSystemMessage: widget.config?.isShowSystemMessage,
         isShowUnsupportMessage: widget.config?.isShowUnsupportMessage,
         cellSpacing: widget.config?.cellSpacing,
         avatarSpacing: widget.config?.avatarSpacing,
-        textBubbleCornerRadius: widget.config?.textBubbleCornerRadius ?? 8,
+        textBubbleCornerRadius: widget.config?.textBubbleCornerRadius ?? 12,
         isSupportReaction: false,
         isSupportQuote: false,
         isSupportMultiSelect: false,
@@ -156,8 +162,7 @@ class _MergedMessageDetailPageState extends State<MergedMessageDetailPage> {
   }
 
   /// 只定位当前记录集合内的引用；包外目标不可达，不加载外部会话历史。
-  void _onQuotePreviewTap(MessageInfo message) {
-    final quoteInfo = message.quoteInfo;
+  void _onQuotePreviewTap(MessageQuoteInfo? quoteInfo) {
     if (quoteInfo == null || quoteInfo.msgID.isEmpty) return;
 
     final targetIndex =
@@ -214,17 +219,17 @@ class _MergedMessageDetailPageState extends State<MergedMessageDetailPage> {
           scrolledUnderElevation: 0,
           elevation: 0,
           leading: Semantics(
-            identifier: widget.messages == null
-                ? 'tim.forward.merged.close'
-                : 'tim.forward.preview.close',
-            label: '关闭预览',
-            button: true,
-            child: GestureDetector(
-              onTap: AppDialog.dismiss,
-              child: Center(
-                child: Icon(AppIcons.close, color: colors.textColorPrimary),
-              ),
-            )),
+              identifier: widget.messages == null
+                  ? 'tim.forward.merged.close'
+                  : 'tim.forward.preview.close',
+              label: '关闭预览',
+              button: true,
+              child: GestureDetector(
+                onTap: AppDialog.dismiss,
+                child: Center(
+                  child: Icon(AppIcons.close, color: colors.textColorPrimary),
+                ),
+              )),
           title: Text(
             title,
             maxLines: 1,
@@ -262,6 +267,7 @@ class _MergedMessageDetailPageState extends State<MergedMessageDetailPage> {
 
     final screenWidth = MediaQuery.of(context).size.width;
     final maxWidth = screenWidth - 32;
+    final quotes = widget.config?.mergedReplyQuotes?.call(_mergedMessages);
 
     return ScrollablePositionedList.builder(
       padding: const EdgeInsets.only(top: 16, bottom: 8),
@@ -271,17 +277,21 @@ class _MergedMessageDetailPageState extends State<MergedMessageDetailPage> {
       addRepaintBoundaries: true,
       addAutomaticKeepAlives: true,
       addSemanticIndexes: false,
-      itemBuilder: (context, index) => _recordItem(index, colors, maxWidth),
+      itemBuilder: (context, index) => _recordItem(
+          index, colors, maxWidth, quotes?[_mergedMessages[index].msgID]),
     );
   }
 
   /// 包内时间组和气泡使用同一列表项，引用定位仍保持原消息索引。
-  Widget _recordItem(int index, SemanticColorScheme colors, double maxWidth) {
+  Widget _recordItem(int index, SemanticColorScheme colors, double maxWidth,
+      MessageQuoteInfo? replyQuote) {
     final message = _mergedMessages[index];
+    final isGroup = message.conversationType == ConversationType.group;
+    final config = _recordConfig(isGroup: isGroup);
     final isHighlighted = _locationHighlight.shows(message.msgID);
     final previous = index == 0 ? null : _mergedMessages[index - 1];
     final timestamp = message.timestamp ?? 0;
-    final showTime = _config.isShowTimeMessage &&
+    final showTime = config.isShowTimeMessage &&
         (previous == null ||
             (timestamp - (previous.timestamp ?? 0)).abs() > 300);
     final isContinuation = previous != null &&
@@ -293,7 +303,7 @@ class _MergedMessageDetailPageState extends State<MergedMessageDetailPage> {
             ? 24.0
             : isContinuation
                 ? 8.0
-                : _config.cellSpacing;
+                : config.cellSpacing;
     return Padding(
         padding: EdgeInsets.only(top: topSpacing),
         child: Column(children: [
@@ -309,14 +319,16 @@ class _MergedMessageDetailPageState extends State<MergedMessageDetailPage> {
             key: ValueKey(message.msgID),
             message: message,
             conversationID: '',
-            isGroup: false,
+            isGroup: isGroup,
             isContinuation: isContinuation,
             maxWidth: maxWidth,
             messageListStore: _mergedMessageStore,
             isHighlighted: isHighlighted,
             horizontalPadding: 16,
-            onQuotePreviewTap: _onQuotePreviewTap,
-            config: _config,
+            onQuotePreviewTap: (item) =>
+                _onQuotePreviewTap(replyQuote ?? item.quoteInfo),
+            replyQuote: replyQuote,
+            config: config,
             isInMergedDetailView: true,
             mergedMediaMessages: _mergedMessages,
           ),

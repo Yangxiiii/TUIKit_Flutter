@@ -188,7 +188,10 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
         // ignore: invalid_use_of_internal_member
         : message.rawMessage?.faceUrl;
     // 群聊宿主可以按群策略显示名称，标题与文字头像沿用同一份结果。
-    final groupName = isGroup ? config.groupSenderName?.call(message) : null;
+    final groupName = isGroup
+        ? config.groupSenderNameBuilder?.call(context, message) ??
+            config.groupSenderName?.call(message)
+        : null;
     var senderName = groupName ?? chatSenderDisplayName(context, message);
     final provider = CallingMessageDataProvider(message, context);
     if (provider.isCallingSignal && provider.excludeFromHistory) {
@@ -639,12 +642,14 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
       _ when fallbackTap != null => () => fallbackTap(userID),
       _ => null,
     };
-    // 历史消息会保留已退群成员的头像，长按资格以当前群名单为准。
+    // 历史消息可能来自已退群成员，长按须有当前群的成员资格。
     final mention = isGroup &&
             !isSelf &&
             !isInMergedDetailView &&
             !isMultiSelectMode &&
-            config.avatarMentionMemberIds.contains(userID)
+            onUserLongPress != null &&
+            (config.canMentionGroupAvatar?.call(context, userID) ??
+                config.avatarMentionMemberIds.contains(userID))
         ? onUserLongPress
         : null;
     final avatar = GestureDetector(
@@ -980,7 +985,9 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
   /// 群聊名称与头像顶部对齐，超出气泡可用宽度时单行省略。
   Widget _buildSenderLabel(BuildContext context, String name,
       {required bool isSelf}) {
-    final useGroupNameStyle = isGroup && config.groupSenderName != null;
+    final useGroupNameStyle = isGroup &&
+        (config.groupSenderNameBuilder != null ||
+            config.groupSenderName != null);
     return Padding(
       padding: isGroup
           ? EdgeInsets.only(bottom: useGroupNameStyle ? 4 : 6)

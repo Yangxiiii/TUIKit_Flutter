@@ -62,6 +62,10 @@ abstract class MessageListConfigProtocol {
   /// 宿主统一转发入口；为空时保留UIKit默认流程。
   ChatForwardHandler? get forwardHandler;
 
+  /// 合并记录使用同一回复投影，但解析范围只限包内消息。
+  Map<String, MessageQuoteInfo> Function(List<MessageInfo>)?
+      get mergedReplyQuotes;
+
   /// 宿主只删除当前用户本地记录，不借用会删除云端漫游的SDK批量接口。
   ChatLocalDeleteHandler? get localDeleteHandler;
 
@@ -69,7 +73,8 @@ abstract class MessageListConfigProtocol {
   void Function(BuildContext context, String userId)? get onMentionTap;
 
   /// 宿主接管群消息头像点击，目标为头像所代表的本人或其他成员。
-  void Function(BuildContext context, String userId)? get onGroupSenderAvatarTap;
+  void Function(BuildContext context, String userId)?
+      get onGroupSenderAvatarTap;
 
   /// 宿主接管单聊消息头像点击，目标为头像所代表的本人或对方。
   void Function(BuildContext context, String userId)?
@@ -141,8 +146,14 @@ abstract class MessageListConfigProtocol {
   /// 由群聊宿主提供气泡标题；空回调时使用 UIKit 的发送者名称。
   String Function(MessageInfo)? get groupSenderName;
 
+  /// 使用消息行自己的上下文读取资料，资料回填无需重建整个聊天页。
+  String Function(BuildContext, MessageInfo)? get groupSenderNameBuilder;
+
   /// 当前群已确认可长按头像提及的成员 ID。空集合关闭入口。
   Set<String> get avatarMentionMemberIds;
+
+  /// 按当前头像对应的成员缓存判断长按资格，未设置时使用成员 ID 集合。
+  bool Function(BuildContext, String)? get canMentionGroupAvatar;
 
   /// 宿主可替换群回执的展示与导航，默认沿用 UIKit。
   Widget? Function(BuildContext, MessageInfo, MessageListStore)?
@@ -159,7 +170,8 @@ abstract class MessageListConfigProtocol {
 class ChatMessageListConfig implements MessageListConfigProtocol {
   /// 自定义正文仍由原消息行承载头像、菜单、状态和高亮。
   @override
-  final Widget? Function(BuildContext, MessageInfo, double)? customContentBuilder;
+  final Widget? Function(BuildContext, MessageInfo, double)?
+      customContentBuilder;
 
   /// 由宿主匹配适用独立消息行的卡片正文。
   @override
@@ -167,7 +179,8 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
 
   /// 仅包裹气泡正文，避免把头像、时间分组和整行空白误算为正文可见区域。
   @override
-  final Widget Function(BuildContext, MessageInfo, Widget)? messageContentWrapper;
+  final Widget Function(BuildContext, MessageInfo, Widget)?
+      messageContentWrapper;
 
   /// 包装现有昵称内容，宿主负责标记语义与剩余宽度分配。
   @override
@@ -186,9 +199,17 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   @override
   final String Function(MessageInfo)? groupSenderName;
 
+  /// 消息行按需订阅发言者资料，优先于只接收消息的名称回调。
+  @override
+  final String Function(BuildContext, MessageInfo)? groupSenderNameBuilder;
+
   /// 由宿主从当前群成员名单提供，成员资料未确认时保持为空。
   @override
   final Set<String> avatarMentionMemberIds;
+
+  /// 允许宿主按当前群的定向查询结果确认此头像可提及。
+  @override
+  final bool Function(BuildContext, String)? canMentionGroupAvatar;
 
   /// 仅在消息满足群回执条件且有实时列表时调用。
   @override
@@ -210,6 +231,11 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
 
   @override
   final ChatForwardHandler? forwardHandler;
+
+  /// 合并转发或预览复用聊天的回复投影，仅传入当前记录内的消息。
+  @override
+  final Map<String, MessageQuoteInfo> Function(List<MessageInfo>)?
+      mergedReplyQuotes;
   @override
   final ChatLocalDeleteHandler? localDeleteHandler;
 
@@ -219,7 +245,8 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
 
   /// 缺省时保留 UIKit 原有的头像点击行为。
   @override
-  final void Function(BuildContext context, String userId)? onGroupSenderAvatarTap;
+  final void Function(BuildContext context, String userId)?
+      onGroupSenderAvatarTap;
 
   /// 缺省时保留 UIKit 单聊头像的原有点击行为。
   @override
@@ -407,12 +434,15 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
     this.showGroupDepartureNotices = true,
     this.groupMemberNoticeBuilder,
     this.groupSenderName,
+    this.groupSenderNameBuilder,
     this.avatarMentionMemberIds = const {},
+    this.canMentionGroupAvatar,
     this.groupReadReceiptBuilder,
     this.reactionConfig,
     this.onGroupInfoOperatorTap,
     this.onPhoneViewPersonTap,
     this.forwardHandler,
+    this.mergedReplyQuotes,
     this.localDeleteHandler,
     this.onMentionTap,
     this.onGroupSenderAvatarTap,

@@ -423,8 +423,8 @@ final class ConversationNotice {
 
     return switch (type) {
       'message.recalled' => '${person('operator')}撤回了一条消息',
-      'message.pinned' => '${person('operator')}置顶了内容',
-      'message.unpinned' => '${person('operator')}移除了置顶内容',
+      'message.pinned' => '${person('operator')} 置顶了内容',
+      'message.unpinned' => '${person('operator')} 移除了置顶内容',
       _viewPhoneBusinessId => phoneViewParts().map((part) => part.text).join(),
       'member.phone_viewed' => '${person('viewer')}查看了${person('target')}的手机号',
       'group.created' =>

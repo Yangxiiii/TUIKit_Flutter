@@ -1,5 +1,6 @@
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/widgets.dart';
+import 'message_list_config.dart';
 
 /// 将已有消息、来源Store与转发方式交给宿主，UIKit不依赖宿主业务包。
 final class ChatForwardRequest {
@@ -11,6 +12,7 @@ final class ChatForwardRequest {
     required this.single,
     required this.needReadReceipt,
     this.recordTitle,
+    this.previewConfig,
   }) : messages = List.unmodifiable(messages);
 
   /// 按来源时间升序排列的原消息，不修改SDK当前列表。
@@ -33,6 +35,9 @@ final class ChatForwardRequest {
 
   /// 合并详情内层消息保留原记录标题；普通聊天为空时由宿主使用当前会话资料生成。
   final String? recordTitle;
+
+  /// 预览复用来源聊天的气泡配置，记录组件负责限制写操作。
+  final ChatMessageListConfig? previewConfig;
 }
 
 /// 宿主接管选择与发送流程，true仅表示所有目标和留言均发送成功。

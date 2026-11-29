@@ -3,6 +3,44 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/third_party/scrollable_positioned_list/scrollable_positioned_list.dart';
 
 void main() {
+  testWidgets('紧凑预建范围减少首屏构建并保留跨屏定位', (tester) async {
+    final controller = ItemScrollController();
+    final positions = ItemPositionsListener.create();
+    final built = <int>{};
+    await tester.pumpWidget(MaterialApp(
+      home: Align(
+        child: SizedBox(
+          height: 300,
+          child: ScrollablePositionedList.builder(
+            itemCount: 100,
+            reverse: true,
+            shrinkWrap: true,
+            cacheExtent: 250,
+            itemScrollController: controller,
+            itemPositionsListener: positions,
+            itemBuilder: (_, index) {
+              built.add(index);
+              return SizedBox(height: 60, child: Text('$index'));
+            },
+          ),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(built, containsAll([0, 1, 2, 3, 4]));
+    expect(built, isNot(contains(12)));
+    final jump = controller.scrollTo(
+      index: 60,
+      alignment: .2,
+      duration: const Duration(milliseconds: 200),
+    );
+    await tester.pumpAndSettle();
+    await jump;
+    final target = positions.itemPositions.value.singleWhere((p) => p.index == 60);
+    expect(target.itemLeadingEdge, closeTo(.2, .01));
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('普通页面仍保存并恢复定位列表的阅读锚点', (tester) async {
     final bucket = PageStorageBucket();
     final controller = ItemScrollController();

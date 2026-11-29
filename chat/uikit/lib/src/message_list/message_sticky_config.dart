@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'utils/big_file_message.dart';
 import 'utils/group_announcement_message.dart';
 import 'utils/rich_content_message.dart';
+import 'utils/rich_content_markdown_parser.dart';
 
 /// 宿主提供会话置顶状态和动作；UIKit只编排菜单、定位和叠放区域。
 final class ChatMessageStickyConfig {
@@ -13,8 +14,8 @@ final class ChatMessageStickyConfig {
       required this.onMessagesChanged,
       required this.onMessagesDeleted,
       this.canModify = true,
-      this.groupPinnedMessageIds = const {},
-      this.unpinGroupMessage,
+      this.pinnedMessageIds = const {},
+      this.unpinMessage,
       this.onInitialLoadFinished});
 
   /// 首屏消息请求结束后启动辅助查询；成功、空窗口和失败都会通知，不用于清未读。
@@ -26,11 +27,11 @@ final class ChatMessageStickyConfig {
   /// 提交置顶；返回null表示成功，否则由页面显示业务反馈。
   final Future<String?> Function(MessageInfo message) pin;
 
-  /// 腾讯已确认置顶的群消息，包含横幅之外的旧置顶。
-  final Set<String> groupPinnedMessageIds;
+  /// 已确认置顶的会话消息，群聊包含当前横幅之外的旧置顶。
+  final Set<String> pinnedMessageIds;
 
-  /// 取消菜单中的指定群置顶，返回错误提示时由页面展示。
-  final Future<String?> Function(MessageInfo message)? unpinGroupMessage;
+  /// 取消菜单中的指定置顶，返回错误提示时由页面展示。
+  final Future<String?> Function(MessageInfo message)? unpinMessage;
 
   /// 宿主提供横幅并使用UIKit提供的定位回调，避免访问私有列表状态。
   final Widget Function(BuildContext context, void Function(MessageInfo) locate)
@@ -87,15 +88,17 @@ final class ChatStickyPreview {
     if (file != null) return ChatStickyPreview(text: '[文件]${file.name}');
     final rich = RichContentMessage.tryParse(data);
     if (rich == null) return const ChatStickyPreview(text: '消息不存在');
-    // 富文本保留有序内容摘要，附件不被误当作普通文字或操作提示。
-    final text = rich.blocks
+    final title = rich.title;
+    if (title.isNotEmpty) return ChatStickyPreview(text: title);
+    // 无标题的旧消息继续展示有序正文和附件文件名。
+    final summary = rich.blocks
         .map((block) => switch (block) {
-              RichTextBlock b => b.text,
+              RichTextBlock b => richContentMarkdownPlainText(b.text),
               RichImageBlock _ => '[图片]',
               RichFileBlock b =>
                 '${b.mimeType.startsWith('video/') ? '[视频]' : '[文件]'}${b.name}',
             })
         .join();
-    return ChatStickyPreview(text: text);
+    return ChatStickyPreview(text: summary);
   }
 }

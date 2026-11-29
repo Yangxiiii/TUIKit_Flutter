@@ -496,7 +496,7 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
     final colors = context.appColors;
     final children = <Widget>[
       for (final entry in [
-        ('reply', '回复', AppIcons.reply),
+        ('reply', '回复', AppIcons.message),
         ('forward', '转发', AppIcons.forward),
         ('mark', '标记', AppIcons.mark),
         ('copy', '复制', AppIcons.copy)

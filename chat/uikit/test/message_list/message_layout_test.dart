@@ -1406,6 +1406,7 @@ void main() {
     final cloud = sdk.messages.historyGate =
         Completer<V2TimValueCallback<List<V2TimMessage>>>();
     var readCalls = 0;
+    final windows = <Set<String>>[];
     await tester.pumpWidget(MaterialApp(
         home: Column(children: [
       MessageList(
@@ -1413,16 +1414,22 @@ void main() {
         localMessagesLoader: () async =>
             [ChatUtil.convertToUIMessage(_Message('second'))],
         onInitialMessagesLoaded: () => readCalls++,
+        onMessagesChanged: (messages) =>
+            windows.add(messages.map((message) => message.msgID).toSet()),
       )
     ])));
     await tester.pumpAndSettle();
     expect(find.byType(TextMessageWidget), findsOneWidget);
     expect(readCalls, 0);
     expect(sdk.messages.historyCalls, 1);
+    windows.clear();
+    // 同一帧两次 SDK 通知只向宿主交付最终消息窗口。
     for (final listener in [...sdk.messages.listeners]) {
       listener.onRecvNewMessage(_Message('third'));
+      listener.onRecvNewMessage(_Message('fourth'));
     }
     await tester.pumpAndSettle();
+    expect(windows, [unorderedEquals(['second', 'third', 'fourth'])]);
     cloud.complete(
         V2TimValueCallback(code: 0, desc: '', data: [_Message('second')]));
     await tester.pumpAndSettle();
@@ -1430,12 +1437,53 @@ void main() {
         .widgetList<MessageItem>(find.byType(MessageItem))
         .map((w) => w.message.msgID)
         .toList();
-    expect(ids.toSet(), {'second', 'third'});
-    expect(ids.length, 2);
+    expect(ids.toSet(), {'second', 'third', 'fourth'});
+    expect(ids.length, 3);
     expect(readCalls, 1);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('普通群聊转场先布局可见消息，结束后恢复屏外缓冲', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/single');
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    final navigator = GlobalKey<NavigatorState>();
+    final message = _Message('second', groupId: 'visual');
+    sdk.messages.chronologicalHistory = [message];
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: navigator,
+      home: const SizedBox.shrink(),
+    ));
+    final route = PageRouteBuilder<void>(
+      transitionDuration: const Duration(milliseconds: 300),
+      pageBuilder: (_, __, ___) => Scaffold(
+        body: Column(children: [
+          MessageList(
+            conversationID: 'group_visual',
+            startAtLatest: true,
+            localMessagesLoader: () async =>
+                [ChatUtil.convertToUIMessage(message)],
+          ),
+        ]),
+      ),
+      transitionsBuilder: (_, animation, __, child) =>
+          FadeTransition(opacity: animation, child: child),
+    );
+    unawaited(navigator.currentState!.push(route));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 30));
+    final list = find.byType(ScrollablePositionedList);
+    expect(route.animation!.status, AnimationStatus.forward);
+    expect(tester.widget<ScrollablePositionedList>(list).cacheExtent, 0);
+    expect(find.byType(TextMessageWidget), findsOneWidget);
+    await tester.pumpAndSettle();
+    expect(tester.widget<ScrollablePositionedList>(list).cacheExtent,
+        RenderAbstractViewport.defaultCacheExtent);
+    expect(find.byType(TextMessageWidget), findsOneWidget);
   });
 
   testWidgets('本地窗口已滚到历史时，云端补到己方历史也保持当前消息锚点', (tester) async {
@@ -2436,8 +2484,8 @@ void main() {
           messageStickyConfig: ChatMessageStickyConfig(
             canModify: canModify,
             pin: (_) async => throw StateError('已置顶消息不得重复提交置顶'),
-            groupPinnedMessageIds: const {'older', 'latest'},
-            unpinGroupMessage: (message) async {
+            pinnedMessageIds: const {'older', 'latest'},
+            unpinMessage: (message) async {
               unpinned.add(message.msgID);
               return null;
             },
@@ -2555,6 +2603,49 @@ void main() {
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     }
+  });
+
+  testWidgets('群消息列表上下滚动只为新入屏的未确认消息发送回执', (tester) async {
+    tester.view.physicalSize = const Size(390, 500);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/layout');
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    const groupId = 'read-scroll';
+    sdk.messages.chronologicalHistory = List.generate(
+      20,
+      (index) => _Message('history-${index + 1}',
+          groupId: groupId,
+          timestampOverride: 1700000000 + index,
+          needsReceipt: index == 0 || index == 19),
+    );
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Column(children: [
+          MessageList(conversationID: 'group_$groupId', startAtLatest: true),
+        ]),
+      ),
+    ));
+    final list = find.byType(ScrollablePositionedList);
+
+    Future<void> flushVisibleReceipts() async {
+      await tester.pumpAndSettle();
+      VisibilityDetectorController.instance.notifyNow();
+      await tester.pump(const Duration(milliseconds: 800));
+    }
+
+    await flushVisibleReceipts();
+    expect(sdk.messages.receiptMessageIds, ['history-20']);
+    await tester.drag(list, const Offset(0, 1500));
+    await flushVisibleReceipts();
+    expect(sdk.messages.receiptMessageIds, ['history-20', 'history-1']);
+    await tester.drag(list, const Offset(0, -1500));
+    await flushVisibleReceipts();
+    expect(sdk.messages.receiptMessageIds, ['history-20', 'history-1']);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('首屏发出已读回执后第一次长按仍能避让遮挡', (tester) async {
@@ -2737,6 +2828,21 @@ void main() {
     }
 
     await openMenu();
+    final replyAction = find.bySemanticsIdentifier('tim.message.action.reply');
+    expect(replyAction, findsOneWidget);
+    expect(
+      tester
+          .getSemantics(replyAction)
+          .getSemanticsData()
+          .hasAction(ui.SemanticsAction.tap),
+      isTrue,
+    );
+    final replyIcon = find.descendant(
+      of: replyAction,
+      matching: find.byIcon(AppIcons.message),
+    );
+    expect(replyIcon, findsOneWidget);
+    expect(tester.widget<Icon>(replyIcon).size, 24);
     final sheetHeight = tester.getSize(sheet).height;
     await closeMenu();
 
@@ -2993,6 +3099,8 @@ void main() {
       addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
       MessageList.clearViewportSnapshots();
       addTearDown(MessageList.clearViewportSnapshots);
+      final history = sdk.messages.historyGate =
+          Completer<V2TimValueCallback<List<V2TimMessage>>>();
       var located = 0;
       await tester.pumpWidget(MaterialApp(
         theme: AppThemeFactory.create(
@@ -3018,8 +3126,15 @@ void main() {
           ]),
         ),
       ));
-      await tester.pumpAndSettle();
       final star = find.bySemanticsIdentifier('tim.star.locate');
+      // 首屏查询尚未返回时，提醒不能挂载在空视口上并提前开始计时。
+      await tester.pump(const Duration(seconds: 1));
+      expect(star, findsNothing);
+      history.complete(
+          V2TimValueCallback(code: 0, desc: '', data: sdk.messages._history()));
+      sdk.messages.historyGate = null;
+      await tester.pumpAndSettle();
+      expect(star, findsOneWidget);
       final list = find.byType(MessageList);
       final bottomRight = tester.getBottomRight(list) - const Offset(16, 16);
       if (!withMention) {
@@ -3553,6 +3668,9 @@ final class _Messages implements V2TIMMessageManager {
   /// 记录首屏可见消息已实际发出的回执批次。
   int receiptCalls = 0;
 
+  /// 记录真正送到 SDK 的逐条回执，用于验证上下滚动不会重发。
+  final receiptMessageIds = <String?>[];
+
   /// 按时间正序排列的可变历史，用于模拟页面关闭期间收到新消息。
   List<V2TimMessage>? chronologicalHistory;
 
@@ -3620,6 +3738,9 @@ final class _Messages implements V2TIMMessageManager {
               code: 0, desc: '', data: [])),
         #sendMessageReadReceipts => Future<V2TimCallback>.sync(() {
             receiptCalls++;
+            final messages =
+                call.namedArguments[#messageList] as List<V2TimMessage>;
+            receiptMessageIds.addAll(messages.map((message) => message.msgID));
             return V2TimCallback(code: 0, desc: '');
           }),
         #getMessageOnlineUrl => imageUrlLoader!(),

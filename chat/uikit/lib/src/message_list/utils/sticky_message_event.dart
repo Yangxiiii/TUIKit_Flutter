@@ -44,7 +44,7 @@ final class StickyMessageEvent {
         'payload': {
           'action': action,
           'messageId': messageId,
-          'operatorName': operatorName
+          'operatorName': operatorName,
         }
       });
 
@@ -79,13 +79,26 @@ final class StickyMessageEvent {
   }
 
   /// 同一判别用于系统布局、摘要、时间分组和删除保护。
-  static StickyMessageEvent? fromMessage(MessageInfo message) =>
-      message.conversationType == ConversationType.group
-          ? null
-          : message.messagePayload is CustomMessagePayload
-              ? tryParse(
-                  (message.messagePayload as CustomMessagePayload).customData)
-              : null;
+  static StickyMessageEvent? fromMessage(MessageInfo message) {
+    final payload = message.messagePayload;
+    if (payload is! CustomMessagePayload) return null;
+    final event = tryParse(payload.customData);
+    if (event == null || message.conversationType != ConversationType.group) {
+      return event;
+    }
+    // 群通知使用 SDK 确认的发送人，消息载荷不能冒用其他群成员的名称。
+    final sender = message.from;
+    if (sender.userID.isEmpty) return null;
+    final name = [sender.nameCard, sender.nickname, sender.userID]
+        .whereType<String>()
+        .firstWhere((value) => value.trim().isNotEmpty,
+            orElse: () => sender.userID);
+    return StickyMessageEvent(
+      action: event.action,
+      messageId: event.messageId,
+      operatorName: name,
+    );
+  }
 
   /// 成功发送的常规消息和已识别的内容可置顶，群公告还需匹配消息所属群。
   static bool canPin(MessageInfo message) {

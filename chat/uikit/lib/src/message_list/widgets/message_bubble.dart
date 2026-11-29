@@ -92,6 +92,7 @@ class DefaultMessageMenuCallbacks implements MessageMenuCallbacks {
     if (copied == null) return;
     try {
       await MessageClipboard.copy(copied, conversationID);
+      if (context.mounted) AppToast.show('已复制到剪贴板');
     } on Exception {
       if (context.mounted) Toast.error(context, '复制失败，请稍后重试');
     }
@@ -1338,6 +1339,15 @@ class _MessageBubbleState extends State<MessageBubble> {
           }
           return;
         }
+        // 用户主动读取语音内容和实际播放共用同一个已读标记。
+        if (!widget.isSelf) {
+          manager?.markPlayed(id);
+          if (userId?.isNotEmpty == true) {
+            unawaited(VoiceMessageMedia(widget.message)
+                .markPlayed()
+                .catchError((Object _) {}));
+          }
+        }
         final previousText =
             (widget.message.messagePayload as AudioMessagePayload?)?.asrText ??
                 '';
@@ -1472,7 +1482,7 @@ class _MessageBubbleState extends State<MessageBubble> {
         items.add(MessageMenuItem(
           title: atomicLocal.quote,
           id: 'reply',
-          icon: AppIcons.reply,
+          icon: AppIcons.message,
           onTap: () => _menuCallbacks?.onQuoteMessage(widget.message),
         ));
       }

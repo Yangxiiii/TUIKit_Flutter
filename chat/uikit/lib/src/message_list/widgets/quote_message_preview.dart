@@ -43,11 +43,14 @@ class QuoteMessagePreview extends StatelessWidget {
     if (compactIdentifier != null) {
       final available = quoteInfo.status != MessageStatus.revoked &&
           quoteInfo.status != MessageStatus.deleted;
-      final text = available
-          ? '${_getSenderName(context)}：${(quoteInfo.messagePayload as TextMessagePayload?)?.text ?? ''}'
+      final sender = _getSenderName(context);
+      final payload = quoteInfo.messagePayload;
+      final summary = available && payload != null
+          ? _getContentSummary(payload, locale)
           : quoteInfo.status == MessageStatus.revoked
-              ? locale.quotedMessageRevoked
+              ? '此消息已撤回'
               : locale.quotedMessageNotFound;
+      final text = sender.isEmpty ? summary : '$sender：$summary';
       return Semantics(
         identifier: compactIdentifier,
         button: true,
@@ -61,7 +64,12 @@ class QuoteMessagePreview extends StatelessWidget {
               border:
                   Border(left: BorderSide(color: colors.strokeColorPrimary)),
             ),
-            child: Text(text,
+            child: ExtendedText(text,
+                specialTextSpanBuilder: ChatSpecialTextSpanBuilder(
+                  colorScheme: colors,
+                  onTapUrl: (_) {},
+                  spaceMessageEmoji: true,
+                ),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: FontScheme.caption2Regular.copyWith(color: foreground)),
@@ -152,7 +160,9 @@ class QuoteMessagePreview extends StatelessWidget {
     //
     // 5. 否则 → 正常渲染完整原始内容。
     if (quoteInfo.status == MessageStatus.revoked) {
-      return _buildStatusContent(foreground, locale.quotedMessageRevoked);
+      final sender = _getSenderName(context);
+      return _buildStatusContent(
+          foreground, sender.isEmpty ? '此消息已撤回' : '$sender：此消息已撤回');
     }
     if (quoteInfo.status == MessageStatus.deleted) {
       if (quoteInfo.messagePayload == null) {
@@ -358,8 +368,10 @@ class QuoteMessagePreview extends StatelessWidget {
         return '${minutes > 0 ? "$minutes:" : ""}${seconds.toString().padLeft(2, '0')}"';
       case FileMessagePayload p:
         return p.fileName ?? locale.messageTypeFile;
-      case FaceMessagePayload _:
-        return locale.messageTypeSticker;
+      case FaceMessagePayload p:
+        return p.faceData?.isNotEmpty == true
+            ? p.faceData!
+            : locale.messageTypeSticker;
       case CustomMessagePayload p:
         return BigFileMessage.tryParse(p.customData)?.name ??
             p.description ??

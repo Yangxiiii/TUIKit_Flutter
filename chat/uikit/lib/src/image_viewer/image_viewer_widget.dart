@@ -827,6 +827,9 @@ class ImageViewerWidget extends StatefulWidget {
   /// 首次打开的位置，由调用方保证位于媒体列表范围内。
   final int initialIndex;
 
+  /// 通知宿主分页结果，保存和定位始终使用当前展示项。
+  final ValueChanged<int>? onIndexChanged;
+
   /// 由调用方处理历史分页和视频下载，完成后交还预览器更新当前媒体。
   final EventHandler onEventTriggered;
 
@@ -846,6 +849,7 @@ class ImageViewerWidget extends StatefulWidget {
     Key? key,
     required this.imageElements,
     this.initialIndex = 0,
+    this.onIndexChanged,
     required this.onEventTriggered,
     this.imageUpdates,
     this.onClose,
@@ -1202,6 +1206,7 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
                     _isImageZoomed = false;
                   });
                   _handleIndexChange(index);
+                  widget.onIndexChanged?.call(index);
                 },
                 itemBuilder: (context, index) {
                   final element = _imageElements[index];

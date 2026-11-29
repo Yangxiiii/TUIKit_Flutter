@@ -144,10 +144,7 @@ class _MergedMessageWidgetState extends State<MergedMessageWidget> {
               onTapUrl: (_) {},
               spaceMessageEmoji: true,
             ),
-            style: TextStyle(
-                fontSize: 14,
-                height: 22 / 14,
-                color: foreground),
+            style: TextStyle(fontSize: 14, height: 22 / 14, color: foreground),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
@@ -179,6 +176,8 @@ class _MergedMessageWidgetState extends State<MergedMessageWidget> {
 
   /// 原包详情保留顶部安全区及12像素留白，遮罩沿用普通弹窗的统一配置。
   void _openMergedMessagePayloadDetail(BuildContext context) {
+    // 进入详情前释放聊天输入焦点，避免系统键盘挤压详情区域。
+    FocusManager.instance.primaryFocus?.unfocus();
     AppDialog.showSheet<void>(
       showCloseButton: false,
       topRadius: 16,

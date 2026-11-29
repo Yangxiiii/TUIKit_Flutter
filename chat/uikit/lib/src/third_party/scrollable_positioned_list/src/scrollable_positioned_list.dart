@@ -46,6 +46,7 @@ class ScrollablePositionedList extends StatefulWidget {
     this.addAutomaticKeepAlives = true,
     this.addRepaintBoundaries = true,
     this.minCacheExtent,
+    this.cacheExtent,
   })  : assert(itemCount != null),
         assert(itemBuilder != null),
         itemPositionsNotifier = itemPositionsListener as ItemPositionsNotifier?,
@@ -77,6 +78,7 @@ class ScrollablePositionedList extends StatefulWidget {
     this.addAutomaticKeepAlives = true,
     this.addRepaintBoundaries = true,
     this.minCacheExtent,
+    this.cacheExtent,
   })  : assert(itemCount != null),
         assert(itemBuilder != null),
         assert(separatorBuilder != null),
@@ -182,6 +184,9 @@ class ScrollablePositionedList extends StatefulWidget {
   /// in builds of widgets that would otherwise already be built in the
   /// cache extent.
   final double? minCacheExtent;
+
+  /// 普通滚动时预建的逻辑像素范围，默认沿用两屏；跨屏定位动画仍按两屏准备。
+  final double? cacheExtent;
 
   @override
   State<StatefulWidget> createState() => _ScrollablePositionedListState();
@@ -492,6 +497,11 @@ class _ScrollablePositionedListState extends State<ScrollablePositionedList>
   }
 
   double _cacheExtent(BuildContext context) {
+    final configuredExtent = widget.cacheExtent;
+    if (!_isTransitioning && configuredExtent != null) {
+      return max(configuredExtent, widget.minCacheExtent ?? 0);
+    }
+    // 跨屏动画同时摆放两个列表，沿用动画位移所需的完整预建范围。
     final mediaQuery = MediaQuery.of(context);
     final viewportSize = widget.scrollDirection == Axis.vertical
         ? mediaQuery.size.height

@@ -25,7 +25,7 @@ final class MessageReplyCount extends StatelessWidget {
     final content = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(AppIcons.messageBlack, color: color, size: 14),
+        Icon(AppIcons.replyDetailCount, color: color, size: 16),
         const SizedBox(width: 4),
         Text('$count条回复', style: TextStyle(color: color, fontSize: 12)),
       ],
