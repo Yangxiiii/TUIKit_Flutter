@@ -148,7 +148,14 @@ export default class FilePickerHelper {
 
   private static getFileNameFromPath(filePath: string): string {
     const idx = filePath.lastIndexOf('/');
-    return idx >= 0 ? filePath.substring(idx + 1) : filePath;
+    const segment = idx >= 0 ? filePath.substring(idx + 1) : filePath;
+    try {
+      // 文档 URI 的末段可能编码了中文；解码后仍须是单个安全路径段。
+      const name = decodeURIComponent(segment);
+      return name === '.' || name === '..' || /[\/\\\x00-\x1f]/.test(name) ? segment : name;
+    } catch (_) {
+      return segment;
+    }
   }
 
   private static getFileExtension(fileName: string): string {

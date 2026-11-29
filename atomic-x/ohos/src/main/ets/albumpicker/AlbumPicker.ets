@@ -11,11 +11,13 @@ import {
   StreamHandler,
 } from '@ohos/flutter_ohos';
 import { UIAbility } from '@kit.AbilityKit';
+import { fileIo } from '@kit.CoreFileKit';
 import { ComponentContent, PromptAction, window } from '@kit.ArkUI';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { AlbumPickMode } from './AlbumPickerHelper';
 import { AlbumPickerOutput, AlbumPickerSelection } from './AlbumPickerOutput';
 import { ALBUM_PICKER_BACKGROUND, AlbumPickerView } from './AlbumPickerView';
+import { AlbumImageEditor } from './AlbumImageEditor';
 
 /// 主窗口实测的系统栏空间，统一使用 vp 数字，供相册布局和提示偏移复用。
 interface AlbumPickerInsets {
@@ -34,6 +36,12 @@ interface AlbumPickerDialogOptions {
   primaryColor: string | undefined;
   /// 主窗口沉浸布局的系统栏避让尺寸，单位为 vp。
   systemInsets: AlbumPickerInsets;
+  /// 沙盒图片单独进入与发送相册共用的编辑器。
+  sourcePath?: string;
+  /// 独立编辑保存完成后返回图片副本。
+  onEditSave: (path: string) => void;
+  /// 编辑失败仍留在弹层，提示由该窗口显示。
+  onEditToast: (message: string) => void;
   /// 导出完成后关闭相册并移交沙盒文件。
   onConfirm: (selection: AlbumPickerSelection[]) => void;
   /// 关闭相册并释放 Dart 选择会话。
@@ -44,15 +52,24 @@ interface AlbumPickerDialogOptions {
 function buildAlbumPicker(options: AlbumPickerDialogOptions) {
   // Flutter 主窗口铺到系统栏下方，相册标题和底栏在可点击区域内布局。
   Column() {
-    AlbumPickerView({
-      mediaType: options.mediaType,
-      maxCount: options.maxCount,
-      showsCameraItem: options.showsCameraItem,
-      primaryColor: options.primaryColor ?? '#0370ED',
-      toastBottomInset: options.systemInsets.bottom,
-      onConfirm: options.onConfirm,
-      onCancel: options.onCancel,
-    })
+    if (options.sourcePath !== undefined) {
+      AlbumImageEditor({
+        sourcePath: options.sourcePath,
+        onCancel: options.onCancel,
+        onSave: options.onEditSave,
+        onToast: options.onEditToast,
+      })
+    } else {
+      AlbumPickerView({
+        mediaType: options.mediaType,
+        maxCount: options.maxCount,
+        showsCameraItem: options.showsCameraItem,
+        primaryColor: options.primaryColor ?? '#0370ED',
+        toastBottomInset: options.systemInsets.bottom,
+        onConfirm: options.onConfirm,
+        onCancel: options.onCancel,
+      })
+    }
   }
   .width('100%')
   .height('100%')
@@ -76,6 +93,10 @@ interface AlbumPickerSession {
   finishing?: boolean;
   /// 仅在确认后暂存导出结果，弹层退出后才交给调用方。
   selection?: AlbumPickerSelection[];
+  /// 独立编辑通过原方法调用返回，选择相册仍使用事件通道。
+  editResult?: MethodResult;
+  /// 用户确认后暂存副本，弹层消失才交付。
+  editedPath?: string;
 }
 
 /// 同一媒体在选择确认和处理完成事件中使用相同的标识。
@@ -84,7 +105,7 @@ interface MediaWithId {
   selection: AlbumPickerSelection;
 }
 
-/// 在 Flutter 主窗口展示鸿蒙相册，把确认、导出完成或取消交还给发起选择的 Dart 会话。
+/// 在 Flutter 主窗口展示鸿蒙相册和编辑器，关闭后把导出文件交回发起方。
 export default class AlbumPicker implements MethodCallHandler, StreamHandler {
   private static readonly TAG = 'AtomicX.AlbumPicker';
   private static readonly METHOD_CHANNEL_NAME = 'atomic_x/album_picker';
@@ -121,6 +142,8 @@ export default class AlbumPicker implements MethodCallHandler, StreamHandler {
         void AlbumPickerOutput.discard(session.selection);
         session.selection = undefined;
       }
+      this.discardEditorCopy(session.editedPath);
+      session.editedPath = undefined;
       this.closePicker(session.id);
     }
   }
@@ -140,6 +163,15 @@ export default class AlbumPicker implements MethodCallHandler, StreamHandler {
       this.handlePickMedia(call, result);
       return;
     }
+    if (call.method === 'editImage') {
+      const path = call.argument('imagePath') as string | null;
+      if (typeof path !== 'string' || !path.startsWith('/')) {
+        result.error('INVALID_ARGUMENT', '图片路径无效', null);
+        return;
+      }
+      void this.openPicker(call, 'standalone-edit', result, path);
+      return;
+    }
     result.notImplemented();
   }
 
@@ -155,11 +187,16 @@ export default class AlbumPicker implements MethodCallHandler, StreamHandler {
   }
 
   /// 在主窗口的安全区内挂载原生图库，保持当前 Flutter 路由和聊天草稿。
-  private async openPicker(call: MethodCall, sessionId: string): Promise<void> {
+  private async openPicker(call: MethodCall, sessionId: string,
+    editResult?: MethodResult, sourcePath?: string): Promise<void> {
     const ability = this.ability;
     if (ability === null || this.activePicker !== null) {
       // 并发请求或宿主尚未绑定时结束本次会话，避免 Dart 等待一个没有界面的选择。
-      this.emitCancel(sessionId);
+      if (editResult !== undefined) {
+        editResult.success(null);
+      } else {
+        this.emitCancel(sessionId);
+      }
       return;
     }
 
@@ -185,6 +222,16 @@ export default class AlbumPicker implements MethodCallHandler, StreamHandler {
           top: context.px2vp(bars.topRect.height),
           bottom: context.px2vp(Math.max(bars.bottomRect.height, indicator.bottomRect.height)),
         },
+        sourcePath,
+        onEditSave: (path: string) => {
+          if (session === undefined || this.activePicker !== session || session.closing) {
+            this.discardEditorCopy(path);
+            return;
+          }
+          session.editedPath = path;
+          this.closePicker(sessionId);
+        },
+        onEditToast: (message: string) => { void prompt.showToast({ message }); },
         onConfirm: (selection: AlbumPickerSelection[]) => this.closePicker(sessionId, selection),
         onCancel: () => this.closePicker(sessionId),
       };
@@ -196,6 +243,7 @@ export default class AlbumPicker implements MethodCallHandler, StreamHandler {
         restoreSystemBars: this.applyPickerSystemBars(hostWindow),
         includeSourceMetadata: call.argument('includeSourceMetadata') === true,
         closing: false,
+        editResult,
       };
       session = picker;
       this.activePicker = picker;
@@ -210,6 +258,8 @@ export default class AlbumPicker implements MethodCallHandler, StreamHandler {
       console.error(`${AlbumPicker.TAG} 无法打开相册`);
       if (session !== undefined) {
         void this.finishPicker(session, false);
+      } else if (editResult !== undefined) {
+        editResult.error('EDITOR_UNAVAILABLE', '图片编辑器未能打开', null);
       } else {
         this.emitCancel(sessionId);
       }
@@ -273,6 +323,11 @@ export default class AlbumPicker implements MethodCallHandler, StreamHandler {
     // 保留会话所有权直到系统栏恢复，下一次打开才能快照到宿主的原始配置。
     await session.restoreSystemBars();
     this.activePicker = null;
+    if (session.editResult !== undefined) {
+      if (!deliver) this.discardEditorCopy(session.editedPath);
+      session.editResult.success(deliver ? session.editedPath ?? null : null);
+      return;
+    }
     const selection = session.selection;
     if (selection === undefined || selection.length === 0 || this.eventSink === null || !deliver) {
       if (selection !== undefined) {
@@ -290,6 +345,11 @@ export default class AlbumPicker implements MethodCallHandler, StreamHandler {
       this.emitMediaProcessing(session.id, m, session.includeSourceMetadata);
     }
     this.emitProcessed(session.id);
+  }
+
+  /// 弹层退出或交接失败时删除尚未交付的沙盒副本。
+  private discardEditorCopy(path?: string): void {
+    if (path !== undefined) void fileIo.unlink(path).catch(() => {});
   }
 
   /// 确认和逐项完成共用媒体映射，确保路径、原图状态、大小和标识一致。
