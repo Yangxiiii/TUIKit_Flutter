@@ -158,6 +158,37 @@ void main() {
     expect(requests, [('call', null), ('call', 'record')]);
   });
 
+  test('系统电话接通只挂断已接通的应用语音', () async {
+    store.state.activeCall.value = FakeCallInfo(
+      callId: 'audio',
+      mediaType: CallMediaType.audio,
+    );
+    store.state.selfInfo.value = FakeParticipant(
+      'self',
+      status: CallParticipantStatus.waiting,
+    );
+    await manager.endForSystemPhone();
+    expect(store.hangups, 0);
+
+    store.state.selfInfo.value = FakeParticipant(
+      'self',
+      status: CallParticipantStatus.accept,
+    );
+    store.state.activeCall.value = FakeCallInfo(
+      callId: 'video',
+      mediaType: CallMediaType.video,
+    );
+    await manager.endForSystemPhone();
+    expect(store.hangups, 0);
+
+    store.state.activeCall.value = FakeCallInfo(
+      callId: 'audio',
+      mediaType: CallMediaType.audio,
+    );
+    await manager.endForSystemPhone();
+    expect(store.hangups, 1);
+  });
+
   test('空名单、空白 ID、本人及超过九人不会请求 SDK，重复 ID 只占一个名额', () async {
     for (final ids in <List<String>>[
       [],

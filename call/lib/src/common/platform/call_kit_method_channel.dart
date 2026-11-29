@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
+import '../../manager/call_manager.dart';
 import 'package:tencent_calls_uikit/tencent_calls_uikit.dart';
 import 'call_kit_platform_interface.dart';
 
@@ -103,6 +104,9 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
         break;
       case "voipHangup":
         _handleVoipHangup();
+        break;
+      case "systemPhoneConnected":
+        CallManager.instance.endForSystemPhone().ignore();
         break;
       case "voipAccept":
         _handleVoipAccept();

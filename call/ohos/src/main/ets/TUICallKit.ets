@@ -11,6 +11,7 @@
 // @Component。通过 detach() 进行拆卸。
 
 import { common } from '@kit.AbilityKit';
+import { call, observer } from '@kit.TelephonyKit';
 import window from '@ohos.window';
 import {
   CallStore, LoginStore, DeviceStore, CallMediaType, CallParams, CallEventListener,
@@ -129,6 +130,31 @@ class TUICallKitImpl extends TUICallKit {
   private observedIncomingWaiting: boolean = false;
   /** 状态先于结束事件完成清理时，迟到的同场回调不得关闭下一通。 */
   private reconciledIncomingCallId: string = '';
+  /** 监听随宿主窗口挂载；只使用状态，不读取或记录号码。 */
+  private observingPhone: boolean = false;
+  /** 同一通应用语音只处理一次系统接听回调。 */
+  private phoneInterruptedCallId: string = '';
+
+  /** 系统接听明确成立后关闭原语音场次，保留 SDK 的结束回调和记录链路。 */
+  private readonly onPhoneState = (event: observer.CallStateInfo): void => {
+    if (event.state !== call.CallState.CALL_STATE_ANSWERED) return;
+    const store = CallStore.shared();
+    const active = store.state.activeCall;
+    if (active.mediaType !== CallMediaType.audio || !active.callId ||
+      store.state.selfInfo.status !== CallParticipantStatus.accept ||
+      this.phoneInterruptedCallId === active.callId) {
+      return;
+    }
+    this.phoneInterruptedCallId = active.callId;
+    CallEndedFlag().markSelfEnded();
+    void store.hangup().catch((error: Object): void => {
+      if (store.state.activeCall.callId === this.phoneInterruptedCallId) {
+        CallEndedFlag().clear();
+        this.phoneInterruptedCallId = '';
+      }
+      Logger.error('系统电话接听后结束应用通话失败', error);
+    });
+  };
 
   constructor(context: common.UIAbilityContext) {
     super();
@@ -151,9 +177,25 @@ class TUICallKitImpl extends TUICallKit {
   attach(windowStage: window.WindowStage): void {
     Toast.bindHost(windowStage);
     SubWindowManager.shared().attach(windowStage);
+    if (!this.observingPhone) {
+      try {
+        observer.on('callStateChange', this.onPhoneState);
+        this.observingPhone = true;
+      } catch (error) {
+        Logger.error('无法监听系统电话状态', error);
+      }
+    }
   }
 
   detach(): void {
+    if (this.observingPhone) {
+      this.observingPhone = false;
+      try {
+        observer.off('callStateChange', this.onPhoneState);
+      } catch (error) {
+        Logger.error('无法注销系统电话状态监听', error);
+      }
+    }
     SubWindowManager.shared().detach();
     Toast.unbindHost();
   }

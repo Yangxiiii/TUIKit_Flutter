@@ -520,6 +520,17 @@ class CallManager {
   Future<bool> reject() => AppServiceLocator.get<ActionGuard>().singleFlight(
       'tim.call.end', () async => _checkResult(await _store.reject()));
 
+  /// 系统电话接通时只结束当前已接通的语音场次，避免迟到平台事件关闭新来电。
+  Future<void> endForSystemPhone() async {
+    final active = _store.state.activeCall.value;
+    if (active.callId.isEmpty ||
+        active.mediaType != CallMediaType.audio ||
+        _store.state.selfInfo.value.status != CallParticipantStatus.accept) {
+      return;
+    }
+    await hangup(transferHost: false);
+  }
+
   /// 普通离开先交接；到期结束直接释放媒体，不能等待网络交接延长会期。
   Future<bool> hangup({bool transferHost = true}) =>
       AppServiceLocator.get<ActionGuard>().singleFlight(

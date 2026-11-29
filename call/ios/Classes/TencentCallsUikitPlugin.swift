@@ -71,4 +71,9 @@ extension TencentCallsUikitPlugin {
     func callMethodVoipAccept() {
         channel.invokeMethod("voipAccept", arguments: [:])
     }
+
+    /// 已接听系统电话时交给 Flutter 复核并结束当前语音场次。
+    func callMethodSystemPhoneConnected() {
+        channel.invokeMethod("systemPhoneConnected", arguments: nil)
+    }
 }

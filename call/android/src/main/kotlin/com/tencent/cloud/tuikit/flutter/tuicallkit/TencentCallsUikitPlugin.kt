@@ -3,6 +3,9 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
 import com.tencent.cloud.tuikit.flutter.tuicallkit.view.NotificationView
 import com.tencent.cloud.tuikit.flutter.tuicallkit.utils.CallingVibrator
 import com.tencent.qcloud.tuicore.TUIConstants
@@ -20,6 +23,21 @@ class TencentCallsUikitPlugin: FlutterPlugin, MethodCallHandler {
   private lateinit var appContext: Context
   private lateinit var callingVibrator: CallingVibrator
 
+  /** 通话服务结束即停，旧任务不能在下一场通话中上报。 */
+  private val phoneAudioHandler = Handler(Looper.getMainLooper())
+
+  /** 只读取系统电话音频模式，响铃模式和应用 VoIP 模式不会触发挂断。 */
+  private val phoneAudioCheck = object : Runnable {
+    override fun run() {
+      val audio = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+      if (audio.mode == AudioManager.MODE_IN_CALL) {
+        channel.invokeMethod("systemPhoneConnected", null)
+        return
+      }
+      phoneAudioHandler.postDelayed(this, 500)
+    }
+  }
+
   override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
     channel = MethodChannel(flutterPluginBinding.binaryMessenger, "tencent_calls_uikit")
     channel.setMethodCallHandler(this)
@@ -29,6 +47,7 @@ class TencentCallsUikitPlugin: FlutterPlugin, MethodCallHandler {
   }
 
   override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+    phoneAudioHandler.removeCallbacks(phoneAudioCheck)
     channel.setMethodCallHandler(null)
   }
 
@@ -95,10 +114,14 @@ class TencentCallsUikitPlugin: FlutterPlugin, MethodCallHandler {
     } else {
       AudioForegroundService.start(appContext, "", "", 0)
     }
+    // 相机权限会影响前台服务类型，是否结束语音通话仍由 Flutter 按当前场次校验。
+    phoneAudioHandler.removeCallbacks(phoneAudioCheck)
+    phoneAudioHandler.post(phoneAudioCheck)
     result.success(null)
   }
 
   private fun stopForegroundService(call: MethodCall, result: MethodChannel.Result) {
+    phoneAudioHandler.removeCallbacks(phoneAudioCheck)
     VideoForegroundService.stop(appContext)
     AudioForegroundService.stop(appContext)
     result.success(null)
