@@ -1,7 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart' show ValueListenable, ValueNotifier;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, ValueListenable, ValueNotifier, defaultTargetPlatform;
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:app_core/app_core.dart';
 import 'package:app_service/app_service.dart';
@@ -19,6 +20,7 @@ import 'package:tuikit_atomic_x/atomicx.dart';
 import 'package:tencent_calls_uikit/src/common/widget/global.dart';
 import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
 import 'package:tencent_calls_uikit/src/common/utils/foreground_service.dart';
+import 'package:tencent_calls_uikit/src/common/utils/logger.dart';
 import 'package:tencent_calls_uikit/src/feature/calling_bell_feature.dart';
 import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
@@ -62,6 +64,9 @@ class TUICallKitImpl implements TUICallKit {
 
   /// 仅记录本端实际接通的呼叫标识，退出场次或登录时清除。
   final _acceptedCallAttempt = ValueNotifier<String?>(null);
+
+  /// iOS 从后台收到的 VoIP 来电 ID，用于在 SDK 接通前准备对应的完整来电页。
+  String? _systemIncomingCallId;
 
   @override
   ValueListenable<String?> get acceptedCallAttempt => _acceptedCallAttempt;
@@ -183,6 +188,7 @@ class TUICallKitImpl implements TUICallKit {
     onCallReceived:
         (String callId, CallMediaType mediaType, String userData) async {
           CallManager.instance.invalidateDevicePreparation();
+          voIPDataSyncHandler.handleIncomingCall();
           // 来电事件先到时也要清掉旧超时界面，等新场次资料驱动展示。
           if (GlobalState.instance.groupCall.value?.ended == true) {
             CallManager.instance.dismissGroupCallResult();
@@ -219,6 +225,9 @@ class TUICallKitImpl implements TUICallKit {
           }
         },
     onCallEnded: (callId, mediaType, reason, userId) {
+      if (_systemIncomingCallId == callId) _systemIncomingCallId = null;
+      voIPDataSyncHandler.handleCallEnded(callId);
+      CallingBellFeature.instance.clearSilencedIncomingCall(callId);
       if (CallStore.shared.state.activeCall.value.callId == callId) {
         GlobalState.instance.callPeerOrganization.clear();
       }
@@ -322,7 +331,22 @@ class TUICallKitImpl implements TUICallKit {
       session: GlobalState.instance.groupCallSession,
       accountId: () => LoginStore.shared.loginState.loginUserInfo?.userID ?? '',
     );
-    voIPDataSyncHandler = VoIPDataSyncHandler();
+    voIPDataSyncHandler = VoIPDataSyncHandler(
+      readCall: () {
+        final state = CallStore.shared.state;
+        final call = state.activeCall.value;
+        final self = state.selfInfo.value;
+        return (
+          id: call.callId,
+          status: self.status,
+          incoming: self.id.isNotEmpty && call.inviteeIds.contains(self.id),
+        );
+      },
+      accept: () => CallManager.instance.accept(fromSystem: true),
+      reject: CallManager.instance.reject,
+      hangup: CallManager.instance.hangup,
+      silenceIncomingRing: CallingBellFeature.instance.silenceIncomingCall,
+    );
     fcmDataSyncHandler = FcmDataSyncHandler();
     pageRouter = CallPageRouter(
       navigatorGetter: () => Bootloader.instance.navigator,
@@ -398,8 +422,9 @@ class TUICallKitImpl implements TUICallKit {
       }
     }
 
-    // 宿主通过 LoginStore 初始化 IM，补发旧 TUILogin 提供的原生初始化通知。
+    // 宿主已通过 LoginStore 登录 IM，补发原生初始化通知和 iOS VoIP 所需的账号事件。
     TUICallKitPlatform.instance.imSDKInitSuccess();
+    TUICallKitPlatform.instance.imLoginSuccess(userId);
     final result = await _initializeCallEngine(sdkAppId, userId, userSig);
     return CompletionHandler()
       ..errorCode = result.code.rawValue
@@ -651,8 +676,8 @@ class TUICallKitImpl implements TUICallKit {
     CallStore.shared.state.activeCall.addListener(_checkDurationLimit);
     GlobalState.instance.groupControl.removeListener(_checkDurationLimit);
     GlobalState.instance.groupControl.addListener(_checkDurationLimit);
-    AppLifecycle.instance.currentState.removeListener(_onDurationLifecycle);
-    AppLifecycle.instance.currentState.addListener(_onDurationLifecycle);
+    AppLifecycle.instance.currentState.removeListener(_onCallLifecycleChanged);
+    AppLifecycle.instance.currentState.addListener(_onCallLifecycleChanged);
     if (Platform.isIOS) {
       pictureInPictureFeature = IosPipFeature();
     }
@@ -686,6 +711,8 @@ class TUICallKitImpl implements TUICallKit {
   /// 先使异步操作失效并清理通话状态，再发起原生引擎注销。
   Future<void> _detachCallSession() async {
     // 清理页面及待处理动作，防止其在下一次登录中重新进入旧通话。
+    _systemIncomingCallId = null;
+    voIPDataSyncHandler.clear();
     _acceptedCallAttempt.value = null;
     setGroupCallRecordingHandler(null);
     _groupControlLifecycle.clear(clearAuthority: true);
@@ -698,7 +725,7 @@ class TUICallKitImpl implements TUICallKit {
     _closePage();
     CallStore.shared.state.activeCall.removeListener(_checkDurationLimit);
     GlobalState.instance.groupControl.removeListener(_checkDurationLimit);
-    AppLifecycle.instance.currentState.removeListener(_onDurationLifecycle);
+    AppLifecycle.instance.currentState.removeListener(_onCallLifecycleChanged);
     _durationLimit.reset();
     CallStore.shared.removeListener(callEventListener);
     CallingBellFeature.instance.dispose();
@@ -747,9 +774,23 @@ class TUICallKitImpl implements TUICallKit {
     );
   }
 
-  /// 系统暂停 Dart 计时回调时仍保留绝对截止，恢复前台后立即复核，不补一轮新会期。
-  void _onDurationLifecycle() {
-    if (AppLifecycle.instance.isForeground) _checkDurationLimit();
+  /// 回到前台时复核通话截止，并补齐系统来电尚未展示的通话页。
+  void _onCallLifecycleChanged() {
+    if (!AppLifecycle.instance.isForeground) return;
+    _checkDurationLimit();
+    if (defaultTargetPlatform != TargetPlatform.iOS) return;
+    final state = CallStore.shared.state;
+    if (state.selfInfo.value.status == CallParticipantStatus.accept ||
+        _systemIncomingCallId == state.activeCall.value.callId) {
+      _showPage();
+    }
+  }
+
+  /// 系统确认收到后台来电后，为匹配的 SDK 邀请提前准备完整通话页。
+  void prepareSystemIncomingPage(String callId) {
+    if (callId.isEmpty) return;
+    _systemIncomingCallId = callId;
+    _showPage();
   }
 
   /// 随共享 Store 更新界面与成员展示，SDK 清理状态时仅保留允许重呼的独立结果页。
@@ -768,6 +809,7 @@ class TUICallKitImpl implements TUICallKit {
       if (callStatus == CallParticipantStatus.waiting) {
         _showPage();
       } else if (callStatus == CallParticipantStatus.accept) {
+        voIPDataSyncHandler.clearConnectingCall(activeCall.callId);
         _showPage();
       } else if (callStatus == CallParticipantStatus.none &&
           GlobalState.instance.groupCall.value?.canRetry != true) {
@@ -776,19 +818,38 @@ class TUICallKitImpl implements TUICallKit {
     });
   }
 
-  /// 首次展示遵循统一来电横幅配置，异步资料迟到不能恢复已经结束的来电。
+  /// 复用来电横幅和通话页路由，异步资料迟到不能恢复已经结束的来电。
   void _showPage() async {
-    if (pageRouter.getCurrentPageRoute() != CallPageType.none) return;
-
     final activeCall = CallStore.shared.state.activeCall.value;
     final self = CallStore.shared.state.selfInfo.value;
     if (activeCall.mediaType == null ||
         self.status == CallParticipantStatus.none) {
       return;
     }
+    final currentRoute = pageRouter.getCurrentPageRoute();
     final incoming =
         activeCall.inviterId != self.id &&
         self.status == CallParticipantStatus.waiting;
+    if (incoming &&
+        activeCall.callId == _systemIncomingCallId &&
+        (currentRoute == CallPageType.none ||
+            currentRoute == CallPageType.banner)) {
+      // 页面沿用 SDK 的待接听状态，权限、媒体准备和接通回包各自继续执行。
+      pageRouter.showCallingPage(replaceIncomingBanner: true);
+      if (pageRouter.getCurrentPageRoute() == CallPageType.calling) {
+        Logger.info('iOS 系统来电已准备完整通话页');
+      }
+      return;
+    }
+    // 系统接听没有点击 App 横幅的回调，SDK 确认接通时走同一个通话页入口。
+    if (defaultTargetPlatform == TargetPlatform.iOS &&
+        currentRoute == CallPageType.banner &&
+        self.status == CallParticipantStatus.accept) {
+      pageRouter.showCallingPage();
+      Logger.info('iOS 接通后展开通话页');
+      return;
+    }
+    if (currentRoute != CallPageType.none) return;
     final epoch = CallManager.instance.sessionEpoch;
     bool isCurrent() =>
         epoch == CallManager.instance.sessionEpoch &&
@@ -797,8 +858,9 @@ class TUICallKitImpl implements TUICallKit {
         CallStore.shared.state.selfInfo.value.status !=
             CallParticipantStatus.none;
 
-    // 只有后台被叫需要通知资料；等待期间可能拒绝、接听或收到另一场来电。
-    if (AppLifecycle.instance.isBackground &&
+    // Android 后台通知需要查询联系人；iOS 系统界面使用推送随附的资料。
+    if (Platform.isAndroid &&
+        AppLifecycle.instance.isBackground &&
         incoming &&
         activeCall.inviterId.isNotEmpty) {
       final handler = await contactStore.getContactInfo(

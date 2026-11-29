@@ -9,11 +9,30 @@ import 'call_kit_platform_interface.dart';
 
 /// 在 Flutter 和原生插件之间转发通话平台事件。
 class MethodChannelTUICallKit extends TUICallKitPlatform {
-  /// 通话插件使用的通道，负责转发 Android 初始化和平台通话事件。
+  /// 通话插件使用的通道，负责转发原生 IM 生命周期和平台通话事件。
   final methodChannel = const MethodChannel('tencent_calls_uikit');
+
+  /// 系统来电提示、接听与结束独立排队，冷启动时保留其对应的通话 ID。
+  static const _voipActionChannel = MethodChannel(
+    'tencent_calls_uikit/voip_actions',
+  );
+
   MethodChannelTUICallKit() {
     methodChannel.setMethodCallHandler((call) async {
       _handleNativeCall(call);
+    });
+    _voipActionChannel.setMethodCallHandler((call) async {
+      final callId = call.arguments;
+      if (callId is! String || callId.isEmpty) return;
+      final kit = TUICallKitImpl.instance;
+      switch (call.method) {
+        case 'voipIncoming':
+          kit.prepareSystemIncomingPage(callId);
+        case 'voipHangup':
+          kit.voIPDataSyncHandler.handleVoipHangup(callId);
+        case 'voipAccept':
+          kit.voIPDataSyncHandler.handleVoipAccept(callId);
+      }
     });
   }
 
@@ -94,6 +113,23 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
     }
   }
 
+  @override
+  void imLoginSuccess(String userId) {
+    if (!kIsWeb && Platform.isIOS) {
+      // iOS 校验账号后补发登录事件，VoIP 扩展自行上报 PushKit token。
+      methodChannel.invokeMethod<void>('imLoginSuccess', userId).ignore();
+    }
+  }
+
+  /// 系统通话结束请求仅发往 iOS，原生会按通话 ID 核对当前会话。
+  @override
+  void finishVoIPCall(String callId) {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.iOS || callId.isEmpty) {
+      return;
+    }
+    methodChannel.invokeMethod<void>('finishVoIPCall', callId).ignore();
+  }
+
   void _handleNativeCall(MethodCall call) {
     switch (call.method) {
       case "voipMute":
@@ -102,14 +138,8 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
       case "voipAudioPlaybackDevice":
         _handleVoipChangeAudioPlaybackDevice(call);
         break;
-      case "voipHangup":
-        _handleVoipHangup();
-        break;
       case "systemPhoneConnected":
         CallManager.instance.endForSystemPhone().ignore();
-        break;
-      case "voipAccept":
-        _handleVoipAccept();
         break;
       case "fcmReject":
         _handleFcmReject();
@@ -141,13 +171,5 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
         : AudioRoute.earpiece;
     TUICallKitImpl.instance.voIPDataSyncHandler
         .handleVoipChangeAudioPlaybackDevice(audioDevice);
-  }
-
-  void _handleVoipHangup() {
-    TUICallKitImpl.instance.voIPDataSyncHandler.handleVoipHangup();
-  }
-
-  void _handleVoipAccept() {
-    TUICallKitImpl.instance.voIPDataSyncHandler.handleVoipAccept();
   }
 }

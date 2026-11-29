@@ -1,0 +1,125 @@
+import 'package:atomic_x_core/atomicxcore.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tencent_calls_uikit/src/bridge/voip/voip_data_sync_handler.dart';
+import 'package:tencent_calls_uikit/src/state/global_state.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  late VoIPDataSyncHandler handler;
+  late String activeCallId;
+  late CallParticipantStatus status;
+  late bool incoming;
+  late bool acceptSucceeds;
+  late List<String> actions;
+
+  setUp(() {
+    activeCallId = '';
+    status = CallParticipantStatus.none;
+    incoming = true;
+    acceptSucceeds = true;
+    actions = [];
+    handler = VoIPDataSyncHandler(
+      readCall: () => (id: activeCallId, status: status, incoming: incoming),
+      accept: () async {
+        actions.add('accept:$activeCallId');
+        return acceptSucceeds;
+      },
+      reject: () async {
+        actions.add('reject:$activeCallId');
+        return true;
+      },
+      hangup: () async {
+        actions.add('hangup:$activeCallId');
+        return true;
+      },
+      silenceIncomingRing: (callId) => actions.add('silence:$callId'),
+    );
+  });
+  tearDown(() => handler.clear());
+
+  test('系统先拒绝时静音当前邀请，旧通话结束后仍等待对应来电', () {
+    activeCallId = 'old';
+    status = CallParticipantStatus.waiting;
+    handler.handleVoipHangup('new');
+    handler.handleCallEnded('old');
+    expect(actions, ['silence:new']);
+
+    activeCallId = 'new';
+    handler.handleIncomingCall();
+    handler.handleIncomingCall();
+    expect(actions, ['silence:new', 'reject:new']);
+  });
+
+  test('系统接听等待相同邀请就绪，接通后的结束动作使用挂断', () {
+    handler.handleVoipAccept('incoming');
+    expect(actions, ['silence:incoming']);
+    expect(GlobalState.instance.systemConnectingCallId.value, 'incoming');
+
+    activeCallId = 'incoming';
+    status = CallParticipantStatus.waiting;
+    handler.handleIncomingCall();
+    status = CallParticipantStatus.accept;
+    handler.handleVoipHangup('incoming');
+    expect(GlobalState.instance.systemConnectingCallId.value, isNull);
+    expect(actions, [
+      'silence:incoming',
+      'accept:incoming',
+      'silence:incoming',
+      'hangup:incoming',
+    ]);
+  });
+
+  test('未执行的接听可被系统结束覆盖，登出清理剩余操作', () {
+    handler.handleVoipAccept('incoming');
+    handler.handleVoipHangup('incoming');
+    activeCallId = 'incoming';
+    status = CallParticipantStatus.waiting;
+    handler.handleIncomingCall();
+    expect(actions, ['silence:incoming', 'silence:incoming', 'reject:incoming']);
+
+    handler.handleVoipAccept('after-logout');
+    handler.clear();
+    activeCallId = 'after-logout';
+    handler.handleIncomingCall();
+    expect(actions, [
+      'silence:incoming',
+      'silence:incoming',
+      'reject:incoming',
+      'silence:after-logout',
+    ]);
+  });
+
+  test('接听失败后清除正在接通状态，允许重试', () async {
+    activeCallId = 'incoming';
+    status = CallParticipantStatus.waiting;
+    acceptSucceeds = false;
+    handler.handleVoipAccept('incoming');
+    expect(GlobalState.instance.systemConnectingCallId.value, 'incoming');
+    await Future<void>.delayed(Duration.zero);
+    expect(GlobalState.instance.systemConnectingCallId.value, isNull);
+  });
+
+  test('SDK 结束事件把已结束的通话 ID 转交给 iOS 原生', () async {
+    const channel = MethodChannel('tencent_calls_uikit');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final requests = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      requests.add(call);
+      return null;
+    });
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    try {
+      handler.handleCallEnded('ended-call');
+      handler.handleCallEnded('');
+      await Future<void>.delayed(Duration.zero);
+      expect(requests.single.method, 'finishVoIPCall');
+      expect(requests.single.arguments, 'ended-call');
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(channel, null);
+    }
+  });
+}

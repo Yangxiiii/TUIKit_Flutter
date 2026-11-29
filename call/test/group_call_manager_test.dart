@@ -1,7 +1,10 @@
 import 'dart:async';
 import 'package:app_core/app_core.dart';
 import 'package:app_service/app_service.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
 import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
 import 'package:tencent_calls_uikit/src/manager/group_control_controller.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
@@ -34,6 +37,101 @@ void main() {
   tearDown(() {
     GlobalState.instance.clearGroupCall();
     GlobalState.instance.groupControlController = null;
+  });
+
+  group('系统接听媒体权限', () {
+    const channel = MethodChannel('atomic_x/permission');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    late AppLifecycleState? originalLifecycle;
+    late List<String> requests;
+    late Map<String, String> statuses;
+    late Map<String, String> answers;
+    final lifecycle = AppLifecycle.instance;
+
+    setUp(() {
+      originalLifecycle = lifecycle.currentState.value;
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.paused);
+      requests = [];
+      statuses = {'microphone': 'granted', 'camera': 'granted'};
+      answers = {};
+      messenger.setMockMethodCallHandler(channel, (method) async {
+        if (method.method == 'checkPermissionStatus') {
+          return statuses[method.arguments['permission']];
+        }
+        final permission =
+            (method.arguments['permissions'] as List).single as String;
+        requests.add(permission);
+        return {permission: answers[permission]};
+      });
+      manager = CallManager.testing(store: store, accountId: () => account);
+      store.state.activeCall.value = FakeCallInfo(
+        callId: 'system-incoming',
+        mediaType: CallMediaType.video,
+        inviterId: 'peer',
+        chatGroupId: 'group',
+      );
+      store.state.selfInfo.value = FakeParticipant('self');
+    });
+
+    tearDown(() {
+      messenger.setMockMethodCallHandler(channel, null);
+      lifecycle.didChangeAppLifecycleState(
+        originalLifecycle ?? AppLifecycleState.resumed,
+      );
+    });
+
+    for (final permission in ['microphone', 'camera']) {
+      test('首次授权等待前台，允许后继续接听：$permission', () async {
+        statuses[permission] = 'notDetermined';
+        answers[permission] = 'granted';
+        final accepting = manager.accept(fromSystem: true);
+        await Future<void>.delayed(Duration.zero);
+        expect(requests, isEmpty);
+        expect(store.responses, isEmpty);
+
+        lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+        expect(await accepting, isTrue);
+        expect(requests, [permission]);
+        expect(store.responses, ['accept']);
+      });
+    }
+
+    test('已有权限的锁屏接听无需等待 App 回到前台', () async {
+      expect(await manager.accept(fromSystem: true), isTrue);
+      expect(requests, isEmpty);
+      expect(store.responses, ['accept']);
+    });
+
+    test('权限已关闭时立即拒绝系统接听，无需等待设置提示关闭', () async {
+      statuses['camera'] = 'permanentlyDenied';
+      expect(await manager.accept(fromSystem: true), isFalse);
+      expect(requests, isEmpty);
+      expect(store.responses, ['reject']);
+    });
+
+    test('首次授权选择拒绝会结束来电', () async {
+      statuses['microphone'] = 'notDetermined';
+      answers['microphone'] = 'permanentlyDenied';
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      expect(await manager.accept(fromSystem: true), isFalse);
+      expect(requests, ['microphone']);
+      expect(store.responses, ['reject']);
+    });
+
+    test('等待前台时原来电取消，不弹权限框也不结束新来电', () async {
+      statuses['microphone'] = 'notDetermined';
+      final accepting = manager.accept(fromSystem: true);
+      await Future<void>.delayed(Duration.zero);
+      store.state.activeCall.value = FakeCallInfo(
+        callId: 'new-incoming',
+        mediaType: CallMediaType.video,
+      );
+      expect(await accepting, isFalse);
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      expect(requests, isEmpty);
+      expect(store.responses, isEmpty);
+    });
   });
 
   test('镜头翻转沿用本场方向，发起或加入新视频通话时恢复前置', () async {

@@ -16,6 +16,7 @@ class GroupCallScene extends StatelessWidget {
       required this.inviterId,
       required this.selfId,
       required this.incoming,
+      this.connecting = false,
       required this.video,
       required this.controls,
       required this.videoBuilder,
@@ -38,6 +39,9 @@ class GroupCallScene extends StatelessWidget {
 
   /// 被叫未接听时使用邀请资料布局。
   final bool incoming;
+
+  /// 系统接听后在原邀请布局中显示接通过渡。
+  final bool connecting;
 
   /// 主叫等待接听时在受邀成员姓名下展示组织岗位。
   final bool showMemberOrganizations;
@@ -88,6 +92,7 @@ class GroupCallScene extends StatelessWidget {
                     ? CallGridWaitingWidget(
                         inviter: inviter,
                         video: video,
+                        connecting: connecting,
                         members: members
                             .where((member) => member.id != selfId)
                             .toList())

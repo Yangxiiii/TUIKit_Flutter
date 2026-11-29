@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:tuikit_atomic_x/atomicx.dart';
 import 'package:file/file.dart';
 import 'package:file/local.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
+import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
 import 'package:tencent_calls_uikit/src/common/utils/logger.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:path_provider/path_provider.dart';
@@ -35,8 +38,12 @@ class CallingBellFeature {
   /// 用于区分异步准备中的铃声，防止上一通结束后开始响铃。
   int _ringGeneration = 0;
 
+  /// 由 iOS 系统提示的来电，回到前台或收到迟到的等待事件时也不重新播放。
+  String? _silencedIncomingCallId;
+
   CallingBellFeature._();
 
+  /// 监听通话状态，iOS 退到后台时同步把被叫提示交给系统。
   void init() {
     if (_initialized) {
       return;
@@ -44,8 +51,12 @@ class CallingBellFeature {
     _initialized = true;
     _selfInfoListener = _onSelfInfoChanged;
     CallStore.shared.state.selfInfo.addListener(_selfInfoListener!);
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      AppLifecycle.instance.currentState.addListener(_onSelfInfoChanged);
+    }
   }
 
+  /// 登出时解绑监听，并作废尚未播放的铃声。
   void dispose() {
     if (!_initialized) {
       return;
@@ -54,10 +65,30 @@ class CallingBellFeature {
       CallStore.shared.state.selfInfo.removeListener(_selfInfoListener!);
       _selfInfoListener = null;
     }
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      AppLifecycle.instance.currentState.removeListener(_onSelfInfoChanged);
+    }
     _initialized = false;
+    _silencedIncomingCallId = null;
     _stopRing();
   }
 
+  /// 只静音已由系统界面处理的场次，其余通话继续按原状态提示。
+  void silenceIncomingCall(String callId) {
+    if (callId.isEmpty) return;
+    _silencedIncomingCallId = callId;
+    if (CallStore.shared.state.activeCall.value.callId == callId &&
+        _isCalled()) {
+      unawaited(_stopRing());
+    }
+  }
+
+  /// 收到对应场次的结束事件后释放静音标记。
+  void clearSilencedIncomingCall(String callId) {
+    if (_silencedIncomingCallId == callId) _silencedIncomingCallId = null;
+  }
+
+  /// 等待期间按当前场次及系统前后台状态决定是否播放 App 铃声。
   void _onSelfInfoChanged() {
     final activeCall = CallStore.shared.state.activeCall.value;
     if (activeCall.mediaType == null) {
@@ -66,7 +97,19 @@ class CallingBellFeature {
     }
 
     final status = CallStore.shared.state.selfInfo.value.status;
-    if (status == CallParticipantStatus.waiting) {
+    // iOS 后台使用系统来电提示。IM 邀请可能比 PushKit 早到，App 铃声不能抢先播放。
+    if (status == CallParticipantStatus.waiting &&
+        defaultTargetPlatform == TargetPlatform.iOS &&
+        _isCalled() &&
+        !AppLifecycle.instance.isForeground) {
+      if (activeCall.callId.isNotEmpty) {
+        _silencedIncomingCallId = activeCall.callId;
+      }
+      unawaited(_stopRing());
+      return;
+    }
+    if (status == CallParticipantStatus.waiting &&
+        activeCall.callId != _silencedIncomingCallId) {
       _startRing();
     } else {
       _stopRing();

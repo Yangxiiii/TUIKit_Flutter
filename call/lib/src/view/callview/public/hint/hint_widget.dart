@@ -1,6 +1,7 @@
 import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
+import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'call_hint_messages.dart';
 
 /// 从 SDK 连接时长及双方网络状态生成提示，不在 build 中启动计时器。
@@ -12,6 +13,7 @@ class HintWidget extends StatelessWidget {
         listenable: Listenable.merge([
           CallStore.shared.state.activeCall,
           CallStore.shared.state.selfInfo,
+          GlobalState.instance.systemConnectingCallId,
           CallStore.shared.state.networkQualities
         ]),
         builder: (context, _) {
@@ -23,6 +25,8 @@ class HintWidget extends StatelessWidget {
           if (self.status == CallParticipantStatus.waiting) {
             hints.add(self.id == call.inviterId
                 ? text.callWaitingForInvitationAcceptance
+                : GlobalState.instance.systemConnectingCallId.value == call.callId
+                    ? text.resolve('chat.uikit.callConnecting', '正在接通…')
                 : call.mediaType == CallMediaType.video
                     ? text.callInvitedToVideoCall
                     : text.callInvitedToAudioCall);

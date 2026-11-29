@@ -63,6 +63,7 @@ class _CallGridWidgetState extends State<CallGridWidget> {
     DeviceStore.shared.state.cameraStatus,
     DeviceStore.shared.state.currentAudioRoute,
     GlobalState.instance.groupCall,
+    GlobalState.instance.systemConnectingCallId,
     GlobalState.instance.groupControl,
     GlobalState.instance.groupCallRecording,
   ]);
@@ -134,6 +135,8 @@ class _CallGridWidgetState extends State<CallGridWidget> {
           !ended &&
           call.inviterId != self.id &&
           self.status == CallParticipantStatus.waiting;
+      final connecting = incoming &&
+          GlobalState.instance.systemConnectingCallId.value == call.callId;
       final inviterId = snapshot?.inviterId ?? call.inviterId;
       final members = _members(context);
       final title = snapshot?.groupName.isNotEmpty == true
@@ -163,6 +166,7 @@ class _CallGridWidgetState extends State<CallGridWidget> {
         inviterId: inviterId,
         selfId: self.id,
         incoming: incoming,
+        connecting: connecting,
         showMemberOrganizations:
             !ended &&
             inviterId == self.id &&
@@ -219,7 +223,7 @@ class _CallGridWidgetState extends State<CallGridWidget> {
               : null,
           canFlip: connected && cameraOn && (_cameraCount ?? 0) > 1,
           onEnd: () => _end(incoming: incoming, connected: connected),
-          onAccept: CallManager.instance.accept,
+          onAccept: connecting ? null : CallManager.instance.accept,
           onMicrophone: () => _management().setDevice(
             self.id,
             GroupControlDevice.microphone,

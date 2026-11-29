@@ -156,7 +156,8 @@ class CallPageRouter {
     }
   }
 
-  void showCallingPage() {
+  /// 系统唤回 App 时直接替换来电横幅，首帧即可展示完整通话页。
+  void showCallingPage({bool replaceIncomingBanner = false}) {
     pipController.onEnterPip = () {
       if (_currentPageType != CallPageType.none) {
         _showPage(CallPageType.pip, isManualSwitch: true);
@@ -170,7 +171,11 @@ class CallPageRouter {
     };
 
     pipController.enable();
-    _showPage(CallPageType.calling, isManualSwitch: true);
+    _showPage(
+      CallPageType.calling,
+      isManualSwitch: true,
+      replaceIncomingBanner: replaceIncomingBanner,
+    );
   }
 
   void showFloatingPage() =>
@@ -330,7 +335,12 @@ class CallPageRouter {
     _hasManuallyShownCalling = false;
   }
 
-  void _showPage(CallPageType pageType, {bool isManualSwitch = false}) {
+  /// 新来电从系统界面唤回时重建横幅浮层，普通 App 内切换沿用原动画。
+  void _showPage(
+    CallPageType pageType, {
+    bool isManualSwitch = false,
+    bool replaceIncomingBanner = false,
+  }) {
     KeyMetrics.instance.countUV(EventId.wakeup);
 
     final overlay = _navigatorGetter()?.overlay;
@@ -338,6 +348,11 @@ class CallPageRouter {
     if (AppLifecycle.instance.currentState.value ==
         AppLifecycleState.detached) {
       return;
+    }
+    if (replaceIncomingBanner && _currentPageType == CallPageType.banner) {
+      // 横幅由内层导航管理，换键后首帧直接使用完整通话路由。
+      _removeCallOverlay();
+      _shouldAnimateRect = false;
     }
 
     if (isManualSwitch &&
@@ -672,21 +687,32 @@ class CallPageRouter {
   Future<void> handleNoPermissionAndEndCall(
       {PermissionType type = PermissionType.microphone}) async {
     final blockedCallId = CallStore.shared.state.activeCall.value.callId;
-    final overlay = _navigatorGetter()?.overlay;
-    if (overlay == null) return;
-    final camera = type == PermissionType.camera;
-    final goSettings = await _showPermissionAlert(overlay, camera: camera);
-    final current = CallStore.shared.state.activeCall.value;
-    if (blockedCallId.isNotEmpty &&
-        current.callId == blockedCallId &&
-        CallStore.shared.state.selfInfo.value.status ==
-            CallParticipantStatus.waiting) {
-      if (current.inviterId == CallStore.shared.state.selfInfo.value.id) {
+    await showMediaPermissionAlert(type, beforeOpenSettings: () async {
+      final current = CallStore.shared.state.activeCall.value;
+      final self = CallStore.shared.state.selfInfo.value;
+      if (blockedCallId.isEmpty ||
+          current.callId != blockedCallId ||
+          self.status != CallParticipantStatus.waiting) {
+        return;
+      }
+      if (current.inviterId == self.id) {
         await CallStore.shared.hangup();
       } else {
         await CallStore.shared.reject();
       }
-    }
+    });
+  }
+
+  /// 展示媒体权限及系统设置入口；需要随提示收尾的来电在跳转前完成。
+  Future<void> showMediaPermissionAlert(
+    PermissionType type, {
+    Future<void> Function()? beforeOpenSettings,
+  }) async {
+    final overlay = _navigatorGetter()?.overlay;
+    if (overlay == null || !overlay.mounted) return;
+    final camera = type == PermissionType.camera;
+    final goSettings = await _showPermissionAlert(overlay, camera: camera);
+    await beforeOpenSettings?.call();
     if (goSettings && !await Permission.openAppSettings() && overlay.mounted) {
       await _showPermissionAlert(overlay, camera: camera, settingsFailed: true);
     }

@@ -104,6 +104,9 @@ class FakeCallStore extends Fake implements CallStore {
   /// 记录真实发送到替身的结束动作，验证迟到交接不会误挂新通话。
   int hangups = 0;
 
+  /// 记录已提交的接听和拒绝，用于检查媒体授权后的信令顺序。
+  final List<String> responses = [];
+
   /// SDK 收到的最新参数，验证调用方参数未被改写。
   CallParams? lastParams;
 
@@ -133,6 +136,18 @@ class FakeCallStore extends Fake implements CallStore {
   @override
   Future<CompletionHandler> hangup() {
     hangups++;
+    return operation?.call() ?? Future.value(CompletionHandler());
+  }
+
+  @override
+  Future<CompletionHandler> accept() {
+    responses.add('accept');
+    return operation?.call() ?? Future.value(CompletionHandler());
+  }
+
+  @override
+  Future<CompletionHandler> reject() {
+    responses.add('reject');
     return operation?.call() ?? Future.value(CompletionHandler());
   }
 }

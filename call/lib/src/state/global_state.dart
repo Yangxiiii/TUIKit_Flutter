@@ -43,6 +43,9 @@ class GlobalState {
   /// 单聊小窗与全屏共享当前对端的组织岗位。
   final CallPeerOrganization callPeerOrganization = CallPeerOrganization();
 
+  /// 用户已在 iOS 系统界面接听、仍在准备接通的场次，只用于本端通话页展示。
+  final ValueNotifier<String?> systemConnectingCallId = ValueNotifier(null);
+
   /// 云端录制片段随 SDK 通话生命周期收尾，浮窗和全屏共享。
   final groupCallRecording = GroupCallRecording();
 

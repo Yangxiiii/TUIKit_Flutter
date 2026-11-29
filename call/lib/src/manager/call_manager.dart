@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:app_core/app_core.dart';
 import 'package:app_service/app_service.dart';
 import 'package:app_ui/app_ui.dart';
+import '../common/utils/app_lifecycle.dart';
 import '../common/widget/global.dart';
 import '../common/utils/error_parser.dart';
 import 'package:tuikit_atomic_x/atomicx.dart';
@@ -22,7 +23,7 @@ class CallManager {
   CallManager.testing({
     required CallStore store,
     required String Function() accountId,
-    required Future<PermissionType?> Function(CallMediaType) requestPermission,
+    Future<PermissionType?> Function(CallMediaType)? requestPermission,
     Future<String?> Function(String)? queryGroupTitle,
     Future<void> Function()? suspendGroupDevices,
     void Function(bool)? switchCamera,
@@ -492,12 +493,17 @@ class CallManager {
     ..errorCode = code
     ..errorMessage = message;
 
-  /// 权限校验通过且邀请仍有效时接听，失败不触发展开通话。
-  Future<bool> accept() => AppServiceLocator.get<ActionGuard>()
-      .singleFlight('tim.call.accept', _accept);
+  /// 按邀请合并接听。系统接听可能先于 App 回到前台，首次授权需等页面可交互。
+  Future<bool> accept({bool fromSystem = false}) {
+    final callId = _store.state.activeCall.value.callId;
+    return AppServiceLocator.get<ActionGuard>().singleFlight(
+      ('tim.call.accept', callId),
+      () => _accept(fromSystem: fromSystem),
+    );
+  }
 
   /// 在权限及设备准备结束后再次核对邀请，SDK 失败不打开已接通页面。
-  Future<bool> _accept() async {
+  Future<bool> _accept({required bool fromSystem}) async {
     final activeCall = _store.state.activeCall.value;
     final mediaType = activeCall.mediaType;
     if (mediaType == null) {
@@ -507,6 +513,7 @@ class CallManager {
     final canProceed = await _runPermissionGate(
       callId: activeCall.callId,
       mediaType: mediaType,
+      fromSystem: fromSystem,
     );
     if (!canProceed) {
       return false;
@@ -762,22 +769,68 @@ class CallManager {
     return activeCall;
   }
 
-  /// 权限回包仅作用于等待结果的原场次，旧回包不得结束新通话。
+  /// 权限回包仅作用于原场次；系统接听被拒绝时直接结束邀请。
   Future<bool> _runPermissionGate({
     required String callId,
     required CallMediaType mediaType,
+    bool fromSystem = false,
   }) async {
     final epoch = _deviceEpoch;
+    bool stillWaiting() =>
+        epoch == _deviceEpoch &&
+        _activeCallMatching(callId) != null &&
+        _store.state.selfInfo.value.status == CallParticipantStatus.waiting;
+
     final deniedPermission = await (_permissionOverride?.call(mediaType) ??
-        _deniedMediaPermission(mediaType));
-    if (epoch != _deviceEpoch || _activeCallMatching(callId) == null) {
+        _deniedMediaPermission(
+          mediaType,
+          beforeRequest: fromSystem
+              ? () => _waitForPermissionForeground(stillWaiting)
+              : null,
+        ));
+    if (epoch != _deviceEpoch ||
+        _activeCallMatching(callId) == null ||
+        (fromSystem && !stillWaiting())) {
       return false;
     }
     if (deniedPermission != null) {
-      await _pageManager?.handleNoPermissionAndEndCall(type: deniedPermission);
+      if (fromSystem) {
+        // 系统接听已经提交，拒绝权限时先回复主叫，设置提示独立于来电生命周期。
+        await reject();
+        unawaited(_pageManager?.showMediaPermissionAlert(deniedPermission));
+      } else {
+        await _pageManager?.handleNoPermissionAndEndCall(type: deniedPermission);
+      }
       return false;
     }
     return true;
+  }
+
+  /// 系统权限框需要活跃的 App；来电取消或替换时释放监听并放弃旧请求。
+  Future<bool> _waitForPermissionForeground(bool Function() stillWaiting) async {
+    final lifecycle = AppLifecycle.instance;
+    if (!stillWaiting() || lifecycle.isForeground) return stillWaiting();
+
+    final state = _store.state;
+    final ready = Completer<bool>();
+    void check() {
+      final waiting = stillWaiting();
+      if (!ready.isCompleted && (!waiting || lifecycle.isForeground)) {
+        ready.complete(waiting);
+      }
+    }
+
+    // 授权前结束原邀请时立即释放接听守卫，无需等到下一次解锁。
+    lifecycle.currentState.addListener(check);
+    state.activeCall.addListener(check);
+    state.selfInfo.addListener(check);
+    try {
+      return await ready.future;
+    } finally {
+      lifecycle.currentState.removeListener(check);
+      state.activeCall.removeListener(check);
+      state.selfInfo.removeListener(check);
+    }
   }
 
   /// 设备准备跟随当前通话代次和 callId，保留等待期间的主动选择，拒绝旧权限结果。
@@ -854,23 +907,36 @@ class CallManager {
 
   /// 按麦克风、摄像头顺序检查，只向界面返回实际缺失的一项权限。
   Future<PermissionType?> _deniedMediaPermission(
-      CallMediaType mediaType) async {
-    if (!await _ensurePermission(PermissionType.microphone)) {
+    CallMediaType mediaType, {
+    Future<bool> Function()? beforeRequest,
+  }) async {
+    if (!await _ensurePermission(
+        PermissionType.microphone, beforeRequest: beforeRequest)) {
       return PermissionType.microphone;
     }
     if (mediaType == CallMediaType.video &&
-        !await _ensurePermission(PermissionType.camera)) {
+        !await _ensurePermission(
+            PermissionType.camera, beforeRequest: beforeRequest)) {
       return PermissionType.camera;
     }
     return null;
   }
 
-  Future<bool> _ensurePermission(PermissionType type) async {
+  /// 系统接听只在首次授权时等待前台，已有授权可直接继续锁屏接听。
+  Future<bool> _ensurePermission(
+    PermissionType type, {
+    Future<bool> Function()? beforeRequest,
+  }) async {
     final status = await Permission.check(type);
     if (_isUsable(status)) {
       return true;
     }
     if (status == PermissionStatus.permanentlyDenied) {
+      return false;
+    }
+    // iOS 的受限权限无法再请求；摄像头也需等麦克风弹窗关闭后恢复活跃。
+    if (beforeRequest != null &&
+        (status != PermissionStatus.notDetermined || !await beforeRequest())) {
       return false;
     }
     final result = await Permission.request([type]);

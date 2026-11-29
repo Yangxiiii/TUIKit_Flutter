@@ -40,8 +40,8 @@ class SingleCallControls extends StatelessWidget {
   /// 拒绝、取消或挂断入口。
   final VoidCallback onEnd;
 
-  /// 接听当前邀请。
-  final VoidCallback onAccept;
+  /// 接听当前邀请；系统已经提交接听时为空。
+  final VoidCallback? onAccept;
 
   /// 切换本端麦克风。
   final VoidCallback onMicrophone;
@@ -58,17 +58,21 @@ class SingleCallControls extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalization.of(context);
+    final connecting = incoming && onAccept == null;
     final end = _button(
       context,
       'end',
       'call_assets/hangup.png',
-      incoming
+      connecting
+          ? l10n.callCancel
+          : incoming
           ? l10n.callRejectAction
           : accepted
               ? l10n.callHangUp
               : l10n.callCancel,
       onEnd,
     );
+    if (connecting) return _row([end]);
     final accept = _button(
       context,
       'accept',

@@ -10,7 +10,8 @@ class CallGridWaitingWidget extends StatelessWidget {
       {super.key,
       required this.inviter,
       required this.members,
-      required this.video});
+      required this.video,
+      this.connecting = false});
 
   /// 来自本场邀请资料的发起人。
   final GroupCallMember inviter;
@@ -20,6 +21,9 @@ class CallGridWaitingWidget extends StatelessWidget {
 
   /// SDK 媒体类型决定邀请文案。
   final bool video;
+
+  /// 系统已收到接听操作，媒体连接仍在准备中。
+  final bool connecting;
 
   @override
   Widget build(BuildContext context) {
@@ -60,7 +64,10 @@ class CallGridWaitingWidget extends StatelessWidget {
                                   letterSpacing: 0))),
                     ],
                     const SizedBox(height: 48),
-                    Text('邀请你${video ? '视频' : '语音'}通话',
+                    Text(connecting
+                        ? AppLocalization.of(context)
+                            .resolve('chat.uikit.callConnecting', '正在接通…')
+                        : '邀请你${video ? '视频' : '语音'}通话',
                         style: TextStyle(
                             color: colors.onScrimSecondary,
                             fontSize: 16,

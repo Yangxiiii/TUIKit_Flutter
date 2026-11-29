@@ -67,8 +67,8 @@ class GroupCallControls extends StatelessWidget {
   /// 拒绝、取消或确认挂断当前场次。
   final VoidCallback onEnd;
 
-  /// 接听当前有效邀请。
-  final VoidCallback onAccept;
+  /// 接听当前有效邀请；系统已提交接听时为空。
+  final VoidCallback? onAccept;
 
   /// 本人设备操作复用权限检查和 SDK 错误处理。
   final VoidCallback onMicrophone, onCamera;
@@ -98,6 +98,11 @@ class GroupCallControls extends StatelessWidget {
   Widget build(BuildContext context) {
     final l10n = AppLocalization.of(context);
     if (incoming && !ended) {
+      if (onAccept == null) {
+        return Center(
+            child: _button(context, 'reject', l10n.callCancel, onEnd,
+                imagePath: 'call_assets/hangup.png'));
+      }
       return Padding(
           padding: const EdgeInsets.only(left: 60, right: 72),
           child:

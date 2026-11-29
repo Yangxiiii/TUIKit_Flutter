@@ -2,6 +2,7 @@ import 'package:tuikit_atomic_x/atomicx.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'call_kit_method_channel.dart';
 
+/// 约定通话组件与各端插件之间的设备操作和通话、IM 生命周期事件。
 abstract class TUICallKitPlatform extends PlatformInterface {
   TUICallKitPlatform() : super(token: _token);
   static final Object _token = Object();
@@ -47,4 +48,12 @@ abstract class TUICallKitPlatform extends PlatformInterface {
   void imSDKInitSuccess() {
     instance.imSDKInitSuccess();
   }
+
+  /// 将宿主已登录的 IM 账号同步给 iOS VoIP 扩展，触发设备 token 上报。
+  void imLoginSuccess(String userId) {
+    instance.imLoginSuccess(userId);
+  }
+
+  /// 将 SDK 已结束的通话 ID 交给 iOS 系统通话界面收尾。
+  void finishVoIPCall(String callId) {}
 }

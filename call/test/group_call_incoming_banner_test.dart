@@ -2,10 +2,13 @@ import 'package:app_core/app_core.dart';
 import 'package:app_service/app_service.dart';
 import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
+import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rtc_room_engine/rtc_room_engine.dart' hide CallEndReason;
 import 'package:tencent_calls_uikit/src/bridge/bootloader/bootloader.dart';
+import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
+import 'package:tencent_calls_uikit/src/feature/calling_bell_feature.dart';
 import 'package:tencent_calls_uikit/src/manager/call_page_router.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/state/group_call_metadata.dart';
@@ -237,6 +240,116 @@ void main() {
       expect(tester.widget<IncomingBannerContent>(
         find.byType(IncomingBannerContent),
       ).video, video);
+    }
+  });
+
+  testWidgets('iOS 后台来电由系统提示，接通后展开现有通话页', (tester) async {
+    TUICallEngine.instance = _Engine();
+    final kit = TUICallKitImpl.instance;
+    final state = CallStore.shared.state;
+    final active = state.activeCall as ValueNotifier<CallInfo>;
+    final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+    final originalCall = active.value;
+    final originalSelf = self.value;
+    final lifecycle = AppLifecycle.instance;
+    final originalLifecycle = lifecycle.currentState.value;
+    final ring = CallingBellFeature.instance;
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    kit.enableIncomingBanner(true);
+    ring.init();
+    try {
+      await tester.pumpWidget(MaterialApp(
+        navigatorObservers: [Bootloader.instance],
+        home: const Scaffold(body: Text('首页')),
+      ));
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.paused);
+      active.value = _Call('', id: 'ios-voip');
+      self.value = _Participant('self');
+      await tester.pump();
+      expect(ring.isPlaying, isFalse);
+
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      expect(ring.isPlaying, isFalse);
+      expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.banner);
+
+      // 系统接听只更新 SDK 状态，横幅按钮的展开回调不会触发。
+      self.value = _Participant('self', status: CallParticipantStatus.accept);
+      await tester.pumpAndSettle();
+      expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.calling);
+    } finally {
+      ring.dispose();
+      debugDefaultTargetPlatformOverride = null;
+      kit.pageRouter.closeAllPage();
+      kit.enableIncomingBanner(false);
+      active.value = originalCall;
+      self.value = originalSelf;
+      if (originalLifecycle != null) {
+        lifecycle.didChangeAppLifecycleState(originalLifecycle);
+      }
+    }
+  });
+
+  testWidgets('iOS 后台系统来电与 SDK 邀请匹配后，首帧展示待接听页面', (tester) async {
+    TUICallEngine.instance = _Engine();
+    final kit = TUICallKitImpl.instance;
+    final state = CallStore.shared.state;
+    final active = state.activeCall as ValueNotifier<CallInfo>;
+    final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+    final originalCall = active.value;
+    final originalSelf = self.value;
+    final lifecycle = AppLifecycle.instance;
+    final originalLifecycle = lifecycle.currentState.value;
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    kit.enableIncomingBanner(true);
+    try {
+      await tester.pumpWidget(MaterialApp(
+        navigatorObservers: [Bootloader.instance],
+        home: const Scaffold(body: Text('首页')),
+      ));
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.paused);
+      for (final pushArrivesFirst in [false, true]) {
+        kit.pageRouter.closeAllPage();
+        self.value = _Participant('self', status: CallParticipantStatus.none);
+        final callId = 'system-incoming-$pushArrivesFirst';
+        if (pushArrivesFirst) kit.prepareSystemIncomingPage(callId);
+
+        active.value = _Call('', id: callId);
+        self.value = _Participant('self');
+        if (!pushArrivesFirst) {
+          await tester.pump();
+          expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.banner);
+          kit.prepareSystemIncomingPage('different-call');
+          expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.banner);
+          kit.prepareSystemIncomingPage(callId);
+        }
+
+        // 单帧内从正确的路由绘制，通话仍处于待接听状态。
+        await tester.pump();
+        expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.calling);
+        expect(find.byType(IncomingBannerContent), findsNothing);
+        expect(self.value.status, CallParticipantStatus.waiting);
+
+        // 本端已点击系统接听时显示进度，真实 SDK 接通状态仍由回包更新。
+        GlobalState.instance.systemConnectingCallId.value = callId;
+        await tester.pump();
+        expect(find.text('正在接通…'), findsOneWidget);
+        expect(find.bySemanticsIdentifier('call.accept'), findsNothing);
+        expect(find.bySemanticsIdentifier('call.end'), findsOneWidget);
+        self.value = _Participant('self', status: CallParticipantStatus.accept);
+        await tester.pump();
+        expect(GlobalState.instance.systemConnectingCallId.value, isNull);
+        expect(find.text('正在接通…'), findsNothing);
+      }
+    } finally {
+      GlobalState.instance.systemConnectingCallId.value = null;
+      debugDefaultTargetPlatformOverride = null;
+      kit.pageRouter.closeAllPage();
+      kit.enableIncomingBanner(false);
+      active.value = originalCall;
+      self.value = originalSelf;
+      if (originalLifecycle != null) {
+        lifecycle.didChangeAppLifecycleState(originalLifecycle);
+      }
     }
   });
 
