@@ -6,6 +6,14 @@ import 'package:atomic_x_core/impl/message/message_list_store_impl.dart';
 import 'package:flutter/widgets.dart';
 import '../message_list/utils/big_file_message.dart';
 
+/// 将已使用原生 SDK 发送成功的同会话消息同步给打开的聊天列表。
+void publishSentChatMessage(String conversationId, MessageInfo message) {
+  notificationCenter.post(
+    MessageSendNotifyKey.messageSendBegin,
+    MessageSendEventData(conversationID: conversationId, message: message),
+  );
+}
+
 /// 由宿主统一处理媒体分流，SDK原生发送能力通过请求对象提供。
 typedef ChatMediaSender = Future<CompletionHandler> Function(
     ChatMediaSendRequest request);
@@ -143,6 +151,7 @@ final class ChatFileTransferView {
       {this.progress,
       this.failed = false,
       this.interrupted = false,
+      this.placeholder,
       this.retry});
 
   /// 上传进度，0到1；申请凭证或登记时为null。
@@ -154,13 +163,17 @@ final class ChatFileTransferView {
   /// 会话清理等主动中断区别于普通失败。
   final bool interrupted;
 
+  /// 会话重新打开时用于恢复未发送完成的本地气泡，SDK接管后由宿主移除。
+  final MessageInfo? placeholder;
+
   /// 重试同一上传任务，已登记对象不会重复上传。
   final Future<CompletionHandler> Function()? retry;
 }
 
 /// 普通发送与失败重发共用宿主分流入口，原生通知只在 UIKit 边界使用。
-/// onMessageCreated 在 SDK 发布真实消息时回调，用于交接上传阶段的本地气泡。
+/// onMessageCreated 在 SDK 发布对应消息时回调，用于交接上传气泡或自动录音浮层。
 /// albumUploadPlaceholder 仅由相册确认阶段创建，用于固定直传通道及占位身份。
+/// beforeSend 在本地校验和上传通过后执行，可清理旧行或等待批次中的前一条消息。
 Future<CompletionHandler> sendChatMedia(
     {required MessageInfo message,
     required SendMessagePayload payload,
@@ -175,21 +188,27 @@ Future<CompletionHandler> sendChatMedia(
   final input =
       store ?? MessageInputStore.create(conversationID: conversationID);
 
-  /// 仅上传占位交接或失败重发需要监听真实消息，其余发送沿用SDK路径。
+  /// 观察当前发送的真实消息，为上传占位交接或关闭自动录音浮层提供时机。
   Future<CompletionHandler> observedSend(SendMessagePayload next,
       void Function(MessageInfo message)? onCreated) async {
     // 失败旧行仅在校验与上传均通过后删除，不能因本地源不可读丢失失败记录。
     if (beforeSend != null) await beforeSend();
+    if (onCreated == null && onMessageCreated == null) {
+      return input.sendMessage(payload: next, option: option);
+    }
     final subscription = notificationCenter.addListener<MessageSendEventData>(
         MessageSendNotifyKey.messageSendBegin, (event) {
-      final actual = event.message.messagePayload;
-      if (event.conversationID == conversationID &&
-          next is CustomSendMessagePayload &&
-          actual is CustomMessagePayload &&
-          actual.customData == next.customData &&
-          actual.extensionInfo == next.extensionInfo) {
-        onCreated?.call(event.message);
-      }
+      if (event.conversationID != conversationID) return;
+      // 同一会话可以并发发送，录音按本地路径匹配，上传占位继续按任务数据匹配。
+      final matches = switch ((next, event.message.messagePayload)) {
+        (CustomSendMessagePayload sent, CustomMessagePayload created) =>
+          created.customData == sent.customData &&
+              created.extensionInfo == sent.extensionInfo,
+        (AudioSendMessagePayload sent, AudioMessagePayload created) =>
+          created.audioPath == sent.audioFilePath,
+        _ => false,
+      };
+      if (matches) onCreated?.call(event.message);
     });
     try {
       return await input.sendMessage(payload: next, option: option);
@@ -208,10 +227,14 @@ Future<CompletionHandler> sendChatMedia(
     if (beforeSend == null && onCreated == null && onMessageCreated == null) {
       return input.sendMessage(payload: next, option: option);
     }
-    return observedSend(next, (message) {
-      onMessageCreated?.call(message);
-      onCreated?.call(message);
-    });
+    return observedSend(
+        next,
+        onCreated == null && onMessageCreated == null
+            ? null
+            : (message) {
+                onMessageCreated?.call(message);
+                onCreated?.call(message);
+              });
   }
 
   if (sender == null) return send(payload);

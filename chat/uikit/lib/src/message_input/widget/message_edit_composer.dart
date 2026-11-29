@@ -75,7 +75,7 @@ class _MessageEditComposerState extends State<MessageEditComposer> {
 
   /// 忙碌态只限制当前编辑器交互，真正的重复请求合并由宿主统一保存入口负责。
   Future<void> _save() async {
-    if (_saving || _text.text.trim().isEmpty || _text.text == widget.text) {
+    if (_saving || _text.text.trim().isEmpty) {
       return;
     }
     setState(() => _saving = true);
@@ -218,8 +218,7 @@ class _MessageEditComposerState extends State<MessageEditComposer> {
       }
     });
     final colors = context.appColors;
-    final canSave =
-        !_saving && _text.text.trim().isNotEmpty && _text.text != widget.text;
+    final canSave = !_saving && _text.text.trim().isNotEmpty;
     return ClipRect(
         child: BackdropFilter(
             filter: ImageFilter.blur(sigmaX: 40, sigmaY: 40),

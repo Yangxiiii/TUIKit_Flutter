@@ -2,6 +2,7 @@ import 'package:flutter/widgets.dart';
 import '../chat_display_name.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
 import '../message_input/rich_content_draft.dart';
+import 'utils/big_file_message.dart';
 import 'utils/rich_content_message.dart';
 
 /// 聊天提示和会话摘要共用身份事实，摘要按设计省去姓名后的空格。
@@ -59,13 +60,14 @@ class ChatMessageRecallConfig {
   /// 只由当前输入流程的本机发送成功事件调用，跨端同步消息不触发。
   final void Function(MessageInfo) onLocalMessageSent;
 
-  /// 当前仅识别项目已有富文本；未定义的名片、通话及其他custom不授予资格。
+  /// 富文本和直传文件沿用普通消息撤回资格；其他自定义协议须显式支持。
   static bool supportsCustomMessage(String? data) =>
-      RichContentMessage.tryParse(data) != null;
+      RichContentMessage.tryParse(data) != null ||
+      BigFileMessage.tryParse(data) != null;
 
   /// 统一菜单的类型、身份与120秒边界，避免不同展示入口授予不同权限。
   static bool isEligible(MessageInfo message, DateTime now) {
-    // 只有项目已识别的自定义富文本进入白名单，未知custom不得推断为名片。
+    // 仅对已识别的富文本和直传文件授予自定义消息撤回资格。
     final supported = switch (message.messageType) {
       MessageType.text ||
       MessageType.image ||

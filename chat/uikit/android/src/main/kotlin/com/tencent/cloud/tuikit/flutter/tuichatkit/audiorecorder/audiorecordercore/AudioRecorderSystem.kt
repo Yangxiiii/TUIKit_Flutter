@@ -172,9 +172,10 @@ class AudioRecorderSystem(private val context: Context) : AudioRecorderInternalI
             check(muxerStarted) { "Empty AAC recording" }
             writer.stop()
             muxerStarted = false
+            // 续录额度换算为整采样数后可能少于整毫秒，录满应按采样额度判断。
             result = when {
                 durationMs < minDurationMs -> ResultCode.ERROR_LESS_THAN_MIN_DURATION
-                durationMs >= maxDurationMs -> ResultCode.SUCCESS_EXCEED_MAX_DURATION
+                samples >= maxSamples -> ResultCode.SUCCESS_EXCEED_MAX_DURATION
                 else -> ResultCode.SUCCESS
             }
         } catch (error: Exception) {

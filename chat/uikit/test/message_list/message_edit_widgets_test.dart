@@ -82,14 +82,14 @@ void main() {
     final compactHeight = tester.getSize(sheet).height;
     final compactTop = tester.getRect(sheet).top;
     final scrim = tester.element(sheet).appColors.scrim;
-    double scrimAlpha() => tester
-        .widget<ModalBarrier>(find.byType(ModalBarrier).last)
-        .color?.a ?? 0;
+    double scrimAlpha() =>
+        tester.widget<ModalBarrier>(find.byType(ModalBarrier).last).color?.a ??
+        0;
     expect(scrimAlpha(), 0);
 
     // 手指仍按住时检查中间状态，防止遮罩只在松手后跳变。
-    final drag = await tester.startGesture(
-        tester.getRect(sheet).topCenter + const Offset(0, 10));
+    final drag = await tester
+        .startGesture(tester.getRect(sheet).topCenter + const Offset(0, 10));
     await drag.moveBy(const Offset(0, -24));
     await drag.moveBy(const Offset(0, -90));
     await tester.pumpAndSettle();
@@ -107,7 +107,8 @@ void main() {
     await tester.pumpAndSettle();
     final picker = find.byType(ReactionEmojiPickerSheet);
     expect(picker, findsOneWidget);
-    expect(find.bySemanticsIdentifier('tim.message.action.delete'), findsNothing);
+    expect(
+        find.bySemanticsIdentifier('tim.message.action.delete'), findsNothing);
     expect(ModalRoute.of(tester.element(picker)), same(route));
     expect(tester.getSize(picker).height, closeTo(expandedHeight, .01));
     final pickerContainer = tester.widget<Container>(
@@ -120,8 +121,8 @@ void main() {
         .startGesture(tester.getRect(picker).topCenter + const Offset(0, 10));
     await collapse.moveBy(const Offset(0, 24));
     await tester.pump();
-    await collapse.moveBy(
-        Offset(0, tester.getSize(picker).height - compactHeight - 8));
+    await collapse
+        .moveBy(Offset(0, tester.getSize(picker).height - compactHeight - 8));
     await tester.pumpAndSettle();
     expect(picker, findsOneWidget);
     expect(tester.getSize(picker).height, greaterThan(compactHeight));
@@ -230,7 +231,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('原文与空白不能提交，普通发送入口不出现在编辑区', (tester) async {
+  testWidgets('原文可以提交，空白不可提交，普通发送入口不出现在编辑区', (tester) async {
     var saves = 0;
     await tester.pumpWidget(_host(Align(
       alignment: Alignment.bottomCenter,
@@ -246,12 +247,12 @@ void main() {
     final confirm = find.byWidgetPredicate((w) =>
         w is Semantics && w.properties.identifier == 'tim.message.editSave');
     await tester.tap(confirm);
-    expect(saves, 0);
+    expect(saves, 1);
     await tester.pump();
     tester.testTextInput.enterText('  ');
     await tester.pump();
     await tester.tap(confirm);
-    expect(saves, 0);
+    expect(saves, 1);
     expect(find.text('发送'), findsNothing);
   });
 

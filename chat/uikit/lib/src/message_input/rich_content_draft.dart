@@ -10,6 +10,7 @@ import '../message_list/utils/rich_content_markdown_format.dart';
 import '../message_list/utils/rich_content_markdown_parser.dart';
 import 'package:markdown/markdown.dart' as md;
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show StringCharacters;
 
 /// 与消息展示共用标记优先级，避免输入状态与渲染边界不一致。
 const _markdownFormatOrder = richContentMarkdownFormatOrder;
@@ -29,6 +30,73 @@ final richContentAttachmentTokenPattern = RegExp(
 /// 返回编辑态附件的可逆令牌，普通输入框和展开编辑器共用。
 String richContentAttachmentToken(int id) =>
     '$richContentAttachmentTokenStart$id$richContentAttachmentTokenEnd';
+
+/// 按发送协议预算截断本次输入，保留原有前后文、完整字素和附件令牌。
+TextEditingValue limitRichContentInput(
+  TextEditingValue before,
+  TextEditingValue next,
+  int Function(String) measure,
+) {
+  if ((next.composing.isValid && !next.composing.isCollapsed) ||
+      measure(next.text) <= messageTextByteLimit) return next;
+  // 合成状态可暂时越过上限，提交时把原合成区域作为这一笔输入来截断。
+  final pending = before.composing;
+  final base = pending.isValid && !pending.isCollapsed
+      ? before.copyWith(
+          text: before.text.replaceRange(pending.start, pending.end, ''),
+          selection: TextSelection.collapsed(offset: pending.start),
+          composing: TextRange.empty,
+        )
+      : before;
+  // 已超限的旧草稿仍能逐步删减，等恢复到上限内才重新允许增加正文。
+  if (measure(next.text) < measure(base.text)) return next;
+  final original = base.text.characters.toList();
+  final incoming = next.text.characters.toList();
+  var prefix = 0;
+  while (prefix < original.length &&
+      prefix < incoming.length &&
+      original[prefix] == incoming[prefix]) {
+    prefix++;
+  }
+  var suffix = 0;
+  while (suffix < original.length - prefix &&
+      suffix < incoming.length - prefix &&
+      original[original.length - 1 - suffix] ==
+          incoming[incoming.length - 1 - suffix]) {
+    suffix++;
+  }
+  final leading = incoming.take(prefix).join();
+  final trailing = incoming.skip(incoming.length - suffix).join();
+  if (measure('$leading$trailing') > messageTextByteLimit) {
+    return base.copyWith(composing: TextRange.empty);
+  }
+  // 二分试算新增部分，计入标题、Markdown 转义和现有媒体协议的开销。
+  var low = prefix;
+  var high = incoming.length - suffix;
+  while (low < high) {
+    final middle = (low + high + 1) ~/ 2;
+    if (measure('${incoming.take(middle).join()}$trailing') <=
+        messageTextByteLimit) {
+      low = middle;
+    } else {
+      high = middle - 1;
+    }
+  }
+  var end = incoming.take(low).join().length;
+  for (final pattern in [
+    richContentAttachmentTokenPattern,
+    EmojiManager.tokenPattern
+  ]) {
+    for (final token in pattern.allMatches(next.text)) {
+      if (token.start < end && end < token.end) end = token.start;
+    }
+  }
+  if (end < leading.length) return base.copyWith(composing: TextRange.empty);
+  return TextEditingValue(
+    text: next.text.substring(0, end) + trailing,
+    selection: TextSelection.collapsed(offset: end),
+  );
+}
 
 /// 富文本附件在编辑和上传过程中的状态。
 enum RichContentAttachmentStatus {
@@ -148,7 +216,9 @@ final class RichContentDraft {
     for (var i = 0; i < message.blocks.length; i++) {
       final block = message.blocks[i];
       if (block is RichTextBlock) {
-        blocks.add(RichContentDraftTextBlock(i, block.text));
+        final text =
+            i == 0 ? block.leadingTitle?.body ?? block.text : block.text;
+        if (text.isNotEmpty) blocks.add(RichContentDraftTextBlock(i, text));
         continue;
       }
       final image = block is RichImageBlock ? block : null;
@@ -182,7 +252,8 @@ final class RichContentDraft {
         ),
       );
     }
-    return RichContentDraft(blocks: List.unmodifiable(blocks));
+    return RichContentDraft(
+        title: message.title, blocks: List.unmodifiable(blocks));
   }
 
   /// 将编辑草稿编码为 IM SDK 可持久化的字符串，保留本地附件路径和块顺序。

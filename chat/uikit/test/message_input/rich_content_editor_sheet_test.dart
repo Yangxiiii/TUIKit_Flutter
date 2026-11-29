@@ -1633,7 +1633,7 @@ void main() {
     );
   });
 
-  testWidgets('普通输入框保持单行高度并按换行增长到五行', (tester) async {
+  testWidgets('普通输入框保持单行高度并最多增长到三行', (tester) async {
     await tester.pumpWidget(
       MaterialApp(
         theme: AppThemeFactory.create(
@@ -1654,20 +1654,18 @@ void main() {
     final input = tester.widget<ExtendedTextField>(
       find.byKey(const Key('message_input_text_field')),
     );
-    // 单行输入框对照MasterGo为44高，换行后继续保留五行上限。
+    // 单行沿用原输入高度，超过三行后仅在正文区域滚动。
     expect(tester.getSize(find.byKey(inputRow)).height, 44);
 
     input.controller!.text = '1\n2\n3';
     await tester.pump();
     final threeLineHeight = tester.getSize(find.byKey(inputRow)).height;
-    expect(threeLineHeight, greaterThan(44));
+    expect(threeLineHeight, closeTo(92, .01));
 
     input.controller!.text = '1\n2\n3\n4\n5';
     await tester.pump();
     final fiveLineHeight = tester.getSize(find.byKey(inputRow)).height;
-    expect(fiveLineHeight, greaterThan(threeLineHeight));
-    // 16号字、1.5倍行高与上下20像素内边距，五行应完整容纳而非提前裁切。
-    expect(fiveLineHeight, closeTo(140, .01));
+    expect(fiveLineHeight, threeLineHeight);
 
     input.controller!.text = '1\n2\n3\n4\n5\n6\n7';
     await tester.pump();

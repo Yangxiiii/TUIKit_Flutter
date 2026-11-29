@@ -14,6 +14,7 @@ import 'package:tencent_chat_uikit/src/audio_recoder/audio_recorder.dart';
 import 'package:tencent_chat_uikit/src/message_input/mention/mention_info.dart';
 import 'package:tencent_chat_uikit/src/message_input/message_input_config.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/voice_record_preview.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_value_callback.dart';
 
 /// 记录实际绘制的波形线段高度，验证声音大小而不是仅检查内部字段。
 class _WaveCanvas extends Fake implements Canvas {
@@ -46,6 +47,9 @@ class _Recorder extends AudioRecorder {
   final starts = <Completer<void>>[Completer<void>(), Completer<void>()];
   AudioRecordCompleteCallback? complete;
   bool active = false;
+
+  /// 统计发送给录音器的停止请求，包含重复到达的松手和进度事件。
+  int stopRequests = 0;
   RecordInfo? pending;
   @override
   Future<bool> startRecord(
@@ -65,6 +69,7 @@ class _Recorder extends AudioRecorder {
 
   @override
   void stopRecord() {
+    stopRequests++;
     if (!active) return;
     active = false;
     pending = RecordInfo(path: paths.last, duration: 1);
@@ -105,6 +110,7 @@ void main() {
   var closed = 0;
   bool sendResult = true;
   Completer<bool>? pendingSend;
+  VoidCallback? notifyAudioQueued;
   late Completer<void> firstAudioSend;
   final texts = <String>[];
   final textMentions = <List<MentionInfo>>[];
@@ -119,6 +125,7 @@ void main() {
     closed = 0;
     sendResult = true;
     pendingSend = null;
+    notifyAudioQueued = null;
     firstAudioSend = Completer<void>();
     SharedPreferences.setMockInitialValues({});
     configureEmojiFixture();
@@ -158,8 +165,9 @@ void main() {
                           Navigator.of(context)
                               .popUntil((route) => route.isFirst);
                         },
-                        onSendAudio: (record) async {
+                        onSendAudio: (record, {onQueued}) async {
                           audios.add(record);
+                          notifyAudioQueued = onQueued;
                           if (!firstAudioSend.isCompleted) {
                             firstAudioSend.complete();
                           }
@@ -453,19 +461,39 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('未识别出文字时仍能仅发送原音，不能发送空文字', (tester) async {
-    await mount(tester);
-    await release(tester, const AiAsrFailure(code: -1));
-    expect(find.text('未识别出文字'), findsOneWidget);
-    await tester.tap(find.bySemanticsIdentifier('chat.voice.confirm'));
-    await tester.pump();
-    expect(texts, isEmpty);
-    await tester.tap(find.bySemanticsIdentifier('chat.voice.audio_only'));
-    await tester.pump();
-    expect(audios.single.path, recorder.paths.first);
-    expect(closed, 1);
-    await tester.pumpWidget(const SizedBox());
+  test('上传未登录时保留 SDK 错误码并跳过识别请求', () async {
+    final calls = <String>[];
+    final manager = AiMediaProcessManager(callExperimentalApi: ({
+      required api,
+      required param,
+    }) async {
+      calls.add(api);
+      return V2TimValueCallback(code: 6014, desc: 'not login');
+    });
+    final result = await manager.convert('/tmp/voice.m4a') as AiAsrFailure;
+    expect(result.code, 6014);
+    expect(result.requiresLogin, isTrue);
+    expect(calls, ['internal_operation_upload_file']);
   });
+
+  for (final (code, message) in [
+    (-1, '未识别出文字'),
+    (6014, '聊天已离线，请重新登录'),
+  ]) {
+    testWidgets('$message 时保留原音发送入口，不能发送空文字', (tester) async {
+      await mount(tester);
+      await release(tester, AiAsrFailure(code: code));
+      expect(find.text(message), findsOneWidget);
+      await tester.tap(find.bySemanticsIdentifier('chat.voice.confirm'));
+      await tester.pump();
+      expect(texts, isEmpty);
+      await tester.tap(find.bySemanticsIdentifier('chat.voice.audio_only'));
+      await tester.pump();
+      expect(audios.single.path, recorder.paths.first);
+      expect(closed, 1);
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
 
   testWidgets('取消后迟到的识别结果不能发送或重开预览', (tester) async {
     await mount(tester);
@@ -667,9 +695,34 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('达到60秒自动发送原音，随后松手或重复回调不会再次发送', (tester) async {
+  testWidgets('满60秒发送原音，消息进入聊天列表就退出录音浮层', (tester) async {
     await mount(tester);
     expect(recorder.limits.single, 60000);
+    final countdown = find.textContaining('后将自动发送');
+    final emitProgress = recorder.onProgressUpdate!;
+    emitProgress(49999, .83);
+    await tester.pump();
+    expect(countdown, findsNothing);
+
+    emitProgress(50000, .84);
+    await tester.pump();
+    expect(find.text('10″后将自动发送'), findsOneWidget);
+    expect(tester.getTopLeft(countdown).dy, 306);
+
+    // 界面时间推进不改变剩余秒数，只有新的原生进度才能更新提示。
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.text('10″后将自动发送'), findsOneWidget);
+    emitProgress(50999, .85);
+    await tester.pump();
+    expect(find.text('10″后将自动发送'), findsOneWidget);
+    emitProgress(51000, .85);
+    await tester.pump();
+    expect(find.text('9″后将自动发送'), findsOneWidget);
+    emitProgress(59999, .999);
+    await tester.pump();
+    expect(find.text('1″后将自动发送'), findsOneWidget);
+    expect(audios, isEmpty);
+
     pendingSend = Completer<bool>();
     final recording = RecordInfo(path: recorder.paths.single, duration: 60);
     await tester.runAsync(() async {
@@ -680,18 +733,58 @@ void main() {
       await firstAudioSend.future.timeout(const Duration(seconds: 3));
     });
     await tester.pump();
+    expect(countdown, findsNothing);
     expect(asr.results, isEmpty);
     expect(texts, isEmpty);
     expect(audios, [recording]);
-    pendingSend!.complete(true);
+    expect(closed, 0);
+    notifyAudioQueued!();
     await tester.pump();
+    expect(closed, 1);
+    expect(pendingSend!.isCompleted, isFalse);
+    await tester.pumpWidget(const SizedBox());
+    await tester.runAsync(() async {
+      // 浮层释放草稿时，SDK 已接管的录音仍然可读。
+      expect(File(recording.path).existsSync(), isTrue);
+      pendingSend!.complete(true);
+    });
+    await tester.pump();
+    expect(closed, 1);
+  });
+
+  testWidgets('录音进度到60秒主动停止，普通成功回包也只发送一次', (tester) async {
+    await mount(tester);
+    final progress = recorder.onProgressUpdate!;
+    progress(59999, .999);
+    expect(recorder.stopRequests, 0);
+    progress(60000, 1);
+    progress(60000, 1);
+    key.currentState!.stopRecord();
+    expect(recorder.stopRequests, 1);
+    expect(audios, isEmpty);
+
+    // 原生落盘后按音频帧取整，时长略低于已经到达的采音进度。
+    final recording = RecordInfo(
+      path: recorder.paths.single,
+      duration: 59,
+      durationMs: 59999,
+    );
+    await tester.runAsync(() async {
+      recorder.complete!(recording);
+      recorder.complete!(recording);
+      await firstAudioSend.future.timeout(const Duration(seconds: 3));
+    });
+    await tester.pump();
+    expect(audios, [recording]);
+    expect(asr.results, isEmpty);
     expect(closed, 1);
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('续录达到上限时自动发送完整拼接音频，发送失败可手动重试', (tester) async {
+  testWidgets('上段识别失败后续录满60秒仍发完整原音，发送失败可重试', (tester) async {
     await mount(tester);
-    await release(tester, const AiAsrSuccess('原文'));
+    await release(tester, const AiAsrFailure(code: -1));
+    expect(find.text('未识别出文字'), findsOneWidget);
     sendResult = false;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
@@ -706,6 +799,13 @@ void main() {
         tester.getCenter(find.bySemanticsIdentifier('chat.voice.confirm')));
     await tester.pump(const Duration(milliseconds: 600));
     expect(recorder.limits, [60000, 59000]);
+    // 已保存一秒，续录采音满49秒便进入整条语音的倒计时。
+    recorder.onProgressUpdate!(48999, .816);
+    await tester.pump();
+    expect(find.textContaining('后将自动发送'), findsNothing);
+    recorder.onProgressUpdate!(49000, .817);
+    await tester.pump();
+    expect(find.text('10″后将自动发送'), findsOneWidget);
     await tester.runAsync(() async {
       recorder.active = false;
       recorder.complete!(RecordInfo(
@@ -733,7 +833,14 @@ void main() {
 
   testWidgets('录满时已上滑到取消区则丢弃录音', (tester) async {
     await mount(tester);
+    recorder.onProgressUpdate!(59000, .983);
+    await tester.pump();
+    expect(find.text('1″后将自动发送'), findsOneWidget);
     key.currentState!.updatePointerPosition(const Offset(195, 690));
+    await tester.pump();
+    expect(find.textContaining('后将自动发送'), findsNothing);
+    recorder.onProgressUpdate!(60000, 1);
+    expect(recorder.stopRequests, 0);
     recorder.active = false;
     recorder.complete!(RecordInfo(path: recorder.paths.single, duration: 60)
       ..errorCode = AudioRecordResultCode.successExceedMaxDuration);

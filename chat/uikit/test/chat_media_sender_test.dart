@@ -7,7 +7,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/message_input/chat_media_sender.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/big_file_message.dart';
 
+/// 模拟 SDK 发布消息及异步完成发送，不依赖网络。
 class _Input implements MessageInputStore {
+  _Input({this.pending});
+
+  /// 可挂起发送结果，用于观察消息先进入聊天列表的情况。
+  final Completer<CompletionHandler>? pending;
   int calls = 0;
   final payload = CustomMessagePayload(
       customData: const BigFileMessage(
@@ -30,7 +35,7 @@ class _Input implements MessageInputStore {
             conversationID: 'c2c_peer',
             message: MessageInfo(msgID: 'real', messagePayload: this.payload)));
     await Future<void>.delayed(Duration.zero);
-    return CompletionHandler();
+    return pending?.future ?? CompletionHandler();
   }
 
   @override
@@ -67,5 +72,43 @@ void main() {
                 MessageInfo(msgID: 'late', messagePayload: input.payload)));
     await Future<void>.delayed(Duration.zero);
     expect(created, ['real']);
+  });
+
+  test('语音进入聊天列表时只回调同一会话同一路径的发送', () async {
+    const audioPath = '/cache/auto.m4a';
+    final pending = Completer<CompletionHandler>();
+    final created = <String>[];
+    final sending = sendChatMedia(
+      message: MessageInfo(),
+      payload:
+          const AudioSendMessagePayload(audioFilePath: audioPath, duration: 60),
+      option: SendMessageOption(),
+      conversationID: 'c2c_peer',
+      store: _Input(pending: pending),
+      onMessageCreated: (message) => created.add(message.msgID),
+    );
+
+    // 其他会话或同会话的其他录音不能触发本次浮层关闭。
+    for (final (conversation, path, id) in [
+      ('c2c_other', audioPath, 'other'),
+      ('c2c_peer', '/cache/other.m4a', 'wrong-path'),
+      ('c2c_peer', audioPath, 'queued'),
+    ]) {
+      notificationCenter.post(
+        MessageSendNotifyKey.messageSendBegin,
+        MessageSendEventData(
+          conversationID: conversation,
+          message: MessageInfo(
+            msgID: id,
+            messagePayload:
+                AudioMessagePayload(audioPath: path, audioDuration: 60),
+          ),
+        ),
+      );
+    }
+    await Future<void>.delayed(Duration.zero);
+    expect(created, ['queued']);
+    pending.complete(CompletionHandler());
+    await sending;
   });
 }

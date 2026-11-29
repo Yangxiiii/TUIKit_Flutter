@@ -161,7 +161,7 @@ void main() {
     await mount(tester,
         conversationID: 'group_test',
         mentionPicker: (context) => Navigator.of(context, rootNavigator: true)
-            .push(CupertinoPageRoute<List<MentionInfo>>(
+                .push(CupertinoPageRoute<List<MentionInfo>>(
               fullscreenDialog: true,
               builder: (context) => Scaffold(
                 body: Center(
@@ -202,8 +202,9 @@ void main() {
     await tester.tap(choose);
     await tester.pumpAndSettle();
     expect(tester.state(editor), same(editorState));
-    final richField = tester.widget<ExtendedTextField>(
-        find.descendant(of: editor, matching: find.byType(ExtendedTextField)).last);
+    final richField = tester.widget<ExtendedTextField>(find
+        .descendant(of: editor, matching: find.byType(ExtendedTextField))
+        .last);
     expect(richField.controller!.text, '@小张 @小张 ');
 
     await tester.tap(editorMention);
@@ -868,7 +869,7 @@ void main() {
     final state = tester.state<MessageInputState>(find.byType(MessageInput));
     state.restoreRecalledDraft(ChatMessageRecallDraft(
         richContent: const RichContentMessage([
-      RichTextBlock('**原消息**'),
+      RichTextBlock('**原消息标题**\n\n**原消息**', title: true),
       RichFileBlock(
           'https://example.com/file.pdf', '文档.pdf', 123, 'application/pdf'),
     ]).toCustomData()));
@@ -878,6 +879,7 @@ void main() {
         RichContentDraft.tryParsePersisted(sdk.conversations.saved.last!);
     expect(draft, isNotNull);
     expect(draft!.canSend, isTrue);
+    expect(draft.title, '原消息标题');
     final message = draft.toMessage()!;
     expect(message.plainTextPreview, contains('已有草稿'));
     expect(message.plainTextPreview, contains('**原消息**'));
@@ -906,7 +908,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('回复卡片共享摘要和输入区，超限显示回复提示且保留正文', (tester) async {
+  testWidgets('回复复用普通输入并显示引用，超限提示后可发送截断正文', (tester) async {
     await mount(tester,
         replyConfig: ChatMessageReplyConfig(
           project: (window, isRevoked) => (quotes: {}, replies: {}),
@@ -932,24 +934,26 @@ void main() {
     await tester.pump();
     final cancel = find.bySemanticsIdentifier('tim.reply.cancel');
     final input = find.byType(ExtendedTextField);
-    expect(
-        tester.widget<ExtendedTextField>(input).decoration?.hintText, '发送给原作者');
+    expect(tester.widget<ExtendedTextField>(input).decoration?.hintText,
+        '发送给 测试会话');
     expect(
         tester.getBottomLeft(cancel).dy, lessThan(tester.getTopLeft(input).dy));
-    expect(find.byKey(const Key('open_rich_content_editor')), findsNothing);
+    expect(find.byKey(const Key('open_rich_content_editor')), findsOneWidget);
     expect(tester.testTextInput.isVisible, isTrue);
     expect(sendButton(tester).onPressed, isNull);
 
     final content = '字' * 4001;
-    await enter(tester, content);
+    tester.testTextInput.enterText(content);
+    await tester.pump();
     await tester.pump();
     expect(find.text('回复内容超长'), findsOneWidget);
-    expect(sendButton(tester).onPressed, isNull);
+    expect(sendButton(tester).onPressed, isNotNull);
     await tester.tap(cancel);
     await tester.pump();
     expect(cancel, findsNothing);
     expect(find.byKey(const Key('open_rich_content_editor')), findsOneWidget);
-    expect(tester.widget<ExtendedTextField>(input).controller!.text, content);
+    expect(
+        tester.widget<ExtendedTextField>(input).controller!.text, '字' * 3413);
     await tester.pump(const Duration(seconds: 4));
     await tester.pumpAndSettle(const Duration(milliseconds: 300));
     await tester.pumpWidget(const SizedBox.shrink());
@@ -959,9 +963,9 @@ void main() {
     final semantics = tester.ensureSemantics();
     var requests = 0;
     await tester.pumpWidget(MaterialApp(
-      theme: AppThemeFactory.create(
-              const AppNormalColorScheme(), Brightness.light)
-          .copyWith(platform: TargetPlatform.android),
+      theme:
+          AppThemeFactory.create(const AppNormalColorScheme(), Brightness.light)
+              .copyWith(platform: TargetPlatform.android),
       home: Scaffold(
         body: Column(children: [
           const Expanded(child: SizedBox()),
@@ -1263,6 +1267,52 @@ void main() {
     expect(editor.canSend, isFalse);
     await tester.pump(const Duration(seconds: 4));
     await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('标题折叠时只展示，展开编辑时可发送并可跳转正文', (tester) async {
+    await mount(tester);
+    sdk.conversations.completeDraft(RichContentDraft(
+      title: '通知',
+      blocks: [const RichContentDraftTextBlock(0, '正文')],
+    ).toPersistedString());
+    await tester.pumpAndSettle();
+    final inlineTitle = find.text('通知');
+    final inlineBody = find.byKey(const Key('message_input_text_field'));
+    expect(tester.getTopLeft(inlineTitle).dy,
+        lessThan(tester.getTopLeft(inlineBody).dy));
+    expect(find.byType(TextField), findsNothing);
+    expect(sendButton(tester).onPressed, isNotNull);
+
+    await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+    await tester.pumpAndSettle();
+    final title = find.byKey(const Key('rich_content_title'));
+    await tester.tap(title);
+    await tester.pump();
+    final overlay = find.byKey(const Key('rich_content_overlay_toolbar'));
+    final send = find.ancestor(
+      of: find.descendant(of: overlay, matching: find.byIcon(AppIcons.send1)),
+      matching: find.byType(IconButton),
+    );
+    expect(tester.widget<IconButton>(send).onPressed, isNotNull);
+    final format = find.descendant(
+      of: overlay,
+      matching: find.widgetWithIcon(IconButton, AppIcons.format),
+    );
+    expect(tester.widget<IconButton>(format).onPressed, isNull);
+    await tester.testTextInput.receiveAction(TextInputAction.next);
+    await tester.pump();
+    expect(tester.widget<IconButton>(send).onPressed, isNotNull);
+    final pasted = '字' * 4000;
+    tester.testTextInput.enterText(pasted);
+    await tester.pump();
+    await tester.pump();
+    final body = tester.widget<ExtendedTextField>(
+      find.byKey(const Key('rich_content_text_1')),
+    );
+    expect(body.controller!.text.length, lessThan(pasted.length));
+    expect(tester.widget<IconButton>(send).onPressed, isNotNull);
+    await tester.pump(const Duration(seconds: 4));
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

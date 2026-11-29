@@ -4,13 +4,15 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../../emoji_picker/emoji_manager.dart';
 import '../../emoji_picker/emoji_picker.dart';
 import '../message_clipboard.dart';
 import 'message_clipboard_menu.dart';
 import '../input_keyboard_panel.dart';
 import '../../message_list/widgets/chat_media_placeholder.dart';
-import 'package:app_ui/app_ui.dart' show AppIcons, AppColorBuildContext;
+import 'package:app_ui/app_ui.dart'
+    show AppIcons, AppColorBuildContext, AppToast;
 import 'package:tencent_chat_uikit/src/file_picker/file_picker.dart';
 import 'package:tencent_chat_uikit/src/message_input/message_input_config.dart';
 import 'package:tencent_chat_uikit/src/message_input/rich_content_draft.dart';
@@ -145,6 +147,9 @@ final class RichContentInputToolbar extends StatelessWidget {
   /// 调用方已校验内容上限及发送状态，禁用时不触发发送回调。
   final bool _canSend;
 
+  /// 标题聚焦时禁用正文工具，发送仍独立校验整份草稿。
+  final bool _enabled;
+
   /// 表情面板展开时，原表情入口显示键盘字形。
   final bool _showKeyboard;
 
@@ -177,6 +182,7 @@ final class RichContentInputToolbar extends StatelessWidget {
     required bool showFormatting,
     required Set<String> activeFormats,
     required bool canSend,
+    bool enabled = true,
     bool showKeyboard = false,
     required String emojiTooltip,
     required String imageTooltip,
@@ -198,6 +204,7 @@ final class RichContentInputToolbar extends StatelessWidget {
         _showFormatting = showFormatting,
         _activeFormats = activeFormats,
         _canSend = canSend,
+        _enabled = enabled,
         _showKeyboard = showKeyboard,
         _emojiTooltip = emojiTooltip,
         _imageTooltip = imageTooltip,
@@ -276,8 +283,8 @@ final class RichContentInputToolbar extends StatelessWidget {
             MergeSemantics(
               child: Semantics(
                 identifier: 'tim.$_keyPrefix.album',
-                child:
-                    _iconButton(AppIcons.photo, _imageTooltip, _onImage, colors),
+                child: _iconButton(
+                    AppIcons.photo, _imageTooltip, _onImage, colors),
               ),
             ),
           if (_onFile != null)
@@ -383,7 +390,7 @@ final class RichContentInputToolbar extends StatelessWidget {
           identifier: 'tim.$_keyPrefix.send',
           child: _iconButton(
               AppIcons.send1, tooltip, _canSend ? _onSend : null, colors,
-              highlight: true),
+              highlight: true, isSend: true),
         ),
       );
 
@@ -394,33 +401,36 @@ final class RichContentInputToolbar extends StatelessWidget {
     SemanticColorScheme colors, {
     bool highlight = false,
     bool selected = false,
-  }) =>
-      SizedBox(
-        width: 44,
-        height: 44,
-        child: IconButton(
-          tooltip: tooltip,
-          onPressed: onPressed,
-          isSelected: selected,
-          constraints: const BoxConstraints.tightFor(width: 44, height: 44),
-          padding: EdgeInsets.zero,
-          style: IconButton.styleFrom(
-            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            backgroundColor: selected
-                ? colors.buttonColorPrimaryDefault.withValues(alpha: 0.12)
-                : null,
-          ),
-          icon: Icon(
-            icon,
-            size: 24,
-            color: onPressed == null
-                ? colors.textColorTertiary
-                : highlight || selected
-                    ? colors.buttonColorPrimaryDefault
-                    : colors.textColorPrimary,
-          ),
+    bool isSend = false,
+  }) {
+    final action = _enabled || isSend ? onPressed : null;
+    return SizedBox(
+      width: 44,
+      height: 44,
+      child: IconButton(
+        tooltip: tooltip,
+        onPressed: action,
+        isSelected: _enabled && selected,
+        constraints: const BoxConstraints.tightFor(width: 44, height: 44),
+        padding: EdgeInsets.zero,
+        style: IconButton.styleFrom(
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          backgroundColor: _enabled && selected
+              ? colors.buttonColorPrimaryDefault.withValues(alpha: 0.12)
+              : null,
         ),
-      );
+        icon: Icon(
+          icon,
+          size: 24,
+          color: action == null
+              ? colors.textColorTertiary
+              : highlight || selected
+                  ? colors.buttonColorPrimaryDefault
+                  : colors.textColorPrimary,
+        ),
+      ),
+    );
+  }
 }
 
 /// 按 MasterGo 展开态展示标题、有序正文块和格式工具栏。
@@ -457,6 +467,12 @@ final class RichContentEditorSheet extends StatefulWidget {
 
   /// 编辑内容变化时把完整草稿交给输入区执行防抖持久化。
   final ValueChanged<RichContentDraft>? onDraftChanged;
+
+  /// 聊天宿主可复用其回复或普通输入的超限提示。
+  final VoidCallback? onInputLimit;
+
+  /// 与普通输入框同款的引用块，在标题与富文本正文之间展示。
+  final Widget? quotePreview;
 
   /// 媒体处理结果交给宿主合并，编辑器收起或重开后仍只能替换原占位。
   final void Function(RichContentDraftAttachmentBlock original,
@@ -502,6 +518,8 @@ final class RichContentEditorSheet extends StatefulWidget {
     this.onClose,
     this.onToolbarChanged,
     this.onDraftChanged,
+    this.onInputLimit,
+    this.quotePreview,
     this.onMediaPrepared,
     this.showToolbar = true,
     this.initialShowFormatting = false,
@@ -593,6 +611,9 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
   /// 外部共享工具条当前是否显示文字格式操作。
   bool get showFormatting => _showFormatting;
 
+  /// 共享工具条在标题聚焦时暂停正文编辑动作。
+  bool get isTitleFocused => _titleFocusNode.hasFocus;
+
   /// 外部共享工具条当前的格式选中集合。
   Set<String> get activeFormats => Set.unmodifiable(_activeFormats);
 
@@ -619,6 +640,7 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
     _activeFormats.addAll(widget.initialActiveFormats);
     _titleController = TextEditingController(text: widget.initialDraft.title)
       ..addListener(_refresh);
+    _titleFocusNode.addListener(_refresh);
     _restoreDraft(widget.initialDraft);
     if (_blocks.isEmpty) _blocks.add(_newTextBlock());
     // 初始选区先于监听器恢复，避免覆盖层首帧创建时反向触发宿主setState。
@@ -686,7 +708,9 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
   @override
   void dispose() {
     _keyboardPanel?.dispose();
-    _titleFocusNode.dispose();
+    _titleFocusNode
+      ..removeListener(_refresh)
+      ..dispose();
     _titleController
       ..removeListener(_refresh)
       ..dispose();
@@ -802,7 +826,7 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
   }
 
   /// 按正文中的文字和媒体令牌顺序还原发送草稿。
-  RichContentDraft _buildDraft() {
+  RichContentDraft _buildDraft({int? editedId, String? body, String? title}) {
     final draftBlocks = <RichContentDraftBlock>[];
     var nextDraftId = _nextBlockId;
     // 媒体令牌只用于编辑态；发送前拆回有序文字块及各自的媒体协议。
@@ -812,11 +836,13 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
         continue;
       }
       final textBlock = block as _TextEditorBlock;
+      final source =
+          textBlock.id == editedId ? body! : textBlock.controller.text;
       var offset = 0;
       for (final match in richContentAttachmentTokenPattern.allMatches(
-        textBlock.controller.text,
+        source,
       )) {
-        final text = textBlock.controller.text.substring(offset, match.start);
+        final text = source.substring(offset, match.start);
         if (text.isNotEmpty) {
           draftBlocks.add(RichContentDraftTextBlock(nextDraftId++, text,
               mentions: textBlock.controller.mentionsIn(offset, match.start)));
@@ -825,17 +851,35 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
         if (image != null) draftBlocks.add(image);
         offset = match.end;
       }
-      final trailing = textBlock.controller.text.substring(offset);
+      final trailing = source.substring(offset);
       if (trailing.isNotEmpty) {
         draftBlocks.add(RichContentDraftTextBlock(nextDraftId++, trailing,
-            mentions: textBlock.controller
-                .mentionsIn(offset, textBlock.controller.text.length)));
+            mentions: textBlock.controller.mentionsIn(offset, source.length)));
       }
     }
     return RichContentDraft(
-      title: _titleController.text,
+      title: title ?? _titleController.text,
       blocks: draftBlocks,
     );
+  }
+
+  /// 普通输入和展开编辑器按同一发送预算截断，保留独立编辑页的提示能力。
+  TextEditingValue _limitInput(TextEditingValue before, TextEditingValue next,
+      int Function(String) measure) {
+    final limited = limitRichContentInput(before, next, measure);
+    if (limited == next) return limited;
+    final notify = widget.onInputLimit;
+    if (notify != null) {
+      notify();
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          AppToast.show(AppLocalization.of(context).messageTextLimitExceeded,
+              context: context);
+        }
+      });
+    }
+    return limited;
   }
 
   /// 保持系统键盘和底层聊天布局，待面板滑出后才交接焦点。
@@ -948,11 +992,13 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
             ? message.preview
             : message.text;
     // 直接更新目标正文块，保留附件令牌和显式格式，不套用当前工具条样式。
-    block.controller.value = original.replaced(selection, insertion).copyWith(
+    final next = original.replaced(selection, insertion).copyWith(
           selection: TextSelection.collapsed(
               offset: selection.start + insertion.length),
           composing: TextRange.empty,
         );
+    block.controller.value = _limitInput(original, next,
+        (body) => _buildDraft(editedId: block.id, body: body).byteCount);
     editor?.hideToolbar();
   }
 
@@ -990,12 +1036,14 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
     final selection = current.selection.isValid
         ? current.selection
         : TextSelection.collapsed(offset: current.text.length);
-    block.controller.value = TextEditingValue(
+    final next = TextEditingValue(
       text: current.text.replaceRange(selection.start, selection.end, value),
       selection: TextSelection.collapsed(
         offset: selection.start + value.length,
       ),
     );
+    block.controller.value = _limitInput(current, next,
+        (body) => _buildDraft(editedId: block.id, body: body).byteCount);
     if (requestFocus) {
       if (_showEmojiPanel) {
         _setEditorState(() => _showEmojiPanel = false);
@@ -1353,6 +1401,7 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
       child: Column(
         children: [
           _buildTitle(colors),
+          if (widget.quotePreview case final quote?) quote,
           Expanded(child: _buildBody(colors)),
           if (widget.showToolbar) ...[
             Divider(height: 1, color: colors.strokeColorModule),
@@ -1364,6 +1413,7 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
                 showFormatting: _showFormatting,
                 activeFormats: _activeFormats,
                 canSend: canSend,
+                enabled: !isTitleFocused,
                 showKeyboard: _showEmojiPanel,
                 emojiTooltip: _showEmojiPanel ? '显示键盘' : '表情',
                 imageTooltip: '插入图片/视频',
@@ -1481,6 +1531,23 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
                   }
                 },
                 maxLines: 1,
+                textInputAction: TextInputAction.next,
+                onEditingComplete: () => _blocks
+                    .whereType<_TextEditorBlock>()
+                    .first
+                    .focusNode
+                    .requestFocus(),
+                // 标题按可见字素截断，保留输入法的候选词合成过程。
+                inputFormatters: [
+                  FilteringTextInputFormatter.singleLineFormatter,
+                  LengthLimitingTextInputFormatter(40,
+                      maxLengthEnforcement:
+                          MaxLengthEnforcement.truncateAfterCompositionEnds),
+                  TextInputFormatter.withFunction((before, next) => _limitInput(
+                      before,
+                      next,
+                      (title) => _buildDraft(title: title).byteCount)),
+                ],
                 style: TextStyle(
                   color: colors.textColorPrimary,
                   fontSize: 18,
@@ -1554,7 +1621,16 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
                         : _keyboardPanel?.returningToSystem == true
                             ? ExtendedKeyboardMode.returningToSystem
                             : ExtendedKeyboardMode.system,
-                    inputFormatters: [_formatInputFormatter],
+                    inputFormatters: [
+                      _formatInputFormatter,
+                      TextInputFormatter.withFunction((before, next) =>
+                          _limitInput(
+                              before,
+                              next,
+                              (body) =>
+                                  _buildDraft(editedId: block.id, body: body)
+                                      .byteCount)),
+                    ],
                     onTap: () => _activateTextBlock(block),
                     keyboardType: TextInputType.multiline,
                     minLines: defaultMinLines,

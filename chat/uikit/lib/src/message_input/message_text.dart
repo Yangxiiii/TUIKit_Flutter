@@ -11,6 +11,34 @@ const messageTextByteLimit = 10 * 1024;
 /// 按实际发送的 UTF-8 编码计数，中文和表情可能占用多个字节。
 int messageTextByteCount(String text) => utf8.encode(text).length;
 
+/// 提交输入后按字节上限截断，保留完整字素和应用内表情令牌。
+TextEditingValue limitMessageText(TextEditingValue value) {
+  if ((value.composing.isValid && !value.composing.isCollapsed) ||
+      messageTextByteCount(value.text) <= messageTextByteLimit) {
+    return value;
+  }
+  var bytes = 0;
+  var end = 0;
+  for (final character in value.text.characters) {
+    bytes += messageTextByteCount(character);
+    if (bytes > messageTextByteLimit) break;
+    end += character.length;
+  }
+  for (final token in EmojiManager.tokenPattern.allMatches(value.text)) {
+    if (token.start < end && token.end > end) {
+      end = token.start;
+      break;
+    }
+  }
+  return TextEditingValue(
+    text: value.text.substring(0, end),
+    selection: TextSelection(
+      baseOffset: value.selection.baseOffset.clamp(0, end),
+      extentOffset: value.selection.extentOffset.clamp(0, end),
+    ),
+  );
+}
+
 /// 按可见字素计数；业务表情令牌和CRLF各视为一个字符。
 int messageTextCharacterCount(String text) => text
     .replaceAll(EmojiManager.tokenPattern, '\uFFFC')

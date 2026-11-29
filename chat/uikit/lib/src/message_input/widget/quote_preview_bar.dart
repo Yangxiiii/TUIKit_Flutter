@@ -60,8 +60,12 @@ class QuotePreviewBar extends StatelessWidget {
             ),
             const SizedBox(width: 4),
             Expanded(
-              child: Text(
-                '$senderName：${MessageUtil.getMessageAbstract(quotedMessage, context)}',
+              child: ExtendedText(
+                '$senderName：${quotedMessage.status == MessageStatus.revoked ? '此消息已撤回' : quotedMessage.messagePayload is FaceMessagePayload ? _getContentSummary(locale) : MessageUtil.getMessageAbstract(quotedMessage, context)}',
+                specialTextSpanBuilder: ChatSpecialTextSpanBuilder(
+                  colorScheme: colors,
+                  onTapUrl: (_) {},
+                ),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: FontScheme.caption2Regular.copyWith(
@@ -193,8 +197,10 @@ class QuotePreviewBar extends StatelessWidget {
         return '';
       case FileMessagePayload _:
         return '';
-      case FaceMessagePayload _:
-        return locale.messageTypeSticker;
+      case FaceMessagePayload p:
+        return p.faceData?.isNotEmpty == true
+            ? p.faceData!
+            : locale.messageTypeSticker;
       case CustomMessagePayload p:
         return BigFileMessage.tryParse(p.customData)?.name ??
             p.description ??

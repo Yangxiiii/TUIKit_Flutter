@@ -205,6 +205,30 @@ class MessageInputState extends State<MessageInput>
   late final TextInputFormatter _inlineFormatInputFormatter =
       activeMarkdownFormatInputFormatter(() => _activeInlineFormats);
 
+  /// 普通输入截断正文，富文本仍按完整序列化结果校验发送资格。
+  late final TextInputFormatter _messageInputFormatter =
+      TextInputFormatter.withFunction((before, next) {
+    final formatted = _inlineRichContentEnabled
+        ? _inlineFormatInputFormatter.formatEditUpdate(before, next)
+        : next;
+    final limited = _inlineRichContentEnabled
+        ? limitRichContentInput(
+            before,
+            formatted,
+            (text) => _buildInlineRichContentDraft(body: text).byteCount,
+          )
+        : limitMessageText(formatted);
+    if (limited != formatted) _scheduleTextLimitToast();
+    return limited;
+  });
+
+  /// 输入格式器可能在正文重建期间调用，提示等输入视图完成布局再显示。
+  void _scheduleTextLimitToast() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _showTextLimitToast();
+    });
+  }
+
   /// 只记录默认更多面板的页码，用于绘制分页指示。
   int _morePanelPageIndex = 0;
   final GlobalKey<AudioRecordOverlayState> _recordOverlayKey = GlobalKey();
@@ -359,6 +383,17 @@ class MessageInputState extends State<MessageInput>
   void _onPlatformTextChanged(TextEditingValue before,
       TextEditingValue submitted, TextEditingValue applied) {
     widget.onPlatformInput?.call();
+    // 替换选区输入 @ 时总长度不一定增加，按系统提交的选区补充检测。
+    final replaced = before.selection;
+    if (_isGroupChat &&
+        widget.config.enableMention &&
+        replaced.isValid &&
+        !replaced.isCollapsed &&
+        (!applied.composing.isValid || applied.composing.isCollapsed)) {
+      final trigger = MentionTextEditingController.triggerSelection(
+          applied, before.text.length - (replaced.end - replaced.start));
+      if (trigger?.start == replaced.start) _showMentionPicker();
+    }
     final preview =
         MessageClipboard.richPreviewSelection(before, submitted, applied);
     if (preview != null) unawaited(_restoreCopiedMessage(selection: preview));
@@ -462,10 +497,34 @@ class MessageInputState extends State<MessageInput>
     if (mentions.any((mention) => mention.endIndex == insertion.length + 1)) {
       insertion += ' ';
     }
+    if (_inlineRichContentEnabled) {
+      final submitted = current.replaced(selection, insertion);
+      final limited = limitRichContentInput(current, submitted,
+          (body) => _buildInlineRichContentDraft(body: body).byteCount);
+      if (limited.text != submitted.text) {
+        _scheduleTextLimitToast();
+        final trailingLength = current.text.length - selection.end;
+        final end = limited.text.length - trailingLength;
+        if (end < selection.start ||
+            !limited.text.endsWith(current.text.substring(selection.end))) {
+          _inlineRichContentAttachments.removeWhere(
+            (id, _) => !current.text.contains(richContentAttachmentToken(id)),
+          );
+          return;
+        }
+        insertion = limited.text.substring(selection.start, end);
+      }
+    }
     _previousTextLength = current.text.length -
         (selection.end - selection.start) +
         insertion.length;
-    controller.insertClipboardText(selection, insertion, mentions);
+    controller.insertClipboardText(
+      selection,
+      insertion,
+      mentions
+          .where((mention) => mention.endIndex <= insertion.length)
+          .toList(),
+    );
   }
 
   /// 将撤回原文加入普通草稿；已有内容保留在前，避免静默覆盖用户输入。
@@ -488,9 +547,14 @@ class MessageInputState extends State<MessageInput>
           RichContentDraft(
             blocks: [RichContentDraftTextBlock(0, recalled.text!)],
           );
+      final hasDraftTitle = existing.title.trim().isNotEmpty;
       final combined = [
         ...existing.blocks,
-        if (existing.hasContent) const RichContentDraftTextBlock(0, '\n'),
+        if (existing.blocks.isNotEmpty)
+          const RichContentDraftTextBlock(0, '\n'),
+        // 草稿有标题时保留它，并把撤回消息的标题作为该消息正文的首行。
+        if (hasDraftTitle && incoming.title.isNotEmpty)
+          RichContentDraftTextBlock(0, '${incoming.title}\n'),
         ...incoming.blocks,
       ];
       // 旧草稿和撤回原文各自的块ID可能重叠，回填时重编为同一输入实例的唯一ID。
@@ -509,7 +573,10 @@ class MessageInputState extends State<MessageInput>
       }
       _inlineRichContentEnabled = true;
       _restoreInlineRichContentDraft(
-        RichContentDraft(title: existing.title, blocks: blocks),
+        RichContentDraft(
+          title: hasDraftTitle ? existing.title : incoming.title,
+          blocks: blocks,
+        ),
       );
     }
     // 原文回填推进草稿版本，迟到的加载结果不得覆盖；后续发送继续创建新消息。
@@ -713,7 +780,7 @@ class MessageInputState extends State<MessageInput>
     });
   }
 
-  /// 当前引用目标被SDK确认撤回时移除输入引用，禁止继续携带失效原文发送。
+  /// 原文撤回后保留引用身份，清除正文和原生引用载荷后仍可发送回复。
   void invalidateRecalledQuote(List<MessageInfo> messages) {
     final target = _quotedMessage;
     if (target != null &&
@@ -722,7 +789,16 @@ class MessageInputState extends State<MessageInput>
               message.msgID == target.msgID &&
               message.status == MessageStatus.revoked,
         )) {
-      clearQuotedMessage();
+      setState(() {
+        _quotedMessage = MessageInfo(
+          msgID: target.msgID,
+          timestamp: target.timestamp,
+          sequence: target.sequence,
+          from: target.from,
+          status: MessageStatus.revoked,
+          messageType: target.messageType,
+        );
+      });
     }
   }
 
@@ -1302,6 +1378,10 @@ class MessageInputState extends State<MessageInput>
             onClose: _closeRichContentEditor,
             onToolbarChanged: _refreshSharedToolbar,
             onDraftChanged: _rememberRichContentDraft,
+            onInputLimit: _scheduleTextLimitToast,
+            quotePreview: _quotedMessage == null
+                ? null
+                : _buildQuoteBlock(_quotedMessage!),
             onMediaPrepared: _acceptPreparedRichContentMedia,
             showToolbar: false,
             initialShowFormatting: _showTextFormattingToolbar,
@@ -1514,9 +1594,9 @@ class MessageInputState extends State<MessageInput>
   }
 
   /// 把普通输入框的文字与附件令牌还原为有序富文本草稿。
-  RichContentDraft _buildInlineRichContentDraft() {
+  RichContentDraft _buildInlineRichContentDraft({String? body}) {
     final blocks = <RichContentDraftBlock>[];
-    final text = _textEditingController.text;
+    final text = body ?? _textEditingController.text;
     var nextId = _inlineRichContentAttachments.values.fold<int>(
           0,
           (largest, block) => block.id > largest ? block.id : largest,
@@ -1720,9 +1800,13 @@ class MessageInputState extends State<MessageInput>
   }
 
   /// 所有独立消息在此组合引用与推送选项，再交给宿主统一分流媒体。
+  /// 自动发送录音可通过 onMessageCreated 在消息进入聊天列表时关闭浮层。
   Future<CompletionHandler> _sendMessage(MessageInfo messageInfo,
       {MessageInfo? albumUploadPlaceholder,
-      List<Map<String, Object>> mentions = const []}) async {
+      List<Map<String, Object>> mentions = const [],
+      Future<void> Function()? beforeSend,
+      void Function(MessageInfo)? onMessageCreated,
+      bool includeQuote = true}) async {
     // 录音和相册可能在断网或禁言后才返回，提交前重新校验发送状态。
     if (widget.connectionUnavailable || widget.sendMuted) {
       if (widget.sendMuted && albumUploadPlaceholder != null) {
@@ -1740,7 +1824,7 @@ class MessageInputState extends State<MessageInput>
     }
 
     // 固定本次回复目标，用户在异步发送中选择另一条消息时保留新引用。
-    final quotedMsg = _quotedMessage;
+    final quotedMsg = includeQuote ? _quotedMessage : null;
     if (quotedMsg != null) {
       messageInfo.quoteInfo = MessageQuoteInfo(
         msgID: quotedMsg.msgID,
@@ -1752,7 +1836,7 @@ class MessageInputState extends State<MessageInput>
       );
     }
 
-    final option = _createSendOption(messageInfo);
+    final option = _createSendOption(messageInfo, quotedMessage: quotedMsg);
     Future<CompletionHandler> sendMention() =>
         _sendMentionMessage(messageInfo, option, mentions);
 
@@ -1768,6 +1852,8 @@ class MessageInputState extends State<MessageInput>
             conversationID: widget.conversationID,
             sender: widget.config.mediaSender,
             albumUploadPlaceholder: albumUploadPlaceholder,
+            beforeSend: beforeSend,
+            onMessageCreated: onMessageCreated,
             onRetryFailure: () {
               if (mounted) Toast.error(context, atomicLocale.sendMessageFail);
             },
@@ -1837,15 +1923,20 @@ class MessageInputState extends State<MessageInput>
     }
     // AtomicX 仅通过内部 SDK 对象保留原生引用字段。
     // ignore: invalid_use_of_internal_member
-    final quoted = option.quotedMessage?.rawMessage;
+    var quoted = option.quotedMessage?.rawMessage;
     if (quoted != null) {
       final result =
           await sdk.createQuoteMessage(message: raw, quotedMessage: quoted);
       if (result.code != 0 || result.data == null) {
-        return CompletionHandler()
-          ..errorCode = result.code == 0 ? -1 : result.code;
+        if (widget.replyConfig?.sendMentionReply == null) {
+          return CompletionHandler()
+            ..errorCode = result.code == 0 ? -1 : result.code;
+        }
+        // 原文可能刚被撤回，由宿主在真正发送时校验并写入可跨端识别的引用快照。
+        quoted = null;
+      } else {
+        raw = result.data!;
       }
-      raw = result.data!;
     }
     // 沿用 UIKit 原发送通知、引用、推送和回执，不创建第二个消息实体。
     if (!mounted ||
@@ -1878,9 +1969,11 @@ class MessageInputState extends State<MessageInput>
   }
 
   /// 固定点击发送时的提及、引用、回执和推送，后台上传不能读取输入框后续状态。
-  SendMessageOption _createSendOption(MessageInfo message) => SendMessageOption(
+  SendMessageOption _createSendOption(MessageInfo message,
+          {MessageInfo? quotedMessage}) =>
+      SendMessageOption(
         atUserList: message.atUserList.isNotEmpty ? message.atUserList : null,
-        quotedMessage: _quotedMessage,
+        quotedMessage: quotedMessage,
         needReadReceipt: widget.config.enableReadReceipt,
         offlinePushInfo: _createOfflinePushInfo(message),
       );
@@ -2128,11 +2221,7 @@ class MessageInputState extends State<MessageInput>
     final selector = widget.config.fileSelector;
     if (selector != null) {
       final messages = await selector(context);
-      // 选择页一次返回多份附件，每份独立发送并保留顺序。
-      for (final message in messages) {
-        if (!mounted) return;
-        await _sendMessage(message);
-      }
+      if (mounted) await _sendPickedFiles(messages);
       return;
     }
     // 宿主未接管文件选择时使用 SDK 选择器，仍按独立文件消息逐份发送。
@@ -2141,23 +2230,42 @@ class MessageInputState extends State<MessageInput>
       config: FilePickerConfig(maxCount: 10),
     );
 
-    if (filePickerResults.isNotEmpty) {
-      for (final filePickerResult in filePickerResults) {
-        final messageInfo = MessageInfo();
-        messageInfo.messageType = MessageType.file;
-        messageInfo.messagePayload = FileMessagePayload(
-          filePath: filePickerResult.filePath,
-          fileName: filePickerResult.fileName,
-          fileSize: filePickerResult.fileSize,
-        );
-        final result = await _sendMessage(messageInfo);
-        if (!result.isSuccess) {
-          debugPrint(
-            "_onPickFile, errorCode:${result.errorCode}, errorMessage:${result.errorMessage}",
-          );
-        }
-      }
+    if (!mounted) return;
+    await _sendPickedFiles([
+      for (final file in filePickerResults)
+        MessageInfo(
+          messageType: MessageType.file,
+          messagePayload: FileMessagePayload(
+            filePath: file.filePath,
+            fileName: file.fileName,
+            fileSize: file.fileSize,
+          ),
+        ),
+    ]);
+  }
+
+  /// 选择器返回后立即提交整批任务。实际发送仍逐条等待前一条完成。
+  Future<void> _sendPickedFiles(List<MessageInfo> messages) async {
+    final account = LoginStore.shared.loginState.loginUserInfo?.userID;
+    Future<CompletionHandler>? previous;
+    for (final message in messages) {
+      final preceding = previous;
+      previous = _sendMessage(
+        message,
+        includeQuote: preceding == null,
+        beforeSend: preceding == null
+            ? null
+            : () async {
+                await preceding;
+                // 等待上一条期间可能切换账号，禁止向新账号提交旧附件。
+                if (LoginStore.shared.loginState.loginUserInfo?.userID !=
+                    account) {
+                  throw StateError('发送已中断');
+                }
+              },
+      );
     }
+    await previous;
   }
 
   /// 宿主可接管群通话，其他会话保留已有媒体选择流程。
@@ -2426,8 +2534,9 @@ class MessageInputState extends State<MessageInput>
     _recordOverlayEntry = null;
   }
 
-  /// 发送已确认的完整录音，返回SDK真实结果，失败时预览仍可重试。
-  Future<bool> _onAudioRecorderFinished(RecordInfo recordInfo) async {
+  /// 发送完整录音并返回SDK结果；自动发送可在聊天列表收到消息后关闭浮层。
+  Future<bool> _onAudioRecorderFinished(RecordInfo recordInfo,
+      {VoidCallback? onQueued}) async {
     if (recordInfo.errorCode != AudioRecordResultCode.success &&
         recordInfo.errorCode !=
             AudioRecordResultCode.successExceedMaxDuration) {
@@ -2443,7 +2552,8 @@ class MessageInputState extends State<MessageInput>
     );
 
     try {
-      final result = await _sendMessage(messageInfo);
+      final result = await _sendMessage(messageInfo,
+          onMessageCreated: onQueued == null ? null : (_) => onQueued());
       if (!result.isSuccess && mounted) Toast.error(context, '语音消息发送失败');
       return result.isSuccess;
     } catch (_) {
@@ -3056,11 +3166,6 @@ class MessageInputState extends State<MessageInput>
         return Column(
           children: [
             _buildInputWidget(colors),
-            if (_quotedMessage != null && widget.replyConfig == null)
-              QuotePreviewBar(
-                quotedMessage: _quotedMessage!,
-                onClose: clearQuotedMessage,
-              ),
             AnimatedContainer(
               // 表情与系统遮挡共同填满同一区域，按尺寸通知直接重排，不叠加第二份高度动画。
               // 更多面板仍保留独立展开动画，富文本覆盖层继续使用工具条实测锚点。
@@ -3132,9 +3237,9 @@ class MessageInputState extends State<MessageInput>
     return true;
   }
 
-  /// 回复态将摘要和正文放进同一张卡片，快捷栏仍沿用聊天页的位置。
+  /// 回复只在普通输入区内增加引用块，输入工具和当前草稿继续复用。
   Widget _buildInputWidget(SemanticColorScheme colorsTheme) {
-    final reply = widget.replyConfig == null ? null : _quotedMessage;
+    final reply = _quotedMessage;
     return Container(
       color: context.appColors.chatComposerBackground,
       child: Column(
@@ -3145,27 +3250,10 @@ class MessageInputState extends State<MessageInput>
             key: const Key('message_input_normal_input_offstage'),
             offstage: _isRichContentEditorOpen && !_keepNormalInputLayout,
             child: Container(
-              margin: reply == null
-                  ? EdgeInsets.zero
-                  : const EdgeInsets.fromLTRB(4, 4, 4, 0),
-              padding: reply == null
-                  ? const EdgeInsets.all(8)
-                  : const EdgeInsets.fromLTRB(6, 6, 6, 0),
-              decoration: BoxDecoration(
-                color: reply == null
-                    ? Colors.transparent
-                    : colorsTheme.bgColorOperate,
-                borderRadius: BorderRadius.circular(8),
-              ),
+              padding: const EdgeInsets.all(8),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (reply != null)
-                    QuotePreviewBar(
-                      quotedMessage: reply,
-                      onClose: clearQuotedMessage,
-                      compactReply: true,
-                    ),
                   _buildInputRow(colorsTheme, reply: reply),
                 ],
               ),
@@ -3183,14 +3271,14 @@ class MessageInputState extends State<MessageInput>
     );
   }
 
-  /// 普通输入保留独立录音入口，回复卡片全宽留给文字正文。
+  /// 回复和普通发送复用同一行工具与正文入口。
   Widget _buildInputRow(SemanticColorScheme colorsTheme,
-          {required MessageInfo? reply}) =>
+          {MessageInfo? reply}) =>
       Row(
         key: const Key('message_input_normal_input_row'),
         crossAxisAlignment: CrossAxisAlignment.end,
         children: [
-          if (reply == null && widget.config.isShowAudioRecorder) ...[
+          if (widget.config.isShowAudioRecorder) ...[
             SizedBox(
               width: 36,
               height: 44,
@@ -3233,6 +3321,7 @@ class MessageInputState extends State<MessageInput>
       showFormatting: _isRichContentEditorOpen
           ? richEditor?.showFormatting ?? _showTextFormattingToolbar
           : _showTextFormattingToolbar,
+      enabled: !_isRichContentEditorOpen || richEditor?.isTitleFocused != true,
       activeFormats: _isRichContentEditorOpen
           ? richEditor?.activeFormats ?? _activeInlineFormats
           : _activeInlineFormats,
@@ -3294,19 +3383,47 @@ class MessageInputState extends State<MessageInput>
 
   /// 根据输入状态创建文本框，空闲时移除文本输入连接以便键盘及时收起。
   Widget _buildTextInputArea(SemanticColorScheme colorsTheme,
-      {required MessageInfo? reply}) {
-    if (_inputMode == _InputMode.idle && reply == null) {
+      {MessageInfo? reply}) {
+    final title = _richContentDraft.title.trim();
+    if (_inputMode == _InputMode.idle && reply == null && title.isEmpty) {
       return _buildIdleInputArea(colorsTheme);
     }
     return Container(
-      constraints: BoxConstraints(minHeight: reply == null ? 44 : 36),
+      constraints: const BoxConstraints(minHeight: 44),
       decoration: BoxDecoration(
         color: colorsTheme.bgColorOperate,
         borderRadius: BorderRadius.circular(8),
       ),
-      child: _buildInputTextField(colorsTheme: colorsTheme, reply: reply),
+      // 折叠态把标题显示在正文上方；编辑标题时使用展开态的输入框。
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (title.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+              child: Text(title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: FontScheme.body3Medium
+                      .copyWith(color: colorsTheme.textColorPrimary)),
+            ),
+          if (reply != null) _buildQuoteBlock(reply),
+          _buildInputTextField(colorsTheme: colorsTheme),
+        ],
+      ),
     );
   }
+
+  /// 展开和折叠时复用同一引用块，关闭动作只移除待发送的引用。
+  Widget _buildQuoteBlock(MessageInfo reply) => Padding(
+        padding: const EdgeInsets.fromLTRB(8, 6, 8, 0),
+        child: QuotePreviewBar(
+          quotedMessage: reply,
+          onClose: clearQuotedMessage,
+          compactReply: widget.replyConfig != null,
+        ),
+      );
 
   /// 进入普通输入区的富文本模式，并在文本框创建后唤起键盘。
   void _showInlineFormattingToolbar() {
@@ -3513,10 +3630,9 @@ class MessageInputState extends State<MessageInput>
     );
   }
 
-  /// 回复态的占位指向原发送者，展开按钮由普通输入态承载。
+  /// 文本、草稿和富文本入口在回复与普通发送时共用。
   Widget _buildInputTextField({
     required SemanticColorScheme colorsTheme,
-    required MessageInfo? reply,
   }) {
     return _MentionTextField(
       controller: _textEditingController,
@@ -3528,17 +3644,15 @@ class MessageInputState extends State<MessageInput>
           : _keyboardPanel?.returningToSystem == true
               ? ExtendedKeyboardMode.returningToSystem
               : ExtendedKeyboardMode.system,
-      inputFormatter: _inlineFormatInputFormatter,
+      inputFormatter: _messageInputFormatter,
       inlineAttachments: _inlineRichContentAttachments,
       videoPlayIcon: widget.config.videoPlayIcon,
       imageLoadingPlaceholder: widget.config.imageLoadingPlaceholder,
       videoLoadingPlaceholder: widget.config.videoLoadingPlaceholder,
       colorsTheme: colorsTheme,
-      hintText: reply == null
-          ? '发送给 ${widget.conversationDisplayName ?? _conversationInfo?.title ?? widget.conversationID}'
-          : '发送给${chatSenderDisplayName(context, reply)}',
-      onExpand: reply == null ? _openRichContentEditor : null,
-      compactReply: reply != null,
+      hintText:
+          '发送给 ${widget.conversationDisplayName ?? _conversationInfo?.title ?? widget.conversationID}',
+      onExpand: _openRichContentEditor,
       onTap: () {
         if (_showEmojiPanel ||
             _showMorePanel ||
@@ -3621,9 +3735,6 @@ class _MentionTextField extends StatefulWidget {
   /// 展开编辑器时交回父输入区保留当前草稿。
   final VoidCallback? onExpand;
 
-  /// 回复正文位于摘要下方，使用卡片内边距。
-  final bool compactReply;
-
   /// 输入选区的粘贴回调，应用外继续读取纯文本。
   final Future<void> Function(ExtendedEditableTextState) onPaste;
 
@@ -3631,7 +3742,7 @@ class _MentionTextField extends StatefulWidget {
   final void Function(TextEditingValue before, TextEditingValue submitted,
       TextEditingValue applied) onPlatformTextChanged;
 
-  /// 父输入区提供的格式同步约束，不在此截断超限正文。
+  /// 父输入区按普通正文和富文本分别提供编辑约束。
   final TextInputFormatter? inputFormatter;
 
   /// 编辑态令牌对应的附件，用于按真实图片高度布局正文。
@@ -3656,7 +3767,6 @@ class _MentionTextField extends StatefulWidget {
     this.onTap,
     this.hintText,
     this.onExpand,
-    this.compactReply = false,
     this.inputFormatter,
     this.inlineAttachments = const {},
     this.videoPlayIcon,
@@ -3776,13 +3886,14 @@ class _MentionTextFieldState extends State<_MentionTextField> {
           color: widget.colorsTheme.textColorPrimary,
           height: 1.5,
         );
-        // 高度测量与实际输入使用同一行高，避免主题继承后五行正文被提前裁掉。
+        // 普通文字三行以外内部滚动，图文草稿保留独立的媒体展示空间。
         final maxImageWidth = constraints.maxWidth;
         final lineHeight = TextPainter(
           text: TextSpan(text: ' ', style: style),
           textDirection: Directionality.of(context),
         ).preferredLineHeight;
-        final maxInputHeight = lineHeight * 5 + 20;
+        final maxInputHeight =
+            lineHeight * (widget.inlineAttachments.isEmpty ? 3 : 5) + 20;
         // 展开按钮独立于文本滚动区，输入内容只由 ExtendedTextField 自身滚动。
         return ConstrainedBox(
           constraints: BoxConstraints(maxHeight: maxInputHeight),
@@ -3792,9 +3903,7 @@ class _MentionTextFieldState extends State<_MentionTextField> {
               Expanded(
                 // 上下留白放在轨道外侧，确保轨道长度与正文滚动视口完全一致。
                 child: Padding(
-                  padding: EdgeInsets.symmetric(
-                    vertical: widget.compactReply ? 6 : 10,
-                  ),
+                  padding: const EdgeInsets.symmetric(vertical: 10),
                   child: ClipRect(
                     child: Semantics(
                       identifier: 'tim.input.scrollbar',
@@ -3825,9 +3934,9 @@ class _MentionTextFieldState extends State<_MentionTextField> {
                             ),
                             scrollController: _scrollController,
                             minLines: 1,
-                            // 媒体段落的默认行高不同于正文，改用实际内容高度并由外层统一限制五行文字的高度。
+                            // 媒体段落由外层限高，避免图片撑大输入框。
                             maxLines:
-                                widget.inlineAttachments.isEmpty ? 5 : null,
+                                widget.inlineAttachments.isEmpty ? 3 : null,
                             inputFormatters: [
                               if (widget.inputFormatter != null)
                                 widget.inputFormatter!,
@@ -3856,9 +3965,8 @@ class _MentionTextFieldState extends State<_MentionTextField> {
                               enabledBorder: InputBorder.none,
                               focusedBorder: InputBorder.none,
                               disabledBorder: InputBorder.none,
-                              contentPadding: EdgeInsets.symmetric(
-                                horizontal: widget.compactReply ? 0 : 12,
-                              ),
+                              contentPadding:
+                                  const EdgeInsets.symmetric(horizontal: 12),
                             ),
                             specialTextSpanBuilder:
                                 RichContentAttachmentSpanBuilder(

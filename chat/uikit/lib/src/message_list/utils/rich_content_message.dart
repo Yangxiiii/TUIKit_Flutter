@@ -43,6 +43,12 @@ final class RichContentMessage {
       .join(' ')
       .trim();
 
+  /// 仅从发送方明确标记的首个文字块读取标题，历史普通加粗正文不作标题。
+  String get title => switch (blocks.firstOrNull) {
+        RichTextBlock block => block.leadingTitle?.text ?? '',
+        _ => '',
+      };
+
   /// 转发提及时保留可读文字和媒体位置，移除原富文本样式。
   String get plainTextForForward => blocks
       .map((block) => switch (block) {
@@ -242,6 +248,17 @@ final class RichTextBlock extends RichContentBlock {
   final bool title;
 
   const RichTextBlock(this.text, {this.title = false});
+
+  /// 标题与首段正文共用同一协议块，回填时分开以免再次编码时重复标题。
+  ({String text, String body})? get leadingTitle {
+    if (!title) return null;
+    final boundary = text.indexOf('\n\n');
+    final heading = boundary < 0 ? text : text.substring(0, boundary);
+    return (
+      text: richContentMarkdownPlainText(heading),
+      body: boundary < 0 ? '' : text.substring(boundary + 2),
+    );
+  }
 }
 
 /// 使用远端 URL 展示的图片段。

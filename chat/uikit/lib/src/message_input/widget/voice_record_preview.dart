@@ -38,8 +38,8 @@ class VoiceRecordPreview extends StatefulWidget {
   /// 与聊天其他发送入口共用的防重复实例。
   final ActionGuard guard;
 
-  /// 返回真实发送结果；失败时浮层与完整录音继续保留。
-  final Future<bool> Function(RecordInfo) onSendAudio;
+  /// 返回真实发送结果；自动发送时用 onQueued 通知聊天列表已接管语音。
+  final Future<bool> Function(RecordInfo, {VoidCallback? onQueued}) onSendAudio;
 
   /// 确认后发送当前正文及已选成员在正文中的位置。
   final Future<bool> Function(String, List<MentionInfo>) onSendText;
@@ -47,7 +47,7 @@ class VoiceRecordPreview extends StatefulWidget {
   /// 由群聊提供同一选人页；为空时隐藏提及按钮。
   final ChatMentionPicker? mentionPicker;
 
-  /// 草稿取消或发送成功后移除浮层。
+  /// 草稿取消、手动发送成功或自动发送已进入聊天列表时移除浮层。
   final VoidCallback onClose;
 
   /// 默认复用原生录音器，测试可替换采音以验证手势及迟到回调。
@@ -60,9 +60,12 @@ class VoiceRecordPreview extends StatefulWidget {
   State<VoiceRecordPreview> createState() => VoiceRecordPreviewState();
 }
 
-/// 协调手势、录音终态与发送，音频合并及清理由同一草稿维护。
+/// 协调录音手势、累计倒计时和终态发送，音频合并及清理由同一草稿维护。
 class VoiceRecordPreviewState extends State<VoiceRecordPreview>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  /// 仅在整条语音剩余最后10秒时提示自动发送，单位为毫秒。
+  static const _countdownWindowMs = 10000;
+
   late final _recorder = widget.recorder ?? AudioRecorder();
   late final _draft = AudioRecordingDraft(guard: widget.guard);
   late final _manager =
@@ -92,12 +95,21 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
 
   /// 手指已滑入取消区时，即使录音达到上限也按取消处理。
   bool _cancelHover = false;
+
+  /// 原生采音进度换算出的剩余整秒；空值表示录音尚未进入倒计时或已到上限。
+  int? _countdownSeconds;
+
+  /// 当前片段已用完剩余额度；落盘后的时长可能因编码取整略短。
+  bool _recordingLimitReached = false;
   bool _editing = false;
   bool _emoji = false;
 
   /// 等待发送结果期间阻止重复提交和取消，并保留草稿。
   bool _sending = false;
   bool _poorNetwork = false;
+
+  /// 当前录音片段的识别提示；续录时清除，避免沿用上一段的错误。
+  String? _recognitionFailure;
 
   /// 仅让各柱外形独立变化，真实音量仍决定所有柱的振幅上限。
   final _waveRandom = math.Random();
@@ -124,24 +136,64 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _recorder.initialize(onPowerLevel: (value) {
-      if (mounted && !_closed && _phase == _VoicePhase.recording) {
-        final double power = ((value + 60) / 60).clamp(0, 1);
-        final peak = _waveRandom.nextInt(22);
-        // 每条柱在原位置独立起伏，随机峰值位置不形成传播方向；至少一柱保留真实音量上限。
-        setState(() {
-          _waveFrom = List.generate(22,
-              (i) => _waveFrom[i] + (_waveTo[i] - _waveFrom[i]) * _wave.value);
-          _waveTo = List.generate(
-              22,
-              (i) =>
-                  power * (i == peak ? 1.0 : .15 + .8 * _waveRandom.nextDouble()));
+    _recorder.initialize(
+        onProgressUpdate: _onRecordingProgress,
+        onPowerLevel: (value) {
+          if (mounted && !_closed && _phase == _VoicePhase.recording) {
+            final double power = ((value + 60) / 60).clamp(0, 1);
+            final peak = _waveRandom.nextInt(22);
+            // 每条柱在原位置独立起伏，随机峰值位置不形成传播方向；至少一柱保留真实音量上限。
+            setState(() {
+              _waveFrom = List.generate(
+                  22,
+                  (i) =>
+                      _waveFrom[i] + (_waveTo[i] - _waveFrom[i]) * _wave.value);
+              _waveTo = List.generate(
+                  22,
+                  (i) =>
+                      power *
+                      (i == peak ? 1.0 : .15 + .8 * _waveRandom.nextDouble()));
+            });
+            _wave.forward(from: 0);
+          }
         });
-        _wave.forward(from: 0);
-      }
-    });
     _text.addListener(_onTextChanged);
     _focus.addListener(_refresh);
+  }
+
+  /// 用整条语音的剩余额度扣除当前片段的原生采音时长，预览停顿不计入倒计时。
+  int? _countdownForProgress(int durationMs) {
+    final remainingMs = _draft.remainingDurationMs - durationMs;
+    if (remainingMs <= 0 || remainingMs > _countdownWindowMs) return null;
+    // 向上取整，累计50秒显示10，直到原生采音再满一秒才减一。
+    return (remainingMs + 999) ~/ 1000;
+  }
+
+  /// 用原生采音进度刷新倒计时，到上限后请求落盘并等待文件终态。
+  void _onRecordingProgress(int durationMs, double _) {
+    if (!mounted ||
+        _closed ||
+        _phase != _VoicePhase.recording ||
+        _recordingLimitReached) {
+      return;
+    }
+    if (durationMs >= _draft.remainingDurationMs) {
+      // 达到额度时沿用上滑取消意图；其余情况先锁定结果，再等待原生完成写盘。
+      if (_cancelHover) {
+        cancel();
+        return;
+      }
+      setState(() {
+        _recordingLimitReached = true;
+        _countdownSeconds = null;
+      });
+      _recorder.stopRecord();
+      return;
+    }
+    final seconds = _countdownForProgress(durationMs);
+    if (seconds != _countdownSeconds) {
+      setState(() => _countdownSeconds = seconds);
+    }
   }
 
   void _refresh() {
@@ -162,6 +214,8 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
     final visible = inset > 0;
     final hidden = _keyboardWasVisible && !visible;
     _keyboardWasVisible = visible;
+    // 聊天浮层可能已经消费 MediaQuery 的 Insets，真实窗口变化仍须刷新工具栏。
+    if (_editing) _refresh();
     if (!hidden ||
         _closed ||
         !_editing ||
@@ -197,6 +251,10 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
       _editing = false;
       _emoji = false;
       _phase = _VoicePhase.recording;
+      _recognitionFailure = null;
+      // 每段采音从零开始，续录仍以已确认的草稿时长为起点。
+      _recordingLimitReached = false;
+      _countdownSeconds = _countdownForProgress(0);
       _waveFrom = List.filled(22, 0);
       _waveTo = List.filled(22, 0);
       _wave.stop();
@@ -220,14 +278,18 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
 
   /// 记录指针相对按下位置的上移；连续移动不套用点击防抖。
   void updatePointerPosition(Offset position) {
-    if (_phase != _VoicePhase.recording || _closed) return;
+    if (_phase != _VoicePhase.recording || _closed || _recordingLimitReached) {
+      return;
+    }
     final cancel = position.dy < _pressOrigin.dy - 72;
     if (cancel != _cancelHover) setState(() => _cancelHover = cancel);
   }
 
   /// 松手时停止采音或取消；录音终态由完成回调统一处理。
   void stopRecord() {
-    if (_closed || _phase != _VoicePhase.recording) return;
+    if (_closed || _phase != _VoicePhase.recording || _recordingLimitReached) {
+      return;
+    }
     if (_cancelHover) {
       cancel();
     } else {
@@ -267,10 +329,10 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
       }
       return;
     }
-    // 松手与原生限时同时发生时，录音器也可能返回恰好用完额度的普通成功结果。
-    final reachedLimit =
+    // 原生终态可能先于最后一次进度到达；进度已录满时也接受取整后的普通成功结果。
+    final reachedLimit = _recordingLimitReached ||
         info.errorCode == AudioRecordResultCode.successExceedMaxDuration ||
-            info.durationMs == _draft.remainingDurationMs;
+        info.durationMs == _draft.remainingDurationMs;
     // 在等待文件校验和合并前结束录音阶段，随后松手不能再次处理同一录音。
     setState(() => _phase = _VoicePhase.recognizing);
     try {
@@ -287,9 +349,9 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
     }
     if (!mounted || _closed) return;
     if (reachedLimit) {
-      // 发送失败时可在预览中重试完整录音，无需等待语音识别。
+      // 录满直接发送完整原音，前一段识别失败也不影响发送。提交失败时保留草稿供重试。
       setState(() => _phase = _VoicePhase.preview);
-      await _send(true);
+      await _send(true, closeWhenQueued: true);
       return;
     }
 
@@ -306,20 +368,26 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
     if (!mounted || _closed || generation != _recognition) return;
     _networkHint?.cancel();
     final recognized = result is AiAsrSuccess ? result.text.trim() : '';
+    final failureMessage = result is AiAsrFailure && result.requiresLogin
+        ? '聊天已离线，请重新登录'
+        : '未识别出文字';
     setState(() {
       _phase = _VoicePhase.preview;
       _poorNetwork = false;
       if (recognized.isNotEmpty) {
         _text.text = prefix.isEmpty ? recognized : '$prefix\n$recognized';
+      } else {
+        _recognitionFailure = failureMessage;
       }
     });
     if (recognized.isEmpty && prefix.isNotEmpty) {
-      Toast.error(context, '未识别出文字');
+      // 续录失败时用提示保留前一段已识别的正文。
+      Toast.error(context, failureMessage);
     }
   }
 
-  /// 自动发送与手动确认共用同一发送入口；SDK接管音频后，仅发送成功才关闭。
-  Future<void> _send(bool audio) =>
+  /// 共用音频文件和发送入口；自动发送可在消息进入聊天列表时提前关闭。
+  Future<void> _send(bool audio, {bool closeWhenQueued = false}) =>
       widget.guard.singleFlight<void>(('chat.voice.confirm', this), () async {
         final recording = _draft.current;
         if (_closed ||
@@ -332,17 +400,21 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
           // SDK接管后保留路径，即使页面退出或上传失败也可由SDK后台任务及重试继续读取。
           if (audio) _draft.retainSentAudio();
           final sent = audio
-              ? await widget.onSendAudio(recording)
+              ? await widget.onSendAudio(recording,
+                  onQueued: closeWhenQueued ? _closeAfterSend : null)
               : await widget.onSendText(_text.text, _text.mentionList);
-          if (!mounted || _closed) return;
-          if (sent) {
-            _sending = false;
-            cancel();
-          }
+          if (sent) _closeAfterSend();
         } finally {
           if (mounted && !_closed) setState(() => _sending = false);
         }
       });
+
+  /// SDK 创建和成功回调可能接连到达，只有第一次会关闭当前录音浮层。
+  void _closeAfterSend() {
+    if (!mounted || _closed) return;
+    _sending = false;
+    cancel();
+  }
 
   /// 在编辑阶段识别输入法提交的半角或全角 @，预览回填正文时不打开选人。
   void _onTextChanged() {
@@ -409,8 +481,10 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
     final media = MediaQuery.of(context);
     final editing = _editing && _phase == _VoicePhase.preview;
     final panel = _keyboardPanel!;
-    final keyboard =
-        panel.hasReservedSpace ? panel.height : media.viewInsets.bottom;
+    final view = View.of(context);
+    final keyboard = panel.hasReservedSpace
+        ? panel.height
+        : view.viewInsets.bottom / view.devicePixelRatio;
     // 只读切换和IME首帧之间保持预览锚点；所有区域共用系统Insets的同一过渡进度。
     final editProgress =
         editing ? (keyboard / panel.height).clamp(0.0, 1.0) : 0.0;
@@ -502,8 +576,22 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
         ));
   }
 
-  /// 提示和底部弧形承载同一个取消手势，原有聊天内容仍透过遮罩可见。
+  /// 在波形上方提示自动发送，底部保留松手和上滑取消提示。
   List<Widget> _recordingArea(AppColorScheme colors) => [
+        // 倒计时与波形气泡同以屏幕底部定位；进入取消区时隐藏，避免给出相反提示。
+        if (_countdownSeconds case final countdown? when !_cancelHover)
+          Positioned(
+              top: math.max(0, MediaQuery.sizeOf(context).height - 538),
+              left: 0,
+              right: 0,
+              child: Text('$countdown″后将自动发送',
+                  semanticsLabel: '还有 $countdown 秒将自动发送',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                      color: colors.onScrim.withValues(alpha: .8),
+                      fontSize: 20,
+                      fontWeight: FontWeight.w500,
+                      height: 1))),
         Positioned(
             // 取消说明跟随气泡下方24像素，普通录音说明仍锚定底部弧形上方。
             top: _cancelHover ? MediaQuery.sizeOf(context).height - 352 : null,
@@ -516,6 +604,7 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
                     fontSize: 14,
                     height: 20 / 14,
                     color: colors.onScrimSecondary))),
+        // 底部弧形保持按住说话的触点位置，进入取消区时同步调整颜色。
         Positioned(
             bottom: 0,
             left: 0,
@@ -625,8 +714,10 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
           child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
             Icon(AppIcons.info, size: 20, color: colors.onPrimary),
             const SizedBox(width: 8),
-            Text('未识别出文字',
-                style: TextStyle(color: colors.onPrimary, fontSize: 16))
+            Flexible(
+                child: Text(_recognitionFailure ?? '未识别出文字',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: colors.onPrimary, fontSize: 16)))
           ]));
     } else {
       content = Padding(

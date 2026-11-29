@@ -38,9 +38,7 @@ class AiAsrSuccess extends AiAsrResult {
   final String text;
 }
 
-/// ASR failed (upload error, recognize error, empty result, or timeout).
-///
-/// ASR 失败（上传错误、识别错误、结果为空或超时）。
+/// 保存上传或识别阶段的失败结果，供预览区区分登录失效和无识别结果。
 class AiAsrFailure extends AiAsrResult {
   const AiAsrFailure({
     required this.code,
@@ -48,9 +46,17 @@ class AiAsrFailure extends AiAsrResult {
     this.isTimeout = false,
   });
 
+  /// 腾讯 IM 返回的错误码；本地异常和超时没有服务端错误码时为 -1。
   final int code;
+
+  /// 原始诊断信息，界面使用对应的用户提示。
   final String? message;
+
+  /// 识别流程超过整体等待上限时为 true。
   final bool isTimeout;
+
+  /// 6014 表示 SDK 未登录或被踢下线，6206 表示 UserSig 过期。
+  bool get requiresLogin => code == 6014 || code == 6206;
 }
 
 // MARK: - AI result types
@@ -140,12 +146,14 @@ const String _paramConvertUrl = 'request_convert_voice_to_text_url';
 const String _paramConvertLanguage = 'request_convert_voice_to_text_language';
 const String _respConvertText = 'response_convert_voice_to_text_result';
 
-/// File type 3 = audio (matches SDK enum index used across the AI managers).
+/// 腾讯 IM 上传接口的音频文件类型。
 const int _fileTypeAudio = 3;
 
 const Duration _defaultTimeout = Duration(seconds: 30);
 
+/// 封装腾讯 IM 的媒体上传与识别接口，让发送前的录音也能转换为文字。
 class AiMediaProcessManager {
+  /// 可替换 SDK 请求以测试上传和识别；超时覆盖整条识别流程。
   AiMediaProcessManager({
     CallExperimentalApi? callExperimentalApi,
     TranslateApi? translateApi,
@@ -154,10 +162,13 @@ class AiMediaProcessManager {
         _translate = translateApi ?? _defaultTranslate,
         _timeout = timeout;
 
+  /// 生产录音预览复用当前 IM 登录会话的媒体接口。
   static final AiMediaProcessManager shared = AiMediaProcessManager();
 
   final CallExperimentalApi _call;
   final TranslateApi _translate;
+
+  /// 上传和识别共用的等待上限。
   final Duration _timeout;
 
   // MARK: ASR — speech to text (upload + recognize, with overall timeout)
@@ -182,8 +193,14 @@ class AiMediaProcessManager {
     }
   }
 
+  /// 只有上传成功并取得地址才请求识别，两个阶段均保留原始 SDK 错误码。
   Future<AiAsrResult> _runAsrPipeline(String filePath) async {
-    final url = await uploadFile(filePath: filePath);
+    final upload = await _requestUpload(filePath, _fileTypeAudio);
+    // 上传遇到登录失效时提前返回，界面可提示重新登录。
+    if (upload.code != 0) {
+      return AiAsrFailure(code: upload.code, message: upload.desc);
+    }
+    final url = _readString(upload, _respUploadUrl);
     if (url == null || url.isEmpty) {
       return const AiAsrFailure(code: -1, message: 'upload failed');
     }
@@ -195,7 +212,7 @@ class AiMediaProcessManager {
       },
     );
     final text = _readString(asrResult, _respConvertText);
-    if (text == null || text.isEmpty) {
+    if (asrResult.code != 0 || text == null || text.trim().isEmpty) {
       return AiAsrFailure(
         code: asrResult.code,
         message:
@@ -273,19 +290,25 @@ class AiMediaProcessManager {
 
   // MARK: Upload
 
+  /// 上传本地媒体并返回 SDK 生成的地址，失败时不返回可访问地址。
   Future<String?> uploadFile({
     required String filePath,
     int fileType = _fileTypeAudio,
   }) async {
-    final result = await _call(api: _apiUploadFile, param: <String, dynamic>{
-      _paramUploadFilePath: filePath,
-      _paramUploadFileType: fileType,
-    });
+    final result = await _requestUpload(filePath, fileType);
     if (result.code == 0) {
       return _readString(result, _respUploadUrl);
     }
     return null;
   }
+
+  /// 使用腾讯 IM 的本地文件上传参数，同时保留成功和失败的原始响应。
+  Future<V2TimValueCallback<dynamic>> _requestUpload(
+          String filePath, int fileType) =>
+      _call(api: _apiUploadFile, param: <String, dynamic>{
+        _paramUploadFilePath: filePath,
+        _paramUploadFileType: fileType,
+      });
 
   // MARK: Voice clone
   //
