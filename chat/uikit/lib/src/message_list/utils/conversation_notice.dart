@@ -155,6 +155,12 @@ final class ConversationNotice {
   /// 自定义元素中标识 OA 系统提示的业务字段值。
   static const businessId = 'oa_system_notice';
 
+  /// 按业务标识识别所有 OA 系统通知，包括当前版本尚未渲染的事件类型。
+  static bool isOaSystemNotice(String? data) {
+    if (data == null || !data.trimLeft().startsWith('{')) return false;
+    return ChatUtil.jsonData2Dictionary(data)?['businessID'] == businessId;
+  }
+
   /// 手机号查看使用独立业务标识，载荷提供两人的用户 ID 和展示名。
   static const _viewPhoneBusinessId = 'oa_view_phone';
 

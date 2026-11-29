@@ -1,9 +1,24 @@
 import 'package:flutter/widgets.dart';
 
+import '../../chat_display_name.dart';
 import 'mention_info.dart';
 
 /// 管理编辑区内通过选人插入的提及及其 UTF-16 范围。
 class MentionTextEditingController extends TextEditingController {
+  /// 识别光标前新输入的半角或全角 @，范围用于选人成功后替换触发字符。
+  static TextSelection? triggerSelection(
+      TextEditingValue value, int previousLength) {
+    final cursor = value.selection.baseOffset;
+    if (value.text.length != previousLength + 1 ||
+        cursor <= 0 ||
+        cursor > value.text.length) {
+      return null;
+    }
+    final symbol = value.text[cursor - 1];
+    if (symbol != '@' && symbol != '＠') return null;
+    return TextSelection(baseOffset: cursor - 1, extentOffset: cursor);
+  }
+
   /// 每个选人结果保留独立范围，相同成员可出现多次。
   final List<MentionInfo> _mentions = [];
 
@@ -62,9 +77,14 @@ class MentionTextEditingController extends TextEditingController {
     final text = StringBuffer();
     final positioned = <MentionInfo>[];
     for (final member in members) {
-      positioned.add(member.copyWith(startIndex: offset));
-      text.write(member.mentionText);
-      offset += member.length;
+      // 选中的名称先转换标点，再按实际插入的文字登记范围。
+      final mention = member.copyWith(
+        displayName: formatChatDisplayLabel(member.displayName),
+        startIndex: offset,
+      );
+      positioned.add(mention);
+      text.write(mention.mentionText);
+      offset += mention.length;
     }
     insertClipboardText(selection, text.toString(), positioned);
   }

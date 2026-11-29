@@ -7,7 +7,10 @@ import 'video_player.dart';
 
 /// 将本地视频画面、封面和控制条组合为全屏播放器，可为搜索预览预留操作区。
 class VideoPlayerWidget extends StatefulWidget {
+  /// 当前预览的视频数据和封面来源。
   final VideoData video;
+
+  /// 会话媒体浏览器提供的关闭入口；独立预览默认弹出当前路由。
   final VoidCallback? onClose;
 
   /// Whether to show the close button (default: true)
@@ -18,12 +21,16 @@ class VideoPlayerWidget extends StatefulWidget {
   /// 在搜索预览中将播放进度放在快捷操作栏上方，点击画面关闭预览。
   final bool compactControls;
 
+  /// 媒体浏览器保留相邻页时，只允许当前页继续播放。
+  final bool isActive;
+
   const VideoPlayerWidget({
     super.key,
     required this.video,
     this.onClose,
     this.showCloseButton = true,
     this.compactControls = false,
+    this.isActive = true,
   });
 
   @override
@@ -46,6 +53,14 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
       height: widget.video.height,
     );
     _controller.addListener(_onPlayerUpdate);
+  }
+
+  @override
+  void didUpdateWidget(VideoPlayerWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isActive && !widget.isActive) {
+      unawaited(_controller.pause());
+    }
   }
 
   @override
@@ -76,6 +91,7 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
   }
 
   void _togglePlayPause() {
+    if (!widget.isActive) return;
     _controller.togglePlayPause();
     if (!widget.compactControls) _showControlsTemporarily();
   }
@@ -112,6 +128,8 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
   }
 
   void _onClose() {
+    // 关闭动画期间页面还在树上，先停止原生声音。
+    unawaited(_controller.pause());
     if (widget.onClose != null) {
       widget.onClose!();
     } else {

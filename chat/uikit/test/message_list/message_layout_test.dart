@@ -55,6 +55,7 @@ import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/text_m
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/file_message_widget.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/video_message_widget.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text/extended_text.dart';
+import 'package:tencent_chat_uikit/src/third_party/extended_text/src/extended/rendering/paragraph.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text_field/extended_text_field.dart'
     show ExtendedEditableText, ExtendedTextField;
 
@@ -364,6 +365,29 @@ void main() {
     await tester.pumpAndSettle();
     expect(viewer, findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('原生表情回应以三个英文句点打开更多明细', (tester) async {
+    var opened = false;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: MessageReactionBar(
+          messageId: 'reactions',
+          reactionList: List.generate(
+            6,
+            (index) => MessageReaction(
+              reactionID: 'test-$index',
+              partialUserList: [],
+              totalUserCount: 1,
+            ),
+          ),
+          isSelf: false,
+          onClick: () => opened = true,
+        ),
+      ),
+    ));
+    await tester.tap(find.text('...'));
+    expect(opened, isTrue);
   });
 
   testWidgets('退出再进后，双向历史窗口超过20条仍能恢复表情回复', (tester) async {
@@ -851,7 +875,8 @@ void main() {
     tester.view.physicalSize = const Size(320, 640);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
-    final groupName = '群聊天窗口标题' * 8;
+    final groupName = '群聊天窗口标题（群别名）' * 8;
+    final displayName = '群聊天窗口标题(群别名)' * 8;
     final description = '群描述单行展示' * 12;
     final conversation = ConversationInfo(
       conversationID: 'group_visual',
@@ -879,8 +904,8 @@ void main() {
     final header = find.byType(AppBar);
     Finder titleText(String text) =>
         find.descendant(of: header, matching: find.text(text));
-    expect(titleText(groupName), findsOneWidget);
-    expect(titleText('（0）'), findsNothing);
+    expect(titleText(displayName), findsOneWidget);
+    expect(titleText('(0)'), findsNothing);
 
     final muteIcon = find.descendant(
         of: header, matching: find.byIcon(AppIcons.doNotDisturb));
@@ -888,17 +913,21 @@ void main() {
     await show(count: 1234, subtitle: ' $description ', muted: true);
     await tester.pumpAndSettle();
 
-    for (final text in [groupName, description]) {
+    for (final text in [displayName, description]) {
       final widget = tester.widget<Text>(titleText(text));
       expect(widget.maxLines, 1);
       expect(widget.overflow, TextOverflow.ellipsis);
+      final richText = find.descendant(
+          of: titleText(text), matching: find.byType(ExtendedRichText));
+      expect(tester.renderObject<ExtendedRenderParagraph>(richText).ellipsis,
+          '...');
     }
-    final count = titleText('（1234）');
+    final count = titleText('(1234)');
     expect(count, findsOneWidget);
     expect(muteIcon, findsOneWidget);
     expect(tester.widget<Icon>(muteIcon).color, const Color(0xFF8E8E99));
     expect(tester.getTopLeft(count).dy,
-        tester.getTopLeft(titleText(groupName)).dy);
+        tester.getTopLeft(titleText(displayName)).dy);
     expect(tester.getRect(header).contains(tester.getRect(count).bottomRight),
         isTrue);
     expect(tester.widget<Text>(titleText(description)).textAlign,
@@ -906,6 +935,133 @@ void main() {
     expect(find.descendant(of: header, matching: find.byIcon(AppIcons.expand)),
         findsNothing);
     expect(find.text('发送给 $groupName'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('聊天标题过长时仍按整个顶栏居中', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final unread = ValueNotifier(120);
+    addTearDown(unread.dispose);
+    const name = '这是一个需要省略才能展示的超长联系人姓名和聊天会话标题';
+
+    for (final type in [ConversationType.c2c, ConversationType.group]) {
+      final isGroup = type == ConversationType.group;
+      await tester.pumpWidget(ProviderScope(
+        child: MaterialApp(
+          home: ChatPage(
+            key: ValueKey(type),
+            conversation: ConversationInfo(
+              conversationID: isGroup ? 'group_header' : 'c2c_header',
+              type: type,
+            ),
+            displayName: name,
+            groupMemberCount: isGroup ? 123 : null,
+            isNotificationMuted: false,
+            totalUnreadCount: unread,
+            offlineMessages: const [],
+            onOpenSettings: isGroup ? () async => null : null,
+          ),
+        ),
+      ));
+      final nameFinder = find.text(name);
+      final title = isGroup
+          ? find.ancestor(of: nameFinder, matching: find.byType(Row)).first
+          : nameFinder;
+      expect(tester.getCenter(title).dx,
+          closeTo(tester.getCenter(find.byType(AppBaseNavigationBar)).dx, .01));
+      expect(tester.widget<Text>(nameFinder).overflow, TextOverflow.ellipsis);
+    }
+  });
+
+  testWidgets('单聊机构浮层居中显示尖角和机构列表，点击外部或返回时收起', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    tester.view.padding = const FakeViewPadding(top: 44);
+    addTearDown(tester.view.reset);
+    const organizations = ['众德家族-主职 | 主播', '众德家族-兼职一 | 主播', '众德家族-兼职二 | 主播'];
+    Future<void> show(List<String> items) => tester.pumpWidget(ProviderScope(
+          child: MaterialApp(
+            home: ChatPage(
+              conversation: ConversationInfo(
+                  conversationID: 'c2c_organizations',
+                  type: ConversationType.c2c),
+              displayName: '联系人',
+              subtitle: organizations.first,
+              organizationOptions: items,
+              offlineMessages: const [],
+            ),
+          ),
+        ));
+
+    final trigger = find.byWidgetPredicate((widget) =>
+        widget is Semantics &&
+        widget.properties.identifier == 'tim.chat.organizations');
+    final panel = find.byKey(const ValueKey('tim.chat.organizations.panel'));
+    await show(organizations.take(1).toList());
+    expect(trigger, findsNothing);
+
+    await show(organizations);
+    expect(tester.widget<Semantics>(trigger).properties.expanded, isFalse);
+    await tester.tap(trigger);
+    await tester.pumpAndSettle();
+    final bounds = tester.getRect(panel);
+    expect(tester.widget<Semantics>(trigger).properties.expanded, isTrue);
+    final arrow = find.descendant(of: trigger, matching: find.byType(RotatedBox));
+    expect(tester.widget<RotatedBox>(arrow).quarterTurns, 2);
+    expect(bounds.size, const Size(263, 94));
+    expect(bounds.center.dx, 195);
+    expect(bounds.top, tester.getBottomLeft(trigger).dy + 6);
+    final bubble =
+        find.byKey(const ValueKey('tim.chat.organizations.bubble'));
+    expect(tester.getSize(bubble), const Size(263, 100));
+    final pointer = Offset(bounds.width / 2, 2);
+    const body = Offset(16, 16);
+    // 尖角和正文必须用同一路径绘制，白色尖角不会被卡片阴影覆盖。
+    expect(
+      tester.renderObject(bubble),
+      paints
+        ..path(
+          includes: [pointer + const Offset(0, 4), body],
+          color: AppColors.scrim.withValues(alpha: .1),
+        )
+        ..path(
+          includes: [pointer, body],
+          color: AppColors.scrim.withValues(alpha: .05),
+        )
+        ..path(
+          includes: [pointer, body],
+          excludes: [pointer + const Offset(5, 0)],
+          color: AppColors.grayWhiteBackgroundText,
+        ),
+    );
+
+    // 菜单保持资料顺序，每行左边距与设计稿一致。
+    final rows = [
+      for (final name in organizations)
+        find.descendant(of: panel, matching: find.text(name)),
+    ];
+    expect(tester.widget<Text>(rows.first).style?.color, AppColors.ink600);
+    final positions = rows.map(tester.getTopLeft).toList();
+    expect(positions.map((point) => point.dx), everyElement(bounds.left + 16));
+    expect(positions[1].dy - positions[0].dy, 30);
+    expect(positions[2].dy - positions[1].dy, 30);
+
+    await tester.tap(trigger);
+    await tester.pumpAndSettle();
+    expect(panel, findsNothing);
+    await tester.tap(trigger);
+    await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(16, 230));
+    await tester.pumpAndSettle();
+    expect(panel, findsNothing);
+    await tester.tap(trigger);
+    await tester.pumpAndSettle();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(panel, findsNothing);
+    expect(find.byType(ChatPage), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -1726,8 +1882,9 @@ void main() {
       await tester.longPress(find.byType(TextMessageWidget));
       await settle();
       final entry = control('tim.message.action.delete');
-      expect(tester.widget<Semantics>(entry).properties.enabled, status == 2);
+      expect(entry, status == 2 ? findsOneWidget : findsNothing);
       if (status == 2) {
+        expect(tester.widget<Semantics>(entry).properties.enabled, isTrue);
         await tester.tap(entry);
         await settle();
         expect(sdk.messages.deleteCalls, 0);

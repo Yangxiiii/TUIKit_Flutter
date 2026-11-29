@@ -20,8 +20,7 @@ typedef _TextBoundaryAtPositionInText = _TextBoundaryRecord Function(
 
 const String _kEllipsis = '\u2026';
 
-/// [RenderParagraph]
-/// A render object that displays a paragraph of text.
+/// 管理段落的文本排版、选择及行内组件定位。
 class _RenderParagraph extends RenderBox
     with
         ContainerRenderObjectMixin<RenderBox, TextParentData>,
@@ -40,6 +39,7 @@ class _RenderParagraph extends RenderBox
     required TextDirection textDirection,
     bool softWrap = true,
     TextOverflow overflow = TextOverflow.clip,
+    String? ellipsis,
     TextScaler textScaler = TextScaler.noScaling,
     int? maxLines,
     Locale? locale,
@@ -53,6 +53,7 @@ class _RenderParagraph extends RenderBox
         assert(maxLines == null || maxLines > 0),
         _softWrap = softWrap,
         _overflow = overflow,
+        _ellipsis = ellipsis,
         _selectionColor = selectionColor,
         _textPainter = TextPainter(
           text: text,
@@ -60,7 +61,8 @@ class _RenderParagraph extends RenderBox
           textDirection: textDirection,
           textScaler: textScaler,
           maxLines: maxLines,
-          ellipsis: overflow == TextOverflow.ellipsis ? _kEllipsis : null,
+          ellipsis:
+              overflow == TextOverflow.ellipsis ? ellipsis ?? _kEllipsis : null,
           locale: locale,
           strutStyle: strutStyle,
           textWidthBasis: textWidthBasis,
@@ -310,8 +312,27 @@ class _RenderParagraph extends RenderBox
       return;
     }
     _overflow = value;
-    _textPainter.ellipsis = value == TextOverflow.ellipsis ? _kEllipsis : null;
+    _updateEllipsis();
     markNeedsLayout();
+  }
+
+  /// 当前配置的截断文案，空值沿用默认省略字符。
+  String? get ellipsis => _ellipsis;
+
+  /// 保存自定义截断文案，使省略模式切换后仍能恢复同一符号。
+  String? _ellipsis;
+
+  set ellipsis(String? value) {
+    if (_ellipsis == value) return;
+    _ellipsis = value;
+    _updateEllipsis();
+    markNeedsLayout();
+  }
+
+  /// 只在实际省略模式中让排版器为符号保留宽度。
+  void _updateEllipsis() {
+    _textPainter.ellipsis =
+        _overflow == TextOverflow.ellipsis ? _ellipsis ?? _kEllipsis : null;
   }
 
   /// {@macro flutter.painting.textPainter.textScaler}

@@ -26,8 +26,7 @@ class _TextParentData extends TextParentData {
   Offset? _offset;
 }
 
-/// [RenderParagraph]
-///
+/// 在段落排版中集成行内组件、选择和溢出绘制。
 class ExtendedRenderParagraph extends _RenderParagraph
     with TextOverflowMixin, SelectionMixin, GradientMixin {
   ExtendedRenderParagraph(
@@ -36,6 +35,7 @@ class ExtendedRenderParagraph extends _RenderParagraph
     required super.textDirection,
     super.softWrap = true,
     super.overflow = TextOverflow.clip,
+    super.ellipsis,
     super.textScaler = TextScaler.noScaling,
     super.maxLines,
     super.locale,

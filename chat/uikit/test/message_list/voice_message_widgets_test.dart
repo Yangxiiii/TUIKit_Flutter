@@ -169,14 +169,14 @@ void main() {
     expect(items.singleWhere((item) => item.id == 'audio-route').title, '听筒播放');
     final cancel = items.singleWhere((item) => item.id == 'voice-text');
     expect(cancel.title, '取消转文字');
-    cancel.onTap();
+    cancel.onTap!();
     await tester.pump();
     expect(state.isHidden('voice'), isTrue);
 
     await tester.longPress(bubble);
     final restore = items.singleWhere((item) => item.id == 'voice-text');
     expect(restore.title, '语音转文字');
-    restore.onTap();
+    restore.onTap!();
     await tester.pump();
     expect(state.isHidden('voice'), isFalse);
     await tester.pumpWidget(const SizedBox());
@@ -205,14 +205,15 @@ void main() {
     await tester.pump();
     expect(find.byIcon(AppIcons.format), findsOneWidget);
     expect(find.byIcon(AppIcons.text), findsNothing);
-    expect(tester.getSize(find.byType(MessageActionSheet)).height, 614);
+    expect(tester.getSize(find.byType(MessageActionSheet)).height,
+        closeTo(217, .01));
     expect(
         844 -
             tester
                 .getBottomRight(
-                    find.bySemanticsIdentifier('tim.message.action.delete'))
+                    find.bySemanticsIdentifier('tim.message.action.recall'))
                 .dy,
-        34);
+        closeTo(34, .01));
     expect(tester.getTopLeft(find.text('听筒播放')).dy,
         lessThan(tester.getTopLeft(find.text('语音转文字')).dy));
     expect(tester.getTopLeft(find.text('语音转文字')).dy,

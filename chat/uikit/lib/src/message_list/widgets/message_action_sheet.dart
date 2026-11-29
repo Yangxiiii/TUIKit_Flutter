@@ -27,7 +27,7 @@ class MessageActionSheet extends StatefulWidget {
   /// 以稳定动作标识匹配已有复制、转发、回复等能力，不通过翻译后的文字推断。
   final List<MessageMenuItem> items;
 
-  /// 无置顶权限时省略整个置顶行，包括默认的禁用占位。
+  /// 置顶权限可在面板打开期间变化，收回后隐藏已生成的置顶动作。
   final bool showStickyAction;
 
   /// 点击动作前关闭面板，防止异步导航仍被底部路由遮挡。
@@ -227,7 +227,7 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
   List<EmojiPickerModelItem> _emojis = [];
   bool _loaded = false;
 
-  /// 当前路由内切换到完整表情内容，沿用已打开面板的拖拽高度。
+  /// 在同一个路由内显示完整表情，当前高度不足半屏时扩大到表情默认高度。
   bool _showAllReactions = false;
 
   /// 当前安全区域下的紧凑与最高高度，单位为逻辑像素。
@@ -381,64 +381,57 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
     return null;
   }
 
-  /// 先关闭底部路由再沿用业务操作，避免转发等后续页面被面板覆盖。
-  void _activate(String id) {
-    final item = _item(id);
-    if (item == null) {
-      return;
-    }
-    widget.onClose();
-    item.onTap();
-  }
-
   /// 快捷和完整表情共享同一提交入口，先关闭当前路由再发送回应。
   void _selectReaction(EmojiPickerModelItem emoji) {
     widget.onClose();
     widget.onReaction?.call(emoji);
   }
 
-  /// 同一动作支持快捷卡片与分组行；无业务回调或编辑到期时保留禁用展示。
+  /// 紧凑菜单可能只剩一行快捷表情，切换时先给完整网格留出可点击区域。
+  void _openAllReactions() {
+    setState(() => _showAllReactions = true);
+    const initialSize = ReactionEmojiPickerSheet.initialHeightFraction;
+    if (_sheetController.isAttached && _sheetController.size < initialSize) {
+      _sheetController.jumpTo(initialSize);
+    }
+  }
+
+  /// 快捷卡片和分组行展示已有动作，回调缺失或编辑到期时禁用点击。
   Widget _action(String id, String title, IconData icon, {bool quick = false}) {
     final colors = context.appColors;
-    final enabled = _item(id) != null && (id != 'edit' || !_editExpired);
+    final action = id == 'edit' && _editExpired ? null : _item(id)?.onTap;
+    final enabled = action != null;
+    final foreground = enabled ? colors.textPrimary : colors.textTertiary;
     return Semantics(
       identifier: 'tim.message.action.$id',
       button: true,
       enabled: enabled,
       child: InkWell(
-        onTap: enabled ? () => _activate(id) : null,
+        onTap: action == null
+            ? null
+            : () {
+                // 先关闭面板，避免转发等后续页面被底部路由覆盖。
+                widget.onClose();
+                action();
+              },
         borderRadius: BorderRadius.circular(8),
         child: SizedBox(
           height: quick ? _shortcutHeight : _rowHeight,
           // 快捷动作上下排列，普通动作保持左图标右文案的分组行。
           child: quick
               ? Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-                  Icon(icon,
-                      size: 24,
-                      color:
-                          enabled ? colors.textPrimary : colors.textTertiary),
+                  Icon(icon, size: 24, color: foreground),
                   const SizedBox(height: 4),
                   Text(title,
-                      style: TextStyle(
-                          fontSize: 12,
-                          color: enabled
-                              ? colors.textPrimary
-                              : colors.textTertiary)),
+                      style: TextStyle(fontSize: 12, color: foreground)),
                 ])
               : Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 16),
                   child: Row(children: [
-                    Icon(icon,
-                        size: 24,
-                        color:
-                            enabled ? colors.textPrimary : colors.textTertiary),
+                    Icon(icon, size: 24, color: foreground),
                     const SizedBox(width: 8),
                     Text(title,
-                        style: TextStyle(
-                            fontSize: 16,
-                            color: enabled
-                                ? colors.textPrimary
-                                : colors.textTertiary)),
+                        style: TextStyle(fontSize: 16, color: foreground)),
                   ]),
                 ),
         ),
@@ -467,7 +460,6 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
   /// 六个TUIKit表情与圆形更多占七列，设计宽度下自动分配22像素间隔。
   Widget _buildEmojis() {
     final colors = context.appColors;
-    final canReact = widget.onReaction != null;
     return SizedBox(
         height: _emojiSize,
         child:
@@ -477,7 +469,7 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
               identifier: 'tim.message.reaction.${emoji.name}',
               button: true,
               child: GestureDetector(
-                  onTap: canReact ? () => _selectReaction(emoji) : null,
+                  onTap: () => _selectReaction(emoji),
                   child: Image.asset(emoji.path,
                       package: EmojiManager.assetPackage,
                       width: _emojiSize,
@@ -486,11 +478,8 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
           Semantics(
               identifier: 'tim.message.reactionsMore',
               button: true,
-              enabled: canReact,
               child: InkWell(
-                onTap: canReact
-                    ? () => setState(() => _showAllReactions = true)
-                    : null,
+                onTap: _openAllReactions,
                 child: Container(
                     width: _emojiSize,
                     height: _emojiSize,
@@ -502,25 +491,25 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
         ]));
   }
 
-  /// 四个快捷动作等宽排列，原有业务回调缺失时保留设计禁用态。
-  Widget _buildQuickActions() {
+  /// 快捷卡片等分可用宽度，只为菜单项中声明的动作分配位置。
+  Row? _buildQuickActions() {
     final colors = context.appColors;
-    return Row(children: [
+    final children = <Widget>[
       for (final entry in [
         ('reply', '回复', AppIcons.reply),
         ('forward', '转发', AppIcons.forward),
         ('mark', '标记', AppIcons.mark),
         ('copy', '复制', AppIcons.copy)
-      ]) ...[
-        if (entry.$1 != 'reply') const SizedBox(width: 8),
-        Expanded(
-            child: DecoratedBox(
-                decoration: BoxDecoration(
-                    color: colors.surface,
-                    borderRadius: BorderRadius.circular(8)),
-                child: _action(entry.$1, entry.$2, entry.$3, quick: true))),
-      ],
-    ]);
+      ])
+        if (_item(entry.$1) != null)
+          Expanded(
+              child: DecoratedBox(
+                  decoration: BoxDecoration(
+                      color: colors.surface,
+                      borderRadius: BorderRadius.circular(8)),
+                  child: _action(entry.$1, entry.$2, entry.$3, quick: true))),
+    ];
+    return children.isEmpty ? null : Row(spacing: 8, children: children);
   }
 
   /// 返回当前动作分组；紧凑高度和布局都以同一批可见行计算。
@@ -528,7 +517,7 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
     final voice = _item('audio-route');
     final asr = _item('voice-text');
     final sticky = _item('top');
-    return [
+    return <List<Widget>>[
       // 语音能力单独成组，仅当当前消息允许切换播放设备时展示。
       if (voice != null)
         [
@@ -542,38 +531,33 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
           _action('recall', '撤回', AppIcons.recall1),
         if (_item('edit') != null)
           _action('edit', '编辑消息', AppIcons.editMessage),
-        _action('urgent', '加急', AppIcons.urgent),
+        if (_item('urgent') != null) _action('urgent', '加急', AppIcons.urgent),
         // 多选使用不带计数的复选列表字形。
-        _action('multiSelect', '多选', AppIcons.multipleChoice),
+        if (_item('multiSelect') != null)
+          _action('multiSelect', '多选', AppIcons.multipleChoice),
       ],
       [
-        if (widget.showStickyAction)
-          _action('top', sticky?.title ?? '置顶消息',
-              sticky?.icon ?? AppIcons.topMessage),
-        _action('pin', 'Pin', AppIcons.pin),
-        _action('delete', '删除', AppIcons.delete),
+        if (widget.showStickyAction && sticky != null)
+          _action('top', sticky.title, sticky.icon ?? AppIcons.topMessage),
+        if (_item('pin') != null) _action('pin', 'Pin', AppIcons.pin),
+        if (_item('delete') != null) _action('delete', '删除', AppIcons.delete),
       ],
-    ];
+    ].where((group) => group.isNotEmpty).toList();
   }
 
   /// 手柄覆盖滚动区顶部，手势从手柄或动作区起滑都交给同一个滚动控制器。
-  Widget _buildActions(ScrollController scrollController,
-      List<List<Widget>> groups, double bottomPadding) {
+  Widget _buildActions(ScrollController scrollController, List<Widget> sections,
+      double bottomPadding) {
     return Stack(
       fit: StackFit.expand,
       children: [
         SingleChildScrollView(
           controller: scrollController,
           padding: EdgeInsets.fromLTRB(16, _topPadding, 16, bottomPadding),
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            _buildEmojis(),
-            const SizedBox(height: _groupGap),
-            _buildQuickActions(),
-            for (final group in groups) ...[
-              const SizedBox(height: _groupGap),
-              _group(group),
-            ],
-          ]),
+          child: Column(
+              mainAxisSize: MainAxisSize.min,
+              spacing: _groupGap,
+              children: sections),
         ),
         Positioned(
           top: 8,
@@ -599,17 +583,24 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
   @override
   Widget build(BuildContext context) {
     final colors = context.appColors;
-    final groups = _buildActionGroups();
-    // 系统手势区域和设计底距取较大值，紧凑态保持原有内容高度。
+    // 布局和气泡避让共用实际可见的分组，隐藏入口后不留空白段。
+    final sections = [
+      if (widget.onReaction != null)
+        (child: _buildEmojis(), height: _emojiSize),
+      if (_buildQuickActions() case final shortcuts?)
+        (child: shortcuts, height: _shortcutHeight),
+      for (final group in _buildActionGroups())
+        (child: _group(group), height: _rowHeight * group.length),
+    ];
+    // 底部留白取系统安全区域和设计底距中的较大值。
     final bottomPadding =
         math.max(25.0, MediaQuery.viewPaddingOf(context).bottom);
-    final rowCount = groups.fold(0, (count, group) => count + group.length);
-    final contentHeight = _topPadding +
-        _emojiSize +
-        _shortcutHeight +
-        _groupGap * (groups.length + 1) +
-        _rowHeight * rowCount +
-        bottomPadding;
+    final contentHeight = sections.fold(
+          _topPadding + bottomPadding,
+          (height, section) => height + section.height,
+        ) +
+        _groupGap * math.max(0, sections.length - 1);
+    final actions = [for (final section in sections) section.child];
     const maxFraction = ReactionEmojiPickerSheet.maxHeightFraction;
 
     return LayoutBuilder(builder: (context, constraints) {
@@ -636,7 +627,7 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
           minChildSize: 0,
           maxChildSize: maxFraction,
           snap: true,
-          // 向下拖过紧凑档位可关闭路由；切换为表情时保留当前档位。
+          // 完整表情仍沿用操作菜单的紧凑档位作为下滑关闭边界。
           snapSizes: [if (compactFraction < maxFraction) compactFraction],
           builder: (context, scrollController) =>
               NotificationListener<ScrollNotification>(
@@ -652,7 +643,7 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
                       quickEmojis: _emojis,
                       onEmojiClick: _selectReaction,
                     )
-                  : _buildActions(scrollController, groups, bottomPadding),
+                  : _buildActions(scrollController, actions, bottomPadding),
             ),
           ),
         ),

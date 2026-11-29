@@ -19,6 +19,8 @@ import 'package:tuikit_atomic_x/base_component/utils/tui_event_bus.dart';
 import 'package:tencent_chat_uikit/src/contact_list/pages/add_friend.dart';
 import 'package:tencent_chat_uikit/src/message_list/listen/listen_playback_bar.dart';
 
+import 'widgets/chat_organization_menu.dart';
+
 export 'chat_setting_page.dart' show ChatSettingPage;
 
 /// 使用应用页面基类承载聊天详情，消息窗口和输入状态由本页持有。
@@ -34,6 +36,9 @@ class ChatPage extends AppBaseStatefulPage {
 
   /// 单聊的主职组织名称或群聊的群描述；为空时省略副标题。
   final String? subtitle;
+
+  /// 单聊的可见组织列表，两条及以上时才开放副标题的展开入口。
+  final List<String> organizationOptions;
 
   /// 群内全部成员的总数；群资料尚未取得时为空，标题只显示群名。
   final int? groupMemberCount;
@@ -127,6 +132,7 @@ class ChatPage extends AppBaseStatefulPage {
     this.displayName,
     this.recipientName,
     this.subtitle,
+    this.organizationOptions = const [],
     this.groupMemberCount,
     this.isNotificationMuted,
     this.totalUnreadCount,
@@ -215,7 +221,8 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
   late final _stickyActionVisibility = ValueNotifier(_canModifySticky);
 
   /// 群聊只有宿主确认权限后才展示置顶，单聊沿用现有动作配置。
-  bool get _canModifySticky => widget.messageStickyConfig?.canModify ??
+  bool get _canModifySticky =>
+      widget.messageStickyConfig?.canModify ??
       (widget.conversation.type != ConversationType.group);
 
   @override
@@ -707,17 +714,19 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
     if (widget.historySelection case final draft?) {
       final count = _multiSelectState?.selectedCount ??
           (_selectionAtWindowChange ?? draft).length;
-      return Text('已选择$count条聊天记录',
+      return ExtendedText('已选择$count条聊天记录',
           style: FontScheme.caption1Medium,
           maxLines: 1,
+          ellipsis: chatDisplayEllipsis,
           overflow: TextOverflow.ellipsis);
     }
-    final name = Text(
-      widget.displayName ??
+    final name = ExtendedText(
+      formatChatDisplayLabel(widget.displayName ??
           widget.conversation.title ??
-          AppLocalization.text(context, LocaleKeys.chat_title, '聊天'),
+          AppLocalization.text(context, LocaleKeys.chat_title, '聊天')),
       style: FontScheme.caption1Medium,
       overflow: TextOverflow.ellipsis,
+      ellipsis: chatDisplayEllipsis,
       maxLines: 1,
     );
     // 标题过长时先省略名称，为成员人数和免打扰图标保留空间。
@@ -730,7 +739,7 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
         : Row(mainAxisSize: MainAxisSize.min, children: [
             Flexible(child: name),
             if (memberCount != null)
-              Text('（$memberCount）', style: FontScheme.caption1Medium),
+              Text('($memberCount)', style: FontScheme.caption1Medium),
             if (isMuted) ...[
               const SizedBox(width: 4),
               Icon(AppIcons.doNotDisturb,
@@ -741,37 +750,39 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
           ]);
     final subtitle = widget.subtitle?.trim();
     if (subtitle == null || subtitle.isEmpty) return title;
-    final subtitleColor = Theme.of(context).brightness == Brightness.dark
+    final hasOrganizationMenu = widget.organizationOptions.length >= 2;
+    final subtitleColor = hasOrganizationMenu ||
+            Theme.of(context).brightness == Brightness.dark
         ? colors.textSecondary
         : colors.textTertiary;
-    final description = Text(subtitle,
+    final description = ExtendedText(formatChatDisplayLabel(subtitle),
         textAlign: TextAlign.center,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
+        ellipsis: chatDisplayEllipsis,
         style: TextStyle(
             fontSize: 10,
             height: 14 / 10,
             fontWeight: FontWeight.w400,
             color: subtitleColor));
-    // 群描述居中独占一行，单聊组织保留原有展开图标。
+    // 群描述和单条组织只占一行；多条组织才提供展开入口。
     return Column(mainAxisSize: MainAxisSize.min, children: [
       title,
-      if (widget.conversation.type == ConversationType.group)
+      if (!hasOrganizationMenu)
         description
       else
-        Row(mainAxisSize: MainAxisSize.min, children: [
-          Flexible(child: description),
-          const SizedBox(width: 4),
-          Icon(AppIcons.expand, size: 10, color: colors.textTertiary),
-        ]),
+        ChatOrganizationMenu(
+          subtitle: description,
+          organizations: widget.organizationOptions,
+        ),
     ]);
   }
 
   @override
-  double? get leadingWidth => widget.historySelection != null
+  double get leadingWidth => widget.historySelection != null
       ? 64
       : widget.totalUnreadCount == null
-          ? null
+          ? 56
           : 84;
 
   @override
@@ -882,24 +893,32 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
         ),
       ];
     }
-    return widget.isShowAppBarActions &&
-            (widget.offlineMessages == null || widget.onOpenSettings != null)
-        ? [
-            Semantics(
-              identifier: 'tim.chat.settings',
-              label: '设置',
-              button: true,
-              child: IconButton.buttonContent(
-                content: IconOnlyContent(
-                  Icon(AppIcons.more, color: context.appColors.textPrimary),
+    final showSettings = widget.isShowAppBarActions &&
+        (widget.offlineMessages == null || widget.onOpenSettings != null);
+    // 两侧保留等宽区域，长标题优先省略，隐藏设置入口时也按整个顶栏居中。
+    return [
+      SizedBox(
+        width: leadingWidth,
+        child: showSettings
+            ? Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: Semantics(
+                  identifier: 'tim.chat.settings',
+                  label: '设置',
+                  button: true,
+                  child: IconButton.buttonContent(
+                    content: IconOnlyContent(
+                      Icon(AppIcons.more, color: context.appColors.textPrimary),
+                    ),
+                    type: ButtonType.noBorder,
+                    size: ButtonSize.l,
+                    onClick: _onChatSettingsTap,
+                  ),
                 ),
-                type: ButtonType.noBorder,
-                size: ButtonSize.l,
-                onClick: _onChatSettingsTap,
-              ),
-            ),
-          ]
-        : null;
+              )
+            : null,
+      ),
+    ];
   }
 
   /// 普通聊天保持输入挂载以保留草稿，通知窗口仅复用消息列表与设置导航。

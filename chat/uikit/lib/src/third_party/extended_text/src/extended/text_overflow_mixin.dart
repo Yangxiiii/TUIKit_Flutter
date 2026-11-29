@@ -2,6 +2,7 @@
 
 part of 'package:tencent_chat_uikit/src/third_party/extended_text/src/extended/rendering/paragraph.dart';
 
+/// 在段落排版和自定义溢出组件之间协调截断与绘制。
 mixin TextOverflowMixin on _RenderParagraph {
   TextOverflow _oldOverflow = TextOverflow.clip;
 
@@ -61,7 +62,7 @@ mixin TextOverflowMixin on _RenderParagraph {
       return;
     }
     _overflow = temp;
-    _textPainter.ellipsis = value == TextOverflow.ellipsis ? _kEllipsis : null;
+    _updateEllipsis();
     // markNeedsTextLayout();
     markNeedsLayout();
   }

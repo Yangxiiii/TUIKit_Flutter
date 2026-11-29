@@ -7,6 +7,7 @@ import 'package:flutter/rendering.dart';
 
 part 'package:tencent_chat_uikit/src/third_party/extended_text/src/official/widgets/rich_text.dart';
 
+/// 将富文本样式和行内组件传给扩展段落排版。
 class ExtendedRichText extends _RichText {
   ExtendedRichText({
     super.key,
@@ -24,6 +25,7 @@ class ExtendedRichText extends _RichText {
     super.selectionRegistrar,
     super.selectionColor,
     this.overflowWidget,
+    this.ellipsis,
     this.canSelectPlaceholderSpan = true,
     this.gradientConfig,
   }) : super(
@@ -31,6 +33,9 @@ class ExtendedRichText extends _RichText {
         );
 
   final TextOverflowWidget? overflowWidget;
+
+  /// 传给段落排版的截断文案，仅在省略模式下生效。
+  final String? ellipsis;
 
   /// if false, it will skip PlaceholderSpan
   final bool canSelectPlaceholderSpan;
@@ -55,6 +60,7 @@ class ExtendedRichText extends _RichText {
       textDirection: textDirection ?? Directionality.of(context),
       softWrap: softWrap,
       overflow: overflow,
+      ellipsis: ellipsis,
       textScaler: textScaler,
       maxLines: maxLines,
       strutStyle: strutStyle,
@@ -79,6 +85,7 @@ class ExtendedRichText extends _RichText {
       ..textDirection = textDirection ?? Directionality.of(context)
       ..softWrap = softWrap
       ..overflow = overflow
+      ..ellipsis = ellipsis
       ..textScaler = textScaler
       ..maxLines = maxLines
       ..strutStyle = strutStyle

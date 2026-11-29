@@ -144,7 +144,10 @@ void main() {
     await tester.pumpWidget(_host(Align(
       alignment: Alignment.bottomCenter,
       child: MessageActionSheet(
-        items: [MessageMenuItem(id: 'recall', title: '撤回', onTap: () {})],
+        items: [
+          MessageMenuItem(id: 'recall', title: '撤回', onTap: () {}),
+          MessageMenuItem(id: 'copy', title: '复制', onTap: () {}),
+        ],
         recallExpiresAt: DateTime.now().add(const Duration(seconds: 1)),
         onClose: () {},
         onBounds: (_) {},
@@ -157,12 +160,12 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     expect(find.text('撤回'), findsNothing);
     expect(tester.getSize(find.byType(MessageActionSheet)).height,
-        closeTo(heightWithRecall - 48, .01));
+        closeTo(heightWithRecall - 48 - 15, .01));
     expect(
         844 -
             tester
                 .getBottomRight(
-                    find.bySemanticsIdentifier('tim.message.action.delete'))
+                    find.bySemanticsIdentifier('tim.message.action.copy'))
                 .dy,
         closeTo(25, .01));
     await tester.pumpWidget(_host(

@@ -25,7 +25,8 @@ class FileMessageWidget extends StatefulWidget {
       this.isInMergedDetailView = false,
       this.bubbleColor,
       this.bigFile,
-      this.attachment});
+      this.attachment,
+      this.reactionBar});
 
   /// SDK消息或上传占位；不把自定义消息伪装成SDK文件元素。
   final MessageInfo message;
@@ -53,6 +54,9 @@ class FileMessageWidget extends StatefulWidget {
 
   /// 可选的文件气泡底色；未提供时沿用收发方向的主题色。
   final Color? bubbleColor;
+
+  /// 表情胶囊和文件正文共享卡片边框，空值时不占用内容高度。
+  final Widget? reactionBar;
 
   /// 已校验的独立大文件协议，提供 SDK 文件元素以外的下载信息。
   final BigFileMessage? bigFile;
@@ -87,7 +91,16 @@ class _FileMessageWidgetState extends State<FileMessageWidget> {
   /// 图文附件和独立大文件均由宿主按 URL 下载。
   BigFileMessage? get _remoteFile => widget.attachment?.file ?? widget.bigFile;
 
-  String get _name => _remoteFile?.name ?? _payload?.fileName ?? '';
+  String get _name {
+    final remoteName = _remoteFile?.name;
+    if (remoteName?.trim().isNotEmpty == true) return remoteName!;
+    // 使用腾讯原始附件名，避免媒体的缓存文件名被当成附件名称。
+    // ignore: invalid_use_of_internal_member
+    final originalName = widget.message.rawMessage?.fileElem?.fileName;
+    if (originalName?.trim().isNotEmpty == true) return originalName!;
+    return _payload?.fileName ?? '';
+  }
+
   int get _size => _remoteFile?.size ?? _payload?.fileSize ?? 0;
 
   /// 等导出与发送结束后才允许打开，403 与断网保留重试，不判为过期。
@@ -204,95 +217,108 @@ class _FileMessageWidgetState extends State<FileMessageWidget> {
               border: Border.all(color: colors.outline),
               borderRadius: BorderRadius.circular(8)),
           // 进度条附着卡片底边，文件图标和名称始终保留。
-          child: Stack(children: [
-            Padding(
-                // Container将1px边框计入内边距，总留白保持设计的12px。
-                padding: const EdgeInsets.all(11),
-                child: Row(children: [
-                  if (_expired)
-                    // 失效状态保留原资产轮廓并去色，不能只降低彩色图标透明度。
-                    Opacity(
-                        opacity: .4,
-                        child: ColorFiltered(
-                            colorFilter: const ColorFilter.matrix([
-                              .2126,
-                              .7152,
-                              .0722,
-                              0,
-                              0,
-                              .2126,
-                              .7152,
-                              .0722,
-                              0,
-                              0,
-                              .2126,
-                              .7152,
-                              .0722,
-                              0,
-                              0,
-                              0,
-                              0,
-                              0,
-                              1,
-                              0,
-                            ]),
-                            child: icon))
-                  else
-                    icon,
-                  const SizedBox(width: 8),
-                  Expanded(
-                      child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                        Text(_name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                                fontSize: 14,
-                                height: 20 / 14,
-                                color: nameColor)),
-                        const SizedBox(height: 4),
-                        // 已知大小独立显示，状态文案使用剩余空间。
-                        Row(children: [
-                          if (showSize)
-                            Text(formatChatFileSize(_size),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Stack(children: [
+                Padding(
+                    // Container将1px边框计入内边距，总留白保持设计的12px。
+                    padding: const EdgeInsets.all(11),
+                    child: Row(children: [
+                      if (_expired)
+                        // 失效状态保留原资产轮廓并去色，不能只降低彩色图标透明度。
+                        Opacity(
+                            opacity: .4,
+                            child: ColorFiltered(
+                                colorFilter: const ColorFilter.matrix([
+                                  .2126,
+                                  .7152,
+                                  .0722,
+                                  0,
+                                  0,
+                                  .2126,
+                                  .7152,
+                                  .0722,
+                                  0,
+                                  0,
+                                  .2126,
+                                  .7152,
+                                  .0722,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  0,
+                                  1,
+                                  0,
+                                ]),
+                                child: icon))
+                      else
+                        icon,
+                      const SizedBox(width: 8),
+                      Expanded(
+                          child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                            Text(_name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
                                     fontSize: 14,
                                     height: 20 / 14,
-                                    color: _expired
-                                        ? colors.textTertiary
-                                        : colors.textSecondary)),
-                          if (status != null) ...[
-                            if (showSize) const SizedBox(width: 4),
-                            Flexible(
-                                child: Text(status,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
+                                    color: nameColor)),
+                            const SizedBox(height: 4),
+                            // 已知大小独立显示，状态文案使用剩余空间。
+                            Row(children: [
+                              if (showSize)
+                                Text(formatChatFileSize(_size),
                                     style: TextStyle(
                                         fontSize: 14,
                                         height: 20 / 14,
                                         color: _expired
                                             ? colors.textTertiary
-                                            : preparing
-                                                ? colors.textSecondary
-                                                : colors.danger))),
-                          ],
-                        ]),
-                      ])),
-                ])),
-            if (sending || _opening)
-              Positioned(
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  child: LinearProgressIndicator(
-                      value:
-                          _opening || preparing ? null : progress?.clamp(0, 1),
-                      minHeight: 2,
-                      color: colors.primary,
-                      backgroundColor: Colors.transparent)),
-          ]),
+                                            : colors.textSecondary)),
+                              if (status != null) ...[
+                                if (showSize) const SizedBox(width: 4),
+                                Flexible(
+                                    child: Text(status,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                            fontSize: 14,
+                                            height: 20 / 14,
+                                            color: _expired
+                                                ? colors.textTertiary
+                                                : preparing
+                                                    ? colors.textSecondary
+                                                    : colors.danger))),
+                              ],
+                            ]),
+                          ])),
+                    ])),
+                if (sending || _opening)
+                  Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      child: LinearProgressIndicator(
+                          value: _opening || preparing
+                              ? null
+                              : progress?.clamp(0, 1),
+                          minHeight: 2,
+                          color: colors.primary,
+                          backgroundColor: Colors.transparent)),
+              ]),
+              if (widget.reactionBar case final bar?) ...[
+                // 文件主体与表情回复用细线分隔，共享外层描边和圆角。
+                Divider(height: 1, thickness: 1, color: colors.outline),
+                const SizedBox(height: 10),
+                bar,
+              ],
+            ],
+          ),
         ),
       ),
     );

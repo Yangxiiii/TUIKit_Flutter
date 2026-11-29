@@ -11,7 +11,10 @@ import '../../ai/ai_media_process_manager.dart';
 import '../../audio_recoder/audio_recorder.dart';
 import '../../audio_recoder/audio_recording_draft.dart';
 import '../../emoji_picker/emoji_picker.dart';
+import '../mention/mention_info.dart';
+import '../mention/mention_text_editing_controller.dart';
 import '../message_text.dart';
+import '../message_input_config.dart';
 import '../input_keyboard_panel.dart';
 import '../../third_party/extended_text_field/extended_text_field.dart';
 import '../src/chat_special_text_span_builder.dart';
@@ -27,6 +30,7 @@ class VoiceRecordPreview extends StatefulWidget {
     required this.onSendAudio,
     required this.onSendText,
     required this.onClose,
+    this.mentionPicker,
     this.recorder,
     this.mediaProcessManager,
   });
@@ -37,8 +41,11 @@ class VoiceRecordPreview extends StatefulWidget {
   /// 返回真实发送结果；失败时浮层与完整录音继续保留。
   final Future<bool> Function(RecordInfo) onSendAudio;
 
-  /// 发送当前编辑值，不以识别完成事件自动发送。
-  final Future<bool> Function(String) onSendText;
+  /// 确认后发送当前正文及已选成员在正文中的位置。
+  final Future<bool> Function(String, List<MentionInfo>) onSendText;
+
+  /// 由群聊提供同一选人页；为空时隐藏提及按钮。
+  final ChatMentionPicker? mentionPicker;
 
   /// 草稿取消或发送成功后移除浮层。
   final VoidCallback onClose;
@@ -65,8 +72,14 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
   late final _wave = AnimationController(
       vsync: this, duration: const Duration(milliseconds: 100))
     ..value = 1;
-  final _text = TextEditingController();
+  final _text = MentionTextEditingController();
   final _focus = FocusNode();
+
+  /// 合成中的正文不推进长度，输入法提交后才识别本次 @ 字符。
+  int _previousTextLength = 0;
+
+  /// 选人期间保留编辑状态，避免路由切换收起键盘时退出文字编辑。
+  bool _pickingMentions = false;
 
   /// 与普通聊天输入区共用键盘/表情交接与高度保留，随当前浮层释放。
   InputKeyboardPanel? _keyboardPanel;
@@ -127,7 +140,7 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
         _wave.forward(from: 0);
       }
     });
-    _text.addListener(_refresh);
+    _text.addListener(_onTextChanged);
     _focus.addListener(_refresh);
   }
 
@@ -152,6 +165,7 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
     if (!hidden ||
         _closed ||
         !_editing ||
+        _pickingMentions ||
         _emoji ||
         _keyboardPanel?.returningToSystem == true) {
       return;
@@ -319,7 +333,7 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
           if (audio) _draft.retainSentAudio();
           final sent = audio
               ? await widget.onSendAudio(recording)
-              : await widget.onSendText(_text.text);
+              : await widget.onSendText(_text.text, _text.mentionList);
           if (!mounted || _closed) return;
           if (sent) {
             _sending = false;
@@ -329,6 +343,55 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
           if (mounted && !_closed) setState(() => _sending = false);
         }
       });
+
+  /// 在编辑阶段识别输入法提交的半角或全角 @，预览回填正文时不打开选人。
+  void _onTextChanged() {
+    _refresh();
+    final value = _text.value;
+    if (value.composing.isValid && !value.composing.isCollapsed) return;
+    final trigger = MentionTextEditingController.triggerSelection(
+        value, _previousTextLength);
+    _previousTextLength = value.text.length;
+    if (trigger != null) unawaited(_pickMentions(trigger: trigger));
+  }
+
+  /// 从群选人页返回后按原选区回填身份，取消时保留正文及触发字符。
+  Future<void> _pickMentions({TextSelection? trigger}) async {
+    final picker = widget.mentionPicker;
+    if (picker == null ||
+        _pickingMentions ||
+        !_editing ||
+        _sending ||
+        _closed) {
+      return;
+    }
+    final before = _text.value;
+    if (before.composing.isValid && !before.composing.isCollapsed) return;
+    final selection = trigger ??
+        (before.selection.isValid
+            ? before.selection
+            : TextSelection.collapsed(offset: before.text.length));
+    _pickingMentions = true;
+    try {
+      final members = await picker(context);
+      // 关闭预览或改写正文后，旧选区不再可用于插入成员。
+      if (!mounted || _closed || _text.text != before.text) return;
+      if (members != null && members.isNotEmpty) {
+        _text.insertMentions(selection, members);
+      }
+    } finally {
+      _pickingMentions = false;
+      // 回到先前的编辑模式；选人页收起的键盘不算用户主动退出编辑。
+      if (mounted && !_closed && _editing) {
+        if (_emoji) {
+          _keyboardPanel!.showEmoji(_focus);
+        } else {
+          _keyboardWasVisible = false;
+          _keyboardPanel!.showSystem(_focus);
+        }
+      }
+    }
+  }
 
   /// 系统键盘和表情面板编辑同一个控制器，选择和退格沿用项目的完整表情边界。
   void _insert(String value) {
@@ -570,6 +633,7 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 19),
           child: ExtendedTextField(
             specialTextSpanBuilder: ChatSpecialTextSpanBuilder(
+              mentionRanges: _text.mentionEnds,
               onTapUrl: (_) {},
               colorScheme: SemanticColorScheme.of(context),
               mapMarkdownMarkers: true,
@@ -713,23 +777,24 @@ class VoiceRecordPreviewState extends State<VoiceRecordPreview>
                                       child: Icon(
                                           _emoji
                                               ? AppIcons.inputKeyboard
-                                              : AppIcons.emoji1,
+                                              : AppIcons.emoji,
                                           size: 24,
                                           color: colors.textPrimary)))),
-                          Semantics(
-                              identifier: 'chat.voice.at',
-                              button: true,
-                              label: '输入@',
-                              child: GestureDetector(
-                                  behavior: HitTestBehavior.opaque,
-                                  onTap: () => _insert('@'),
-                                  child: SizedBox(
-                                      width: 52,
-                                      height: 44,
-                                      child: Center(
-                                          child: Icon(AppIcons.a,
-                                              size: 24,
-                                              color: colors.textPrimary))))),
+                          // 群聊有选人入口时才显示提及操作。
+                          if (widget.mentionPicker != null)
+                            Semantics(
+                                identifier: 'chat.voice.at',
+                                button: true,
+                                label: '提及成员',
+                                child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onTap: () => unawaited(_pickMentions()),
+                                    child: SizedBox(
+                                        width: 52,
+                                        height: 44,
+                                        child: Icon(AppIcons.a,
+                                            size: 24,
+                                            color: colors.textPrimary)))),
                         ])))),
             if (_emoji || _keyboardPanel!.returningToSystem)
               SizedBox(

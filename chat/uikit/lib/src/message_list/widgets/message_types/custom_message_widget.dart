@@ -52,6 +52,9 @@ class CustomMessageWidget extends StatelessWidget {
   /// 回复详情与聊天气泡共用附件解析和预览，详情正文使用独立排版。
   final ({Widget? receipt})? replyDetail;
 
+  /// 独立大文件的表情回复放入白底文件卡，其余协议由消息气泡自行布局。
+  final Widget? fileReactionBar;
+
   const CustomMessageWidget({
     super.key,
     required this.message,
@@ -63,6 +66,7 @@ class CustomMessageWidget extends StatelessWidget {
     this.messageListStore,
     this.replyDetail,
     this.conversationMedia,
+    this.fileReactionBar,
   });
 
   @override
@@ -181,7 +185,8 @@ class CustomMessageWidget extends StatelessWidget {
           config: config,
           onLongPress: onLongPress,
           messageListStore: messageListStore,
-          bigFile: file);
+          bigFile: file,
+          reactionBar: fileReactionBar);
     }
 
     final customContent =

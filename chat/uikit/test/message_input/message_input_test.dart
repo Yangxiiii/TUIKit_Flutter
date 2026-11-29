@@ -505,6 +505,32 @@ void main() {
     }
   });
 
+  testWidgets('鸿蒙输入工具栏选择图片时收起键盘并保留聊天草稿', (tester) async {
+    addTearDown(tester.view.resetViewInsets);
+    await mount(tester);
+    sdk.conversations.completeDraft('');
+    await tester.pump();
+    await enter(tester, '保留这段草稿');
+    final field = tester.widget<ExtendedTextField>(
+        find.byKey(const Key('message_input_text_field')));
+    tester.view.viewInsets = const FakeViewPadding(bottom: 240);
+    await tester.pump();
+    expect(field.focusNode!.hasFocus, isTrue);
+    tester.testTextInput.log.clear();
+
+    await tester
+        .tap(find.bySemanticsIdentifier('tim.message_input_toolbar.album'));
+    // 先检查 Flutter 已请求隐藏键盘，再卸载以避免调用测试宿主没有的鸿蒙原生相册。
+    await tester.idle();
+    expect(field.focusNode!.hasFocus, isFalse);
+    expect(tester.testTextInput.log.map((call) => call.method),
+        contains('TextInput.hide'));
+    expect(field.controller!.text, '保留这段草稿');
+    await tester.pumpWidget(const SizedBox.shrink());
+    // 鸿蒙 Flutter 在视口位移动画后保留 500 毫秒的速度统计定时器。
+    await tester.pump(const Duration(milliseconds: 500));
+  }, variant: const TargetPlatformVariant({TargetPlatform.ohos}));
+
   testWidgets('表情与系统键盘在同一区域切换，焦点选区和输入连接持续保留', (tester) async {
     EmojiManager.configure(assetPackage: 'tuikit_atomic_x', emojis: const [
       EmojiPickerModelItem(

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:app_core/app_core.dart';
 import '../../audio_player/audio_player_platform.dart';
 import '../utils/voice_message_media.dart';
+import '../utils/big_file_message.dart';
 import 'package:app_ui/app_ui.dart';
 import '../utils/conversation_notice.dart';
 import '../utils/group_announcement_message.dart';
@@ -386,11 +387,15 @@ class _MessageBubbleState extends State<MessageBubble> {
       );
     }
 
+    final type = widget.message.messageType;
+    final isFile = _isFileMessage;
+    final isMedia =
+        isFile || type == MessageType.image || type == MessageType.video;
     final reactionBar = widget.reactionBar == null
         ? null
         : Padding(
             // 回应胶囊从正文起点开始，收发两侧使用相同的内边距。
-            padding: const EdgeInsets.symmetric(horizontal: 14),
+            padding: EdgeInsets.symmetric(horizontal: isMedia ? 10 : 14),
             child: widget.reactionBar!,
           );
     final quoteInfo = _quoteInfo;
@@ -521,6 +526,7 @@ class _MessageBubbleState extends State<MessageBubble> {
         break;
 
       case MessageType.file:
+        bodyContainsReactions = true;
         messageWidget = FileMessageWidget(
           message: widget.message,
           isSelf: widget.isSelf,
@@ -530,6 +536,7 @@ class _MessageBubbleState extends State<MessageBubble> {
           messageListStore: widget.messageListStore,
           isInMergedDetailView: widget.isInMergedDetailView,
           bubbleKey: _messageKey,
+          reactionBar: bodyReactionBar,
         );
         break;
 
@@ -599,6 +606,8 @@ class _MessageBubbleState extends State<MessageBubble> {
             onCallMessageClick: widget.onCallMessageClick,
           );
         } else {
+          // 大文件用文件卡自己的表面承载回复，避免外层发送气泡露出蓝底。
+          if (isFile) bodyContainsReactions = true;
           messageWidget = CustomMessageWidget(
             message: widget.message,
             isSelf: widget.isSelf,
@@ -607,18 +616,19 @@ class _MessageBubbleState extends State<MessageBubble> {
             onLongPress: _longPressCallback,
             messageListStore: widget.messageListStore,
             replyDetail: widget.replyDetail,
-            conversationMedia: !widget.isInMergedDetailView &&
-                    widget.conversationID.isNotEmpty
-                ? (
-                    conversationId: widget.conversationID,
-                    loadOlderMedia: widget.loadOlderMedia,
-                    presetMessages: widget.mergedMediaMessages ??
-                        (widget.messageListStore == null ||
-                                widget.message.rawMessage == null
-                            ? [widget.message]
-                            : null),
-                  )
-                : null,
+            fileReactionBar: isFile ? bodyReactionBar : null,
+            conversationMedia:
+                !widget.isInMergedDetailView && widget.conversationID.isNotEmpty
+                    ? (
+                        conversationId: widget.conversationID,
+                        loadOlderMedia: widget.loadOlderMedia,
+                        presetMessages: widget.mergedMediaMessages ??
+                            (widget.messageListStore == null ||
+                                    widget.message.rawMessage == null
+                                ? [widget.message]
+                                : null),
+                      )
+                    : null,
           );
         }
         break;
@@ -654,6 +664,15 @@ class _MessageBubbleState extends State<MessageBubble> {
             ConversationNotice.fromMessage(widget.message)?.isPhoneView ==
                 true)) {
       messageWidget = IgnorePointer(child: messageWidget);
+      // 离线文件仍禁止点击打开，仅在卡片外层响应长按并展示灰态复制。
+      final onLongPress = isFile ? _longPressCallback : null;
+      if (onLongPress != null) {
+        messageWidget = GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onLongPress: onLongPress,
+          child: messageWidget,
+        );
+      }
     }
 
     // 引用与正文共享气泡背景，Web 回复使用单行快照，定位仍交给原列表。
@@ -702,7 +721,15 @@ class _MessageBubbleState extends State<MessageBubble> {
         child: bubbleContainer,
       );
     } else if (reactionBar != null && !bodyContainsReactions) {
-      messageWidget = bodyBackground(messageWidget);
+      // 媒体的缩略图与表情胶囊共享同一个气泡，缩略图边缘保留设计内距。
+      final content =
+          isMedia && type != MessageType.file && type != MessageType.custom
+              ? Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 10, 10, 6),
+                  child: messageWidget,
+                )
+              : messageWidget;
+      messageWidget = bodyBackground(content);
     }
 
     // 原消息与记录预览使用不同命名空间，稳定标识保留正文与原有长按动作。
@@ -719,11 +746,11 @@ class _MessageBubbleState extends State<MessageBubble> {
     _onOpenToolTip();
   }
 
-  /// 合并详情、系统提示和公告通知只读，不能通过长按打开操作菜单。
+  /// 合并详情、系统提示和公告通知只读，离线消息仅在可展示复制项时响应长按。
   VoidCallback? get _longPressCallback => widget.isInMergedDetailView ||
           ConversationNotice.fromMessage(widget.message) != null ||
           _oaAnnouncement != null ||
-          (widget.messageListStore == null && !_canCopy)
+          (widget.messageListStore == null && !_showsCopyAction)
       ? null
       : _handleLongPress;
 
@@ -746,12 +773,21 @@ class _MessageBubbleState extends State<MessageBubble> {
     }
   }
 
-  /// 消息复制只读取当前气泡，离线可沿用同一菜单动作。
-  bool get _canCopy =>
+  /// SDK 文件与业务大文件共用文件卡片的菜单规则。
+  bool get _isFileMessage {
+    final payload = widget.message.messagePayload;
+    return widget.message.messageType == MessageType.file ||
+        (payload is CustomMessagePayload &&
+            BigFileMessage.tryParse(payload.customData) != null);
+  }
+
+  /// 会话已接入复制时，文件保留入口；违规和公告消息仍隐藏该项。
+  bool get _showsCopyAction =>
       widget.config.isSupportCopy &&
       _groupAnnouncement == null &&
       widget.message.status != MessageStatus.violation &&
-      CopiedChatMessage.supports(widget.message.messagePayload);
+      (_isFileMessage ||
+          CopiedChatMessage.supports(widget.message.messagePayload));
 
   /// 宿主启用编辑后使用底部操作面板，其余场景继续使用既有菜单。
   void _onOpenToolTip() {
@@ -766,8 +802,8 @@ class _MessageBubbleState extends State<MessageBubble> {
     final scope = MessageActionsScope.maybeOf(context);
     if (scope != null) {
       // 气泡自身包含表情回应，外层消息行的回复计数和翻译不参与避让。
-      scope.showActions(widget.message, _messageKey, context,
-          _buildMenuItems(), canReact ? _handleReactionSelected : null);
+      scope.showActions(widget.message, _messageKey, context, _buildMenuItems(),
+          canReact ? _handleReactionSelected : null);
       return;
     }
     if (tooltip != null && tooltip!.isOpen) {
@@ -963,7 +999,7 @@ class _MessageBubbleState extends State<MessageBubble> {
     // 离线保留复制入口，其余菜单由在线会话提供。
     if (widget.messageListStore == null) {
       return [
-        if (_canCopy)
+        if (_showsCopyAction)
           _buildCopyMenuItem(() => DefaultMessageMenuCallbacks.copyLocally(
               context, widget.conversationID, widget.message)),
       ];
@@ -975,14 +1011,14 @@ class _MessageBubbleState extends State<MessageBubble> {
     return items;
   }
 
-  /// 同一复制菜单适用于在线和离线气泡。
+  /// 在线和离线共用复制项，文件仅展示入口，不提供剪贴板回调。
   MessageMenuItem _buildCopyMenuItem(VoidCallback onTap) => MessageMenuItem(
         title: atomicLocal.copy,
         id: 'copy',
         assetName: 'chat_assets/icon/copy.svg',
         package: 'tencent_chat_uikit',
         icon: Icons.copy,
-        onTap: onTap,
+        onTap: _isFileMessage ? null : onTap,
       );
 
   List<MessageMenuItem> _buildMenuItemsForMessageType(MessageType messageType) {
@@ -1305,7 +1341,7 @@ class _MessageBubbleState extends State<MessageBubble> {
         final previousText =
             (widget.message.messagePayload as AudioMessagePayload?)?.asrText ??
                 '';
-        if (previousText.isNotEmpty) {
+        if (previousText.trim().isNotEmpty) {
           manager?.setFailed(id, false);
           manager?.show(id);
           return;
@@ -1334,7 +1370,8 @@ class _MessageBubbleState extends State<MessageBubble> {
               widget.message;
           final text =
               (updated.messagePayload as AudioMessagePayload?)?.asrText ?? '';
-          if (!result.isSuccess || text.isEmpty) {
+          // 空白语音的空结果与识别失败使用相同反馈，单聊和群聊共用。
+          if (!result.isSuccess || text.trim().isEmpty) {
             manager?.setFailed(id, _isVoiceDesign);
             _showAsrFailure(
                 _isVoiceDesign ? '无法识别' : atomicLocal.convertToTextFailed);
@@ -1441,8 +1478,7 @@ class _MessageBubbleState extends State<MessageBubble> {
       }
     }
 
-    // 纯文本和可还原的媒体共享复制入口，违规消息仍不可复制。
-    if (_canCopy) {
+    if (_showsCopyAction) {
       items.add(_buildCopyMenuItem(
           () => _menuCallbacks?.onCopyMessage(widget.message)));
     }

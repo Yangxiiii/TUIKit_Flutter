@@ -116,10 +116,12 @@ void main() {
         const Color(0xFFF3F4F6));
 
     // 下滑未到初始高度时，即使已进入回弹区间，也要等松手再关闭。
-    final collapse = await tester.startGesture(
-        tester.getRect(picker).topCenter + const Offset(0, 10));
+    final collapse = await tester
+        .startGesture(tester.getRect(picker).topCenter + const Offset(0, 10));
     await collapse.moveBy(const Offset(0, 24));
-    await collapse.moveBy(const Offset(0, 260));
+    await tester.pump();
+    await collapse.moveBy(
+        Offset(0, tester.getSize(picker).height - compactHeight - 8));
     await tester.pumpAndSettle();
     expect(picker, findsOneWidget);
     expect(tester.getSize(picker).height, greaterThan(compactHeight));
@@ -132,7 +134,9 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.bySemanticsIdentifier('tim.message.reactionsMore'));
     await tester.pumpAndSettle();
-    await tester.tap(find.bySemanticsIdentifier('tim.reaction.recent.${emoji.name}'));
+    expect(tester.getSize(picker).height, greaterThan(compactHeight));
+    await tester
+        .tap(find.bySemanticsIdentifier('tim.reaction.recent.${emoji.name}'));
     await tester.pumpAndSettle();
     expect(selected, [emoji]);
     expect(sheet, findsNothing);
@@ -280,7 +284,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('底部面板分组及编辑入口顺序，已有复制回调可继续使用', (tester) async {
+  testWidgets('底部面板隐藏缺少回调的入口并收紧布局，保留已有动作', (tester) async {
     SharedPreferences.setMockInitialValues({});
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
@@ -294,6 +298,7 @@ void main() {
             MessageMenuItem(id: 'recall', title: '撤回', onTap: () {}),
             MessageMenuItem(id: 'edit', title: '编辑消息', onTap: () {}),
             MessageMenuItem(id: 'copy', title: '复制', onTap: () => copied++),
+            MessageMenuItem(id: 'multiSelect', title: '多选', onTap: () {}),
             MessageMenuItem(title: '翻译', onTap: () {}),
             MessageMenuItem(title: '从当前听', onTap: () {}),
             MessageMenuItem(title: '其他扩展操作', onTap: () {}),
@@ -302,36 +307,42 @@ void main() {
           onBounds: (_) {},
         ))));
     await tester.pumpAndSettle();
+    for (final text in ['复制', '撤回', '编辑消息', '多选']) {
+      expect(find.text(text), findsOneWidget);
+    }
     for (final text in [
       '回复',
       '转发',
       '标记',
-      '复制',
-      '撤回',
-      '编辑消息',
       '加急',
-      '多选',
       '置顶消息',
       'Pin',
-      '删除'
+      '删除',
+      '翻译',
+      '从当前听',
+      '其他扩展操作',
     ]) {
-      expect(find.text(text), findsOneWidget);
+      expect(find.text(text), findsNothing);
     }
+    expect(
+        find.bySemanticsIdentifier('tim.message.reactionsMore'), findsNothing);
+    expect(
+        tester
+            .getSize(find.bySemanticsIdentifier('tim.message.action.copy'))
+            .width,
+        358);
     expect(tester.getTopLeft(find.text('编辑消息')).dy,
         greaterThan(tester.getTopLeft(find.text('撤回')).dy));
     expect(tester.getTopLeft(find.text('编辑消息')).dy,
-        lessThan(tester.getTopLeft(find.text('加急')).dy));
-    expect(tester.getSize(find.byType(MessageActionSheet)).height, 542);
+        lessThan(tester.getTopLeft(find.text('多选')).dy));
+    expect(tester.getSize(find.byType(MessageActionSheet)).height, 288);
     expect(
         844 -
             tester
-                .getBottomRight(
-                    find.bySemanticsIdentifier('tim.message.action.delete'))
+                .getBottomRight(find
+                    .bySemanticsIdentifier('tim.message.action.multiSelect'))
                 .dy,
         25);
-    expect(find.text('翻译'), findsNothing);
-    expect(find.text('从当前听'), findsNothing);
-    expect(find.text('其他扩展操作'), findsNothing);
     expect(find.byType(ListTile), findsNothing);
     expect(
         find.descendant(
@@ -346,6 +357,92 @@ void main() {
     expect(closed, 1);
     expect(tester.takeException(), isNull);
   });
+  final onlineMenu = ValueVariant({true, false});
+  testWidgets('文件和业务大文件长按均保留灰态复制', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    const conversationId = 'c2c_peer';
+    final online = onlineMenu.currentValue!;
+    for (final (type, payload) in [
+      (
+        MessageType.file,
+        FileMessagePayload(fileName: '附件.pdf', fileSize: 1024),
+      ),
+      (
+        MessageType.custom,
+        CustomMessagePayload(
+          customData: const BigFileMessage(
+            url: 'https://files.test/attachment.pdf',
+            name: '附件.pdf',
+            size: 1024,
+          ).toCustomData(),
+        ),
+      ),
+    ]) {
+      final bubble = Center(
+        child: MessageBubble(
+          message: MessageInfo(
+            msgID: 'file',
+            messageType: type,
+            messagePayload: payload,
+            status: MessageStatus.sendSuccess,
+          ),
+          isSelf: false,
+          maxWidth: 310,
+          conversationID: conversationId,
+          messageListStore: online
+              ? MessageListStore.create(conversationID: conversationId)
+              : null,
+          config: const ChatMessageListConfig(isSupportCopy: true),
+        ),
+      );
+      await tester.pumpWidget(_host(
+        online
+            ? Builder(
+                builder: (context) => MessageActionsScope(
+                  config: null,
+                  onMessagesChanged: (_) {},
+                  showActions: (_, __, ___, items, ____) =>
+                      unawaited(MessageActionSheet.show(
+                    context,
+                    items: items,
+                    onBounds: (_) {},
+                  )),
+                  child: bubble,
+                ),
+              )
+            : bubble,
+      ));
+      await tester.longPress(find.text('附件.pdf'));
+      await tester.pumpAndSettle();
+      final copy = find.bySemanticsIdentifier('tim.message.action.copy');
+      expect(copy, findsOneWidget);
+      expect(tester.widget<Semantics>(copy).properties.enabled, isFalse);
+      final context = tester.element(copy);
+      final label = tester.widget<Text>(
+        find.descendant(of: copy, matching: find.text('复制')),
+      );
+      expect(
+        label.style?.color,
+        online
+            ? context.appColors.textTertiary
+            : SemanticColorScheme.of(context).textColorDisable,
+      );
+      expect(
+        tester
+            .widget<InkWell>(
+              find.descendant(of: copy, matching: find.byType(InkWell)),
+            )
+            .onTap,
+        isNull,
+      );
+      await tester.tap(copy);
+      await tester.pumpAndSettle();
+      expect(copy, findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+    }
+  }, variant: onlineMenu);
+
   testWidgets('已打开菜单跨过编辑时限后保留编辑行并禁用提交', (tester) async {
     SharedPreferences.setMockInitialValues({});
     var edits = 0;

@@ -136,6 +136,9 @@ class _ReactionEmojiItem extends StatelessWidget {
 
 /// 展示常用和默认回应表情，面板高度由外层拖拽容器管理。
 class ReactionEmojiPickerSheet extends StatelessWidget {
+  /// 首次显示完整表情时至少预留半屏，确保能直接选择表情。
+  static const double initialHeightFraction = 0.5;
+
   /// 独立表情面板与消息操作共用的最大可用高度比例。
   static const double maxHeightFraction = 0.95;
 
@@ -276,8 +279,8 @@ class ReactionEmojiPickerSheet extends StatelessWidget {
       // 空白区域交给路由遮罩处理，拖拽容器只占实际面板高度。
       builder: (sheetContext) => DraggableScrollableSheet(
         expand: false,
-        initialChildSize: 0.5,
-        minChildSize: 0.5,
+        initialChildSize: initialHeightFraction,
+        minChildSize: initialHeightFraction,
         maxChildSize: maxHeightFraction,
         shouldCloseOnMinExtent: false,
         snap: true,

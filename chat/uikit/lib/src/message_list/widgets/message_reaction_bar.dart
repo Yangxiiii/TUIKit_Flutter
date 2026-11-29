@@ -4,6 +4,8 @@ import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/recent_emoji_manager.dart';
 
+import '../../chat_display_name.dart';
+
 /// 原生回应最多在气泡内展示五种，更多条目继续通过明细查看。
 const int _maxDisplayReactions = 5;
 
@@ -63,7 +65,7 @@ class MessageReactionBar extends StatelessWidget {
               background: background,
               identifier: 'more',
               onTap: onClick,
-              child: Text('…',
+              child: Text(chatDisplayEllipsis,
                   style: TextStyle(color: colors.chatMessageSecondary)),
             ),
         ],

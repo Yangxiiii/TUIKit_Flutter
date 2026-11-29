@@ -11,6 +11,7 @@ import '../message_list/utils/big_file_message.dart';
 import 'rich_content_selection_format.dart';
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'package:app_core/app_core.dart';
 import 'package:app_ui/app_ui.dart'
     show
@@ -208,6 +209,9 @@ class MessageInputState extends State<MessageInput>
   int _morePanelPageIndex = 0;
   final GlobalKey<AudioRecordOverlayState> _recordOverlayKey = GlobalKey();
   final GlobalKey<VoiceRecordPreviewState> _voicePreviewKey = GlobalKey();
+
+  /// 录音手势控制预览显示，预览随当前聊天输入区释放。
+  final _voicePreviewPortal = OverlayPortalController();
 
   /// 与启动等待状态分离，避免首帧尚未创建浮层时松手后仍启动采音。
   bool _recordPointerHeld = false;
@@ -938,35 +942,20 @@ class MessageInputState extends State<MessageInput>
     );
   }
 
-  /// Detect @ input and show member picker
-  ///
-  /// 检测 @ 输入并显示成员选择器
+  /// 仅在输入法提交单个 @ 后打开群选人，合成中的字符继续由输入法处理。
   void _handleMentionDetection() {
     if (!widget.config.enableMention) return;
     if (_isMentionPickerShowing) return;
-    final composing = _textEditingController.value.composing;
+    final value = _textEditingController.value;
+    final composing = value.composing;
     if (composing.isValid && !composing.isCollapsed) return;
-
-    final text = _textEditingController.text;
-    final currentLength = text.length;
-
-    // Only trigger when adding a single '@' or '＠' character
-    //
-    // 仅在添加单个 '@' 或 '＠' 字符时触发
-    if (currentLength == _previousTextLength + 1 && _isGroupChat) {
-      final cursorPos = _textEditingController.selection.baseOffset;
-      if (cursorPos > 0 && cursorPos <= text.length) {
-        final lastChar = text[cursorPos - 1];
-        // Support both half-width '@' and full-width '＠'
-        //
-        // 支持半角 '@' 和全角 '＠'
-        if (lastChar == '@' || lastChar == '＠') {
-          _showMentionPicker();
-        }
-      }
+    if (_isGroupChat &&
+        MentionTextEditingController.triggerSelection(
+                value, _previousTextLength) !=
+            null) {
+      _showMentionPicker();
     }
-
-    _previousTextLength = currentLength;
+    _previousTextLength = value.text.length;
   }
 
   /// Show the mention member picker
@@ -1667,6 +1656,14 @@ class MessageInputState extends State<MessageInput>
 
   /// 按当前输入模式打开相册，普通媒体交给既有发送流程。
   void _onPickAlbum() async {
+    if (!kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.ohos &&
+        View.of(context).viewInsets.bottom > 0) {
+      // 先让当前编辑器释放系统输入连接，再打开鸿蒙原生相册，避免键盘仍盖在相册上。
+      FocusManager.instance.primaryFocus?.unfocus();
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return;
+    }
     // 点击时重新判断模式，避免切换帧内残留的普通回调把图片作为独立消息发送。
     if (_isRichContentEditorOpen) {
       await _richContentEditorKey.currentState?.pickAlbumMedia();
@@ -1679,8 +1676,10 @@ class MessageInputState extends State<MessageInput>
       mediaFilter: AlbumPickerMediaFilter.imageAndVideo,
       maxSelectionCount: 9,
       itemsPerRow: 3,
+      // 鸿蒙原生相册和 Android 一样支持将拍照结果作为选中的图片返回。
       showsCameraItem: defaultTargetPlatform == TargetPlatform.iOS ||
-          defaultTargetPlatform == TargetPlatform.android,
+          defaultTargetPlatform == TargetPlatform.android ||
+          (!kIsWeb && Platform.operatingSystem == 'ohos'),
       // 保留腾讯相册界面，确认时读取原件大小供占位和发送分流。
       includeSourceMetadata: canUploadLargeFiles,
       iosInitialAlbum: AlbumPickerIosInitialAlbum.smartAlbumRecentlyAdded,
@@ -2324,23 +2323,12 @@ class MessageInputState extends State<MessageInput>
     }
   }
 
-  /// 在宿主上下文内捕获主题，预览与旧录音浮层各自持有独立生命周期。
+  /// 开始录音前先关闭旧浮层，预览模式按聊天路由的层级显示。
   void _showRecordOverlay() {
     _removeRecordOverlay();
 
     if (widget.config.previewVoiceBeforeSend) {
-      _recordOverlayEntry = OverlayEntry(
-          builder: (_) => InheritedTheme.captureAll(
-                context,
-                VoiceRecordPreview(
-                  key: _voicePreviewKey,
-                  guard: _textSendGuard,
-                  onSendAudio: _onAudioRecorderFinished,
-                  onSendText: _sendTextMessageFromVoice,
-                  onClose: _removeRecordOverlay,
-                ),
-              ));
-      Overlay.of(context).insert(_recordOverlayEntry!);
+      _voicePreviewPortal.show();
       return;
     }
 
@@ -2403,7 +2391,37 @@ class MessageInputState extends State<MessageInput>
     overlay.insert(_recordOverlayEntry!);
   }
 
+  /// 创建当前会话的语音预览，群聊沿用主输入区的选人能力。
+  Widget _buildVoicePreview(BuildContext context) {
+    final groupId = _groupID;
+    // 宿主未接管时仍使用 UIKit 群成员页，单聊没有群成员选择上下文。
+    final picker = groupId == null || !widget.config.enableMention
+        ? null
+        : widget.config.mentionPicker ??
+            (BuildContext context) =>
+                context.pushChatUIKitPage<List<MentionInfo>>(
+                  MentionMemberPicker(
+                    groupID: groupId,
+                    onMembersSelected: context.popChatUIKitPage,
+                  ),
+                );
+    // 预览占据整个窗口，需要读取聊天 Scaffold 消费之前的键盘遮挡。
+    return MediaQuery(
+      data: MediaQuery.of(Overlay.of(context).context),
+      child: VoiceRecordPreview(
+        key: _voicePreviewKey,
+        guard: _textSendGuard,
+        onSendAudio: _onAudioRecorderFinished,
+        onSendText: _sendTextMessageFromVoice,
+        onClose: _removeRecordOverlay,
+        mentionPicker: picker,
+      ),
+    );
+  }
+
+  /// 结束当前录音显示，允许同一个聊天输入区开始下一次录音。
   void _removeRecordOverlay() {
+    if (_voicePreviewPortal.isShowing) _voicePreviewPortal.hide();
     _recordOverlayEntry?.remove();
     _recordOverlayEntry = null;
   }
@@ -2434,17 +2452,26 @@ class MessageInputState extends State<MessageInput>
     }
   }
 
-  /// 语音转文字确认发送也遵守相同文字上限和同会话并发边界。
-  Future<bool> _sendTextMessageFromVoice(String text) async {
+  /// 语音正文沿用普通群聊的文字上限和原生 @ 发送链路。
+  Future<bool> _sendTextMessageFromVoice(String text,
+      [List<MentionInfo> mentions = const []]) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty) return false;
     if (messageTextByteCount(trimmed) > messageTextByteLimit) {
       _showTextLimitToast();
       return false;
     }
+    // 发送会裁掉首尾空白，校验提及前先把范围换算为实际发出的正文坐标。
+    final leading = text.length - text.trimLeft().length;
+    final encoded = MessageMentions.encode(
+        trimmed,
+        mentions.map((mention) =>
+            mention.copyWith(startIndex: mention.startIndex - leading)),
+        0);
     return _runTextSend(() async {
-      final messageInfo = _createTextOrFaceMessage(trimmed);
-      final result = await _sendMessage(messageInfo);
+      final messageInfo = _createTextOrFaceMessage(trimmed)
+        ..atUserList = MessageMentions.targets(encoded);
+      final result = await _sendMessage(messageInfo, mentions: encoded);
       if (!result.isSuccess && mounted) Toast.error(context, '发送失败，请重试');
       return result.isSuccess;
     });
@@ -2965,7 +2992,14 @@ class MessageInputState extends State<MessageInput>
         fit: StackFit.passthrough,
         children: [
           _buildInput(context),
-          // 路由内的覆盖层锚点与输入区并列，输入区保留自身的交互和语义布局。
+          // 预览与富文本浮层锚定聊天路由，后来压入的选人页可覆盖它们。
+          Positioned.fill(
+            child: OverlayPortal(
+              controller: _voicePreviewPortal,
+              overlayChildBuilder: _buildVoicePreview,
+              child: const IgnorePointer(child: SizedBox.expand()),
+            ),
+          ),
           Positioned.fill(
             child: OverlayPortal(
               controller: _richContentEditorPortal,

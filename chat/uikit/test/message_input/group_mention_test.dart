@@ -54,6 +54,23 @@ void main() {
     expect(controller.mentionList.single.startIndex, 4);
   });
 
+  test('插入提及按英文标点登记范围，保留原正文标点', () {
+    final controller = MentionTextEditingController()..text = '原文（保留）…… ';
+    addTearDown(controller.dispose);
+    controller.insertMentions(
+      TextSelection.collapsed(offset: controller.text.length),
+      [
+        MentionInfo(userID: 'first', displayName: '李四（四哥）……', startIndex: 0),
+        MentionInfo(userID: 'second', displayName: '张三', startIndex: 0),
+      ],
+    );
+    expect(controller.text, '原文（保留）…… @李四(四哥)... @张三 ');
+    final items =
+        MessageMentions.encode(controller.text, controller.mentionList, 0);
+    expect(MessageMentions.targets(items), ['first', 'second']);
+    expect(items.last['start'], controller.text.indexOf('@张三'));
+  });
+
   test('非法范围和重叠定位回退为普通文本', () {
     const text = '@同名';
     final item = {

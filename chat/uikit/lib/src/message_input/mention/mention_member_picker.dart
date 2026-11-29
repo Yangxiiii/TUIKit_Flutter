@@ -7,12 +7,10 @@ import 'package:tuikit_atomic_x/base_component/theme/color_scheme.dart';
 import 'package:tuikit_atomic_x/base_component/theme/font.dart';
 import 'package:tencent_chat_uikit/src/user_picker/user_picker.dart';
 
+import '../../chat_display_name.dart';
 import 'mention_info.dart';
 
-/// MentionMemberPicker allows users to select group members to mention.
-/// It uses UserPicker with a headerWidget for the @All option.
-///
-/// MentionMemberPicker 允许用户选择群成员进行 @ 提及。它使用带 headerWidget 的 UserPicker 来显示 @所有人 选项。
+/// 默认群提及选择页，复用选人列表并提供提及所有人的入口。
 class MentionMemberPicker extends StatefulWidget {
   final String groupID;
   final Function(List<MentionInfo>) onMembersSelected;
@@ -29,6 +27,7 @@ class MentionMemberPicker extends StatefulWidget {
   State<MentionMemberPicker> createState() => _MentionMemberPickerState();
 }
 
+/// 订阅群成员列表，并把选中的成员身份交还给输入组件。
 class _MentionMemberPickerState extends State<MentionMemberPicker>
     with WidgetsBindingObserver {
   late GroupMemberStore _memberStore;
@@ -72,6 +71,7 @@ class _MentionMemberPickerState extends State<MentionMemberPicker>
     if (mounted) _updateMemberDataSource();
   }
 
+  /// 过滤当前账号，并统一名单与提及回填使用的名称。
   void _updateMemberDataSource() {
     final members = _memberStore.state.memberList.value;
     final currentUserID = LoginStore.shared.loginState.loginUserInfo?.userID;
@@ -80,7 +80,7 @@ class _MentionMemberPickerState extends State<MentionMemberPicker>
         members.where((member) => member.userID != currentUserID).map((member) {
       return UserPickerData(
         key: member.userID,
-        label: UIKitUtil.memberDisplayName(member),
+        label: formatChatDisplayLabel(UIKitUtil.memberDisplayName(member)),
         avatarURL: member.avatarURL,
         extraData: member,
       );

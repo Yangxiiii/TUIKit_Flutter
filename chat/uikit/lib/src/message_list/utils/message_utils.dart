@@ -240,7 +240,14 @@ class MessageUtil {
   static String getChangeGroupOwnerDisplayString(
       ChangeGroupOwner systemMessage, BuildContext context) {
     AppLocalizedText localizations = AppLocalization.of(context);
-    return '${UIKitUtil.memberDisplayName(systemMessage.opUser, context: context)} ${localizations.groupOwnerTransferredTo} ${systemMessage.groupOwner}';
+    // SDK 群事件只有新群主 ID，沿用宿主资料缓存并在资料到达后重绘。
+    final id = systemMessage.groupOwner;
+    final profile = AppUserAvatarScope.maybeOf(context)?.personalProfile(id);
+    final nickname = profile?.nickname?.trim();
+    final name = nickname?.isNotEmpty == true
+        ? nickname!
+        : AppUserAvatarScope.personName(context, id);
+    return '${UIKitUtil.memberDisplayName(systemMessage.opUser, context: context)} ${localizations.groupOwnerTransferredTo} $name';
   }
 
   static String getChangeGroupMuteAllDisplayString(
@@ -331,7 +338,12 @@ class MessageUtil {
         return localizations.messageTypeVideo;
 
       case MessageType.face:
-        return localizations.messageTypeSticker;
+        // 表情包保留腾讯消息类型；有文本载荷时按与普通文本相同的方式生成摘要。
+        final data =
+            (messageInfo.messagePayload as FaceMessagePayload?)?.faceData;
+        return data == null || data.trim().isEmpty
+            ? localizations.messageTypeSticker
+            : data;
 
       case MessageType.custom:
         final customPayload =

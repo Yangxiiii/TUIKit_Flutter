@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 
 part 'package:tencent_chat_uikit/src/third_party/extended_text/src/official/widgets/text.dart';
 
+/// 按文本组件的样式约定构建段落，并支持行内内容和自定义截断。
 class ExtendedText extends Text {
   /// Creates a text widget.
   ///
@@ -37,6 +38,7 @@ class ExtendedText extends Text {
     this.joinZeroWidthSpace = false,
     this.onSpecialTextTap,
     this.overflowWidget,
+    this.ellipsis,
     this.specialTextSpanBuilder,
     this.canSelectPlaceholderSpan = true,
     this.gradientConfig,
@@ -71,6 +73,7 @@ class ExtendedText extends Text {
     this.joinZeroWidthSpace = false,
     this.onSpecialTextTap,
     this.overflowWidget,
+    this.ellipsis,
     this.specialTextSpanBuilder,
     this.canSelectPlaceholderSpan = true,
     this.gradientConfig,
@@ -79,6 +82,9 @@ class ExtendedText extends Text {
   /// maxheight is equal to textPainter.preferredLineHeight
   /// maxWidth is equal to textPainter.width
   final TextOverflowWidget? overflowWidget;
+
+  /// 启用 [TextOverflow.ellipsis] 时使用的截断文案，空值沿用默认符号。
+  final String? ellipsis;
 
   /// Whether join '\u{200B}' into text
   /// https://github.com/flutter/flutter/issues/18761#issuecomment-812390920
@@ -134,6 +140,7 @@ class ExtendedText extends Text {
       softWrap: softWrap ?? defaultTextStyle.softWrap,
       overflow:
           overflow ?? effectiveTextStyle?.overflow ?? defaultTextStyle.overflow,
+      ellipsis: ellipsis,
       textScaler: textScaler ?? MediaQuery.textScalerOf(context),
       maxLines: maxLines ?? defaultTextStyle.maxLines,
       strutStyle: strutStyle,

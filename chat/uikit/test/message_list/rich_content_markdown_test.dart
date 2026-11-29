@@ -129,12 +129,17 @@ void main() {
       });
       await login.setSelfInfo(userInfo: UserProfile(userID: 'me'));
 
-      const text = '@同名 @同名 @所有人';
+      const name = '同名（昵称）……';
+      const text = '@$name @$name @所有人 正文（保留）……';
       final mentions = [
-        MentionInfo(userID: 'other', displayName: '同名', startIndex: 0),
-        MentionInfo(userID: 'me', displayName: '同名', startIndex: 4),
+        MentionInfo(userID: 'other', displayName: name, startIndex: 0),
         MentionInfo(
-            userID: MentionInfo.atAllUserID, displayName: '所有人', startIndex: 8),
+            userID: 'me', displayName: name, startIndex: name.length + 2),
+        MentionInfo(
+          userID: MentionInfo.atAllUserID,
+          displayName: '所有人',
+          startIndex: text.indexOf('@所有人'),
+        ),
       ];
       final message = MessageInfo(
         conversationType: ConversationType.group,
@@ -185,7 +190,8 @@ void main() {
       expect(pill, findsOneWidget);
       final label = find.descendant(of: pill, matching: find.byType(Text));
       final labelWidget = tester.widget<Text>(label);
-      expect(labelWidget.data, '@同名');
+      expect(labelWidget.data, '@同名(昵称)...');
+      expect(find.textContaining('正文（保留）……', findRichText: rich), findsWidgets);
       expect(labelWidget.style?.color, colors.onPrimary);
       expect(labelWidget.style?.height, 20 / 16);
       expect(tester.getSize(pill).height, 28);

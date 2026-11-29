@@ -11,6 +11,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../fixtures/emoji_fixture.dart';
 import 'package:tencent_chat_uikit/src/ai/ai_media_process_manager.dart';
 import 'package:tencent_chat_uikit/src/audio_recoder/audio_recorder.dart';
+import 'package:tencent_chat_uikit/src/message_input/mention/mention_info.dart';
+import 'package:tencent_chat_uikit/src/message_input/message_input_config.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/voice_record_preview.dart';
 
 /// 记录实际绘制的波形线段高度，验证声音大小而不是仅检查内部字段。
@@ -105,6 +107,7 @@ void main() {
   Completer<bool>? pendingSend;
   late Completer<void> firstAudioSend;
   final texts = <String>[];
+  final textMentions = <List<MentionInfo>>[];
   final audios = <RecordInfo>[];
   const channel = MethodChannel('tencent_chat_uikit/audio_recorder');
 
@@ -120,6 +123,7 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     configureEmojiFixture();
     texts.clear();
+    textMentions.clear();
     audios.clear();
   });
   tearDown(() async {
@@ -128,7 +132,8 @@ void main() {
     await directory.delete(recursive: true);
   });
 
-  Future<void> mount(WidgetTester tester) async {
+  Future<void> mount(WidgetTester tester,
+      {ChatMentionPicker? mentionPicker}) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -147,6 +152,7 @@ void main() {
                         guard: ActionGuard(),
                         recorder: recorder,
                         mediaProcessManager: asr,
+                        mentionPicker: mentionPicker,
                         onClose: () {
                           closed++;
                           Navigator.of(context)
@@ -159,8 +165,9 @@ void main() {
                           }
                           return pendingSend?.future ?? sendResult;
                         },
-                        onSendText: (text) async {
+                        onSendText: (text, mentions) async {
                           texts.add(text);
+                          textMentions.add(mentions);
                           return true;
                         },
                       ))),
@@ -557,6 +564,8 @@ void main() {
     await tester.pump();
     tester.view.viewInsets = const FakeViewPadding(bottom: 300);
     await tester.pump();
+    expect(find.byIcon(AppIcons.emoji), findsOneWidget);
+    expect(find.bySemanticsIdentifier('chat.voice.at'), findsNothing);
     await tester.tap(find.bySemanticsIdentifier('chat.voice.emoji'));
     await tester.pump();
     expect(find.text('最常使用'), findsOneWidget);
@@ -595,6 +604,66 @@ void main() {
     await tester.tap(find.bySemanticsIdentifier('chat.voice.confirm'));
     await tester.pump();
     expect(texts, ['正文']);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('群聊语音编辑从工具栏和键盘选人，回填位置和身份随正文发送', (tester) async {
+    await mount(tester, mentionPicker: (context) {
+      return Navigator.of(context).push<List<MentionInfo>>(MaterialPageRoute(
+        builder: (context) => Scaffold(
+          body: Column(children: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop([
+                MentionInfo(userID: 'member', displayName: '小张', startIndex: 0),
+              ]),
+              child: const Text('选择小张'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('取消选人'),
+            ),
+          ]),
+        ),
+      ));
+    });
+    await release(tester, const AiAsrSuccess('开头结尾'));
+    final field = find.byType(ExtendedTextField);
+    await tester.tap(field);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    await tester.pump();
+    final input = tester.widget<ExtendedTextField>(field);
+    input.controller!.selection = const TextSelection.collapsed(offset: 2);
+
+    final mentionButton = find.bySemanticsIdentifier('chat.voice.at');
+    expect(
+        find.descendant(of: mentionButton, matching: find.byIcon(AppIcons.a)),
+        findsOneWidget);
+    await tester.tap(mentionButton);
+    await tester.pumpAndSettle();
+    // 模拟跳转到全屏选人时系统收起键盘，返回后仍能编辑原预览。
+    tester.view.viewInsets = const FakeViewPadding();
+    await tester.pump();
+    await tester.tap(find.text('选择小张'));
+    await tester.pumpAndSettle();
+    expect(input.controller!.text, '开头@小张 结尾');
+    expect(input.focusNode!.hasFocus, isTrue);
+
+    const edited = '开头@小张 结尾＠';
+    tester.testTextInput.updateEditingValue(TextEditingValue(
+      text: edited,
+      selection: TextSelection.collapsed(offset: edited.length),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('取消选人'));
+    await tester.pumpAndSettle();
+    expect(input.controller!.text, edited);
+
+    await tester.tap(find.bySemanticsIdentifier('chat.voice.confirm'));
+    await tester.pump();
+    expect(texts, [edited]);
+    final mention = textMentions.single.single;
+    expect(mention.userID, 'member');
+    expect(mention.startIndex, 2);
     await tester.pumpWidget(const SizedBox());
   });
 

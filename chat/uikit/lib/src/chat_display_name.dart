@@ -5,6 +5,18 @@ import 'package:flutter/widgets.dart';
 
 import 'message_list/utils/oa_announcement_message.dart';
 
+/// 聊天标签与截断排版共用的英文省略号。
+const chatDisplayEllipsis = '...';
+
+/// 统一聊天标签的括号和省略号，兼容旧昵称中连续的中文省略号。
+String formatChatDisplayLabel(String label) => label
+    .replaceAll('（', '(')
+    .replaceAll('）', ')')
+    .replaceAll(_chineseEllipsis, chatDisplayEllipsis);
+
+/// 一组连续的中文省略号对应一个英文省略号。
+final _chineseEllipsis = RegExp(r'…+');
+
 /// 通过宿主个人资料展示消息作者，群昵称只在所属群的消息中生效。
 String chatSenderDisplayName(
   BuildContext context,

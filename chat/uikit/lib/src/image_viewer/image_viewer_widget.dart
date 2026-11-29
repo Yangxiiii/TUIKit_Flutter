@@ -29,12 +29,13 @@ ImageProvider? _previewImageProvider(String path) {
 typedef EventHandler = void Function(
     Map<String, dynamic> eventData, Function(dynamic) callback);
 
-/// Play button overlay for videos that need to be downloaded
-///
-/// 需要下载的视频的播放按钮覆盖
+/// 为聊天预览提供视频下载和播放入口，下载期间展示共用加载提示。
 class _PlayButtonView extends StatelessWidget {
   final ImageElement element;
+
+  /// 记录当前视频是否正在下载，以避免重复启动同一次下载。
   final bool isDownloading;
+
   final VoidCallback onPlayTap;
   final VoidCallback onDownloadTap;
 
@@ -55,30 +56,23 @@ class _PlayButtonView extends StatelessWidget {
           onDownloadTap();
         }
       },
-      child: Container(
-        width: 80,
-        height: 80,
-        decoration: BoxDecoration(
-          color: Colors.black.withOpacity(0.6),
-          shape: BoxShape.circle,
-        ),
-        child: Center(
-          child: isDownloading
-              ? const SizedBox(
-                  width: 30,
-                  height: 30,
-                  child: CircularProgressIndicator(
-                    valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
-                    strokeWidth: 2,
-                  ),
-                )
-              : Icon(
+      child: isDownloading
+          ? const AppVideoLoadingIndicator()
+          : Container(
+              width: 80,
+              height: 80,
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: .6),
+                shape: BoxShape.circle,
+              ),
+              child: Center(
+                child: Icon(
                   element.hasVideoFile ? Icons.play_arrow : Icons.download,
                   color: Colors.white,
                   size: 40,
                 ),
-        ),
-      ),
+              ),
+            ),
     );
   }
 }
@@ -644,6 +638,8 @@ class _VideoItemView extends StatelessWidget {
   final bool compactControls;
   final ImageElement element;
   final bool isDownloading;
+
+  /// 横滑保留相邻媒体时，用当前页控制视频是否继续播放。
   final bool isCurrentPage;
   final VoidCallback onDownloadTap;
   final VoidCallback onClose;
@@ -685,6 +681,7 @@ class _VideoItemView extends StatelessWidget {
       onClose: onClose,
       showCloseButton: !compactControls,
       compactControls: compactControls,
+      isActive: isCurrentPage,
     );
   }
 
@@ -1171,9 +1168,8 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
                 if (notification is OverscrollNotification &&
                     notification.depth == 0) {
                   // 列表更新可能重定位页码，边界以当前滚动位置判断。
-                  final isAtStart =
-                      notification.metrics.extentBefore == 0 &&
-                          notification.overscroll < 0;
+                  final isAtStart = notification.metrics.extentBefore == 0 &&
+                      notification.overscroll < 0;
                   final isAtEnd = notification.metrics.extentAfter == 0 &&
                       notification.overscroll > 0;
 

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -35,6 +37,8 @@ class InlineVideoPlayerController extends ChangeNotifier {
   });
 
   void _onViewCreated(int viewId) {
+    // 路由已离开时忽略迟到的平台视图回调，避免重新注册播放器监听。
+    if (_isDisposed) return;
     _viewId = viewId;
     _channel = MethodChannel('tencent_chat_uikit/inline_video_player_$viewId');
     _channel!.setMethodCallHandler(_handleMethodCall);
@@ -127,6 +131,8 @@ class InlineVideoPlayerController extends ChangeNotifier {
 
   @override
   void dispose() {
+    // 平台视图可能稍后才释放；先发出暂停命令，避免路由返回后仍有声音。
+    unawaited(pause());
     _isDisposed = true;
     _channel?.setMethodCallHandler(null);
     super.dispose();

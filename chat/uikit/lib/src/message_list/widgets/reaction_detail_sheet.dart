@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:tuikit_atomic_x/base_component/base_component.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/recent_emoji_manager.dart';
 
+import '../../chat_display_name.dart';
+
 /// 展示表情明细与回应者名单，群中使用各自的群名片。
 class ReactionDetailSheet extends StatefulWidget {
   /// 消息的表情快照，切换标签时沿用提供的回应汇总。
@@ -402,7 +404,7 @@ class _ReactionUserItem extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    displayName,
+                    formatChatDisplayLabel(displayName),
                     style: FontScheme.caption2Medium.copyWith(
                       color: colors.textColorPrimary,
                     ),

@@ -3,6 +3,7 @@ import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
+import '../../../chat_display_name.dart';
 import '../../../message_input/mention/mention_info.dart';
 
 /// 蓝底强调只属于收到的群聊消息，按当前 IM 账号匹配已校验的个人提及。
@@ -24,7 +25,7 @@ InlineSpan buildChatMentionSpan(
   TapGestureRecognizer? recognizer,
 }) {
   final colors = context.appColors;
-  final label = '@${mention.displayName}';
+  final label = '@${formatChatDisplayLabel(mention.displayName)}';
   if (mention.isAtAll || mention.userID != highlightedUserId) {
     return TextSpan(
       text: label,
