@@ -334,6 +334,10 @@ final class HarmonyCallBridge implements TUIObserver {
         CallParams(chatGroupId: groupId is String ? groupId : ''),
       ).catchError((Object error, StackTrace stackTrace) {
         _logger.error('HarmonyOS 发起通话失败', error: error, stackTrace: stackTrace);
+        // 单聊从事件总线发起呼叫，没有页面调用方负责展示原生忙碌错误。
+        if (error is PlatformException && error.code == '-1203') {
+          AppToast.show('当前正在通话中，无法发起新通话');
+        }
       }),
     );
   }

@@ -67,12 +67,14 @@ class TUICallKitImpl implements TUICallKit {
   ValueListenable<String?> get acceptedCallAttempt => _acceptedCallAttempt;
 
   /// 时长限制独立于页面；群场次消费可信统一截止，SDK 时长仅作补充。
-  late final _durationLimit = CallDurationLimit(onLimit: () async {
-    if (!await CallManager.instance.hangup(transferHost: false)) {
-      throw StateError('Call duration limit hangup failed');
-    }
-    showCallDurationLimitToast(Global.appContext());
-  });
+  late final _durationLimit = CallDurationLimit(
+    onLimit: () async {
+      if (!await CallManager.instance.hangup(transferHost: false)) {
+        throw StateError('Call duration limit hangup failed');
+      }
+      showCallDurationLimitToast(Global.appContext());
+    },
+  );
 
   /// 成员回调补齐 Store 会移除的邀请结果，不传输自定义会控协议。
   late final TUICallObserver _groupObserver = TUICallObserver(
@@ -87,12 +89,14 @@ class TUICallKitImpl implements TUICallKit {
       _syncGroupCall();
       final session = GlobalState.instance.groupCallSession;
       session.updateMember(
-          CallStore.shared.state.selfInfo.value.id,
-          GroupCallMemberStatus.joined);
+        CallStore.shared.state.selfInfo.value.id,
+        GroupCallMemberStatus.joined,
+      );
       if (session.value?.callId == callId && session.value?.ended == false) {
         session.completeAttempt(
-            GroupCallMetadata.attemptId(info.userData) ??
-                _groupCallResultTracker.attemptForCall(callId));
+          GroupCallMetadata.attemptId(info.userData) ??
+              _groupCallResultTracker.attemptForCall(callId),
+        );
         _acceptedCallAttempt.value = session.attemptId;
       }
       unawaited(CallManager.instance.refreshGroupCallTitle());
@@ -125,7 +129,8 @@ class TUICallKitImpl implements TUICallKit {
     }
     // 只在 SDK 已给出群或多人事实时创建快照；两人临时多人由明确展示元数据创建。
     final participants = state.allParticipants.value;
-    final group = call.chatGroupId.isNotEmpty ||
+    final group =
+        call.chatGroupId.isNotEmpty ||
         call.inviteeIds.length > 1 ||
         participants.length > 2;
     // 多人名单已批量读取资料，单聊只查询邀请人或唯一受邀人。
@@ -145,18 +150,19 @@ class TUICallKitImpl implements TUICallKit {
     if (session.value == null) {
       if (!group) return;
       session.begin(
-          attemptId: attemptId,
-          callId: call.callId,
-          groupId: call.chatGroupId,
-          groupName: GlobalState.instance.groupCallTitle(call.chatGroupId),
-          inviterId: call.inviterId,
-          mediaType: call.mediaType!,
-          memberIds: {
-            call.inviterId,
-            ...call.inviteeIds,
-            CallStore.shared.state.selfInfo.value.id,
-            ...participants.map((member) => member.id),
-          });
+        attemptId: attemptId,
+        callId: call.callId,
+        groupId: call.chatGroupId,
+        groupName: GlobalState.instance.groupCallTitle(call.chatGroupId),
+        inviterId: call.inviterId,
+        mediaType: call.mediaType!,
+        memberIds: {
+          call.inviterId,
+          ...call.inviteeIds,
+          CallStore.shared.state.selfInfo.value.id,
+          ...participants.map((member) => member.id),
+        },
+      );
     }
     // 资料补齐不会删除已拒绝或超时成员，也不会重新激活已结束的场次。
     session.sync(call, participants);
@@ -176,41 +182,42 @@ class TUICallKitImpl implements TUICallKit {
     },
     onCallReceived:
         (String callId, CallMediaType mediaType, String userData) async {
-      CallManager.instance.invalidateDevicePreparation();
-      // 来电事件先到时也要清掉旧超时界面，等新场次资料驱动展示。
-      if (GlobalState.instance.groupCall.value?.ended == true) {
-        CallManager.instance.dismissGroupCallResult();
-      } else {
-        CallManager.instance.clearGroupRequest();
-      }
-      _acceptedCallAttempt.value = null;
-      // 腾讯真实群来源优先；展示标识只能补充独立多人，不能改写群关系或权限。
-      final call = CallStore.shared.state.activeCall.value;
-      final attemptId = GroupCallMetadata.attemptId(userData);
-      if (call.chatGroupId.isEmpty &&
-          GroupCallMetadata.isTemporaryMulti(userData)) {
-        GlobalState.instance.groupCallSession.begin(
-            attemptId: attemptId,
-            callId: callId,
-            groupId: '',
-            groupName: '',
-            inviterId: call.inviterId,
-            mediaType: mediaType,
-            memberIds: {
-              call.inviterId,
-              ...call.inviteeIds,
-              CallStore.shared.state.selfInfo.value.id
-            });
-      }
-      _syncGroupCall(attemptId: attemptId);
-      unawaited(CallManager.instance.refreshGroupCallTitle());
-      // SDK 先通知待接听状态，再补充多人元数据；补齐资料不能把来电横幅强制展开。
-      _showPage();
-      KeyMetrics.instance.countUV(EventId.received);
-      if (mediaType == CallMediaType.video) {
-        await CallManager.instance.openLocalCameraIfPermitted();
-      }
-    },
+          CallManager.instance.invalidateDevicePreparation();
+          // 来电事件先到时也要清掉旧超时界面，等新场次资料驱动展示。
+          if (GlobalState.instance.groupCall.value?.ended == true) {
+            CallManager.instance.dismissGroupCallResult();
+          } else {
+            CallManager.instance.clearGroupRequest();
+          }
+          _acceptedCallAttempt.value = null;
+          // 腾讯真实群来源优先；展示标识只能补充独立多人，不能改写群关系或权限。
+          final call = CallStore.shared.state.activeCall.value;
+          final attemptId = GroupCallMetadata.attemptId(userData);
+          if (call.chatGroupId.isEmpty &&
+              GroupCallMetadata.isTemporaryMulti(userData)) {
+            GlobalState.instance.groupCallSession.begin(
+              attemptId: attemptId,
+              callId: callId,
+              groupId: '',
+              groupName: '',
+              inviterId: call.inviterId,
+              mediaType: mediaType,
+              memberIds: {
+                call.inviterId,
+                ...call.inviteeIds,
+                CallStore.shared.state.selfInfo.value.id,
+              },
+            );
+          }
+          _syncGroupCall(attemptId: attemptId);
+          unawaited(CallManager.instance.refreshGroupCallTitle());
+          // SDK 先通知待接听状态，再补充多人元数据；补齐资料不能把来电横幅强制展开。
+          _showPage();
+          KeyMetrics.instance.countUV(EventId.received);
+          if (mediaType == CallMediaType.video) {
+            await CallManager.instance.openLocalCameraIfPermitted();
+          }
+        },
     onCallEnded: (callId, mediaType, reason, userId) {
       if (CallStore.shared.state.activeCall.value.callId == callId) {
         GlobalState.instance.callPeerOrganization.clear();
@@ -218,36 +225,47 @@ class TUICallKitImpl implements TUICallKit {
       CallManager.instance.finishGroupRecording(callId);
       _groupControlLifecycle.clear();
       CallManager.instance.invalidateDevicePreparation();
-      unawaited(CallManager.instance
-          .closeLocalMicrophone()
-          .catchError((Object error, StackTrace stack) {
-        // SDK 结束仍继续原生资源回收，补充关闭失败不能中断结果记录与界面清理。
-        appLogger.error('通话结束补充关闭麦克风失败', error: error, stackTrace: stack);
-      }));
+      unawaited(
+        CallManager.instance.closeLocalMicrophone().catchError((
+          Object error,
+          StackTrace stack,
+        ) {
+          // SDK 结束仍继续原生资源回收，补充关闭失败不能中断结果记录与界面清理。
+          appLogger.error('通话结束补充关闭麦克风失败', error: error, stackTrace: stack);
+        }),
+      );
       aiTranscriberConfigManager.reset(preserveSettings: false);
       final session = GlobalState.instance.groupCallSession;
       if (session.value?.callId == callId) _acceptedCallAttempt.value = null;
-      session.end(callId, reason,
-          isCaller: session.value?.inviterId ==
-              LoginStore.shared.loginState.loginUserInfo?.userID);
+      session.end(
+        callId,
+        reason,
+        isCaller:
+            session.value?.inviterId ==
+            LoginStore.shared.loginState.loginUserInfo?.userID,
+      );
       // 个人记录发送失败不能阻断 SDK 清理；迟到异常不显示到另一个登录账号。
       final reporter = LoginStore.shared.loginState.loginUserInfo?.userID;
-      unawaited(_groupCallResultTracker
-          .onEnded(callId, reason)
-          .catchError((Object error, StackTrace stack) {
-        appLogger.error('通话结果记录失败', error: error, stackTrace: stack);
-        if (reporter == LoginStore.shared.loginState.loginUserInfo?.userID) {
-          AppToast.show('通话已结束，结果记录保存失败');
-        }
-      }));
+      unawaited(
+        _groupCallResultTracker.onEnded(callId, reason).catchError((
+          Object error,
+          StackTrace stack,
+        ) {
+          appLogger.error('通话结果记录失败', error: error, stackTrace: stack);
+          if (reporter == LoginStore.shared.loginState.loginUserInfo?.userID) {
+            AppToast.show('通话已结束，结果记录保存失败');
+          }
+        }),
+      );
       if (session.value?.canRetry == true) {
         // 只留下结果页；SDK 继续执行结束及设备回收，重呼会生成新场次。
         pageRouter.showCallingPage();
       } else {
         _closePage();
         if (reason == CallEndReason.otherDeviceAccepted) {
-          AppServiceLocator.maybeGet<AppLogger>()
-              ?.info('通话 SDK 已收到其他设备接听事件并清理本端来电');
+          AppServiceLocator.maybeGet<AppLogger>()?.info(
+            '通话 SDK 已收到其他设备接听事件并清理本端来电',
+          );
         }
       }
       ForegroundService.stop();
@@ -257,15 +275,21 @@ class TUICallKitImpl implements TUICallKit {
       final local = CallStore.shared.state.selfInfo.value.id == userId;
       final text = AppLocalization.of(Global.appContext());
       final String? message = switch (reason) {
-        CallEndReason.hangup =>
-          text.resolve('chat.uikit.callEndedToast', '通话结束'),
+        CallEndReason.hangup => text.resolve(
+          'chat.uikit.callEndedToast',
+          '通话结束',
+        ),
         CallEndReason.canceled =>
           local ? text.resolve('chat.uikit.callCancelledToast', '呼叫已取消') : null,
         CallEndReason.reject =>
           local ? null : text.callOtherPartyDeclinedCallRequest,
-        CallEndReason.noResponse || CallEndReason.offline => local
-            ? null
-            : text.resolve('chat.uikit.callUnavailableToast', '暂时无法接通，建议稍后尝试'),
+        CallEndReason.noResponse || CallEndReason.offline =>
+          local
+              ? null
+              : text.resolve(
+                  'chat.uikit.callUnavailableToast',
+                  '暂时无法接通，建议稍后尝试',
+                ),
         CallEndReason.lineBusy => text.callOtherPartyBusy,
         _ => null,
       };
@@ -325,7 +349,9 @@ class TUICallKitImpl implements TUICallKit {
           userSig: userSig,
         );
       } on PlatformException catch (error) {
-        return _harmonyFailure(error);
+        final handler = _harmonyFailure(error);
+        if (handler.errorCode == -1203) _showAdmissionError(handler);
+        return handler;
       }
     }
     final completer = Completer<CompletionHandler>();
@@ -496,9 +522,10 @@ class TUICallKitImpl implements TUICallKit {
     if (handler.errorCode == 0 || handler.errorCode == -1101) return;
     final text = AppLocalization.of(Global.appContext());
     AppToast.show(
-        ErrorParser.getErrorMessage(handler.errorCode, text) ??
-            text.callFailedToInitiateOrJoinCall,
-        duration: const Duration(seconds: 3));
+      ErrorParser.getErrorMessage(handler.errorCode, text) ??
+          text.callFailedToInitiateOrJoinCall,
+      duration: const Duration(seconds: 3),
+    );
   }
 
   @override
@@ -633,7 +660,9 @@ class TUICallKitImpl implements TUICallKit {
     // 先注册结束监听，再开启跨端信令，确保其他设备接听时本端能收尾。
     final logger = AppServiceLocator.maybeGet<AppLogger>();
     try {
-      final result = await TUICallEngine.instance.enableMultiDeviceAbility(true);
+      final result = await TUICallEngine.instance.enableMultiDeviceAbility(
+        true,
+      );
       if (result.code == TUIError.success) {
         logger?.info('通话 SDK 已启用多端接听');
       } else {
@@ -697,18 +726,25 @@ class TUICallKitImpl implements TUICallKit {
   void _checkDurationLimit() {
     final call = CallStore.shared.state.activeCall.value;
     final control = GlobalState.instance.groupControl.value;
-    unawaited(_durationLimit
-        .update(
-      callId: call.callId,
-      seconds: call.duration.toInt(),
-      connected: CallStore.shared.state.selfInfo.value.status ==
-          CallParticipantStatus.accept,
-      deadlineMs: control?.callId == call.callId ? control?.deadlineMs : null,
-      sessionId: control?.callId == call.callId ? control?.sessionId : null,
-    )
-        .catchError((Object error, StackTrace stack) {
-      appLogger.error('达到通话时长上限后结束失败', error: error, stackTrace: stack);
-    }));
+    unawaited(
+      _durationLimit
+          .update(
+            callId: call.callId,
+            seconds: call.duration.toInt(),
+            connected:
+                CallStore.shared.state.selfInfo.value.status ==
+                CallParticipantStatus.accept,
+            deadlineMs: control?.callId == call.callId
+                ? control?.deadlineMs
+                : null,
+            sessionId: control?.callId == call.callId
+                ? control?.sessionId
+                : null,
+          )
+          .catchError((Object error, StackTrace stack) {
+            appLogger.error('达到通话时长上限后结束失败', error: error, stackTrace: stack);
+          }),
+    );
   }
 
   /// 系统暂停 Dart 计时回调时仍保留绝对截止，恢复前台后立即复核，不补一轮新会期。
@@ -750,7 +786,8 @@ class TUICallKitImpl implements TUICallKit {
         self.status == CallParticipantStatus.none) {
       return;
     }
-    final incoming = activeCall.inviterId != self.id &&
+    final incoming =
+        activeCall.inviterId != self.id &&
         self.status == CallParticipantStatus.waiting;
     final epoch = CallManager.instance.sessionEpoch;
     bool isCurrent() =>

@@ -10,7 +10,7 @@ import {
   MethodChannel,
   MethodResult,
 } from '@ohos/flutter_ohos';
-import { CallMediaType, CallParams, CallStore, CloudRecordPolicy, LoginStore } from '@tencentcloud/atomicxcore';
+import { CallMediaType, CallParams, CallParticipantStatus, CallStore, CloudRecordPolicy, LoginStore } from '@tencentcloud/atomicxcore';
 import { TUICallKit } from '../../TUICallKit';
 import { RouterManager } from '../../manager/RouterManager';
 import { Logger } from '../../common/utils/Logger';
@@ -165,10 +165,7 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
         return;
       }
       case 'harmonyLogout':
-        ViewState().clearPeerOrganization();
-        LoginStore.shared().logout()
-          .then((): void => result.success(null))
-          .catch((error: Error): void => result.error('LOGOUT_FAILED', error.message, null));
+        this.logout(result);
         return;
       case 'harmonyCalls':
         this.calls(call, context, result);
@@ -216,9 +213,40 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
     }
   }
 
+  /** 原生登录仍有效时先通知对端结束；挂断失败也要注销本机会话。 */
+  private async logout(result: MethodResult): Promise<void> {
+    ViewState().clearPeerOrganization();
+    const store = CallStore.shared();
+    const self = store.state.selfInfo;
+    const active = store.state.activeCall;
+    try {
+      if (active.callId.length > 0 && self.status !== CallParticipantStatus.none) {
+        if (self.status === CallParticipantStatus.waiting && active.inviterId !== self.id) {
+          await store.reject();
+        } else {
+          await store.hangup();
+        }
+      }
+    } catch (error) {
+      Logger.warn('退出会话前结束通话失败', error);
+    }
+    try {
+      await LoginStore.shared().logout();
+      result.success(null);
+    } catch (error) {
+      result.error('LOGOUT_FAILED', (error as Error).message, null);
+    }
+  }
+
   /** 把 Flutter 通话参数交给原生 CallKit，群归属必须在第一次呼叫时设置。 */
   private calls(call: MethodCall, context: common.UIAbilityContext, result: MethodResult): void {
     const userIds = call.argument('userIds') as string[];
+    const state = CallStore.shared().state;
+    // 向 Flutter 返回与其他平台一致的忙碌码，由宿主展示全局提示。
+    if (state.activeCall.callId.length > 0 && state.selfInfo.status !== CallParticipantStatus.none) {
+      result.error('-1203', '当前正在通话中，无法发起新通话', null);
+      return;
+    }
     const mediaType = call.argument('mediaType') === 'video'
       ? CallMediaType.video
       : CallMediaType.audio;

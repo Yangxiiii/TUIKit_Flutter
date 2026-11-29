@@ -57,7 +57,7 @@ export struct TUICallKitOverlayPage {
   }
 }
 
-/** 绑定原生通话窗口和当前 SDK 场次，资料补齐时更新可见的来电信息。 */
+/** 绑定原生通话窗口和当前 SDK 场次，并为全屏通话补齐对端组织资料。 */
 @Component
 struct OverlayRouter {
   @ObjectLink viewState: ViewStateClass;
@@ -109,9 +109,7 @@ struct OverlayRouter {
         });
       } else if (this.viewState.router === CallRoute.banner) {
         IncomingBannerView({
-          viewState: this.viewState,
           activeCall: this.callState_activeCall,
-          selfInfo: this.callState_selfInfo,
           allParticipants: this.callState_allParticipants,
         });
       }

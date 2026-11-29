@@ -238,7 +238,13 @@ void main() {
       'accepted': false,
       'duration': 0,
       'self': {'id': 'self', 'name': '本人', 'avatar': '', 'camera': false},
-      'peer': {'id': 'peer', 'name': '对端', 'avatar': '', 'camera': false},
+      'peer': {
+        'id': 'peer',
+        'name': '对端',
+        'avatar': '',
+        'camera': false,
+        'organization': '平台研发部',
+      },
     };
     final actions = <Map<Object?, Object?>>[];
     var allowAccept = false;
@@ -283,6 +289,7 @@ void main() {
     await pumpApp(ThemeMode.dark);
     await tester.pumpAndSettle();
     final banner = find.byType(IncomingBannerContent);
+    expect(find.text('平台研发部'), findsNothing);
     expect(
       tester.element(banner).appColors.danger,
       const AppNormalColorScheme().danger,
@@ -307,6 +314,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(actions.single, {'id': 'call-1', 'action': 'expand'});
     final scene = find.byType(CallScene);
+    expect(find.text('平台研发部'), findsOneWidget);
     expect(
       tester.element(scene).appColors.danger,
       const AppNormalColorScheme().danger,

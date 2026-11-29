@@ -40,7 +40,7 @@ class GlobalState {
   /// 仅保留当前群场次的显示状态，由 CallKit 监听真实 SDK 事件更新。
   final GroupCallSession groupCallSession = GroupCallSession();
 
-  /// 单聊来电横幅与全屏共享当前对端的机构岗位。
+  /// 单聊小窗与全屏共享当前对端的组织岗位。
   final CallPeerOrganization callPeerOrganization = CallPeerOrganization();
 
   /// 云端录制片段随 SDK 通话生命周期收尾，浮窗和全屏共享。

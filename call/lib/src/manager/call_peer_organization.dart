@@ -5,7 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import '../tui_call_kit.dart' show GroupMemberSubtitleLoader;
 
-/// 保存单聊对端的组织副标题，横幅与全屏共用一次资料查询。
+/// 保存单聊对端的组织副标题，小窗与全屏共用当前场次的资料。
 final class CallPeerOrganization extends ValueNotifier<String> {
   CallPeerOrganization() : super('');
 

@@ -215,7 +215,7 @@ void main() {
       expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.banner);
     }
 
-    // 单聊没有多人快照，两个媒体类型都复用当前发起人的异步资料。
+    // 两种单聊来电即使已加载组织资料，横幅仍只显示姓名与通话提示。
     kit.setGroupMemberSubtitleLoader((_, ids) async => {
       if (ids.contains('inviter')) 'inviter': '技术研发部 I 工程师',
     });
@@ -231,7 +231,9 @@ void main() {
       await tester.pump();
       await tester.pump();
       expect(find.text('真实邀请人'), findsOneWidget);
-      expect(find.text('技术研发部 I 工程师'), findsOneWidget);
+      expect(GlobalState.instance.callPeerOrganization.value,
+          '技术研发部 I 工程师');
+      expect(find.text('技术研发部 I 工程师'), findsNothing);
       expect(tester.widget<IncomingBannerContent>(
         find.byType(IncomingBannerContent),
       ).video, video);
@@ -248,7 +250,6 @@ void main() {
                 userId: 'caller',
                 name: '真实邀请人',
                 avatarUrl: '',
-                organization: '技术研发部 I 工程师',
                 video: true,
                 multi: true,
                 onShowCalling: () => expands++,
@@ -256,7 +257,7 @@ void main() {
                 onAccept: () => accepts++))));
     expect(find.text('邀请你加入多人视频通话…'), findsOneWidget);
     expect(
-      tester.getTopLeft(find.text('技术研发部 I 工程师')).dy,
+      tester.getTopLeft(find.text('邀请你加入多人视频通话…')).dy,
       greaterThanOrEqualTo(tester.getBottomLeft(find.text('真实邀请人')).dy),
     );
     final accept = find.bySemanticsIdentifier('call.banner.accept');

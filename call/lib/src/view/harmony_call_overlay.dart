@@ -419,7 +419,6 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
                 fallback: call.peer.name,
               ),
               avatarUrl: call.peer.avatarUrl,
-              organization: call.peer.subtitle,
               video: call.video,
               multi: call.group != null,
               onShowCalling: () => _act('expand'),
