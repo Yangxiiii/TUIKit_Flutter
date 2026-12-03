@@ -177,6 +177,9 @@ export class CallingBellFeature {
     const generation = this.playbackGeneration;
     this.currentKind = kind;
     this.looping = loop;
+    // 锁定请求时的媒体类型，异步创建播放器期间不能读取下一场来电的类型。
+    const isVideo = CallStore.shared().state.activeCall.mediaType === CallMediaType.video;
+    const fileName = CallingBellFeature.fileNameFor(kind, this.customRingPath, isVideo);
 
     // Force the audio route BEFORE play() so the bell never leaks out of the
     // earpiece. Aligned with iOS:
@@ -199,7 +202,6 @@ export class CallingBellFeature {
         return;
       }
       this.player = player;
-      const fileName = CallingBellFeature.fileNameFor(kind, this.customRingPath);
       const fd = await this.context.resourceManager.getRawFd(fileName);
       // 读取铃声文件期间可能已取消来电，不能再启动已释放的播放器。
       if (this.player !== player) return;
@@ -230,13 +232,14 @@ export class CallingBellFeature {
     }
   }
 
-  private static fileNameFor(kind: BellKind, customRingPath: string): string {
+  /** 本地自定义仍优先；默认被叫铃声按当前场次的语音或视频选择。 */
+  private static fileNameFor(kind: BellKind, customRingPath: string, isVideo: boolean): string {
     switch (kind) {
       case BellKind.dialing: return Constants.DEFAULT_DIALING_FILE;
       case BellKind.ringing:
         return customRingPath && customRingPath.length > 0
           ? customRingPath
-          : Constants.DEFAULT_RINGING_FILE;
+          : (isVideo ? Constants.DEFAULT_VIDEO_RINGING_FILE : Constants.DEFAULT_RINGING_FILE);
       case BellKind.hangup: return Constants.DEFAULT_HANGUP_FILE;
       default: return Constants.DEFAULT_RINGING_FILE;
     }

@@ -21,7 +21,7 @@ protocol VoIPDataSyncHandlerDelegate: NSObject {
     func callMethodVoipIncoming(callID: String)
     func callMethodVoipHangup(callID: String)
     func callMethodVoipAccept(callID: String)
-    func callMethodSystemPhoneConnected()
+    func callMethodSystemPhoneConnected(callID: String)
 }
 
 /// 同步系统来电界面和 Flutter 通话状态，并协调已接通语音被系统电话中断。
@@ -138,8 +138,8 @@ class VoIPDataSyncHandler: NSObject, TUIServiceProtocol, TUICallObserver, CXCall
     private let phoneObserver = CXCallObserver()
     /// 当前观察系统电话的语音场次，避免上一通结束时移除下一通的观察器。
     private var phoneObservedCallID: String?
-    /// 按 UUID 关联同一个来电的响铃与接通事件。
-    private var ringingPhoneCalls = Set<UUID>()
+    /// 排除开始监听时已经存在的系统会话，包括本应用通过 CallKit 上报的来电。
+    private var existingPhoneCalls = Set<UUID>()
     
     override init() {
         super.init()
@@ -231,6 +231,9 @@ class VoIPDataSyncHandler: NSObject, TUIServiceProtocol, TUICallObserver, CXCall
     /// 原生与 Flutter 可先后收到结束事件，同一通话只请求关闭一次。
     func finishVoIP(callID: String) {
         DispatchQueue.main.async { [weak self] in
+            if self?.phoneObservedCallID == callID {
+                self?.stopObservingPhone()
+            }
             guard Self.pushedCallID == callID else { return }
             // 先清除匹配关系，系统关闭随后触发的挂断动作无需再次发往通话引擎。
             Self.pushedCallID = nil
@@ -256,10 +259,6 @@ class VoIPDataSyncHandler: NSObject, TUIServiceProtocol, TUICallObserver, CXCall
         userId: String, totalTime: Float, info: TUICallObserverExtraInfo
     ) {
         finishVoIP(callID: callId)
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.phoneObservedCallID == callId else { return }
-            self.stopObservingPhone()
-        }
     }
 
     /// 系统来电按通话 ID 更新；所有已接通语音都继续响应系统电话中断。
@@ -272,27 +271,24 @@ class VoIPDataSyncHandler: NSObject, TUIServiceProtocol, TUICallObserver, CXCall
             guard mediaType == .audio, self.phoneObservedCallID != callId else { return }
             self.stopObservingPhone()
             self.phoneObservedCallID = callId
+            self.existingPhoneCalls = Set(self.phoneObserver.calls.map(\.uuid))
             self.phoneObserver.setDelegate(self, queue: .main)
         }
     }
 
-    /// 响铃后接通才结束应用语音，直接挂断或拒接只丢弃该系统来电的凭据。
+    /// 新系统来电接通时结束原语音；回调直接到达接通态时也能处理。
     func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
-        guard phoneObservedCallID != nil && !call.isOutgoing else { return }
-        if call.hasEnded {
-            ringingPhoneCalls.remove(call.uuid)
-        } else if !call.hasConnected {
-            ringingPhoneCalls.insert(call.uuid)
-        } else if ringingPhoneCalls.remove(call.uuid) != nil {
-            stopObservingPhone()
-            voipDataSyncHandlerDelegate?.callMethodSystemPhoneConnected()
-        }
+        guard let callID = phoneObservedCallID,
+              !call.isOutgoing, call.hasConnected, !call.hasEnded,
+              !existingPhoneCalls.contains(call.uuid) else { return }
+        stopObservingPhone()
+        voipDataSyncHandlerDelegate?.callMethodSystemPhoneConnected(callID: callID)
     }
 
     /// 通话结束后撤销委托并清除本场留下的系统来电状态。
     private func stopObservingPhone() {
         phoneObservedCallID = nil
-        ringingPhoneCalls.removeAll()
+        existingPhoneCalls.removeAll()
         phoneObserver.setDelegate(nil, queue: nil)
     }
 }

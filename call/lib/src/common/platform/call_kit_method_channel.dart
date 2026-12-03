@@ -130,6 +130,14 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
     methodChannel.invokeMethod<void>('finishVoIPCall', callId).ignore();
   }
 
+  /// 原生只回传开始观察时的场次标识，以便拒绝迟到的接听事件。
+  @override
+  void observeSystemPhoneDuring(String? callId) {
+    if (!kIsWeb && Platform.isAndroid) {
+      methodChannel.invokeMethod<void>('observeSystemPhoneDuring', callId).ignore();
+    }
+  }
+
   void _handleNativeCall(MethodCall call) {
     switch (call.method) {
       case "voipMute":
@@ -139,7 +147,10 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
         _handleVoipChangeAudioPlaybackDevice(call);
         break;
       case "systemPhoneConnected":
-        CallManager.instance.endForSystemPhone().ignore();
+        final callId = call.arguments;
+        if (callId is String && callId.isNotEmpty) {
+          CallManager.instance.endForSystemPhone(callId).ignore();
+        }
         break;
       case "fcmReject":
         _handleFcmReject();

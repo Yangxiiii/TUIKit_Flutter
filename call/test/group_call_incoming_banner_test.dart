@@ -4,8 +4,12 @@ import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rtc_room_engine/rtc_room_engine.dart' hide CallEndReason;
+import 'package:tencent_cloud_chat_sdk/manager/v2_tim_manager.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_value_callback.dart';
+import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import 'package:tencent_calls_uikit/src/bridge/bootloader/bootloader.dart';
 import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
 import 'package:tencent_calls_uikit/src/feature/calling_bell_feature.dart';
@@ -13,11 +17,32 @@ import 'package:tencent_calls_uikit/src/manager/call_page_router.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/state/group_call_metadata.dart';
 import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
+import 'package:tencent_calls_uikit/src/view/callview/public/float/call_compact_widget.dart';
 import 'package:tencent_calls_uikit/src/view/component/incoming_banner/incoming_banner_widget.dart';
 
 import 'support/call_fakes.dart';
 
 void main() {
+  testWidgets('主叫和两种被叫状态使用各自的 OA 音频资源', (tester) async {
+    expect(CallingBellFeature.defaultRingName(incoming: false, video: true),
+        'oa_dialing.mp3');
+    expect(CallingBellFeature.defaultRingName(incoming: true, video: false),
+        'oa_voice_incoming.mp3');
+    expect(CallingBellFeature.defaultRingName(incoming: true, video: true),
+        'oa_video_incoming.mp3');
+    await tester.runAsync(() async {
+      for (final tone in [
+        'oa_dialing.mp3',
+        'oa_voice_incoming.mp3',
+        'oa_video_incoming.mp3',
+      ]) {
+        final bytes =
+            await rootBundle.load('packages/tencent_calls_uikit/assets/audios/$tone');
+        expect(bytes.lengthInBytes, greaterThan(0));
+      }
+    });
+  });
+
   testWidgets('单聊语音和视频主叫先按受邀者取组织，通话 ID 补齐时沿用资料', (tester) async {
     TUICallEngine.instance = _Engine();
     final kit = TUICallKitImpl.instance;
@@ -64,6 +89,64 @@ void main() {
       expect(tester.getTopLeft(organization).dy, greaterThan(tester.getBottomLeft(name).dy));
     }
     expect(queried, [['invitee'], ['invitee']]);
+  });
+
+  testWidgets('群语音和群视频浮窗共用单聊白底卡片', (tester) async {
+    TUICallEngine.instance = _Engine();
+    final state = CallStore.shared.state;
+    final active = state.activeCall as ValueNotifier<CallInfo>;
+    final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+    final originalCall = active.value;
+    final originalSelf = self.value;
+    final navigatorKey = GlobalKey<NavigatorState>();
+    final router = CallPageRouter(
+      navigatorGetter: () => navigatorKey.currentState,
+    );
+    addTearDown(() {
+      router.closeAllPage();
+      active.value = originalCall;
+      self.value = originalSelf;
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        navigatorKey: navigatorKey,
+        home: const Scaffold(body: Text('聊天页')),
+      ),
+    );
+
+    for (final video in [false, true]) {
+      active.value = _Call('group', video: video, outgoing: true);
+      self.value = _Participant('self');
+      router.showFloatingPage();
+      await tester.pumpAndSettle();
+
+      final surface = find.byType(CallCompactAudioSurface);
+      final content = find.byType(CallCompactAudioContent);
+      expect(find.ancestor(of: content, matching: surface), findsOneWidget);
+      final size = tester.getSize(surface);
+      expect(size.width, closeTo(80, 0.01));
+      expect(size.height, closeTo(80, 0.01));
+      expect(
+        find.descendant(
+          of: surface,
+          matching: find.byWidgetPredicate(
+            (widget) =>
+                widget is ColoredBox &&
+                widget.color == const AppNormalColorScheme().surface,
+          ),
+        ),
+        findsOneWidget,
+      );
+      expect(find.bySemanticsIdentifier('call.compact.cancel'), findsOneWidget);
+
+      self.value = _Participant('self', status: CallParticipantStatus.accept);
+      await tester.pump();
+      expect(find.ancestor(of: content, matching: surface), findsOneWidget);
+      expect(tester.widget<CallCompactAudioContent>(content).duration, 0);
+
+      router.closeFloatingPage();
+      await tester.pumpAndSettle();
+    }
   });
 
   testWidgets('超时结果可缩小和恢复，新来电替换旧结果小窗', (tester) async {
@@ -119,6 +202,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.floating);
     expect(find.text('呼叫超时'), findsOneWidget);
+    expect(find.byType(CallCompactAudioSurface), findsOneWidget);
     expect(find.bySemanticsIdentifier('call.compact.cancel'), findsNothing);
     await tester.tap(find.bySemanticsIdentifier('call.restore'));
     await tester.pumpAndSettle();
@@ -353,6 +437,101 @@ void main() {
     }
   });
 
+  for (final (scenario, group, video) in [
+    ('群语音', true, false),
+    ('群视频', true, true),
+    ('单聊语音', false, false),
+    ('单聊视频', false, true),
+  ]) {
+    testWidgets('iOS 后台点系统接听后直接提交 SDK：$scenario', (tester) async {
+      final engine = _Engine();
+      TUICallEngine.instance = engine;
+      await AppServiceLocator.registerOrReplace(ActionGuard());
+      final kit = TUICallKitImpl.instance;
+      final state = CallStore.shared.state;
+      final active = state.activeCall as ValueNotifier<CallInfo>;
+      final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+      final originalCall = active.value;
+      final originalSelf = self.value;
+      final lifecycle = AppLifecycle.instance;
+      final originalLifecycle = lifecycle.currentState.value;
+      const permissions = MethodChannel('atomic_x/permission');
+      const voipActions = 'tencent_calls_uikit/voip_actions';
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(permissions, (method) async {
+        // 群视频即使尚未授权摄像头，也应先按会控策略接通。
+        if (group && video && method.arguments['permission'] == 'camera') {
+          return 'notDetermined';
+        }
+        return 'granted';
+      });
+      final originalIM = TencentImSDKPlugin.v2TIMManager;
+      TencentImSDKPlugin.v2TIMManager = _IMMetrics();
+      DeviceStore.shared.setFocus(DeviceFocusOwner.call);
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(permissions, null);
+        TencentImSDKPlugin.v2TIMManager = originalIM;
+        kit.voIPDataSyncHandler.clear();
+        kit.pageRouter.closeAllPage();
+        active.value = originalCall;
+        self.value = originalSelf;
+        GlobalState.instance.clearGroupCall();
+        DeviceStore.shared.setFocus(DeviceFocusOwner.none);
+        lifecycle.didChangeAppLifecycleState(
+          originalLifecycle ?? AppLifecycleState.resumed,
+        );
+      });
+
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.paused);
+      Bootloader.instance;
+      await messenger.handlePlatformMessage(
+        voipActions,
+        const StandardMethodCodec().encodeMethodCall(
+          const MethodCall('voipIncoming', 'background-call'),
+        ),
+        (_) {},
+      );
+      active.value = _Call(
+        group ? 'group' : '',
+        id: 'background-call',
+        video: video,
+      );
+      self.value = _Participant('');
+      await tester.pump();
+      expect(engine.operations, isEmpty);
+
+      // 系统按钮先于 IM 身份补齐到达，通过相同的原生消息通道排队。
+      await messenger.handlePlatformMessage(
+        voipActions,
+        const StandardMethodCodec().encodeMethodCall(
+          const MethodCall('voipAccept', 'background-call'),
+        ),
+        (_) {},
+      );
+      await tester.pump();
+      expect(engine.operations, isEmpty);
+
+      // IM 随后才补齐本人身份，SDK 来电回调没有再次触发。
+      self.value = _Participant('self');
+      await tester.pump();
+      final backgroundOperations = switch ((group, video)) {
+        (true, _) => ['closeMicrophone', 'closeCamera', 'accept'],
+        (false, true) => ['accept', 'microphone'],
+        (false, false) => ['accept', 'microphone', 'closeCamera'],
+      };
+      expect(engine.operations, backgroundOperations);
+      expect(lifecycle.isForeground, isFalse);
+
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(engine.operations, [
+        ...backgroundOperations,
+        if (!group && video) 'camera',
+      ]);
+    });
+  }
+
   testWidgets('多人视频文案及接听、拒绝、展开保持独立入口', (tester) async {
     var accepts = 0;
     var rejects = 0;
@@ -418,10 +597,49 @@ class _Participant extends FakeParticipant {
   String get remark => '';
 }
 
+/// 记录接听信令和本地媒体提交给 SDK 的顺序。
 class _Engine extends Fake implements TUICallEngine {
+  /// 按发生顺序记录测试关注的 SDK 调用。
+  final operations = <String>[];
+
+  @override
+  Future<TUIActionCallback> accept() async {
+    operations.add('accept');
+    return TUIActionCallback(code: TUIError.success, message: null);
+  }
+
+  @override
+  Future<TUIActionCallback> openMicrophone() async {
+    operations.add('microphone');
+    return TUIActionCallback(code: TUIError.success, message: null);
+  }
+
+  @override
+  Future<void> callExperimentalAPI(Map<String, dynamic> jsonMap) async {
+    if (jsonMap['api'] == 'openCamera') operations.add('camera');
+  }
+
+  @override
+  Future<void> selectAudioPlaybackDevice(TUIAudioPlaybackDevice device) async {}
+
+  @override
+  Future<void> closeCamera() async => operations.add('closeCamera');
+
+  @override
+  Future<void> closeMicrophone() async => operations.add('closeMicrophone');
+
   @override
   Future<void> addObserver(TUICallObserver observer) async {}
 
   @override
   Future<void> removeObserver(TUICallObserver observer) async {}
+}
+
+/// 在桌面回归测试中接收通话页的 IM 指标，避免加载移动端动态库。
+class _IMMetrics extends V2TIMManager {
+  @override
+  Future<V2TimValueCallback<Object>> callExperimentalAPI({
+    required String api,
+    Object? param,
+  }) async => V2TimValueCallback<Object>(code: 0, desc: '');
 }

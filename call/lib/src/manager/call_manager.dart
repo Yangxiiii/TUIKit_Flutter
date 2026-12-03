@@ -502,7 +502,7 @@ class CallManager {
     );
   }
 
-  /// 在权限及设备准备结束后再次核对邀请，SDK 失败不打开已接通页面。
+  /// 校验对应邀请的接听权限，再按单聊或群通话的媒体顺序提交接听。
   Future<bool> _accept({required bool fromSystem}) async {
     final activeCall = _store.state.activeCall.value;
     final mediaType = activeCall.mediaType;
@@ -510,27 +510,52 @@ class CallManager {
       return false;
     }
 
+    // 系统接听群视频时先入会，摄像头由接通后的会控按策略和本机权限开启。
+    final permissionMediaType =
+        fromSystem && _groupPolicyRequired ? CallMediaType.audio : mediaType;
     final canProceed = await _runPermissionGate(
       callId: activeCall.callId,
-      mediaType: mediaType,
+      mediaType: permissionMediaType,
       fromSystem: fromSystem,
     );
     if (!canProceed) {
       return false;
     }
-    if (!await _openDevices(mediaType, preserveSelections: true)) return false;
-    if (_activeCallMatching(activeCall.callId) == null) return false;
-    return _checkResult(await _store.accept());
+    // 群通话仍需在接听前关闭已有采集，等会控下发本端策略。
+    final prepareBeforeAccept = !fromSystem || _groupPolicyRequired;
+    if (prepareBeforeAccept &&
+        !await _openDevices(mediaType, preserveSelections: true)) {
+      return false;
+    }
+    // 权限检查或设备准备期间若邀请已结束或已接通，丢弃这次系统接听。
+    if (_activeCallMatching(activeCall.callId) == null ||
+        (fromSystem &&
+            _store.state.selfInfo.value.status !=
+                CallParticipantStatus.waiting)) {
+      return false;
+    }
+
+    // 系统来电在后台时，本地媒体可能尚不可用。先提交接听信令，避免媒体准备阻塞接通。
+    final epoch = _deviceEpoch;
+    final accepted = _checkResult(await _store.accept());
+    if (accepted &&
+        !prepareBeforeAccept &&
+        epoch == _deviceEpoch &&
+        _activeCallMatching(activeCall.callId) != null) {
+      await _openDevices(mediaType, waitForCameraForeground: true);
+    }
+    return accepted;
   }
 
   /// 拒绝与挂断共享结束守卫，只有 SDK 确认成功才返回 true。
   Future<bool> reject() => AppServiceLocator.get<ActionGuard>().singleFlight(
       'tim.call.end', () async => _checkResult(await _store.reject()));
 
-  /// 系统电话接通时只结束当前已接通的语音场次，避免迟到平台事件关闭新来电。
-  Future<void> endForSystemPhone() async {
+  /// 只结束原生监听所绑定的已接通语音场次，拒绝旧场次的迟到事件。
+  Future<void> endForSystemPhone(String callId) async {
     final active = _store.state.activeCall.value;
-    if (active.callId.isEmpty ||
+    if (callId.isEmpty ||
+        callId != active.callId ||
         active.mediaType != CallMediaType.audio ||
         _store.state.selfInfo.value.status != CallParticipantStatus.accept) {
       return;
@@ -785,7 +810,7 @@ class CallManager {
         _deniedMediaPermission(
           mediaType,
           beforeRequest: fromSystem
-              ? () => _waitForPermissionForeground(stillWaiting)
+              ? () => _waitForCallForeground(stillWaiting)
               : null,
         ));
     if (epoch != _deviceEpoch ||
@@ -806,21 +831,21 @@ class CallManager {
     return true;
   }
 
-  /// 系统权限框需要活跃的 App；来电取消或替换时释放监听并放弃旧请求。
-  Future<bool> _waitForPermissionForeground(bool Function() stillWaiting) async {
+  /// 在场次有效时等待 App 恢复活跃，供系统权限弹窗和摄像头使用。
+  Future<bool> _waitForCallForeground(bool Function() isCurrent) async {
     final lifecycle = AppLifecycle.instance;
-    if (!stillWaiting() || lifecycle.isForeground) return stillWaiting();
+    if (!isCurrent() || lifecycle.isForeground) return isCurrent();
 
     final state = _store.state;
     final ready = Completer<bool>();
     void check() {
-      final waiting = stillWaiting();
-      if (!ready.isCompleted && (!waiting || lifecycle.isForeground)) {
-        ready.complete(waiting);
+      final current = isCurrent();
+      if (!ready.isCompleted && (!current || lifecycle.isForeground)) {
+        ready.complete(current);
       }
     }
 
-    // 授权前结束原邀请时立即释放接听守卫，无需等到下一次解锁。
+    // 结束或切换场次时立即释放监听，无需等到下一次解锁。
     lifecycle.currentState.addListener(check);
     state.activeCall.addListener(check);
     state.selfInfo.addListener(check);
@@ -837,6 +862,7 @@ class CallManager {
   Future<bool> _openDevices(
     CallMediaType mediaType, {
     bool preserveSelections = true,
+    bool waitForCameraForeground = false,
   }) async {
     if (_groupPolicyRequired) {
       // 快速接通时，迟到的准备任务不能关闭已由会控初始化的设备。
@@ -859,9 +885,9 @@ class CallManager {
         !await openLocalMicrophone()) {
       return false;
     }
-    if (epoch != _deviceEpoch || _activeCallMatching(callId) == null) {
-      return false;
-    }
+    bool isCurrent() =>
+        epoch == _deviceEpoch && _activeCallMatching(callId) != null;
+    if (!isCurrent()) return false;
     if (!(preserveSelections && _selectedDevices.contains('speaker'))) {
       await setAudioRoute(
         mediaType == CallMediaType.audio
@@ -870,6 +896,15 @@ class CallManager {
       );
     }
     if (mediaType == CallMediaType.video) {
+      // 系统接听已提交，摄像头等到前台再开，并保留等待期间用户的开关选择。
+      if (waitForCameraForeground &&
+          !await _waitForCallForeground(() =>
+              isCurrent() &&
+              _store.state.selfInfo.value.status !=
+                  CallParticipantStatus.none)) {
+        return false;
+      }
+      if (!isCurrent()) return false;
       if (preserveSelections && _selectedDevices.contains('camera')) {
         return true;
       }

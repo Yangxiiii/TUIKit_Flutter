@@ -22,8 +22,10 @@ class CallingBellFeature {
   static const String _packagePrefix = "packages/";
   static const String _pluginName = "tencent_calls_uikit/";
   static const String _assetsPrefix = "assets/audios/";
-  static const String _callerRingName = "phone_dialing.mp3";
-  static const String _calledRingName = "phone_ringing.mp3";
+  // OA 资源使用独立文件名，升级后不读取上版留在临时目录的铃声。
+  static const String _callerRingName = 'oa_dialing.mp3';
+  static const String _voiceRingName = 'oa_voice_incoming.mp3';
+  static const String _videoRingName = 'oa_video_incoming.mp3';
   static const int _musicId = 1;
   static const int _loopCount = 6;
   static const int _volume = 100;
@@ -159,12 +161,16 @@ class CallingBellFeature {
     }
   }
 
+  /// 主叫用拨打彩铃，被叫按当前场次的媒体类型使用默认铃声。
   Future<String> _getRingFilePath() async {
     if (_isCalled()) {
       if (GlobalState.instance.enableMuteMode) {
         return "";
       }
 
+      final video =
+          CallStore.shared.state.activeCall.value.mediaType ==
+          CallMediaType.video;
       final customAssetName = GlobalState.instance.callingBellAssetName;
       if (customAssetName != null && customAssetName.isNotEmpty) {
         return await getAssetsFilePath(customAssetName);
@@ -177,10 +183,21 @@ class CallingBellFeature {
         return customFilePath;
       }
 
-      return await _getAssetsFilePath(_calledRingName);
+      return await _getAssetsFilePath(
+        defaultRingName(incoming: true, video: video),
+      );
     } else {
-      return await _getAssetsFilePath(_callerRingName);
+      return await _getAssetsFilePath(
+        defaultRingName(incoming: false, video: false),
+      );
     }
+  }
+
+  /// 视频通话拨出时也使用同一拨打彩铃，只有被叫区分语音和视频。
+  @visibleForTesting
+  static String defaultRingName({required bool incoming, required bool video}) {
+    if (!incoming) return _callerRingName;
+    return video ? _videoRingName : _voiceRingName;
   }
 
   bool _isCalled() {

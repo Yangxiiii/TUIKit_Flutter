@@ -102,13 +102,14 @@ class CallPageRouter {
   bool get _isVideoCall =>
       CallStore.shared.state.activeCall.value.mediaType == CallMediaType.video;
 
-  /// 只有单聊语音卡片需要在通话路由外包裹带阴影的外壳。
-  bool get _isAudioCard =>
+  /// 单聊语音和多人状态小窗共用卡片外壳，单聊视频仍直接展示画面。
+  bool get _showsCompactCard =>
       _currentPageType == CallPageType.floating &&
-      _isSingleCall &&
-      CallStore.shared.state.activeCall.value.mediaType == CallMediaType.audio;
+      (!_isSingleCall ||
+          CallStore.shared.state.activeCall.value.mediaType ==
+              CallMediaType.audio);
 
-  /// 保留既有拖动坐标系，语音卡片额外按状态栏定位。
+  /// 保留既有拖动坐标系，共用卡片样式的小窗以状态栏底部定位。
   static const double _initialFloatViewTop = 148.0;
 
   /// 初始位置对齐聊天右上角；拖动仍由现有路由统一维护。
@@ -497,7 +498,7 @@ class CallPageRouter {
       rectGetter: _getPageRect,
       borderRadiusGetter: _getPageBorderRadius,
       isAnimatingGetter: () => _shouldAnimateRect,
-      showAudioSurface: _isAudioCard,
+      showCompactSurface: _showsCompactCard,
       child: Navigator(
         key: _callNavigatorKey,
         initialRoute: _getRouteName(_currentPageType),
@@ -512,7 +513,7 @@ class CallPageRouter {
     switch (_currentPageType) {
       case CallPageType.floating:
         final left = screenSize.width - _floatViewRight - _floatWindowWidth;
-        final top = _isAudioCard
+        final top = _showsCompactCard
             ? viewPadding.top +
                 CallCompactAudioContent.topGap +
                 (_floatViewTop - _initialFloatViewTop)
@@ -631,8 +632,8 @@ class CallPageRouter {
     if (isFloating) {
       return PageRouteBuilder(
         settings: settings,
-        // 语音小窗外壳提供底色，停止绘制后面的全屏通话页。
-        opaque: _isAudioCard,
+        // 状态卡片的外壳提供底色，停止绘制后面的全屏通话页。
+        opaque: _showsCompactCard,
         pageBuilder: (context, animation, secondaryAnimation) => page,
         transitionDuration: Duration.zero,
         reverseTransitionDuration: Duration.zero,
@@ -777,15 +778,15 @@ class _CallOverlayLayout extends StatelessWidget {
   final BorderRadius Function() borderRadiusGetter;
   final bool Function() isAnimatingGetter;
 
-  /// 语音浮窗在导航层之外裁剪卡片并绘制阴影。
-  final bool showAudioSurface;
+  /// 状态小窗在导航层之外绘制底色和阴影，避免阴影被路由裁剪。
+  final bool showCompactSurface;
   final Widget child;
 
   const _CallOverlayLayout({
     required this.rectGetter,
     required this.borderRadiusGetter,
     required this.isAnimatingGetter,
-    required this.showAudioSurface,
+    required this.showCompactSurface,
     required this.child,
   });
 
@@ -808,7 +809,8 @@ class _CallOverlayLayout extends StatelessWidget {
           top: rect.top,
           width: rect.width,
           height: rect.height,
-          child: showAudioSurface
+          // 统一在导航层外绘制卡片，等待、接通和超时只更新卡片内容。
+          child: showCompactSurface
               ? CallCompactAudioSurface(child: child)
               : ClipRRect(borderRadius: borderRadius, child: child),
         ),

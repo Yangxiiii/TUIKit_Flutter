@@ -113,4 +113,36 @@ void main() {
     tracker.dispose();
     session.dispose();
   });
+
+  test('其他设备接听不发布记录，本端随后实际加入仍上报自己的结果', () async {
+    final session = GroupCallSession();
+    final reports = <GroupCallResultReport>[];
+    final tracker =
+        GroupCallResultTracker(session: session, accountId: () => 'peer')
+          ..setHandler((report) async => reports.add(report));
+    addTearDown(session.dispose);
+    addTearDown(tracker.dispose);
+
+    /// 两次进入属于同一 SDK 场次，第一次只收到跨端接听事件。
+    void begin() => session.begin(
+        callId: 'call',
+        groupId: 'group',
+        groupName: '',
+        inviterId: 'caller',
+        mediaType: CallMediaType.audio,
+        memberIds: ['caller', 'peer']);
+
+    begin();
+    session.end('call', CallEndReason.otherDeviceAccepted, isCaller: false);
+    await tracker.onEnded('call', CallEndReason.otherDeviceAccepted);
+    await tracker.onEnded('call', CallEndReason.otherDeviceAccepted);
+    expect(reports, isEmpty);
+
+    begin();
+    session.updateMember('peer', GroupCallMemberStatus.joined);
+    session.end('call', CallEndReason.hangup, isCaller: false);
+    await tracker.onEnded('call', CallEndReason.hangup);
+    expect(reports.single.outcome, GroupCallResultOutcome.completed);
+    expect(reports.single.revision, 1);
+  });
 }

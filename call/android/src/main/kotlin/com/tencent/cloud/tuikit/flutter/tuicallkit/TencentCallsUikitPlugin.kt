@@ -4,6 +4,7 @@ import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import com.tencent.cloud.tuikit.flutter.tuicallkit.view.NotificationView
@@ -17,21 +18,27 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 
-/** 提供通话原生窗口、前台服务和设备能力查询。 */
+/** 提供通话原生窗口、前台服务、设备能力和系统电话状态。 */
 class TencentCallsUikitPlugin: FlutterPlugin, MethodCallHandler {
   private lateinit var channel : MethodChannel
   private lateinit var appContext: Context
   private lateinit var callingVibrator: CallingVibrator
 
-  /** 通话服务结束即停，旧任务不能在下一场通话中上报。 */
+  /** 在主线程读取系统音频模式并向 Flutter 上报。 */
   private val phoneAudioHandler = Handler(Looper.getMainLooper())
 
-  /** 只读取系统电话音频模式，响铃模式和应用 VoIP 模式不会触发挂断。 */
+  /** 监听只服务已接通的语音场次；结束或换场时作废。 */
+  private var phoneObservedCallId: String? = null
+
+  /** 系统电话接通及其重定向模式都可触发；响铃和应用 VoIP 模式继续监听。 */
   private val phoneAudioCheck = object : Runnable {
     override fun run() {
+      val callId = phoneObservedCallId ?: return
       val audio = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-      if (audio.mode == AudioManager.MODE_IN_CALL) {
-        channel.invokeMethod("systemPhoneConnected", null)
+      val mode = audio.mode
+      if (mode == AudioManager.MODE_IN_CALL ||
+        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && mode == AudioManager.MODE_CALL_REDIRECT)) {
+        channel.invokeMethod("systemPhoneConnected", callId)
         return
       }
       phoneAudioHandler.postDelayed(this, 500)
@@ -47,7 +54,7 @@ class TencentCallsUikitPlugin: FlutterPlugin, MethodCallHandler {
   }
 
   override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-    phoneAudioHandler.removeCallbacks(phoneAudioCheck)
+    observeSystemPhoneDuring(null)
     channel.setMethodCallHandler(null)
   }
 
@@ -60,6 +67,10 @@ class TencentCallsUikitPlugin: FlutterPlugin, MethodCallHandler {
       "stopVibration" -> stopVibration(call, result)
       "startForegroundService" -> startForegroundService(call, result)
       "stopForegroundService" -> stopForegroundService(call, result)
+      "observeSystemPhoneDuring" -> {
+        observeSystemPhoneDuring(call.arguments as? String)
+        result.success(null)
+      }
       "isScreenLocked" -> isScreenLocked(result)
       "imSDKInitSuccess" -> imSDKInitSuccess()
       else -> result.notImplemented()
@@ -114,17 +125,20 @@ class TencentCallsUikitPlugin: FlutterPlugin, MethodCallHandler {
     } else {
       AudioForegroundService.start(appContext, "", "", 0)
     }
-    // 相机权限会影响前台服务类型，是否结束语音通话仍由 Flutter 按当前场次校验。
-    phoneAudioHandler.removeCallbacks(phoneAudioCheck)
-    phoneAudioHandler.post(phoneAudioCheck)
     result.success(null)
   }
 
   private fun stopForegroundService(call: MethodCall, result: MethodChannel.Result) {
-    phoneAudioHandler.removeCallbacks(phoneAudioCheck)
     VideoForegroundService.stop(appContext)
     AudioForegroundService.stop(appContext)
     result.success(null)
+  }
+
+  /** 从 SDK 已接通的状态启动检测，与页面和前台服务的启动顺序无关。 */
+  private fun observeSystemPhoneDuring(callId: String?) {
+    phoneAudioHandler.removeCallbacks(phoneAudioCheck)
+    phoneObservedCallId = callId
+    if (callId != null) phoneAudioHandler.post(phoneAudioCheck)
   }
 
   private fun isScreenLocked(result: MethodChannel.Result) {

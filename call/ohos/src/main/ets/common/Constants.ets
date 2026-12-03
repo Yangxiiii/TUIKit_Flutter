@@ -8,8 +8,12 @@ export class Constants {
   static readonly ENABLE_MUTEMODE_USERDEFAULT: string = 'ENABLE_MUTEMODE_USERDEFAULT';
   static readonly TUI_CALLKIT_PREF_NAME: string = 'tuicallkit_prefs';
 
-  static readonly DEFAULT_RINGING_FILE: string = 'phone_ringing.mp3';
-  static readonly DEFAULT_DIALING_FILE: string = 'phone_dialing.m4a';
+  /** 语音来电默认使用 OA 语音铃声。 */
+  static readonly DEFAULT_RINGING_FILE: string = 'oa_voice_incoming.mp3';
+  /** 视频来电默认使用 OA 视频铃声。 */
+  static readonly DEFAULT_VIDEO_RINGING_FILE: string = 'oa_video_incoming.mp3';
+  /** 主叫等待接听时使用同一拨打彩铃。 */
+  static readonly DEFAULT_DIALING_FILE: string = 'oa_dialing.mp3';
   static readonly DEFAULT_HANGUP_FILE: string = 'phone_hangup.mp3';
 
   static readonly CONTROL_BTN_SIZE: number = 60;

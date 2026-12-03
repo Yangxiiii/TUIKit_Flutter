@@ -64,7 +64,7 @@ class GroupCallControls extends StatelessWidget {
   /// 设备确认具备前后摄像头时允许显示翻转入口。
   final bool canFlip;
 
-  /// 拒绝、取消或确认挂断当前场次。
+  /// 拒绝、取消或确认挂断当前场次，已结束时退出结果页。
   final VoidCallback onEnd;
 
   /// 接听当前有效邀请；系统已提交接听时为空。
@@ -82,7 +82,7 @@ class GroupCallControls extends StatelessWidget {
   /// 可选的重新呼叫入口，创建新通话而不恢复旧场次。
   final VoidCallback? onRetry;
 
-  /// 平台提供录制界面时才显示入口，隐藏时保留挂断按钮居中。
+  /// 平台提供录制界面时才显示入口，隐藏时保留左侧位置以让退出操作居中。
   final bool showRecording;
 
   /// 服务器已确认当前片段开始，按钮用于结束这个片段。
@@ -97,6 +97,7 @@ class GroupCallControls extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalization.of(context);
+    // 收到邀请时先展示接听操作，系统已提交接听时只保留取消。
     if (incoming && !ended) {
       if (onAccept == null) {
         return Center(
@@ -151,7 +152,7 @@ class GroupCallControls extends StatelessWidget {
             hint: cameraHint),
       ]),
       const SizedBox(height: 40),
-      // 下排展示录制阶段，挂断始终居中。
+      // 下排中间始终保留退出操作，超时后在右侧提供重新呼叫。
       _row([
         if (showRecording)
           _button(
@@ -168,20 +169,19 @@ class GroupCallControls extends StatelessWidget {
           const SizedBox(width: 60),
         _button(
           context,
-          retryable ? 'retry' : 'end',
-          retryable
-              ? '重新呼叫'
+          'end',
+          retryable || (!connected && !ended)
+              ? '取消'
               : connected
                   ? '挂断'
-                  : ended
-                      ? '关闭'
-                      : '取消',
-          retryable ? onRetry : onEnd,
-          imagePath: retryable
-              ? 'call_assets/dialing.png'
-              : 'call_assets/hangup.png',
+                  : '关闭',
+          onEnd,
+          imagePath: 'call_assets/hangup.png',
         ),
-        if (canFlip && connected && cameraOn && !ended)
+        if (retryable)
+          _button(context, 'retry', '重新呼叫', onRetry,
+              imagePath: 'call_assets/dialing.png')
+        else if (canFlip && connected && cameraOn && !ended)
           ControlsButton(
             dimension: 60,
             labelSpacing: 8,

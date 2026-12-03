@@ -75,9 +75,6 @@ enum GroupCallResultOutcome {
   busy,
   completed,
   interrupted,
-
-  /// 同账号其他设备接听，本机不生成时长。
-  otherDeviceAccepted,
 }
 
 /// 宿主按真实报告发布个人记录；失败须传播，不把发送失败当作已保存。
@@ -194,6 +191,8 @@ class GroupCallResultTracker {
     _lastEndedGeneration = _session.generation;
     final now = _now();
     entry.leave(now);
+    // 其他设备接听只结束本端来电，实际参与通话的设备负责发布个人结果。
+    if (reason == CallEndReason.otherDeviceAccepted) return;
     final ids = snapshot.members.map((m) => m.id).toSet()
       ..add(_account)
       ..add(snapshot.inviterId)
@@ -207,8 +206,6 @@ class GroupCallResultTracker {
             CallEndReason.reject ||
             CallEndReason.otherDeviceReject =>
               GroupCallResultOutcome.rejected,
-            CallEndReason.otherDeviceAccepted =>
-              GroupCallResultOutcome.otherDeviceAccepted,
             CallEndReason.noResponse ||
             CallEndReason.offline =>
               GroupCallResultOutcome.unanswered,

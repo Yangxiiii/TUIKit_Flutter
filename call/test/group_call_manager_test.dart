@@ -81,21 +81,19 @@ void main() {
       );
     });
 
-    for (final permission in ['microphone', 'camera']) {
-      test('首次授权等待前台，允许后继续接听：$permission', () async {
-        statuses[permission] = 'notDetermined';
-        answers[permission] = 'granted';
-        final accepting = manager.accept(fromSystem: true);
-        await Future<void>.delayed(Duration.zero);
-        expect(requests, isEmpty);
-        expect(store.responses, isEmpty);
+    test('麦克风首次授权等待前台，允许后继续接听', () async {
+      statuses['microphone'] = 'notDetermined';
+      answers['microphone'] = 'granted';
+      final accepting = manager.accept(fromSystem: true);
+      await Future<void>.delayed(Duration.zero);
+      expect(requests, isEmpty);
+      expect(store.responses, isEmpty);
 
-        lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
-        expect(await accepting, isTrue);
-        expect(requests, [permission]);
-        expect(store.responses, ['accept']);
-      });
-    }
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      expect(await accepting, isTrue);
+      expect(requests, ['microphone']);
+      expect(store.responses, ['accept']);
+    });
 
     test('已有权限的锁屏接听无需等待 App 回到前台', () async {
       expect(await manager.accept(fromSystem: true), isTrue);
@@ -103,7 +101,12 @@ void main() {
       expect(store.responses, ['accept']);
     });
 
-    test('权限已关闭时立即拒绝系统接听，无需等待设置提示关闭', () async {
+    test('单聊视频的摄像头权限已关闭时及时拒绝系统接听', () async {
+      store.state.activeCall.value = FakeCallInfo(
+        callId: 'system-incoming',
+        mediaType: CallMediaType.video,
+        inviterId: 'peer',
+      );
       statuses['camera'] = 'permanentlyDenied';
       expect(await manager.accept(fromSystem: true), isFalse);
       expect(requests, isEmpty);
@@ -256,7 +259,7 @@ void main() {
     expect(requests, [('call', null), ('call', 'record')]);
   });
 
-  test('系统电话接通只挂断已接通的应用语音', () async {
+  test('系统电话接通只挂断原场已接通的应用语音', () async {
     store.state.activeCall.value = FakeCallInfo(
       callId: 'audio',
       mediaType: CallMediaType.audio,
@@ -265,7 +268,7 @@ void main() {
       'self',
       status: CallParticipantStatus.waiting,
     );
-    await manager.endForSystemPhone();
+    await manager.endForSystemPhone('audio');
     expect(store.hangups, 0);
 
     store.state.selfInfo.value = FakeParticipant(
@@ -276,14 +279,18 @@ void main() {
       callId: 'video',
       mediaType: CallMediaType.video,
     );
-    await manager.endForSystemPhone();
+    await manager.endForSystemPhone('video');
     expect(store.hangups, 0);
 
     store.state.activeCall.value = FakeCallInfo(
       callId: 'audio',
       mediaType: CallMediaType.audio,
     );
-    await manager.endForSystemPhone();
+    // 电话接通回调晚到时，新的语音场次必须继续通话。
+    await manager.endForSystemPhone('previous-audio');
+    expect(store.hangups, 0);
+
+    await manager.endForSystemPhone('audio');
     expect(store.hangups, 1);
   });
 

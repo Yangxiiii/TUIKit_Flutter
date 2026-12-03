@@ -56,4 +56,7 @@ abstract class TUICallKitPlatform extends PlatformInterface {
 
   /// 将 SDK 已结束的通话 ID 交给 iOS 系统通话界面收尾。
   void finishVoIPCall(String callId) {}
+
+  /// Android 在已接通的语音场次观察系统电话；空值撤销监听。
+  void observeSystemPhoneDuring(String? callId) {}
 }

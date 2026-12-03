@@ -6,7 +6,7 @@ import 'package:tencent_calls_uikit/src/state/global_state.dart';
 
 import '../float/call_compact_widget.dart';
 
-/// 群及临时多人共用小窗，超时结果只展示状态并由外层手势恢复全屏。
+/// 渲染群及临时多人小窗的状态，底色和恢复手势由通话浮层提供。
 class GroupCallCompactWidget extends StatelessWidget {
   const GroupCallCompactWidget(
       {super.key,
@@ -62,23 +62,21 @@ class GroupCallCompactWidget extends StatelessWidget {
       fallback: caller?.name,
       groupId: result.groupId,
     );
-    return CallCompactAudioSurface(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          AppUserAvatar(
-            userId: result.inviterId,
-            name: name,
-            url: caller?.avatarURL,
-            size: 36,
-          ),
-          const SizedBox(height: 8),
-          Text(
-            '呼叫超时',
-            style: TextStyle(fontSize: 12, color: context.appColors.textPrimary),
-          ),
-        ],
-      ),
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        AppUserAvatar(
+          userId: result.inviterId,
+          name: name,
+          url: caller?.avatarURL,
+          size: 36,
+        ),
+        const SizedBox(height: 8),
+        Text(
+          '呼叫超时',
+          style: TextStyle(fontSize: 12, color: context.appColors.textPrimary),
+        ),
+      ],
     );
   }
 

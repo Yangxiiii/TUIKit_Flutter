@@ -335,6 +335,50 @@ void main() {
     expect(switches, 2);
   });
 
+  testWidgets('无人接听后取消居中，重新呼叫在同一排右侧', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    var cancellations = 0;
+    var retries = 0;
+    await tester.pumpWidget(
+      _app(
+        GroupCallControls(
+          incoming: false,
+          connected: false,
+          ended: true,
+          retryable: true,
+          microphoneOn: false,
+          cameraOn: false,
+          canFlip: false,
+          onEnd: () => cancellations++,
+          onAccept: null,
+          onMicrophone: () {},
+          onCamera: () {},
+          onFlip: null,
+          onRetry: () => retries++,
+        ),
+      ),
+    );
+
+    final cancel = find.bySemanticsIdentifier('call.group.end');
+    final retry = find.bySemanticsIdentifier('call.group.retry');
+    expect(cancel, findsOneWidget);
+    expect(retry, findsOneWidget);
+    expect(find.text('取消'), findsOneWidget);
+    expect(find.text('重新呼叫'), findsOneWidget);
+    expect(tester.getCenter(cancel).dx, 195);
+    expect(tester.getCenter(retry).dx, greaterThan(195));
+    expect(tester.getCenter(retry).dy, tester.getCenter(cancel).dy);
+    await tester.tap(cancel);
+    expect(cancellations, 1);
+    expect(retries, 0);
+    await tester.tap(retry);
+    expect(cancellations, 1);
+    expect(retries, 1);
+  });
+
   testWidgets('接通后支持翻转已开启的摄像头，无录制接口时按钮禁用', (tester) async {
     final semantics = tester.ensureSemantics();
     var flips = 0;

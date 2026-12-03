@@ -73,8 +73,12 @@ class VoIPDataSyncHandler {
     _applyPendingAction();
   }
 
-  /// SDK 来电回调已更新 Store，此时可重新检查先到的系统操作。
-  void handleIncomingCall() => _applyPendingAction();
+  /// 场次或本人状态更新后，复核先到的系统动作。
+  void handleCallStateChanged() {
+    if (_pendingAction == null) return;
+    // SDK 分步写入场次、本人状态并通知来电；等来电回调完成设备代次切换后再接听。
+    scheduleMicrotask(_applyPendingAction);
+  }
 
   /// 丢弃该场次的待处理动作，同步关闭匹配的 iOS 系统通话界面。
   void handleCallEnded(String callId) {

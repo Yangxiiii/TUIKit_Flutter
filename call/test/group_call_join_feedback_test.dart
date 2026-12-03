@@ -1,0 +1,133 @@
+import 'package:app_core/app_core.dart';
+import 'package:app_service/app_service.dart';
+import 'package:app_ui/app_ui.dart';
+import 'package:atomic_x_core/atomicxcore.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:rtc_room_engine/rtc_room_engine.dart' hide CallEndReason;
+import 'package:tencent_calls_uikit/src/bridge/bootloader/bootloader.dart';
+import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
+import 'package:tencent_cloud_chat_sdk/enum/V2TimSDKListener.dart';
+import 'package:tencent_cloud_chat_sdk/enum/log_level_enum.dart';
+import 'package:tencent_cloud_chat_sdk/enum/v2_tim_plugins.dart';
+import 'package:tencent_cloud_chat_sdk/manager/v2_tim_manager.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_callback.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_user_full_info.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_value_callback.dart';
+import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
+
+import 'support/call_fakes.dart';
+
+void main() {
+  testWidgets('加入失败先于其他设备接听回调时保留同场确认，其他场次仍显示短提示', (tester) async {
+    TUICallEngine.instance = _Engine();
+    await AppServiceLocator.registerOrReplace(ActionGuard());
+    final originalIm = TencentImSDKPlugin.v2TIMManager;
+    TencentImSDKPlugin.v2TIMManager = _JoinTestIm();
+    final login = LoginStore.shared;
+    final sdkState = CallStore.shared.state;
+    final active = sdkState.activeCall as ValueNotifier<CallInfo>;
+    final self = sdkState.selfInfo as ValueNotifier<CallParticipantInfo>;
+    final originalCall = active.value;
+    final originalSelf = self.value;
+    addTearDown(() async {
+      active.value = originalCall;
+      self.value = originalSelf;
+      await login.logout();
+      TencentImSDKPlugin.v2TIMManager = originalIm;
+    });
+    await login.login(
+      sdkAppID: 1,
+      userID: 'join-test-account',
+      userSig: 'test',
+    );
+    final kit = TUICallKitImpl.instance;
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (_, child) => AppToast.host(child!),
+        navigatorObservers: [Bootloader.instance],
+        home: const Scaffold(),
+      ),
+    );
+    const callId = 'pc-answered-call';
+    const confirmed = '已在其它设备接听';
+    const failed = '加入通话失败，请稍后重试';
+    active.value = FakeCallInfo(callId: callId, chatGroupId: 'group');
+    self.value = FakeParticipant(
+      'join-test-account',
+      status: CallParticipantStatus.waiting,
+    );
+
+    // 模拟本端仍在等待，加入入口先返回占用，紧接着才收到 PC 接听回调。
+    final joining = kit.join(callId);
+    await tester.pump();
+    expect(find.textContaining('通话'), findsNothing);
+    kit.callEventListener.onCallEnded!(
+      callId,
+      CallMediaType.audio,
+      CallEndReason.otherDeviceAccepted,
+      'join-test-account',
+    );
+    await tester.pump(const Duration(seconds: 1));
+    await joining;
+    expect(find.text(confirmed), findsOneWidget);
+    expect(find.text(failed), findsNothing);
+
+    // 提示自然消失后，同场重按仍可识别，其他场次按真实失败处理。
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(find.text(confirmed), findsNothing);
+    await kit.join(callId);
+    await tester.pumpAndSettle();
+    expect(find.text(confirmed), findsOneWidget);
+    final unrelatedJoin = kit.join('different-call');
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await unrelatedJoin;
+    await tester.pumpAndSettle();
+    expect(find.text(failed), findsOneWidget);
+    expect(find.text(confirmed), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+}
+
+/// 允许通话 Store 注册观察者和清理麦克风，测试不依赖原生媒体。
+class _Engine extends Fake implements TUICallEngine {
+  @override
+  Future<void> addObserver(TUICallObserver observer) async {}
+
+  @override
+  Future<void> closeMicrophone() async {}
+}
+
+/// 提供真实登录 Store 需要的成功结果，避免测试依赖 IM 网络。
+class _JoinTestIm extends V2TIMManager {
+  @override
+  Future<V2TimValueCallback<bool>> initSDK({
+    required int sdkAppID,
+    LogLevelEnum loglevel = LogLevelEnum.V2TIM_LOG_DEBUG,
+    V2TimSDKListener? listener,
+    bool? showImLog = true,
+    String? initPath,
+    String? logPath,
+    List<V2TimPlugins>? plugins,
+  }) async => V2TimValueCallback<bool>(code: 0, desc: '', data: true);
+
+  @override
+  Future<V2TimCallback> login({
+    required String userID,
+    required String userSig,
+  }) async => V2TimCallback(code: 0, desc: '');
+
+  @override
+  Future<V2TimValueCallback<List<V2TimUserFullInfo>>> getUsersInfo({
+    required List<String> userIDList,
+  }) async => V2TimValueCallback<List<V2TimUserFullInfo>>(
+    code: 0,
+    desc: '',
+    data: [V2TimUserFullInfo(userID: userIDList.single)],
+  );
+
+  @override
+  Future<V2TimCallback> logout() async => V2TimCallback(code: 0, desc: '');
+}

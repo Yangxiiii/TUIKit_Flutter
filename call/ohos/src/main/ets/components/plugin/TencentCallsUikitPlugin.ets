@@ -152,6 +152,7 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
       }
       case 'harmonyLogin':
         ViewState().clearPeerOrganization();
+        TUICallKit.createInstance(context).resetJoinFeedback();
         this.login(call, context, result);
         return;
       case 'harmonyResetPeerOrganization': {
@@ -165,6 +166,7 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
         return;
       }
       case 'harmonyLogout':
+        TUICallKit.createInstance(context).resetJoinFeedback();
         this.logout(result);
         return;
       case 'harmonyCalls':
@@ -271,7 +273,7 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
       .catch((error: Error): void => result.error('CALL_FAILED', error.message, null));
   }
 
-  /** 仅转发真实 callId，原生 SDK 决定加入资格；错误必须返回 Flutter 供用户重试。 */
+  /** 仅转发真实 callId；原生展示已确认的跨端结果，其他失败交给 Flutter。 */
   private join(call: MethodCall, context: common.UIAbilityContext, result: MethodResult): void {
     const callId = call.argument('callId') as string;
     const media = call.argument('mediaType') as string;
@@ -283,6 +285,9 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
     const mediaType = media === 'video' ? CallMediaType.video : CallMediaType.audio;
     TUICallKit.createInstance(context).join(callId, mediaType)
       .then((): void => result.success(null))
-      .catch((error: Error): void => result.error('JOIN_FAILED', error.message, null));
+      .catch((error: Error): void => {
+        Logger.warn('加入群通话失败', error);
+        result.error('JOIN_FAILED', '加入通话失败，请稍后重试', null);
+      });
   }
 }

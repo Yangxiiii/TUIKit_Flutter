@@ -39,7 +39,7 @@ void main() {
   });
   tearDown(() => handler.clear());
 
-  test('系统先拒绝时静音当前邀请，旧通话结束后仍等待对应来电', () {
+  test('系统先拒绝时静音当前邀请，旧通话结束后仍等待对应来电', () async {
     activeCallId = 'old';
     status = CallParticipantStatus.waiting;
     handler.handleVoipHangup('new');
@@ -47,19 +47,21 @@ void main() {
     expect(actions, ['silence:new']);
 
     activeCallId = 'new';
-    handler.handleIncomingCall();
-    handler.handleIncomingCall();
+    handler.handleCallStateChanged();
+    handler.handleCallStateChanged();
+    await Future<void>.delayed(Duration.zero);
     expect(actions, ['silence:new', 'reject:new']);
   });
 
-  test('系统接听等待相同邀请就绪，接通后的结束动作使用挂断', () {
+  test('系统接听等待相同邀请就绪，接通后的结束动作使用挂断', () async {
     handler.handleVoipAccept('incoming');
     expect(actions, ['silence:incoming']);
     expect(GlobalState.instance.systemConnectingCallId.value, 'incoming');
 
     activeCallId = 'incoming';
     status = CallParticipantStatus.waiting;
-    handler.handleIncomingCall();
+    handler.handleCallStateChanged();
+    await Future<void>.delayed(Duration.zero);
     status = CallParticipantStatus.accept;
     handler.handleVoipHangup('incoming');
     expect(GlobalState.instance.systemConnectingCallId.value, isNull);
@@ -71,24 +73,50 @@ void main() {
     ]);
   });
 
-  test('未执行的接听可被系统结束覆盖，登出清理剩余操作', () {
+  test('未执行的接听可被系统结束覆盖，登出清理剩余操作', () async {
     handler.handleVoipAccept('incoming');
     handler.handleVoipHangup('incoming');
     activeCallId = 'incoming';
     status = CallParticipantStatus.waiting;
-    handler.handleIncomingCall();
-    expect(actions, ['silence:incoming', 'silence:incoming', 'reject:incoming']);
+    handler.handleCallStateChanged();
+    await Future<void>.delayed(Duration.zero);
+    expect(actions, [
+      'silence:incoming',
+      'silence:incoming',
+      'reject:incoming',
+    ]);
 
     handler.handleVoipAccept('after-logout');
-    handler.clear();
     activeCallId = 'after-logout';
-    handler.handleIncomingCall();
+    handler.handleCallStateChanged();
+    handler.clear();
+    await Future<void>.delayed(Duration.zero);
     expect(actions, [
       'silence:incoming',
       'silence:incoming',
       'reject:incoming',
       'silence:after-logout',
     ]);
+  });
+
+  test('系统接听等对应场次及被叫身份就绪，重复状态更新只执行一次', () async {
+    incoming = false;
+    handler.handleVoipAccept('incoming');
+    activeCallId = 'unrelated';
+    status = CallParticipantStatus.waiting;
+    handler.handleCallStateChanged();
+    await Future<void>.delayed(Duration.zero);
+    activeCallId = 'incoming';
+    handler.handleCallStateChanged();
+    await Future<void>.delayed(Duration.zero);
+    expect(actions, ['silence:incoming']);
+
+    incoming = true;
+    handler.handleCallStateChanged();
+    handler.handleCallStateChanged();
+    expect(actions, ['silence:incoming']);
+    await Future<void>.delayed(Duration.zero);
+    expect(actions, ['silence:incoming', 'accept:incoming']);
   });
 
   test('接听失败后清除正在接通状态，允许重试', () async {
