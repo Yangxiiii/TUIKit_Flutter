@@ -285,6 +285,32 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('消息长按面板的转发按钮使用分享字形并打开转发', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final actions = <String>[];
+    await tester.pumpWidget(_host(Align(
+      alignment: Alignment.bottomCenter,
+      child: MessageActionSheet(
+        items: [
+          MessageMenuItem(
+              id: 'forward', title: '转发', onTap: () => actions.add('forward')),
+        ],
+        onClose: () => actions.add('close'),
+        onBounds: (_) {},
+      ),
+    )));
+    await tester.pumpAndSettle();
+
+    final forward = find.bySemanticsIdentifier('tim.message.action.forward');
+    expect(forward, findsOneWidget);
+    expect(
+        find.descendant(
+            of: forward, matching: find.byIcon(AppIcons.shareAction)),
+        findsOneWidget);
+    await tester.tap(forward);
+    expect(actions, ['close', 'forward']);
+  });
+
   testWidgets('底部面板隐藏缺少回调的入口并收紧布局，保留已有动作', (tester) async {
     SharedPreferences.setMockInitialValues({});
     tester.view.physicalSize = const Size(390, 844);

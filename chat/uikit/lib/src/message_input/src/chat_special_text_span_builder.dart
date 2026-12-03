@@ -6,6 +6,7 @@ import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_markdown_
 import 'package:tencent_chat_uikit/src/third_party/extended_text/extended_text.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import '../../common/utils/chat_http_links.dart';
 
 /// 为聊天输入框和消息正文渲染表情、链接和 Markdown。
 ///
@@ -30,11 +31,29 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
   /// 消息正文在表情和相邻内容之间留出 2 像素，编辑框沿用原有宽度。
   final bool spaceMessageEmoji;
 
+  /// 为原文的 HTTP(S) 范围上色，不写入任何额外的编辑令牌。
+  final bool linkifyHttpUrls;
+
+  /// 正文提供并持有点击识别器，编辑区只着色并保留原文选择行为。
+  final TapGestureRecognizer Function(Uri)? httpLinkRecognizer;
+
+  /// 指定气泡网址色时不自动加下划线，编辑器沿用自身链接样式。
+  final Color? httpLinkColor;
+
+  Color get _linkColor => httpLinkColor ?? colorScheme.textColorLink;
+
+  /// 正文按对应网址的预览结果决定是否收起到两行，编辑区留空。
+  final bool Function(Uri)? hasHttpLinkPreview;
+
   ChatSpecialTextSpanBuilder({
     this.mentionRanges = const {},
     this.showAtBackground = false,
     this.mapMarkdownMarkers = false,
     this.spaceMessageEmoji = false,
+    this.linkifyHttpUrls = false,
+    this.httpLinkRecognizer,
+    this.httpLinkColor,
+    this.hasHttpLinkPreview,
     required this.onTapUrl,
     required this.colorScheme,
   });
@@ -52,7 +71,8 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
     SpecialTextGestureTapCallback? onTap,
   }) {
     final source = _buildTokenSpans(data, textStyle, onTap);
-    if (mentionRanges.isEmpty &&
+    if (!linkifyHttpUrls &&
+        mentionRanges.isEmpty &&
         !richContentMarkdownStartPattern.hasMatch(data)) {
       return source;
     }
@@ -206,8 +226,11 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
         continue;
       }
       if (plainStart < offset) {
-        spans.add(TextSpan(
-            text: text.substring(plainStart, offset), style: baseStyle));
+        spans.addAll(_plainSpans(
+          text.substring(plainStart, offset),
+          baseStyle,
+          sourceStart + plainStart,
+        ));
       }
       if (combined != null) {
         spans.add(combined.span);
@@ -219,9 +242,53 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
       plainStart = offset;
     }
     if (plainStart < text.length) {
-      spans.add(TextSpan(text: text.substring(plainStart), style: baseStyle));
+      spans.addAll(_plainSpans(
+        text.substring(plainStart),
+        baseStyle,
+        sourceStart + plainStart,
+      ));
     }
     return spans.isEmpty ? [TextSpan(text: text, style: baseStyle)] : spans;
+  }
+
+  /// 仅处理未被 Markdown 或表情消费的文字，保持表情与选择偏移。
+  Iterable<InlineSpan> _plainSpans(
+    String text,
+    TextStyle? style,
+    int sourceStart,
+  ) sync* {
+    var offset = 0;
+    if (linkifyHttpUrls) {
+      for (final link in chatHttpLinks(text)) {
+        if (offset < link.start) {
+          yield TextSpan(
+              text: text.substring(offset, link.start), style: style);
+        }
+        final linkSpan = TextSpan(
+          text: link.text,
+          style: (style ?? const TextStyle()).copyWith(color: _linkColor),
+          recognizer: httpLinkRecognizer?.call(link.uri),
+        );
+        // 每个成功网址独立限行，保留原文范围和完整跳转地址。
+        yield hasHttpLinkPreview?.call(link.uri) == true
+            ? ExtendedWidgetSpan(
+                actualText: link.text,
+                start: sourceStart + link.start,
+                alignment: PlaceholderAlignment.baseline,
+                baseline: TextBaseline.alphabetic,
+                child: Text.rich(
+                  linkSpan,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              )
+            : linkSpan;
+        offset = link.end;
+      }
+    }
+    if (offset < text.length) {
+      yield TextSpan(text: text.substring(offset), style: style);
+    }
   }
 
   /// 用共用格式边界叠加样式，隐藏标签仍保留编辑器所需的原文偏移。
@@ -286,10 +353,11 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
     );
     // 链接的标签正文可以继续嵌套格式，地址仍作为不可见原文保存，避免影响编辑位置。
     if (match.group(10) case final label?) {
-      final linkStyle = richContentMarkdownStyle(
-        baseStyle ?? const TextStyle(),
-        const ['~'],
-      ).copyWith(color: colorScheme.textColorLink);
+      final base = baseStyle ?? const TextStyle();
+      final linkStyle = (httpLinkColor == null
+              ? richContentMarkdownStyle(base, const ['~'])
+              : base)
+          .copyWith(color: _linkColor);
       return TextSpan(
         children: [
           _hiddenMarkdownMarker('[', sourceStart + match.start, hiddenStyle),
@@ -355,7 +423,7 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
     /// index 是起始标记的结束索引，因此文本起始索引应为 index-(flag.length-1)
     if (isStart(flag, HttpText.flag)) {
       return HttpText(
-        colorScheme: colorScheme,
+        linkColor: _linkColor,
         textStyle,
         onTap,
         onTapUrl: onTapUrl,
@@ -412,18 +480,26 @@ class EmojiText extends SpecialText {
   }
 }
 
+/// 把旧版网址令牌转换为可点击的原文，兼容未启用预览的消息入口。
 class HttpText extends SpecialText {
+  /// 旧版网址令牌共用的起止标识。
   static const String flag = '!@TURL#*&\$';
+
+  /// 令牌在原文中的 UTF-16 起点。
   final int? start;
-  SemanticColorScheme colorScheme;
+
+  /// 当前正文或编辑器提供的网址颜色。
+  final Color linkColor;
 
   HttpText(
     TextStyle? textStyle,
     SpecialTextGestureTapCallback? onTap, {
-    required this.colorScheme,
+    required this.linkColor,
     required this.onTapUrl,
     this.start,
   }) : super(flag, flag, textStyle, onTap: onTap);
+
+  /// 点击时交付完整网址。
   final ValueChanged<String> onTapUrl;
 
   @override
@@ -436,11 +512,9 @@ class HttpText extends SpecialText {
             actualText: toString(),
             start: start!,
 
-            ///caret can move into special text
-            ///
-            /// 光标可以移动到特殊文本中
+            // 旧令牌仍以整段为单位删除。
             deleteAll: true,
-            style: TextStyle(color: colorScheme.textColorLink),
+            style: TextStyle(color: linkColor),
             recognizer: TapGestureRecognizer()
               ..onTap = () {
                 onTapUrl(text);

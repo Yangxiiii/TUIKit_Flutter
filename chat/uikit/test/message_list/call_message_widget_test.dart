@@ -17,13 +17,20 @@ void main() {
       messageType: MessageType.custom,
       messagePayload: CustomMessagePayload(
           customData: jsonEncode({
-        'businessID': 'oa_group_call_start',
+        'businessID': 'oa_group_call_record',
         'version': 1,
         'payload': {
+          'callId': '',
           'groupId': 'g',
           'callerId': 'caller',
+          'calleeId': '',
+          'reporterId': 'caller',
           'mediaType': 'video',
-          'inviteeIds': ['callee'],
+          'participantIds': ['caller', 'callee'],
+          'outcome': 'started',
+          'durationSeconds': 0,
+          'endedAtMs': 0,
+          'revision': 0,
           'attemptId': 'current',
         },
       })),

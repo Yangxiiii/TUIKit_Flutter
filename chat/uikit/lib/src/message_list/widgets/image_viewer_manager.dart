@@ -8,6 +8,7 @@ import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import '../../image_viewer/image_element.dart';
 import '../../image_viewer/image_viewer.dart';
 import '../../message_input/chat_media_sender.dart';
+import '../../video_player/video_player.dart';
 import '../message_history_config.dart';
 import '../utils/rich_content_media_viewer.dart';
 import '../utils/rich_content_message.dart';
@@ -181,34 +182,37 @@ class ImageViewerManager {
       return;
     }
 
-    final videoPayload = targetMessage.messagePayload as VideoMessagePayload?;
-    if (videoPayload?.videoPath != null &&
-        videoPayload!.videoPath!.isNotEmpty) {
-      final file = File(videoPayload.videoPath!);
-      if (await file.exists()) {
-        callback([videoPayload.videoPath!]);
+    try {
+      final payload = targetMessage.messagePayload as VideoMessagePayload?;
+      if (payload == null) {
+        callback(<String>[]);
         return;
       }
-    }
-
-    await MessageActionStore.create(targetMessage).downloadMedia();
-
-    final updatedMessage = _dataManager.messageListStore.state.messageList.value.firstWhere(
-      (message) => message.msgID == targetMessage.msgID,
-      orElse: () => targetMessage,
-    );
-
-    final newVideoPath =
-        (updatedMessage.messagePayload as VideoMessagePayload?)?.videoPath;
-    if (newVideoPath != null && newVideoPath.isNotEmpty) {
-      final newFile = File(newVideoPath);
-      if (await newFile.exists()) {
-        callback([newVideoPath]);
-      } else {
-        callback([]);
+      if (await canPlayLocalVideo(payload.videoPath,
+          expectedBytes: payload.videoSize)) {
+        callback([payload.videoPath!]);
+        return;
       }
-    } else {
-      callback([]);
+      // SDK 会复用无效缓存。只清理其视频缓存目录内的旧文件，保留用户原始视频。
+      final previousPath = payload.videoPath;
+      if (previousPath != null && previousPath.isNotEmpty) {
+        final previous = File(previousPath);
+        final cacheDir = ChatUtil.getMediaHomePath(messageType: MessageType.video);
+        if (previous.parent.path == cacheDir && await previous.exists()) {
+          await previous.delete();
+        }
+      }
+      payload.videoPath = null;
+      final result =
+          await MessageActionStore.create(targetMessage).downloadMedia();
+      final path = payload.videoPath;
+      // 先检查本次 SDK 下载结果，避免把上次路径或失败产生的空文件回填。
+      callback(result.isSuccess &&
+              await canPlayLocalVideo(path, expectedBytes: payload.videoSize)
+          ? [path!]
+          : <String>[]);
+    } on Object {
+      callback(<String>[]);
     }
   }
 
@@ -676,10 +680,13 @@ class ImageViewerDataManager {
           '';
     }
 
+    final candidate = videoPayload2?.videoPath;
+    final playable = await canPlayLocalVideo(candidate,
+        expectedBytes: videoPayload2?.videoSize ?? 0);
     return ImageElement(
       type: 1,
       imagePath: imagePath,
-      videoPath: videoPayload2?.videoPath,
+      videoPath: playable ? candidate : null,
       mediaId: msg.msgID.isEmpty ? null : msg.msgID,
     );
   }

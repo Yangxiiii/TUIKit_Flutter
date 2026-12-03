@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:cached_network_image/cached_network_image.dart';
@@ -260,6 +261,11 @@ void main() {
   testWidgets('点击富文本视频进入同一预览器，下载成功交给单独视频消息的播放器', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.linux;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final directory = Directory.systemTemp.createTempSync('rich-video-test-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    // 此处走不依赖原生解码的测试平台，写入实际文件覆盖下载结果校验。
+    final local = File('${directory.path}/downloaded-video.mp4')
+      ..writeAsBytesSync(List.filled(123, 1));
     final pending = Completer<String>();
     BigFileMessage? requested;
     await mount(tester, download: (file) {
@@ -278,11 +284,11 @@ void main() {
     await tester.pump();
     expect((requested!.url, requested!.name, requested!.size),
         (video, 'movie.mp4', 123));
-    pending.complete('/tmp/downloaded-video.mp4');
+    pending.complete(local.path);
     await tester.pumpAndSettle();
     final player =
         tester.widget<VideoPlayerWidget>(find.byType(VideoPlayerWidget));
-    expect(player.video.localPath, '/tmp/downloaded-video.mp4');
+    expect(player.video.localPath, local.path);
     expect(player.video.snapshotUrl, cover);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());

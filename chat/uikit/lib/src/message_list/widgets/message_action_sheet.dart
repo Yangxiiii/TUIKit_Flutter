@@ -497,7 +497,7 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
     final children = <Widget>[
       for (final entry in [
         ('reply', '回复', AppIcons.message),
-        ('forward', '转发', AppIcons.forward),
+        ('forward', '转发', AppIcons.shareAction),
         ('mark', '标记', AppIcons.mark),
         ('copy', '复制', AppIcons.copy)
       ])

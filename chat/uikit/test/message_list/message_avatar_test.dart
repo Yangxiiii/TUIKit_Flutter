@@ -5,8 +5,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
-import 'package:tencent_chat_uikit/src/message_list/widgets/message_bubble.dart';
-import 'package:tuikit_atomic_x/base_component/base_component.dart';
 
 const _profileAvatar = 'https://example.com/profile.png';
 const _rawAvatar = 'https://example.com/raw.png';
@@ -28,6 +26,7 @@ void main() {
     for (final (isSelf, hasQuote, conversationType) in [
       (false, false, ConversationType.c2c),
       (true, false, ConversationType.group),
+      (false, true, ConversationType.c2c),
       (true, true, ConversationType.c2c),
     ]) {
       await tester.pumpWidget(MaterialApp(
@@ -102,6 +101,25 @@ void main() {
           );
       expect(bubble(face), findsOneWidget);
       expect(bubble(mixed), findsOneWidget);
+      if (hasQuote) {
+        final divider = BoxDecoration(
+          border: Border(
+            left: BorderSide(
+              color: isSelf
+                  ? const Color.fromRGBO(60, 60, 67, 0.3)
+                  : const Color(0xFFE5E5EA),
+            ),
+          ),
+        );
+        expect(
+          find.descendant(
+            of: bubble(face),
+            matching: find.byWidgetPredicate((widget) =>
+                widget is Container && widget.decoration == divider),
+          ),
+          findsOneWidget,
+        );
+      }
     }
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -194,6 +212,44 @@ void main() {
       }
     }
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('名片确认清空头像后，历史消息使用默认头像', (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      theme: AppThemeFactory.create(
+          const AppNormalColorScheme(), Brightness.light),
+      home: AppUserAvatarScope(
+        accountId: 'account',
+        requestUsers: null,
+        profiles: const {
+          (userId: 'peer', groupId: null): (
+            realName: '新姓名',
+            nickname: '新昵称',
+            avatarUrl: '',
+            sort: null,
+            signature: null,
+          ),
+        },
+        child: Scaffold(
+          body: MessageItem(
+            message: MessageInfo(
+              msgID: 'peer',
+              from: MessageSenderInfo(userID: 'peer', avatarURL: _rawAvatar),
+              messageType: MessageType.text,
+              messagePayload: TextMessagePayload(text: '历史消息'),
+            ),
+            conversationID: 'group_team',
+            isGroup: true,
+            isHighlighted: false,
+            messageListStore: _ListStore(),
+            config: const ChatMessageListConfig(isShowLeftAvatar: true),
+          ),
+        ),
+      ),
+    ));
+    final avatar = tester.widget<Avatar>(find.byType(Avatar));
+    expect((avatar.content as AvatarImageContent).url, isEmpty);
+    expect((avatar.content as AvatarImageContent).name, '新姓名(新昵称)');
   });
 
   testWidgets('默认文字头像优先采用群名片与个人昵称', (tester) async {

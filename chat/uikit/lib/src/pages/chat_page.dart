@@ -52,6 +52,9 @@ class ChatPage extends AppBaseStatefulPage {
   /// 普通进入先读取本机最新消息，不改变云端分页。
   final Future<List<MessageInfo>> Function()? localMessagesLoader;
 
+  /// 宿主在首屏布局后滑入时，列表将本机首屏与云端刷新分开。
+  final bool prepareEntryViewport;
+
   /// 离线窗口最后可见的消息与位置，恢复时围绕该位置请求云端历史。
   final MessageViewportSnapshot? offlineViewport;
 
@@ -93,6 +96,9 @@ class ChatPage extends AppBaseStatefulPage {
 
   /// 向宿主报告当前已展示的消息，用于会话窗口的本机保存。
   final ValueChanged<List<MessageInfo>>? onMessageWindowChanged;
+
+  /// 普通气泡满足可见比例时通知宿主，离线历史也可通过此入口登记阅读。
+  final ValueChanged<MessageInfo>? onMessageVisible;
 
   /// 当前宿主允许的输入能力与操作守卫。
   final ChatMessageInputConfig messageInputConfig;
@@ -137,6 +143,7 @@ class ChatPage extends AppBaseStatefulPage {
     this.isNotificationMuted,
     this.totalUnreadCount,
     this.localMessagesLoader,
+    this.prepareEntryViewport = false,
     this.offlineViewport,
     this.offlineMessages,
     this.onOfflineViewportChanged,
@@ -151,6 +158,7 @@ class ChatPage extends AppBaseStatefulPage {
     this.onInitialMessagesLoaded,
     this.onInitialLoadFinished,
     this.onMessageWindowChanged,
+    this.onMessageVisible,
     this.messageInputConfig = const ChatMessageInputConfig(
       isShowAudioCall: true,
       isShowVideoCall: true,
@@ -742,7 +750,8 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
               Text('($memberCount)', style: FontScheme.caption1Medium),
             if (isMuted) ...[
               const SizedBox(width: 4),
-              Icon(AppIcons.doNotDisturb,
+              // 复用会话行使用的带斜杠铃铛字形。
+              Icon(AppIcons.allowNotifications,
                   size: 14,
                   color: colors.sheetCaption,
                   semanticLabel: AppLocalization.of(context).doNotDisturb),
@@ -939,6 +948,7 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
               initialSelection:
                   _selectionAtWindowChange ?? widget.historySelection,
               localMessagesLoader: widget.localMessagesLoader,
+              prepareEntryViewport: widget.prepareEntryViewport,
               startAtLatest: true,
               scrollToLatestRevision: _scrollToLatestRevision,
               offlineViewport: widget.offlineViewport,
@@ -963,6 +973,7 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
                 widget.onMessageWindowChanged?.call(messages);
               },
               onMessagesDeleted: widget.messageStickyConfig?.onMessagesDeleted,
+              onMessageVisible: widget.onMessageVisible,
               onInitialMessagesLoaded: widget.onInitialMessagesLoaded,
               onInitialLoadFinished: () {
                 widget.onInitialLoadFinished?.call();
@@ -1012,7 +1023,6 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
               MultiSelectBottomBar(
                 selectedCount: _multiSelectState!.selectedCount,
                 onCancel: _multiSelectState!.onCancel,
-                onDelete: _multiSelectState!.onDelete,
                 onForward: () => _multiSelectState!.onForward(context),
                 onMergedForward: () =>
                     _multiSelectState!.onMergedForward?.call(context),

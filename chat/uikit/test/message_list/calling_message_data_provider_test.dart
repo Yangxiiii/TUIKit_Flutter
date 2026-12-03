@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:app_ui/app_ui.dart' show AppUserAvatarScope;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -7,6 +8,52 @@ import 'package:tencent_chat_uikit/src/message_list/utils/calling_message_data_p
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 
 void main() {
+  testWidgets('单聊信令按当前会话账号和原发起人决定气泡方向', (tester) async {
+    late BuildContext page;
+    await tester.pumpWidget(AppUserAvatarScope(
+      accountId: 'me',
+      requestUsers: null,
+      child: MaterialApp(home: Builder(builder: (context) {
+        page = context;
+        return const SizedBox();
+      })),
+    ));
+
+    /// 同一发起人的拒绝信令可能来自另一侧，兼容旧版内层未带发起人。
+    MessageInfo signal(String sender, {String? inviter, bool inner = false}) =>
+        MessageInfo(
+          from: MessageSenderInfo(userID: sender),
+          to: 'peer',
+          isSentBySelf: sender == 'me',
+          conversationType: ConversationType.c2c,
+          messageType: MessageType.custom,
+          messagePayload: CustomMessagePayload(
+              customData: jsonEncode({
+            'actionType': 4,
+            if (inviter != null) 'inviter': inviter,
+            'data': jsonEncode({
+              'businessID': 'rtc_call',
+              'call_type': 1,
+              if (inner) 'data': {'cmd': 'audioCall', 'inviter': inviter},
+            }),
+          })),
+        );
+
+    for (final inner in [false, true]) {
+      final incoming = CallingMessageDataProvider(
+          signal('me', inviter: 'peer', inner: inner), page);
+      expect(incoming.callerId, 'peer');
+      expect(incoming.isOutgoingCall, isFalse);
+      final outgoing = CallingMessageDataProvider(
+          signal('peer', inviter: 'me', inner: inner), page);
+      expect(outgoing.callerId, 'me');
+      expect(outgoing.isOutgoingCall, isTrue);
+    }
+    final noInviter = CallingMessageDataProvider(signal('peer'), page);
+    expect(noInviter.callerId, 'peer');
+    expect(noInviter.isOutgoingCall, isFalse);
+  });
+
   testWidgets('群通话发起及挂断信令不占消息行或摘要，保留普通消息及单聊通话', (tester) async {
     MessageInfo signal(String id, String group, Object data) => MessageInfo(
           msgID: id,

@@ -1,5 +1,6 @@
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
@@ -101,38 +102,110 @@ void main() {
     expect(find.byType(CircleAvatar), findsNothing);
   });
 
-  testWidgets('群聊开启撤回后仍展示实际撤回人和原因', (tester) async {
-    await tester.pumpWidget(_host(MessageRecallScope(
-      config: ChatMessageRecallConfig(
-        canRecall: (_) => false,
-        recall: (_, __) async => null,
-        editableUntil: (_) => null,
-        prepareReedit: (_) => (draft: null, error: null),
-        onLocalMessageSent: (_) {},
-      ),
-      onRecall: (_) {},
-      onReedit: (_) {},
-      child: MessageBubble(
-        message: MessageInfo(
-          msgID: 'group-recall',
-          conversationType: ConversationType.group,
-          status: MessageStatus.revoked,
-          from: MessageSenderInfo(userID: 'sender', nickname: '原发送人'),
-          to: 'team',
-          revokerInfo: UserProfile(userID: 'admin', nickname: '群管理员'),
-          revokeReason: '群规则',
-        ),
+  testWidgets('群聊撤回展示操作人、支持打开名片并保留重新编辑', (tester) async {
+    final own = MessageInfo(
+      msgID: 'own-recall',
+      conversationType: ConversationType.group,
+      status: MessageStatus.revoked,
+      isSentBySelf: true,
+      from: MessageSenderInfo(userID: 'me', nickname: '旧昵称'),
+      to: 'team',
+    );
+    final byAdmin = MessageInfo(
+      msgID: 'admin-recall',
+      conversationType: ConversationType.group,
+      status: MessageStatus.revoked,
+      isSentBySelf: true,
+      from: MessageSenderInfo(userID: 'me', nickname: '旧昵称'),
+      to: 'team',
+      revokerInfo: UserProfile(userID: 'admin', nickname: '群管理员'),
+      revokeReason: '群规则',
+    );
+    for (final (message, name, operatorId, withRecallScope) in [
+      (own, '张三(小张)', 'me', true),
+      (byAdmin, '群管理员', 'admin', true),
+      (byAdmin, '群管理员', 'admin', false),
+    ]) {
+      final reason = message.revokeReason;
+      final expected = '$name 撤回了一条消息${reason == null ? '' : ': $reason'}';
+      final opened = <String>[];
+      final edits = <String>[];
+      final canReedit = identical(message, own);
+      final bubble = MessageBubble(
+        message: message,
         conversationID: 'group_team',
-        isSelf: false,
+        isSelf: true,
         maxWidth: 310,
-        config: const ChatMessageListConfig(),
+        config: ChatMessageListConfig(
+          onGroupInfoOperatorTap: (_, id) => opened.add(id),
+        ),
         messageListStore: null,
-      ),
-    )));
-    expect(find.textContaining('群管理员'), findsOneWidget);
-    expect(find.textContaining('群规则'), findsOneWidget);
-    expect(find.textContaining('原发送人'), findsNothing);
-    expect(find.textContaining('重新编辑'), findsNothing);
+      );
+      await tester.pumpWidget(_host(AppUserAvatarScope(
+        accountId: 'me',
+        requestUsers: null,
+        profiles: const {
+          (userId: 'me', groupId: null): (
+            realName: '张三',
+            nickname: '小张',
+            avatarUrl: null,
+            sort: null,
+            signature: null,
+          ),
+        },
+        child: withRecallScope
+            ? MessageRecallScope(
+                config: ChatMessageRecallConfig(
+                  canRecall: (_) => false,
+                  recall: (_, __) async => null,
+                  editableUntil: (_) => canReedit
+                      ? DateTime.now().add(const Duration(minutes: 1))
+                      : null,
+                  prepareReedit: (_) => (draft: null, error: null),
+                  onLocalMessageSent: (_) {},
+                ),
+                onRecall: (_) {},
+                onReedit: edits.add,
+                child: bubble,
+              )
+            : bubble,
+      )));
+      final notice = find.byWidgetPredicate((widget) =>
+          widget is RichText &&
+          widget.text.toPlainText(includePlaceholders: false) == expected);
+      expect(notice, findsOneWidget);
+      expect(
+        MessageUtil.getMessageAbstract(
+          message,
+          tester.element(find.byType(MessageBubble)),
+        ),
+        expected,
+      );
+      expect(find.textContaining('你撤回'), findsNothing);
+      final semantics = tester
+          .getSemantics(notice)
+          .debugListChildrenInOrder(DebugSemanticsDumpOrder.traversalOrder);
+      final nameLink = semantics.singleWhere((node) =>
+          node.identifier == 'tim.message.recall.${message.msgID}.$operatorId');
+      expect(
+          nameLink.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+      final paragraph = tester.renderObject<RenderParagraph>(notice);
+      final nameBox = paragraph
+          .getBoxesForSelection(
+              TextSelection(baseOffset: 0, extentOffset: name.length))
+          .single;
+      await tester.tapAt(paragraph.localToGlobal(nameBox.toRect().center));
+      expect(opened, [operatorId]);
+      final reedit =
+          find.bySemanticsIdentifier('tim.message.reedit.${message.msgID}');
+      if (canReedit) {
+        await tester.tap(reedit);
+        expect(edits, [message.msgID]);
+        expect(opened, [operatorId]);
+      } else {
+        expect(reedit, findsNothing);
+      }
+    }
   });
 
   testWidgets('菜单只在具有回调且未到期时显示撤回，超时从分组移除', (tester) async {

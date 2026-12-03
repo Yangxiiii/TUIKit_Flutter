@@ -21,11 +21,13 @@ import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 
 void main() {
   testWidgets('富文本收发两侧的四个气泡角均使用聊天页配置的圆角', (tester) async {
+    const url = 'https://example.com';
     final message = MessageInfo(
       messageType: MessageType.custom,
       messagePayload: CustomMessagePayload(
         customData:
-            const RichContentMessage([RichTextBlock('**正文**')]).toCustomData(),
+            const RichContentMessage([RichTextBlock('**正文** <$url> ~手动下划线~')])
+                .toCustomData(),
       ),
     );
     for (final isSelf in [false, true]) {
@@ -47,6 +49,19 @@ void main() {
       final decoration =
           tester.widget<Container>(bubble).decoration as BoxDecoration;
       expect(decoration.borderRadius, BorderRadius.circular(12));
+      final spans = tester
+          .widgetList<RichText>(find.descendant(
+            of: find.byType(RichContentBody),
+            matching: find.byType(RichText),
+          ))
+          .expand((widget) => _textSpans(widget.text));
+      final link = spans.singleWhere((span) => span.text == url);
+      expect(link.style?.color, const Color(0xFF0370ED));
+      expect(link.style?.decoration?.contains(TextDecoration.underline),
+          isNot(true));
+      final formatted = spans.singleWhere((span) => span.text == '手动下划线');
+      expect(formatted.style?.decoration?.contains(TextDecoration.underline),
+          isTrue);
     }
   });
 
@@ -673,7 +688,7 @@ class _EmojiAssetBundle extends CachingAssetBundle {
   Future<ByteData> load(String key) async => key ==
           'packages/tencent_chat_uikit/chat_assets/icon/loading-blue.png'
       ? ByteData.sublistView(base64Decode(
-              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNwmLAAAAKEAXHfuOXoAAAAAElFTkSuQmCC'))
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNwmLAAAAKEAXHfuOXoAAAAAElFTkSuQmCC'))
       : rootBundle.load(key);
 }
 

@@ -1,4 +1,4 @@
-import 'package:app_ui/app_ui.dart' show AppColorBuildContext;
+import 'package:app_ui/app_ui.dart' show AppColorBuildContext, AppThemeFactory;
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -7,7 +7,15 @@ import 'package:tencent_chat_uikit/src/message_list/utils/conversation_notice.da
 import 'package:tencent_chat_uikit/src/message_list/utils/message_utils.dart';
 import 'package:tuikit_atomic_x/base_component/base_component.dart';
 
-/// 居中展示原生与后端系统提示，群资料变更可从正文中的姓名进入名片。
+/// 聊天系统消息共用主题辅助文字色和 Inter 常规字形，姓名可单独着色。
+TextStyle chatSystemMessageTextStyle(BuildContext context) => TextStyle(
+      fontFamily: AppThemeFactory.fontFamily,
+      fontSize: 12,
+      fontWeight: FontWeight.w400,
+      color: context.appColors.textSecondary,
+    );
+
+/// 居中展示原生与后端系统提示，群资料变更和转让的姓名可打开名片。
 class SystemMessageWidget extends StatelessWidget {
   /// 原生提示、撤回原消息或后端提示对应的 SDK 消息。
   final MessageInfo? message;
@@ -33,6 +41,7 @@ class SystemMessageWidget extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colorsTheme = SemanticColorScheme.of(context);
+    final style = chatSystemMessageTextStyle(context);
     final payload = message?.messagePayload;
     // 单条群提示可合并多种变更，只移除聊天窗口中需要隐藏的部分。
     final tips = payload is TipsMessagePayload
@@ -42,15 +51,20 @@ class SystemMessageWidget extends StatelessWidget {
                 .toList() ??
             const <GroupTipsInfo>[]
         : const <GroupTipsInfo>[];
+    if (customContent == null &&
+        message?.status != MessageStatus.revoked &&
+        tips.any((tip) => tip is ChangeGroupOwner)) {
+      return _buildOwnerTransferNotice(context, tips);
+    }
     final systemContent = customContent ??
         (message?.status == MessageStatus.revoked
             ? MessageUtil.getRevokeDisplayString(message!, context)
             : MessageUtil.getSystemInfoDisplayString(tips, context));
     if (systemContent.isEmpty) return const SizedBox.shrink();
-    final actor = operator ?? _groupInfoOperator(context, tips);
+    final actor = operator ?? _groupInfoOperator(context, tips.firstOrNull);
     final onTap = onOperatorTap;
 
-    // 只有资料变更姓名可点，其他事件及撤回继续使用原系统提示样式。
+    // 此处只拼接资料变更姓名，群撤回的名片入口由原消息气泡提供。
     if (actor != null &&
         onTap != null &&
         (message?.status != MessageStatus.revoked) &&
@@ -70,8 +84,8 @@ class SystemMessageWidget extends StatelessWidget {
                     onTap: () => onTap(context, actor.id),
                     child: Text(
                       actor.name,
-                      style: FontScheme.caption3Regular.copyWith(
-                        color: context.appColors.primary,
+                      style: style.copyWith(
+                        color: context.appColors.chatMention,
                       ),
                     ),
                   ),
@@ -80,9 +94,7 @@ class SystemMessageWidget extends StatelessWidget {
               TextSpan(text: systemContent.substring(actor.name.length)),
             ]),
             textAlign: TextAlign.center,
-            style: FontScheme.caption3Regular.copyWith(
-              color: colorsTheme.textColorTertiary,
-            ),
+            style: style,
           ),
         ),
       );
@@ -100,25 +112,51 @@ class SystemMessageWidget extends StatelessWidget {
           child: Text(
             systemContent,
             textAlign: TextAlign.center,
-            style: FontScheme.caption3Regular.copyWith(
-              color: colorsTheme.textColorTertiary,
-            ),
+            style: style,
           ),
         ),
       ),
     );
   }
 
+  /// 复用成员系统提示的排版，同时保留同一条 SDK 消息里的其他可见变更。
+  Widget _buildOwnerTransferNotice(
+      BuildContext context, List<GroupTipsInfo> tips) {
+    final parts = <({String text, String? userId})>[];
+    for (final tip in tips) {
+      if (tip is ChangeGroupOwner) {
+        if (parts.isNotEmpty) parts.add((text: ',', userId: null));
+        parts.addAll(MessageUtil.groupOwnerTransferParts(
+          tip,
+          context,
+          message: message,
+        ));
+        continue;
+      }
+      final text = MessageUtil.getSingleSystemInfoDisplayString(tip, context);
+      if (text.isEmpty) continue;
+      // 群名变更仍可从正文开头的操作人进入名片。
+      final actor = parts.isEmpty ? _groupInfoOperator(context, tip) : null;
+      if (parts.isNotEmpty) parts.add((text: ',', userId: null));
+      if (actor != null && text.startsWith(actor.name)) {
+        parts.add((text: actor.name, userId: actor.id));
+        parts.add((text: text.substring(actor.name.length), userId: null));
+      } else {
+        parts.add((text: text, userId: null));
+      }
+    }
+    return ConversationPeopleNotice(
+      parts: parts,
+      semanticsPrefix: 'tim.groupOwnerTransfer.${message?.msgID}',
+      onPersonTap: onOperatorTap,
+    );
+  }
+
   /// 只有首条可见事件的名称位于文案开头，可作为名片入口。
   ({String id, String name})? _groupInfoOperator(
-      BuildContext context, List<GroupTipsInfo> tips) {
-    final operator = switch (tips.firstOrNull) {
-      ChangeGroupName(:final opUser) ||
-      ChangeGroupIntroduction(:final opUser) =>
-        opUser,
-      _ => null,
-    };
-    if (operator == null || operator.userID.isEmpty) return null;
+      BuildContext context, GroupTipsInfo? tip) {
+    if (tip is! ChangeGroupName || tip.opUser.userID.isEmpty) return null;
+    final operator = tip.opUser;
     return (
       id: operator.userID,
       name: UIKitUtil.memberDisplayName(operator, context: context),
@@ -132,6 +170,7 @@ final class ConversationPeopleNotice extends StatefulWidget {
     required this.parts,
     required this.semanticsPrefix,
     required this.onPersonTap,
+    this.trailing,
     super.key,
   });
 
@@ -143,6 +182,9 @@ final class ConversationPeopleNotice extends StatefulWidget {
 
   /// 宿主按用户 ID 打开个人名片，未接入时仅展示通知。
   final void Function(BuildContext, String)? onPersonTap;
+
+  /// 可跟随通知正文换行的操作，由调用方决定是否显示。
+  final Widget? trailing;
 
   @override
   State<ConversationPeopleNotice> createState() =>
@@ -167,6 +209,8 @@ final class _ConversationPeopleNoticeState
   Widget build(BuildContext context) {
     final colors = context.appColors;
     final linkStyle = TextStyle(color: colors.chatMention);
+    // 合并的提示可能重复提及同一人，保留所有点击区域并只标记一个自动化入口。
+    final identifiedUsers = <String>{};
     return Center(
       // 复用消息列表的留白，姓名与正文在同一段落中连续换行。
       child: Text.rich(
@@ -179,7 +223,9 @@ final class _ConversationPeopleNoticeState
                 TextSpan(
                   text: text,
                   style: linkStyle,
-                  semanticsIdentifier: '${widget.semanticsPrefix}.$id',
+                  semanticsIdentifier: identifiedUsers.add(id)
+                      ? '${widget.semanticsPrefix}.$id'
+                      : null,
                   recognizer: widget.onPersonTap == null
                       ? null
                       : _nameTaps.putIfAbsent(
@@ -189,13 +235,16 @@ final class _ConversationPeopleNoticeState
                                 () => widget.onPersonTap?.call(context, id),
                         ),
                 ),
+            if (widget.trailing case final action?)
+              WidgetSpan(
+                alignment: PlaceholderAlignment.baseline,
+                baseline: TextBaseline.alphabetic,
+                child: action,
+              ),
           ],
         ),
         textAlign: TextAlign.center,
-        style: FontScheme.caption3Regular.copyWith(
-          height: 16 / 12,
-          color: colors.textSecondary,
-        ),
+        style: chatSystemMessageTextStyle(context).copyWith(height: 16 / 12),
       ),
     );
   }

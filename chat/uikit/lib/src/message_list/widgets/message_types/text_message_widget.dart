@@ -11,12 +11,14 @@ import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:tencent_chat_uikit/src/common/utils/uikit_util.dart';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
+import '../../../common/utils/chat_http_links.dart';
 import '../message_actions_scope.dart';
+import 'chat_link_preview_list.dart';
 import 'chat_mention_span.dart';
 
 typedef BackgroundBuilder = Widget Function(Widget child);
 
-/// 为文本、纯表情及通话记录共用气泡和正文排版。
+/// 为文本、纯表情及通话记录共用气泡，普通文本可附加宿主提供的网页预览。
 class TextMessageWidget extends StatefulWidget {
   /// 当前正文及发送状态的数据来源。
   final MessageInfo message;
@@ -89,17 +91,24 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
   /// 每次构建更新按成员身份绑定的点击处理，销毁时统一释放。
   final _mentionTaps = <TapGestureRecognizer>[];
 
-  /// 回收上一棵正文使用的识别器，避免复用旧消息的资料卡目标。
-  void _clearMentionTaps() {
+  /// 正文链接与成员提及共用当前富文本渲染树的手势生命周期。
+  final _urlTaps = <TapGestureRecognizer>[];
+
+  /// 回收上一棵正文的识别器，避免沿用旧消息的联系人或网址。
+  void _clearTextTaps() {
     for (final recognizer in _mentionTaps) {
       recognizer.dispose();
     }
     _mentionTaps.clear();
+    for (final recognizer in _urlTaps) {
+      recognizer.dispose();
+    }
+    _urlTaps.clear();
   }
 
   @override
   void dispose() {
-    _clearMentionTaps();
+    _clearTextTaps();
     super.dispose();
   }
 
@@ -125,22 +134,50 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
         !mentions.single.isAtAll &&
         mentions.single.userID == highlightedUserId &&
         text.trim() == '@${mentions.single.displayName}';
+    // 只有发送链路已确认的普通文本才进入独立的网页读取流程。
+    final linkPreviewLoader = widget.config.loadLinkPreview;
+    final canPreview = payload is TextMessagePayload &&
+        widget.contentBuilder == null &&
+        !widget.isInMergedDetailView &&
+        widget.message.status == MessageStatus.sendSuccess &&
+        linkPreviewLoader != null;
+    final links =
+        canPreview ? chatHttpLinks(text).toList() : const <ChatHttpLink>[];
+    Widget buildBody(bool Function(Uri)? hasPreview) =>
+        _buildTextWithStatusAndTime(
+          colors,
+          text,
+          mentions,
+          highlightedUserId,
+          linkLayout: links.isNotEmpty,
+          hasPreview: hasPreview,
+        );
 
     final content = Container(
       key: widget.bubbleKey,
       constraints: BoxConstraints(
         maxWidth: widget.maxWidth * 0.9,
       ),
-      // 群聊正文按 20 高的文字行排版，气泡上下各保留 10。
-      padding: EdgeInsets.symmetric(
-          horizontal: 14,
-          vertical: singleHighlightedMention
-              ? 6
-              : widget.message.conversationType == ConversationType.group
-                  ? 10
-                  : 8),
-      child: _buildTextWithStatusAndTime(
-          colors, text, mentions, highlightedUserId),
+      // 链接变体使用 10 像素内边距，普通文本保留原有行距和边距。
+      padding: links.isNotEmpty
+          ? const EdgeInsets.all(10)
+          : EdgeInsets.symmetric(
+              horizontal: 14,
+              vertical: singleHighlightedMention
+                  ? 6
+                  : widget.message.conversationType == ConversationType.group
+                      ? 10
+                      : 8),
+      child: links.isEmpty
+          ? buildBody(null)
+          : ChatLinkPreviewList(
+              key: ValueKey(widget.message.msgID),
+              messageId: widget.message.msgID,
+              links: links,
+              load: linkPreviewLoader!,
+              open: _openHttpLink,
+              bodyBuilder: buildBody,
+            ),
     );
 
     final bubble = widget.backgroundBuilder?.call(content) ??
@@ -160,10 +197,17 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
   }
 
   /// 只有实际显示内部时间或状态时才预留间隔，普通正文不保留空白尾槽。
-  Widget _buildTextWithStatusAndTime(SemanticColorScheme colors, String text,
-      List<MentionInfo> mentions, String? highlightedUserId) {
+  Widget _buildTextWithStatusAndTime(
+    SemanticColorScheme colors,
+    String text,
+    List<MentionInfo> mentions,
+    String? highlightedUserId, {
+    required bool linkLayout,
+    bool Function(Uri)? hasPreview,
+  }) {
     final style = FontScheme.caption1Regular.copyWith(
-      height: widget.message.conversationType == ConversationType.group
+      height: !linkLayout &&
+              widget.message.conversationType == ConversationType.group
           ? 20 / 16
           : 1.5,
       color:
@@ -186,7 +230,13 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
           // 通话记录复用外框和状态栏，正文沿用自己的图标与文案。
           child: widget.contentBuilder?.call(style) ??
               _buildTextContent(
-                  colors, style, text, mentions, highlightedUserId),
+                colors,
+                style,
+                text,
+                mentions,
+                highlightedUserId,
+                hasPreview,
+              ),
         ),
         if (indicators.isNotEmpty) ...[
           const SizedBox(width: 8),
@@ -197,8 +247,14 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
   }
 
   /// 保留正文的链接及表情解析，追加 SDK 或归档数据确认的编辑标签。
-  Widget _buildTextContent(SemanticColorScheme colorsTheme, TextStyle style,
-      String text, List<MentionInfo> mentions, String? highlightedUserId) {
+  Widget _buildTextContent(
+    SemanticColorScheme colorsTheme,
+    TextStyle style,
+    String text,
+    List<MentionInfo> mentions,
+    String? highlightedUserId,
+    bool Function(Uri)? hasPreview,
+  ) {
     final config = MessageActionsScope.maybeOf(context)?.config;
     final edited =
         (config?.editedMessageIds.contains(widget.message.msgID) ?? false) ||
@@ -209,10 +265,18 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
       onTapUrl: _launchUrl,
       showAtBackground: true,
       spaceMessageEmoji: true,
+      linkifyHttpUrls: widget.config.onOpenTextLink != null,
+      hasHttpLinkPreview: hasPreview,
+      httpLinkColor: context.appColors.chatLink,
+      httpLinkRecognizer: (uri) {
+        final tap = TapGestureRecognizer()..onTap = () => _openHttpLink(uri);
+        _urlTaps.add(tap);
+        return tap;
+      },
     );
     final editedStyle =
         TextStyle(fontSize: 12, color: context.appColors.chatMessageSecondary);
-    _clearMentionTaps();
+    _clearTextTaps();
     if (mentions.isNotEmpty) {
       final children = <InlineSpan>[];
       var offset = 0;
@@ -275,7 +339,13 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
   }
 
   void _launchUrl(String url) async {
-    final uri = Uri.parse(url);
+    final uri = Uri.tryParse(url);
+    if (uri == null) return;
+    final open = widget.config.onOpenTextLink;
+    if (open != null && (uri.scheme == 'http' || uri.scheme == 'https')) {
+      open(context, uri);
+      return;
+    }
     if (await canLaunchUrl(uri)) {
       await launchUrl(uri);
     } else {
@@ -283,7 +353,18 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
     }
   }
 
+  /// 原文字链接和卡片都交给同一个宿主行动入口。
+  void _openHttpLink(Uri uri) {
+    final open = widget.config.onOpenTextLink;
+    if (open != null) {
+      open(context, uri);
+    } else {
+      _launchUrl(uri.toString());
+    }
+  }
+
   String _getContentSpan(String text, SemanticColorScheme colors) {
+    if (widget.config.onOpenTextLink != null) return text;
     String contentData = "";
     Iterable<RegExpMatch> matches = UIKitUtil.urlReg.allMatches(text);
 

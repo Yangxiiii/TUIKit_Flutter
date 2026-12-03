@@ -6,7 +6,6 @@ import '../utils/big_file_message.dart';
 import 'package:app_ui/app_ui.dart';
 import '../utils/conversation_notice.dart';
 import '../utils/group_announcement_message.dart';
-import '../utils/message_utils.dart';
 import '../utils/oa_announcement_message.dart';
 import 'message_types/group_announcement_message_card.dart';
 import 'message_types/oa_announcement_message_card.dart';
@@ -416,17 +415,34 @@ class _MessageBubbleState extends State<MessageBubble> {
         backgroundBuilder(withReactionBar(child));
 
     if (widget.message.status == MessageStatus.revoked) {
-      final scope = MessageRecallScope.maybeOf(context);
-      if (scope != null) {
-        // 群管理员也可能撤回成员消息，群提示继续使用实际操作人和撤回原因。
-        final text = widget.message.conversationType == ConversationType.group
-            ? MessageUtil.getRevokeDisplayString(widget.message, context)
-            : chatMessageRecallText(widget.message, context: context);
+      // 公告撤回复用群聊撤回提示的排版，只提供固定文案，不传入操作人或重新编辑入口。
+      if (OaAnnouncementMessage.isRecalled(
+        widget.message,
+        conversationId: widget.conversationID,
+        isAnnouncementConversation: widget.config.isAnnouncementConversation,
+      )) {
         return MessageRecallNotice(
           messageId: widget.message.msgID,
-          text: text,
-          editableUntil: scope.config.editableUntil(widget.message.msgID),
-          onReedit: () => scope.onReedit(widget.message.msgID),
+          text: OaAnnouncementMessage.recalledText,
+        );
+      }
+      final scope = MessageRecallScope.maybeOf(context);
+      final group = widget.message.conversationType == ConversationType.group;
+      final onOperatorTap = widget.config.onGroupInfoOperatorTap;
+      // 历史消息也能打开撤回人名片，重新编辑资格仍随宿主作用域提供。
+      if (scope != null || (group && onOperatorTap != null)) {
+        final recall = group
+            ? chatGroupRecallPresentation(widget.message, context: context)
+            : null;
+        return MessageRecallNotice(
+          messageId: widget.message.msgID,
+          text: recall?.text ??
+              chatMessageRecallText(widget.message, context: context),
+          operator: recall?.operator,
+          onOperatorTap: group ? onOperatorTap : null,
+          editableUntil: scope?.config.editableUntil(widget.message.msgID),
+          onReedit:
+              scope == null ? null : () => scope.onReedit(widget.message.msgID),
         );
       }
       return SystemMessageWidget(
@@ -690,6 +706,8 @@ class _MessageBubbleState extends State<MessageBubble> {
                 widget.message.msgID.isEmpty
             ? null
             : 'tim.reply.quote.${Uri.encodeComponent(widget.message.msgID)}',
+        compactDividerColor:
+            widget.isSelf ? context.appColors.textTertiary : null,
         maxWidth: quoteWidth,
         onTap: widget.onQuotePreviewTap != null
             ? () => widget.onQuotePreviewTap!(widget.message)

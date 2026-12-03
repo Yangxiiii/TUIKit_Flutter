@@ -18,7 +18,7 @@ void publishSentChatMessage(String conversationId, MessageInfo message) {
 typedef ChatMediaSender = Future<CompletionHandler> Function(
     ChatMediaSendRequest request);
 
-/// 选择器交还独立文件消息，不包含富文本草稿。
+/// 选择器交还待逐条转发的 SDK 历史消息，以及待上传的本机文件消息。
 typedef ChatFileSelector = Future<List<MessageInfo>> Function(
     BuildContext context);
 

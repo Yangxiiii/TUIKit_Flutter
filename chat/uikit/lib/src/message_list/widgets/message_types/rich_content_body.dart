@@ -181,7 +181,7 @@ final class RichContentBody extends StatelessWidget {
     );
   }
 
-  /// 回执与正文同一行，长正文保留折行，后续图片继续独立占行。
+  /// 气泡中的链接使用设计蓝。回执附在正文末尾，后续图片继续独立占行。
   Widget _buildRichText(
       String text, TextStyle style, int index, Widget? receipt) {
     final source = message;
@@ -189,6 +189,7 @@ final class RichContentBody extends StatelessWidget {
     final body = RichContentMarkdown(
       data: text,
       textStyle: style,
+      useChatLinkColor: !standalone,
       mentions: message == null
           ? const []
           : MessageMentions.read(message!, text, index),

@@ -3,6 +3,7 @@ import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 import '../message_input/chat_media_sender.dart';
+import 'chat_link_preview.dart';
 import 'message_forward_config.dart';
 import 'utils/group_announcement_message.dart';
 import 'utils/conversation_notice.dart';
@@ -33,6 +34,12 @@ abstract class MessageListConfigProtocol {
   /// 宿主可渲染已识别的自定义正文；返回空值时继续用原有气泡。
   Widget? Function(BuildContext, MessageInfo, double)? get customContentBuilder;
 
+  /// 当前聊天窗口的网页资料读取入口，返回空值时只展示原链接。
+  Future<ChatLinkPreview?> Function(Uri)? get loadLinkPreview;
+
+  /// 正文网址与预览卡片共用的跳转入口，缺省时保持已有链接行为。
+  void Function(BuildContext, Uri)? get onOpenTextLink;
+
   /// 双侧布局中，匹配的卡片保留发送侧头像，省略昵称和对侧头像留白。
   /// 发送侧头像沿用普通消息的位置和间距。
   bool Function(MessageInfo)? get useStandaloneCardLayout;
@@ -46,14 +53,11 @@ abstract class MessageListConfigProtocol {
   /// 宿主接管云端表情提交和对应展示，缺省时继续使用原生回应。
   ChatMessageReactionConfig? get reactionConfig;
 
-  /// 建群与群资料变更通知中的个人名片由宿主打开。
+  /// 建群、群资料变更及群消息撤回通知中的个人名片由宿主打开。
   void Function(BuildContext, String)? get onGroupInfoOperatorTap;
 
   /// 点击手机号查看通知的姓名时，交给宿主按载荷中的用户 ID 打开名片。
   void Function(BuildContext context, String userId)? get onPhoneViewPersonTap;
-
-  /// 宿主当前群角色是否允许显示退群与移出通知。
-  bool get showGroupDepartureNotices;
 
   /// 成员进退群及管理员变更通知共用宿主的姓名样式和名片入口。
   Widget Function(BuildContext, ConversationNotice)?
@@ -93,6 +97,9 @@ abstract class MessageListConfigProtocol {
 
   /// 宿主提供公告业务阅读状态；为空或返回 null 表示尚无状态，不能用会话未读推断。
   bool? Function(String id)? get oaAnnouncementReadStatus;
+
+  /// 宿主已识别的公告会话，用于显示缺少原载荷的公告撤回提示。
+  bool get isAnnouncementConversation;
 
   /// 本账号已确认的本机删除标识，阻止SDK窗口与进程快照重新呈现旧记录。
   Set<String> get hiddenMessageIDs;
@@ -186,11 +193,7 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   @override
   final Widget Function(BuildContext, MessageInfo, Widget)? senderNameWrapper;
 
-  /// 群聊宿主按已确认的群角色设置，独立 UIKit 实例沿用已有显示方式。
-  @override
-  final bool showGroupDepartureNotices;
-
-  /// 宿主负责成员变动通知的姓名格式和名片动作，UIKit 继续处理事件受众。
+  /// 宿主负责已收到的成员变动通知的姓名格式和名片动作。
   @override
   final Widget Function(BuildContext, ConversationNotice)?
       groupMemberNoticeBuilder;
@@ -220,7 +223,7 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   @override
   final ChatMessageReactionConfig? reactionConfig;
 
-  /// 按建群或群资料变更通知中的用户 ID 打开名片。
+  /// 按建群、群资料变更或群消息撤回通知中的用户 ID 打开名片。
   @override
   final void Function(BuildContext, String)? onGroupInfoOperatorTap;
 
@@ -270,6 +273,11 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   /// 仅消费宿主已获取的阅读状态，UIKit 不发起业务请求或保存第二份状态。
   @override
   final bool? Function(String id)? oaAnnouncementReadStatus;
+
+  /// 仅在公告窗口对缺少原载荷的撤回记录应用公告文案。
+  @override
+  final bool isAnnouncementConversation;
+
   @override
   final Set<String> hiddenMessageIDs;
 
@@ -294,6 +302,14 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   final ChatFileIconBuilder? fileIconBuilder;
   @override
   final ChatFileDownloader? fileDownloader;
+
+  /// 仅普通聊天由宿主提供链接解析，其他消息展示入口保持原行为。
+  @override
+  final Future<ChatLinkPreview?> Function(Uri)? loadLinkPreview;
+
+  /// 宿主统一处理外部打开、节流和失败提示。
+  @override
+  final void Function(BuildContext, Uri)? onOpenTextLink;
   final double? _userTextBubbleCornerRadius;
   final String? _userAlignment;
   final bool? _userIsShowTimeMessage;
@@ -431,7 +447,6 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
     this.customContentBuilder,
     this.useStandaloneCardLayout,
     this.senderNameWrapper,
-    this.showGroupDepartureNotices = true,
     this.groupMemberNoticeBuilder,
     this.groupSenderName,
     this.groupSenderNameBuilder,
@@ -453,6 +468,7 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
     this.onGroupCallBubbleTap,
     this.onOaAnnouncementTap,
     this.oaAnnouncementReadStatus,
+    this.isAnnouncementConversation = false,
     this.hiddenMessageIDs = const {},
     this.videoPlayIcon,
     this.imageLoadingPlaceholder,
@@ -461,6 +477,8 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
     this.fileTransfers = const {},
     this.fileIconBuilder,
     this.fileDownloader,
+    this.loadLinkPreview,
+    this.onOpenTextLink,
     double? textBubbleCornerRadius,
     String? alignment,
     bool? isShowTimeMessage,

@@ -1,9 +1,11 @@
 import 'dart:convert';
 
+import 'package:app_ui/app_ui.dart' show AppIcons;
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_actions_scope.dart';
+import 'package:tencent_chat_uikit/src/message_list/widgets/message_recall_notice.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/oa_announcement_message_card.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 
@@ -47,6 +49,42 @@ MessageInfo _message(
     );
 
 void main() {
+  testWidgets('撤回公告复用群聊撤回样式，消息行和摘要只显示固定文案', (tester) async {
+    final recalled = _message(_wire(), status: MessageStatus.revoked)
+      ..revokeReason = '服务端撤回原因';
+    final stripped = MessageInfo(
+      conversationType: ConversationType.c2c,
+      status: MessageStatus.revoked,
+      to: '@RBT#notice',
+    );
+    for (final message in [recalled, stripped]) {
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: MessageBubble(
+            message: message,
+            conversationID: 'c2c_@RBT#notice',
+            isSelf: false,
+            maxWidth: 310,
+            messageListStore: null,
+            config: const ChatMessageListConfig(),
+          ),
+        ),
+      ));
+      final notice = find.byType(MessageRecallNotice);
+      expect(notice, findsOneWidget);
+      expect(
+        find.descendant(of: notice, matching: find.text('公告已被撤回')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('重新编辑'), findsNothing);
+      expect(find.text(_title), findsNothing);
+      expect(find.text('查看详情'), findsNothing);
+      expect(find.textContaining('服务端撤回原因'), findsNothing);
+      final context = tester.element(find.byType(MessageBubble));
+      expect(MessageUtil.getMessageAbstract(message, context), '公告已被撤回');
+    }
+  });
+
   test('公告标题与摘要独立，长 ID 原样保留且不限制后台账号', () {
     final notification = OaAnnouncementMessage.fromConversation(
       _message(_wire(), sender: 'another-backend'),
@@ -249,6 +287,18 @@ void main() {
       expect(queried, _id);
       expect(
           find.text(read == null ? '—' : (read ? '已读' : '未读')), findsOneWidget);
+      if (read != null) {
+        final label = tester.widget<Text>(find.text(read ? '已读' : '未读'));
+        final icon = tester.widget<Icon>(
+          find.byIcon(read ? AppIcons.read : AppIcons.unread),
+        );
+        expect(label.style?.color, const Color(0xFF8E8E99));
+        expect(
+            icon.color,
+            read
+                ? const Color(0xFF1C9B3C)
+                : const Color.fromRGBO(60, 60, 67, 0.3));
+      }
     }
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(

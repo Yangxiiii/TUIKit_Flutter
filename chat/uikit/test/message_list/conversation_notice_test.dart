@@ -1,11 +1,12 @@
 import 'dart:convert';
 
-import 'package:app_ui/app_ui.dart' show AppColorBuildContext;
+import 'package:app_ui/app_ui.dart' show AppColorBuildContext, AppThemeFactory;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/message_selection_policy.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
 
 const _operator = {'userId': 'u001', 'nameSnapshot': '张三'};
 const _member = {'userId': 'u002', 'nameSnapshot': '李四'};
@@ -36,6 +37,67 @@ MessageInfo _custom(String id, String data, {MessageSenderInfo? from}) =>
     );
 
 void main() {
+  testWidgets('腾讯群主转让提示使用成员快照，两个姓名分别打开名片', (tester) async {
+    final message = MessageInfo(
+      msgID: 'transfer',
+      messageType: MessageType.tips,
+      status: MessageStatus.sendSuccess,
+      conversationType: ConversationType.group,
+      to: 'group',
+      rawMessage: V2TimMessage.fromJson({
+        'message_risk_type_identified': 0,
+        'message_elem_array': [
+          {
+            'elem_type': 5,
+            'group_tips_elem_group_id': 'group',
+            'group_tips_elem_tip_type': 6,
+            'group_tips_elem_changed_group_memberinfo_array': [
+              {
+                'group_member_info_identifier': 'u002',
+                'group_member_info_nick_name': '李四',
+              },
+            ],
+          },
+        ],
+      }),
+      messagePayload: TipsMessagePayload(groupTips: [
+        ChangeGroupOwner(
+          opUser: GroupMember(userID: 'u001', nickname: '张三'),
+          groupOwner: 'u002',
+        ),
+      ]),
+    );
+    final tapped = <String>[];
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: SystemMessageWidget(
+          message: message,
+          onOperatorTap: (_, id) => tapped.add(id),
+        ),
+      ),
+    ));
+
+    final notification = find.text('张三 将群主转让给 李四', findRichText: true);
+    final paragraph = tester.renderObject<RenderParagraph>(notification);
+    final semantics = tester
+        .getSemantics(notification)
+        .debugListChildrenInOrder(DebugSemanticsDumpOrder.traversalOrder);
+    expect(find.byType(ConversationPeopleNotice), findsOneWidget);
+    expect(paragraph.textAlign, TextAlign.center);
+    for (final (name, id) in [('张三', 'u001'), ('李四', 'u002')]) {
+      final node = semantics.singleWhere(
+        (node) => node.identifier == 'tim.groupOwnerTransfer.transfer.$id',
+      );
+      expect(node.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+      final offset = paragraph.text.toPlainText().indexOf(name);
+      final boxes = paragraph.getBoxesForSelection(
+        TextSelection(baseOffset: offset, extentOffset: offset + name.length),
+      );
+      await tester.tapAt(paragraph.localToGlobal(boxes.first.toRect().center));
+    }
+    expect(tapped, ['u001', 'u002']);
+  });
+
   testWidgets('手机号查看提示的两个同名用户打开各自的名片', (tester) async {
     const name = '杨洋阳(一只羊)';
     const text = '$name 查看了 $name 的手机号';
@@ -183,7 +245,7 @@ void main() {
         isEmpty);
   });
 
-  testWidgets('邀请与踢人共用通知构建器，关闭离群提示时仍显示邀请', (tester) async {
+  testWidgets('收到的邀请、移出与退群通知都交给成员通知构建器', (tester) async {
     final invite = _custom(
       'invite',
       _encode(
@@ -204,31 +266,34 @@ void main() {
           },
           eventId: 'removal'),
     );
-    Widget view({required bool showDeparture}) => MaterialApp(
-          home: Scaffold(
-            body: Column(children: [
-              for (final message in [invite, removal])
-                MessageItem(
-                  message: message,
-                  conversationID: 'group_test',
-                  isGroup: true,
-                  maxWidth: 360,
-                  config: ChatMessageListConfig(
-                    showGroupDepartureNotices: showDeparture,
-                    groupMemberNoticeBuilder: (_, notice) => Text(
-                      notice.groupMemberParts().map((part) => part.text).join(),
-                      key: ValueKey(notice.eventId),
-                    ),
-                  ),
-                  messageListStore: _NoticeListStore(),
-                  isHighlighted: false,
+    final departure = _custom(
+      'departure',
+      _encode('group.member_left', {'member': _member}, eventId: 'departure'),
+    );
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Column(children: [
+          for (final message in [invite, removal, departure])
+            MessageItem(
+              message: message,
+              conversationID: 'group_test',
+              isGroup: true,
+              maxWidth: 360,
+              config: ChatMessageListConfig(
+                groupMemberNoticeBuilder: (_, notice) => Text(
+                  notice.groupMemberParts().map((part) => part.text).join(),
+                  key: ValueKey(notice.eventId),
                 ),
-            ]),
-          ),
-        );
-    await tester.pumpWidget(view(showDeparture: true));
+              ),
+              messageListStore: _NoticeListStore(),
+              isHighlighted: false,
+            ),
+        ]),
+      ),
+    ));
     expect(find.text('张三 邀请 李四 加入了群组'), findsOneWidget);
     expect(find.text('张三 将 李四 移出了群组'), findsOneWidget);
+    expect(find.text('李四 退出了群组'), findsOneWidget);
     expect(
       ConversationNotice.fromMessage(invite)!
           .groupMemberParts()
@@ -236,9 +301,6 @@ void main() {
           .whereType<String>(),
       ['u001', 'u002'],
     );
-    await tester.pumpWidget(view(showDeparture: false));
-    expect(find.byKey(const ValueKey('invite')), findsOneWidget);
-    expect(find.byKey(const ValueKey('removal')), findsNothing);
   });
 
   testWidgets('建群通知居中换行，发起人和每个受邀人按各自 ID 打开名片', (tester) async {
@@ -308,7 +370,7 @@ void main() {
     expect(tapped, ['u001', 'u002', 'u003']);
     expect(
       ConversationNotice.fromMessage(message)?.textFor('u001'),
-      '你 发起群聊，并邀请 李四、$longName 加入此群',
+      '张三 发起群聊，并邀请 李四、$longName 加入此群',
     );
   });
 
@@ -350,7 +412,6 @@ void main() {
             isGroup: true,
             maxWidth: 360,
             config: ChatMessageListConfig(
-              showGroupDepartureNotices: false,
               groupMemberNoticeBuilder: (_, notice) {
                 final parts = notice.groupMemberParts();
                 people.addAll(
@@ -371,7 +432,7 @@ void main() {
         expected,
       );
       expect(ConversationNotice.fromMessage(message)?.textFor('u002'),
-          '张三 将 你 $ending');
+          '张三 将 李四 $ending');
       expect(ConversationNotice.hidesMessage(native), isTrue);
       expect(
         ConversationNotice.visibleMessages([
@@ -521,9 +582,8 @@ void main() {
     expect(MessageUtil.getMessageAbstract(avatarOnly, context), '张三 修改了群头像');
   });
 
-  testWidgets('原生描述提示可见，同一事件的后端副本只展示一次', (tester) async {
+  testWidgets('群聊和摘要过滤两种来源的群描述提示，混合事件保留改名', (tester) async {
     final operator = GroupMember(userID: 'u001', nickname: '张三');
-    final timestamp = DateTime.parse(_time).millisecondsSinceEpoch ~/ 1000;
     final avatar =
         ChangeGroupAvatar(opUser: operator, groupAvatar: 'avatar.png');
     final change = ChangeGroupIntroduction(
@@ -532,15 +592,17 @@ void main() {
     );
     final native = MessageInfo(
       msgID: 'native-description',
-      timestamp: timestamp,
       messageType: MessageType.tips,
       messagePayload: TipsMessagePayload(groupTips: [change]),
     );
     final mixed = MessageInfo(
       msgID: 'mixed-description',
-      timestamp: timestamp,
       messageType: MessageType.tips,
-      messagePayload: TipsMessagePayload(groupTips: [avatar, change]),
+      messagePayload: TipsMessagePayload(groupTips: [
+        avatar,
+        change,
+        ChangeGroupName(opUser: operator, groupName: '产品群'),
+      ]),
     );
     final backend = _custom(
       'server-description',
@@ -549,33 +611,33 @@ void main() {
         'newDescription': '产品讨论',
       }),
     );
-    final earlier = _custom(
-      'earlier-description',
+    final cleared = _custom(
+      'cleared-description',
       _encode(
         'group.description_changed',
-        {'operator': _operator, 'newDescription': '产品讨论'},
-        eventId: 'earlier',
-        time: '2026-11-13T17:59:59+08:00',
+        {'operator': _operator, 'newDescription': ''},
+        eventId: 'cleared',
       ),
     );
 
-    expect(ConversationNotice.hidesNativeMessage(native), isFalse);
+    expect(ConversationNotice.hidesNativeMessage(native), isTrue);
+    expect(ConversationNotice.hidesMessage(backend), isTrue);
+    expect(ConversationNotice.hidesMessage(mixed), isFalse);
     expect(
       ConversationNotice.hidesNativeMessage(native, inChatWindow: true),
-      isFalse,
-    );
-    expect(ConversationNotice.visibleMessages([native]), [native]);
-    expect(ConversationNotice.visibleMessages([backend]), [backend]);
-    expect(ConversationNotice.visibleMessages([backend, native]), [native]);
-    expect(ConversationNotice.visibleMessages([mixed, backend]), [mixed]);
-    expect(
-      ConversationNotice.visibleMessages([native, earlier]),
-      [native, earlier],
-    );
-    expect(
-      ConversationNotice.fromMessage(backend)
-          ?.matchesNativeDescriptionIn([mixed]),
       isTrue,
+    );
+    expect(
+      ConversationNotice.hidesMessage(backend, inChatWindow: true),
+      isTrue,
+    );
+    expect(
+      ConversationNotice.visibleMessages([native, backend, cleared]),
+      isEmpty,
+    );
+    expect(
+      ConversationNotice.visibleMessages([backend, mixed, native]),
+      [mixed],
     );
 
     final tapped = <String>[];
@@ -590,16 +652,19 @@ void main() {
 
     expect(
       find.textContaining('更新了群描述：产品讨论', findRichText: true),
-      findsOneWidget,
+      findsNothing,
     );
     expect(find.textContaining('修改了群头像', findRichText: true), findsNothing);
+    expect(find.textContaining('产品群', findRichText: true), findsOneWidget);
     await tester.tap(find.text('张三'));
     expect(tapped, ['u001']);
     final context = tester.element(find.byType(Scaffold));
+    for (final hidden in [native, backend, cleared]) {
+      expect(MessageUtil.groupInfoNotice(hidden, context), isNull);
+      expect(MessageUtil.getMessageAbstract(hidden, context), isEmpty);
+    }
     expect(
-      MessageUtil.getMessageAbstract(native, context),
-      '张三 更新了群描述：产品讨论',
-    );
+        MessageUtil.groupInfoNotice(mixed, context)?.text, '张三 将群名称修改为 “产品群”');
   });
 
   testWidgets('欢迎语居中并强调群名，摘要省略投递账号，系统行不响应多选', (tester) async {
@@ -656,6 +721,9 @@ void main() {
     expect(paragraph.textAlign, TextAlign.center);
     expect(tester.getCenter(welcome).dx, tester.getCenter(messageRow).dx);
     expect(paragraph.style!.color, colors.textSecondary);
+    expect(paragraph.style!.fontFamily, AppThemeFactory.fontFamily);
+    expect(paragraph.style!.fontSize, 12);
+    expect(paragraph.style!.fontWeight, FontWeight.w400);
     expect(spans.map((span) => span.text), ['欢迎加入 ', '再遇欢大厅', ' 群组']);
     expect(spans[1].style!.color, colors.chatMention);
     expect(spans[1].recognizer, isNull);
@@ -675,7 +743,7 @@ void main() {
     expect(selections, 0);
   });
 
-  testWidgets('群名称和描述提示的操作人打开同一名片', (tester) async {
+  testWidgets('群名称提示的操作人可打开名片', (tester) async {
     final rename = MessageInfo(
       msgID: 'rename',
       messageType: MessageType.tips,
@@ -686,57 +754,31 @@ void main() {
         ),
       ]),
     );
-    final nativeDescription = MessageInfo(
-      msgID: 'native-description',
-      messageType: MessageType.tips,
-      messagePayload: TipsMessagePayload(groupTips: [
-        ChangeGroupIntroduction(
-          opUser: GroupMember(userID: 'u001', nickname: '张三'),
-          groupIntroduction: '产品讨论',
-        ),
-      ]),
-    );
-    final description = _custom(
-      'description',
-      _encode('group.description_changed', {
-        'operator': _operator,
-        'newDescription': '产品讨论',
-      }),
-    );
     final tapped = <String>[];
     final store = _NoticeListStore();
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(
-        body: Column(children: [
-          for (final message in [rename, nativeDescription, description])
-            MessageItem(
-              message: message,
-              conversationID: 'group_test',
-              isGroup: true,
-              maxWidth: 360,
-              config: ChatMessageListConfig(
-                onGroupInfoOperatorTap: (_, id) => tapped.add(id),
-              ),
-              messageListStore: store,
-              isHighlighted: false,
-            ),
-        ]),
+        body: MessageItem(
+          message: rename,
+          conversationID: 'group_test',
+          isGroup: true,
+          maxWidth: 360,
+          config: ChatMessageListConfig(
+            onGroupInfoOperatorTap: (_, id) => tapped.add(id),
+          ),
+          messageListStore: store,
+          isHighlighted: false,
+        ),
       ),
     ));
 
-    final names = find.text('张三');
-    expect(names, findsNWidgets(3));
-    for (final index in [0, 1, 2]) {
-      await tester.tap(names.at(index));
-    }
-    expect(tapped, ['u001', 'u001', 'u001']);
-    expect(
-      ConversationNotice.fromMessage(description)?.textFor('u001'),
-      '张三 更新了群描述：产品讨论',
-    );
+    final name = find.text('张三');
+    expect(name, findsOneWidget);
+    await tester.tap(name);
+    expect(tapped, ['u001']);
   });
 
-  test('按成员 ID 替换本人并保留去重后的顺序', () {
+  test('群成员通知对本人也保留姓名并按成员 ID 去重', () {
     final raw = _encode('group.members_removed', {
       'operator': _operator,
       'members': [
@@ -746,8 +788,8 @@ void main() {
       ],
     });
     final notice = ConversationNotice.tryParse(raw)!;
-    expect(notice.textFor('u001'), '你 将 李四、李四 移出了群组');
-    expect(notice.textFor('u002'), '张三 将 你、李四 移出了群组');
+    expect(notice.textFor('u001'), '张三 将 李四、李四 移出了群组');
+    expect(notice.textFor('u002'), '张三 将 李四、李四 移出了群组');
     expect(canSelectChatMessage(_custom('notice', raw)), isFalse);
   });
 

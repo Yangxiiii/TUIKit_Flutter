@@ -1,8 +1,33 @@
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:tencent_chat_uikit/src/navigation/chat_uikit_navigation.dart';
 import '../file_picker/file_picker_platform.dart';
 import 'video_player_widget.dart';
+
+/// 检查缓存完整性；iOS 另外由 AVFoundation 确认文件能作为有画面的视频打开。
+Future<bool> canPlayLocalVideo(String? path, {int expectedBytes = 0}) async {
+  if (path == null || path.isEmpty) return false;
+  try {
+    final stat = File(path).statSync();
+    if (stat.type != FileSystemEntityType.file ||
+        stat.size <= 0 ||
+        (expectedBytes > 0 && stat.size != expectedBytes)) {
+      return false;
+    }
+    if (defaultTargetPlatform != TargetPlatform.iOS) return true;
+    return await const MethodChannel('tencent_chat_uikit')
+            .invokeMethod<bool>('canPlayLocalVideo', path) ==
+        true;
+  } on FileSystemException {
+    return false;
+  } on PlatformException {
+    return false;
+  } on MissingPluginException {
+    return false;
+  }
+}
 
 class VideoData {
   final String? localPath;

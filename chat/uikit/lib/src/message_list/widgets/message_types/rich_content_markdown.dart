@@ -1,5 +1,6 @@
 import '../../../emoji_picker/emoji_manager.dart';
 import '../../../message_input/mention/mention_info.dart';
+import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
@@ -18,6 +19,9 @@ class RichContentMarkdown extends StatelessWidget {
   /// 继承当前气泡的字号与前景色。
   final TextStyle textStyle;
 
+  /// 气泡链接使用设计蓝且不自动加下划线，独立正文沿用原链接样式。
+  final bool useChatLinkColor;
+
   /// 已按当前块原文验证的提及定位。
   final List<MentionInfo> mentions;
 
@@ -34,6 +38,7 @@ class RichContentMarkdown extends StatelessWidget {
     super.key,
     required this.data,
     required this.textStyle,
+    this.useChatLinkColor = false,
     this.mentions = const [],
     this.highlightedMentionUserId,
     this.onMentionTap,
@@ -42,13 +47,18 @@ class RichContentMarkdown extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final linkColor = useChatLinkColor ? context.appColors.chatLink : null;
     final style = MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
       p: textStyle,
       pPadding: EdgeInsets.zero,
       blockquote: textStyle,
       // 代码块保留背景与排版，字体与消息正文一致。
       code: textStyle,
-      a: textStyle.copyWith(decoration: TextDecoration.underline),
+      a: textStyle.copyWith(
+        color: linkColor,
+        decoration:
+            useChatLinkColor ? TextDecoration.none : TextDecoration.underline,
+      ),
       blockSpacing: 4,
     );
     // 仅在 Markdown 的展示副本置入无语法标记的令牌；原文与消息位置始终保留。
@@ -66,6 +76,7 @@ class RichContentMarkdown extends StatelessWidget {
     }
     final inlineBuilder = _InlineFormatBuilder(
       textStyle,
+      linkColor,
       mentionsByToken,
       highlightedMentionUserId,
       onMentionTap,
@@ -135,6 +146,7 @@ final class _MentionSyntax extends md.InlineSyntax {
 class _InlineFormatBuilder extends MarkdownElementBuilder {
   _InlineFormatBuilder(
       this.baseStyle,
+      this.linkColor,
       this.mentions,
       this.highlightedMentionUserId,
       this.onMentionTap,
@@ -155,12 +167,16 @@ class _InlineFormatBuilder extends MarkdownElementBuilder {
   /// 段落未提供父级样式时沿用聊天正文样式。
   final TextStyle baseStyle;
 
+  /// 气泡中的链接色，向下传给嵌套格式。
+  final Color? linkColor;
+
   @override
   Widget? visitElementAfterWithContext(BuildContext context, md.Element element,
           TextStyle? preferredStyle, TextStyle? parentStyle) =>
       _InlineFormattedText(
         element: element,
         style: parentStyle ?? baseStyle,
+        linkColor: linkColor,
         mentions: mentions,
         highlightedMentionUserId: highlightedMentionUserId,
         onMentionTap: onMentionTap,
@@ -173,6 +189,7 @@ class _InlineFormattedText extends StatefulWidget {
   const _InlineFormattedText({
     required this.element,
     required this.style,
+    required this.linkColor,
     required this.mentions,
     required this.highlightedMentionUserId,
     required this.onMentionTap,
@@ -197,6 +214,9 @@ class _InlineFormattedText extends StatefulWidget {
   /// 当前段落继承的文字样式，不缓存主题颜色。
   final TextStyle style;
 
+  /// 仅覆盖锚点和链接子节点的颜色。
+  final Color? linkColor;
+
   @override
   State<_InlineFormattedText> createState() => _InlineFormattedTextState();
 }
@@ -214,6 +234,7 @@ class _InlineFormattedTextState extends State<_InlineFormattedText> {
       context,
       widget.element,
       widget.style,
+      linkColor: widget.linkColor,
       linkRecognizer: _newLinkRecognizer,
       mentionSpan: widget.mentions.isEmpty ? null : _mentionSpan,
     ));

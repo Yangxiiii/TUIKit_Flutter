@@ -31,6 +31,17 @@ final richContentAttachmentTokenPattern = RegExp(
 String richContentAttachmentToken(int id) =>
     '$richContentAttachmentTokenStart$id$richContentAttachmentTokenEnd';
 
+/// 标题共用单行与 40 字素限制，组字结束后再截断，并由调用方检验整份草稿的字节数。
+List<TextInputFormatter> richContentTitleInputFormatters(
+        TextInputFormatFunction limitBytes) =>
+    [
+      FilteringTextInputFormatter.singleLineFormatter,
+      LengthLimitingTextInputFormatter(40,
+          maxLengthEnforcement:
+              MaxLengthEnforcement.truncateAfterCompositionEnds),
+      TextInputFormatter.withFunction(limitBytes),
+    ];
+
 /// 按发送协议预算截断本次输入，保留原有前后文、完整字素和附件令牌。
 TextEditingValue limitRichContentInput(
   TextEditingValue before,
@@ -201,6 +212,9 @@ String richContentClipboardFragment(
 
 /// 保存编辑器标题与有序正文块，并在发送前生成自定义消息协议。
 final class RichContentDraft {
+  /// 一条富文本消息内的图片和视频共用的数量上限。
+  static const maxMedia = 9;
+
   /// 标题按纯文本处理，发送时编码为加粗 Markdown 首段。
   final String title;
 
@@ -358,9 +372,19 @@ final class RichContentDraft {
   /// 恰好等于上限仍可发送。
   bool get isOverByteLimit => byteCount > messageTextByteLimit;
 
+  /// 图片和视频占用同一额度，准备中和失败占位在删除前仍占名额。
+  int get mediaCount => blocks
+      .whereType<RichContentDraftAttachmentBlock>()
+      .where((block) => block.attachment.isInlineMedia)
+      .length;
+
+  /// 旧草稿可能已超过新上限，删到上限以下后才能继续选择。
+  int get remainingMediaCount => (maxMedia - mediaCount).clamp(0, maxMedia);
+
   /// 只有正文未超限且全部附件取得合法远端地址，才可提交给 SDK。
   bool get canSend =>
       hasContent &&
+      mediaCount <= maxMedia &&
       blocks.whereType<RichContentDraftAttachmentBlock>().every(
             (block) => block.isReadyToSend,
           ) &&
@@ -369,6 +393,7 @@ final class RichContentDraft {
   /// 上传重试和旧气泡共用：本地附件须可上传，已知内容不能超过上限。
   bool get canSubmit =>
       hasContent &&
+      mediaCount <= maxMedia &&
       !isOverByteLimit &&
       blocks.whereType<RichContentDraftAttachmentBlock>().every((block) =>
           block.status != RichContentAttachmentStatus.preparing &&

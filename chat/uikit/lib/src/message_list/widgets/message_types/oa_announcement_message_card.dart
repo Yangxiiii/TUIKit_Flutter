@@ -130,14 +130,16 @@ final class OaAnnouncementMessageCard extends StatelessWidget {
                   Icon(
                     isRead! ? AppIcons.read : AppIcons.unread,
                     size: 16,
-                    color: colors.textTertiary,
+                    color: isRead!
+                        ? colors.groupReadReceipt
+                        : colors.textTertiary,
                   ),
                   const SizedBox(width: 2),
                 ],
                 Text(
                   isRead == null ? '—' : (isRead! ? '已读' : '未读'),
                   style: TextStyle(
-                    color: colors.textTertiary,
+                    color: colors.chatAnnouncementReadLabel,
                     fontSize: 14,
                     height: 20 / 14,
                   ),

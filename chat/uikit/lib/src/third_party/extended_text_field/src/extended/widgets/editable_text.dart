@@ -173,6 +173,11 @@ class ExtendedEditableTextState extends _EditableTextState {
     _isTransferringKeyboardFocus = _hasFocus && _hasInputConnection;
     target.requestFocus();
     if (!_isTransferringKeyboardFocus) return;
+    _finishKeyboardFocusTransfer();
+  }
+
+  /// 焦点监听处理完毕后关闭旧连接，此时接收方已成为系统输入客户端。
+  void _finishKeyboardFocusTransfer() {
     scheduleMicrotask(() {
       _isTransferringKeyboardFocus = false;
       if (mounted && !_hasFocus) {
@@ -185,6 +190,22 @@ class ExtendedEditableTextState extends _EditableTextState {
   void _openOrCloseInputConnectionIfNeeded() {
     // 焦点管理器先通知旧输入框。此时关闭连接会让 iOS 立即移除键盘的输入视图。
     if (_isTransferringKeyboardFocus && !_hasFocus) return;
+    if (!_hasFocus &&
+        _hasInputConnection &&
+        widget.groupId is ExtendedKeyboardFocusGroup) {
+      // 主焦点已指向接收方，即使其焦点监听还没运行，也能判断是否仍在同一编辑器。
+      final next = FocusManager.instance.primaryFocus?.context
+          ?.findAncestorStateOfType<ExtendedEditableTextState>();
+      if (next != null &&
+          identical(next.widget.groupId, widget.groupId) &&
+          next._shouldCreateInputConnection &&
+          next.extendedEditableText.keyboardMode !=
+              ExtendedKeyboardMode.custom) {
+        _isTransferringKeyboardFocus = true;
+        _finishKeyboardFocusTransfer();
+        return;
+      }
+    }
     super._openOrCloseInputConnectionIfNeeded();
   }
 

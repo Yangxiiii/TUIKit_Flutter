@@ -7,6 +7,7 @@ import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:tencent_chat_uikit/src/common/utils/uikit_util.dart';
 import 'package:flutter/cupertino.dart';
 
+import '../message_recall_config.dart';
 import 'calling_message_data_provider.dart';
 import 'rich_content_message.dart';
 import 'rich_content_markdown_parser.dart';
@@ -47,23 +48,28 @@ class MessageUtil {
     final b = DateTime.fromMillisecondsSinceEpoch(after * 1000);
     if (a.year != b.year || a.month != b.month || a.day != b.day) return false;
 
-    final olderSender = _avatarGroupSender(older, context);
+    final olderSender = avatarSender(older, context);
     return olderSender.userId.isNotEmpty &&
-        olderSender == _avatarGroupSender(current, context);
+        olderSender == avatarSender(current, context);
   }
 
-  /// 通话信令的发送者可能是挂断方，头像身份以气泡展示方向为准。
-  static ({bool isSelf, String userId}) _avatarGroupSender(
-      MessageInfo message, BuildContext context) {
+  /// 头像、资料入口和气泡分组共用展示身份，通话气泡沿用发起人身份。
+  static ({bool isSelf, String userId}) avatarSender(
+      MessageInfo message, BuildContext context,
+      {CallingMessageDataProvider? call}) {
     if (message.messageType == MessageType.custom) {
-      final call = CallingMessageDataProvider(message, context);
-      final isOutgoing = call.isOutgoingCall;
-      if (isOutgoing != null && isOutgoing != message.isSentBySelf) {
-        // 单聊的 to 始终记录会话对端，己方发起的通话从信令取发起人。
+      final provider = call ?? CallingMessageDataProvider(message, context);
+      final isOutgoing = provider.isOutgoingCall;
+      if (isOutgoing != null &&
+          (provider.personalRecord != null ||
+              isOutgoing != message.isSentBySelf)) {
+        // 拒绝或挂断方可以发送 SDK 信令，来电头像仍应指向单聊对端。
         return (
           isSelf: isOutgoing,
-          userId: call.personalRecord != null || isOutgoing
-              ? call.callerId
+          userId: provider.personalRecord != null ||
+                  isOutgoing ||
+                  message.to.isEmpty
+              ? provider.callerId
               : message.to
         );
       }
@@ -92,14 +98,12 @@ class MessageUtil {
   static String getSingleSystemInfoDisplayString(
       GroupTipsInfo groupTipsInfo, BuildContext context) {
     // 混合消息中的改名、公告等原生事件仍需显示。
-    if (ConversationNotice.isBackendOwnedTip(groupTipsInfo)) return '';
+    if (ConversationNotice.isHiddenInConversationTip(groupTipsInfo)) return '';
     return switch (groupTipsInfo) {
       ChangeGroupName() =>
         getChangeGroupNameDisplayString(groupTipsInfo, context),
       ChangeGroupAvatar() =>
         getChangeGroupAvatarDisplayString(groupTipsInfo, context),
-      ChangeGroupIntroduction() =>
-        groupDescriptionChangeText(groupTipsInfo, context: context),
       ChangeGroupNotification() =>
         getChangeGroupNotificationDisplayString(groupTipsInfo, context),
       ChangeGroupOwner() =>
@@ -116,72 +120,28 @@ class MessageUtil {
     };
   }
 
-  /// Build revoke display string from MessageInfo's revokerInfo and revokeReason.
-  ///
-  /// "self" must be determined by comparing against the **currently logged-in
-  /// user**, not the message's sender. Comparing against `messageInfo.from`
-  /// is wrong because the common case is `revokerInfo.userID == from.userID`
-  /// (a user revoking their own message) — for the receiving side that
-  /// should display "对方撤回了一条消息", not "你撤回了一条消息".
-  ///
-  /// 根据 MessageInfo 的 revokerInfo 和 revokeReason 构建撤回显示字符串。
-  ///
-  /// “自己”必须通过与**当前登录用户**比较来确定，而不是消息的发送者。不要只比对 `messageInfo.from`。
-  ///
-  /// （用户撤回自己的消息）——针对接收方
+  /// 公告使用固定撤回文案，普通群聊和单聊继续按撤回人展示。
   static String getRevokeDisplayString(
       MessageInfo messageInfo, BuildContext context) {
-    AppLocalizedText? localizations = AppLocalization.of(context);
-    String content = '';
-
-    final revokerInfo = messageInfo.revokerInfo;
-    final reason = messageInfo.revokeReason ?? '';
-    final loginUserID = LoginStore.shared.loginState.loginUserInfo?.userID;
-
-    final bool revokedBySelf;
-    if (loginUserID != null &&
-        loginUserID.isNotEmpty &&
-        revokerInfo != null &&
-        revokerInfo.userID.isNotEmpty) {
-      revokedBySelf = revokerInfo.userID == loginUserID;
-    } else {
-      // Fallback: when revoker info is unavailable, fall back to the message
-      // sender — for self-sent messages the original sender is the only one
-      // typically allowed to revoke, so this still gives a sensible result.
-      //
-      // 备用方案：当撤回者信息不可用时，退而求其次使用消息发送者——对于自己发送的消息，原发送者通常是唯一被允许撤回的人，所以仍然可以得到合理的结果。
-      revokedBySelf = messageInfo.isSentBySelf;
+    if (OaAnnouncementMessage.isRecalled(messageInfo)) {
+      return OaAnnouncementMessage.recalledText;
     }
-
-    if (revokedBySelf) {
-      content = localizations.messageRevokedBySelf;
-    } else {
-      if (messageInfo.conversationType == ConversationType.group) {
-        final revokerId = revokerInfo?.userID;
-        final revokerName = AppUserAvatarScope.personName(
-          context,
-          revokerId,
-          nickname: revokerInfo?.nickname,
-          groupId: messageInfo.to,
-          groupNickname: revokerId == messageInfo.from.userID
-              ? messageInfo.from.nameCard
-              : null,
-        );
-        if (revokerName.isEmpty) {
-          content = localizations.messageRevokedByOther;
-        } else {
-          content = localizations.messageRevokedByUser(revokerName);
-        }
-      } else {
-        content = localizations.messageRevokedByOther;
-      }
+    if (messageInfo.conversationType == ConversationType.group) {
+      return chatMessageRecallText(messageInfo, context: context);
     }
-
-    if (reason.isNotEmpty) {
-      content = '$content: $reason';
-    }
-
-    return content;
+    final localizations = AppLocalization.of(context);
+    final revokerId = messageInfo.revokerInfo?.userID;
+    final loginUserId = LoginStore.shared.loginState.loginUserInfo?.userID;
+    // 旧撤回消息缺少操作者时，单聊沿用原消息方向。
+    final revokedBySelf =
+        loginUserId?.isNotEmpty == true && revokerId?.isNotEmpty == true
+            ? revokerId == loginUserId
+            : messageInfo.isSentBySelf;
+    final content = revokedBySelf
+        ? localizations.messageRevokedBySelf
+        : localizations.messageRevokedByOther;
+    final reason = messageInfo.revokeReason;
+    return reason == null || reason.isEmpty ? content : '$content: $reason';
   }
 
   static String getMuteGroupMemberDisplayString(
@@ -205,9 +165,17 @@ class MessageUtil {
   }
 
   static String getChangeGroupNameDisplayString(
-      ChangeGroupName systemMessage, BuildContext context) {
-    AppLocalizedText localizations = AppLocalization.of(context);
-    return '${UIKitUtil.memberDisplayName(systemMessage.opUser, context: context)} ${localizations.groupNameChangedTo} “${systemMessage.groupName}”';
+          ChangeGroupName systemMessage, BuildContext context) =>
+      groupNameChangeText(systemMessage, context: context);
+
+  /// 缓存保留原生群名变更摘要，离线恢复时仍显示操作人与变更后的群名。
+  static String groupNameChangeText(ChangeGroupName tip,
+      {BuildContext? context}) {
+    final action = context == null
+        ? '将群名称修改为'
+        : AppLocalization.of(context).groupNameChangedTo;
+    final name = UIKitUtil.memberDisplayName(tip.opUser, context: context);
+    return '$name $action “${tip.groupName}”';
   }
 
   static String getChangeGroupAvatarDisplayString(
@@ -216,11 +184,10 @@ class MessageUtil {
     return '${UIKitUtil.memberDisplayName(systemMessage.opUser, context: context)} ${localizations.groupAvatarChanged}';
   }
 
-  /// 沿用群名变更的操作人显示规则，由群聊和缓存摘要共用。
-  static String groupDescriptionChangeText(ChangeGroupIntroduction tip,
-          {BuildContext? context}) =>
+  /// 仅用于辨认早期版本缓存为纯文本的腾讯群描述变更。
+  static String legacyGroupDescriptionChangeText(ChangeGroupIntroduction tip) =>
       ConversationNotice.groupDescriptionText(
-        UIKitUtil.memberDisplayName(tip.opUser, context: context),
+        UIKitUtil.memberDisplayName(tip.opUser),
         tip.groupIntroduction,
       );
 
@@ -238,16 +205,74 @@ class MessageUtil {
   }
 
   static String getChangeGroupOwnerDisplayString(
-      ChangeGroupOwner systemMessage, BuildContext context) {
-    AppLocalizedText localizations = AppLocalization.of(context);
-    // SDK 群事件只有新群主 ID，沿用宿主资料缓存并在资料到达后重绘。
-    final id = systemMessage.groupOwner;
-    final profile = AppUserAvatarScope.maybeOf(context)?.personalProfile(id);
-    final nickname = profile?.nickname?.trim();
-    final name = nickname?.isNotEmpty == true
-        ? nickname!
-        : AppUserAvatarScope.personName(context, id);
-    return '${UIKitUtil.memberDisplayName(systemMessage.opUser, context: context)} ${localizations.groupOwnerTransferredTo} $name';
+    ChangeGroupOwner systemMessage,
+    BuildContext context,
+  ) =>
+      groupOwnerTransferParts(systemMessage, context)
+          .map((part) => part.text)
+          .join();
+
+  /// 群主转让的两端均保留用户 ID，名片资料到达前可显示消息中的成员快照。
+  static List<({String text, String? userId})> groupOwnerTransferParts(
+    ChangeGroupOwner tip,
+    BuildContext context, {
+    MessageInfo? message,
+  }) {
+    final actor = tip.opUser;
+    final targetId = tip.groupOwner;
+    // AtomicX 变更模型只保留新群主 ID，原始提示还可能带有成员快照。
+    // ignore: invalid_use_of_internal_member
+    final snapshot = message?.rawMessage?.groupTipsElem?.memberList
+        ?.where((member) => member?.userID == targetId)
+        .firstOrNull;
+    final groupId = message?.conversationType == ConversationType.group
+        ? message?.to
+        : null;
+    return [
+      (
+        text: UIKitUtil.memberDisplayName(actor,
+            context: context, groupId: groupId),
+        userId: actor.userID.isEmpty ? null : actor.userID,
+      ),
+      (
+        text: ' ${AppLocalization.of(context).groupOwnerTransferredTo} ',
+        userId: null
+      ),
+      (
+        text: AppUserAvatarScope.personName(
+          context,
+          targetId,
+          groupId: groupId,
+          nickname: snapshot?.nickName,
+          groupNickname: snapshot?.nameCard,
+          fallback: '群成员',
+        ),
+        userId: targetId.isEmpty ? null : targetId,
+      ),
+    ];
+  }
+
+  /// 从群改名提示提取操作人和摘要，混合消息保留其他可见变更。
+  static ({String id, String name, String text})? groupInfoNotice(
+      MessageInfo? message, BuildContext context) {
+    if (message == null ||
+        message.status == MessageStatus.revoked ||
+        message.status == MessageStatus.deleted) {
+      return null;
+    }
+    final payload = message.messagePayload;
+    if (payload is! TipsMessagePayload) return null;
+    final tips = payload.groupTips
+        ?.where((item) => !ConversationNotice.isHiddenInChatWindowTip(item))
+        .toList();
+    final first = tips?.firstOrNull;
+    if (first is! ChangeGroupName || first.opUser.userID.isEmpty) return null;
+    final operator = first.opUser;
+    return (
+      id: operator.userID,
+      name: UIKitUtil.memberDisplayName(operator, context: context),
+      text: getSystemInfoDisplayString(tips!, context),
+    );
   }
 
   static String getChangeGroupMuteAllDisplayString(
@@ -299,7 +324,7 @@ class MessageUtil {
     return '$operator ${localizations.groupInviteMethodChangedTo} $approvalDesc';
   }
 
-  /// 从消息内容生成会话摘要；无法识别的自定义消息保留通用提示。
+  /// 从消息内容生成会话摘要，合并转发只在调用方显式请求时展示标题。
   static String getMessageAbstract(
       MessageInfo? messageInfo, BuildContext context,
       {bool showMergedTitle = false}) {
@@ -358,19 +383,7 @@ class MessageUtil {
 
         CallingMessageDataProvider provider =
             CallingMessageDataProvider(messageInfo, context);
-        if (provider.isCallingSignal) {
-          if (provider.content.isEmpty) return '';
-          if (provider.participantType != CallParticipantType.c2c) {
-            return provider.content;
-          }
-          final video = provider.streamMediaType == CallStreamMediaType.video;
-          final label = localizations.resolve(
-              video
-                  ? 'chat.uikit.callVideoPrefix'
-                  : 'chat.uikit.callAudioPrefix',
-              video ? '[视频通话]' : '[语音通话]');
-          return '$label ${provider.content}';
-        }
+        if (provider.isCallingSignal) return provider.conversationPreview();
 
         final event = StickyMessageEvent.fromMessage(messageInfo);
         if (event != null) return event.isControl ? '' : event.preview;
@@ -421,7 +434,7 @@ class MessageUtil {
             return title;
           }
         }
-        return '[${localizations.chatHistory}]';
+        return localizations.appChatPreviewMerged;
 
       default:
         return '';
@@ -499,9 +512,9 @@ class MessageUtil {
     return false;
   }
 
-  /// 撤回由原消息状态展示，其他后端事件用同一文本生成正文和摘要。
+  /// 撤回由原消息状态展示，群描述变更仅保留事件数据。
   static String conversationNoticeText(ConversationNotice notice) =>
-      notice.usesOriginalMessage
+      notice.usesOriginalMessage || notice.isGroupDescriptionChange
           ? ''
           : notice.textFor(LoginStore.shared.loginState.loginUserInfo?.userID);
 }

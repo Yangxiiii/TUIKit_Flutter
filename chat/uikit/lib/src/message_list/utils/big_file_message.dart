@@ -3,7 +3,10 @@ import 'dart:convert';
 /// 识别跨业务自定义消息中的大文件协议；未知版本或损坏字段交还通用兜底。
 final class BigFileMessage {
   const BigFileMessage(
-      {required this.url, required this.name, required this.size});
+      {required this.url,
+      required this.name,
+      required this.size,
+      this.requirePlayableVideo = false});
 
   /// 大文件消息与其他自定义业务的隔离标识。
   static const businessID = 'oa_big_file';
@@ -19,6 +22,9 @@ final class BigFileMessage {
 
   /// 原文件字节数，展示时才转换单位。
   final int size;
+
+  /// 仅本地视频预览下载要求校验可播放性，不进入消息协议。
+  final bool requirePlayableVideo;
 
   /// 编码用户已确认的消息结构，不向对端暴露本地文件路径。
   String toCustomData() => jsonEncode({

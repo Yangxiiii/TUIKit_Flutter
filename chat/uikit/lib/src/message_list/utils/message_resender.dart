@@ -1,11 +1,12 @@
 import 'package:atomic_x_core/atomicxcore.dart';
+import 'package:atomic_x_core/impl/message/message_input_store_impl.dart';
 import '../../message_input/chat_media_sender.dart';
 import '../../message_input/pending_rich_content_message.dart';
+import 'big_file_message.dart';
 
-/// 校验失败消息后重新发送；实际调用SDK前才删除旧行，避免校验失败丢失记录。
-/// 引用信息无法由历史负载完整恢复，其余发送选项沿用原消息。
+/// 重试失败消息，转发文件复用 SDK 副本，普通媒体校验后再替换旧行。
 class MessageResender {
-  /// 旧消息只在新发送具备执行条件后移除，媒体复用统一分流边界。
+  /// 普通媒体仅在新发送具备执行条件后移除旧行，引用按原负载能力恢复。
   static Future<void> resend({
     required MessageInfo message,
     required String conversationID,
@@ -14,6 +15,20 @@ class MessageResender {
     // 本地富文本尚未取得远端资源，只能重试原任务，不能把空 customData 发给 SDK。
     if (message.messagePayload case final PendingRichContentMessage pending) {
       await pending.send();
+      return;
+    }
+    // 转发失败行已持有 SDK 副本，直接复用该副本重试可保留远端附件引用。
+    // ignore: invalid_use_of_internal_member
+    if (message.rawMessage?.isForwardMessage == true &&
+        _isFile(message.messagePayload)) {
+      final input = MessageInputStore.create(conversationID: conversationID)
+          as MessageInputStoreImpl;
+      try {
+        // ignore: invalid_use_of_internal_member
+        await input.sendMessageInternal(message);
+      } finally {
+        input.dispose();
+      }
       return;
     }
     final payload = _convertToSendPayload(message.messagePayload);
@@ -37,6 +52,12 @@ class MessageResender {
           if (!result.isSuccess) throw StateError('重发前删除失败消息失败');
         });
   }
+
+  /// 除普通文件外，只有业务大文件自定义消息沿用转发文件重试。
+  static bool _isFile(MessagePayload? payload) =>
+      payload is FileMessagePayload ||
+      payload is CustomMessagePayload &&
+          BigFileMessage.tryParse(payload.customData) != null;
 
   static SendMessagePayload? _convertToSendPayload(MessagePayload? payload) {
     if (payload == null) return null;

@@ -71,7 +71,10 @@ void showRichContentMediaViewer(
 Future<List<String>> downloadRichContentVideo(
     RichFileBlock video, ChatFileDownloader? download) async {
   if (download == null) return const [];
-  final path = await download(
-      BigFileMessage(url: video.url, name: video.name, size: video.size));
+  final path = await download(BigFileMessage(
+      url: video.url,
+      name: video.name,
+      size: video.size,
+      requirePlayableVideo: true));
   return [path];
 }

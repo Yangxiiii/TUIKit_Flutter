@@ -12,28 +12,34 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/calling_message_data_provider.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/group_call_record_message.dart';
 
+/// 依据发起或终态的字段约束构造可由消息列表解析的测试记录。
 MessageInfo _message(String id, String reporter,
     {int revision = 1,
     int seconds = 12,
     String group = '',
     String? sender,
     String? attemptId,
+    List<String>? participantIds,
     GroupCallRecordOutcome outcome = GroupCallRecordOutcome.completed,
     Map<String, GroupCallRecordOutcome> outcomes = const {}}) {
+  final started = outcome == GroupCallRecordOutcome.started;
   final data = GroupCallRecordData(
-      callId: 'call',
+      callId: started ? '' : 'call',
       groupId: group,
       callerId: 'caller',
       calleeId: group.isEmpty ? 'peer' : '',
       reporterId: reporter,
-      participantIds: const ['caller', 'peer', 'third'],
+      participantIds: participantIds ??
+          (started && group.isEmpty
+              ? const ['caller', 'peer']
+              : const ['caller', 'peer', 'third']),
       mediaType: 'video',
       outcome: outcome,
       attemptId: attemptId,
       outcomesByUserId: outcomes,
-      durationSeconds: seconds,
-      endedAtMs: 1000 + revision,
-      revision: revision);
+      durationSeconds: started ? 0 : seconds,
+      endedAtMs: started ? 0 : 1000 + revision,
+      revision: started ? 0 : revision);
   return MessageInfo(
       msgID: id,
       from: MessageSenderInfo(userID: sender ?? reporter),
@@ -47,6 +53,49 @@ MessageInfo _message(String id, String reporter,
 }
 
 void main() {
+  test('多人未接通时主叫按超时、拒绝、忙线汇总，被叫仍看本人结果', () {
+    const busy = GroupCallRecordOutcome.busy;
+    const rejected = GroupCallRecordOutcome.rejected;
+    const unanswered = GroupCallRecordOutcome.unanswered;
+    for (final group in ['group', '']) {
+      for (final (third, fourth, label) in [
+        (rejected, unanswered, '无人接听'),
+        (busy, rejected, '对方已拒绝'),
+        (busy, busy, '忙线未接听'),
+      ]) {
+        final message = _message('failure', 'caller',
+            group: group,
+            seconds: 0,
+            participantIds: ['caller', 'peer', 'third', 'fourth'],
+            outcome: busy,
+            outcomes: {'peer': busy, 'third': third, 'fourth': fourth});
+        expect(
+            GroupCallRecordMessage.content(
+                GroupCallRecordMessage.fromMessage(message, 'caller')!,
+                'caller'),
+            label);
+        expect(
+            GroupCallRecordMessage.content(
+                GroupCallRecordMessage.fromMessage(message, 'peer')!, 'peer'),
+            '忙线未接听');
+      }
+    }
+    for (final (outcome, seconds, label) in [
+      (GroupCallRecordOutcome.cancelled, 0, '已取消'),
+      (GroupCallRecordOutcome.completed, 12, '通话时长 00:12'),
+    ]) {
+      final message = _message('result', 'caller',
+          group: 'group',
+          seconds: seconds,
+          outcome: outcome,
+          outcomes: {'peer': unanswered, 'third': rejected});
+      expect(
+          GroupCallRecordMessage.content(
+              GroupCallRecordMessage.fromMessage(message, 'caller')!, 'caller'),
+          label);
+    }
+  });
+
   test('同场优先本人最高版本，乱序回放和远端时长不覆盖个人累计时长', () {
     final own1 = _message('own-1', 'peer');
     final own2 = _message('own-2', 'peer', revision: 2, seconds: 20);
@@ -59,18 +108,58 @@ void main() {
       expect(GroupCallRecordMessage.visibleMessages(list, 'peer').single.msgID,
           'own-2');
     }
-    final remoteData = GroupCallRecordMessage.fromMessage(remote, 'peer')!;
-    expect(GroupCallRecordMessage.content(remoteData, 'peer'), '对方已结束通话');
+    expect(GroupCallRecordMessage.fromMessage(remote, 'peer'), isNull);
+    expect(GroupCallRecordMessage.visibleMessages([remote], 'peer'), isEmpty);
     final ownData = GroupCallRecordMessage.fromMessage(own2, 'peer')!;
     expect(GroupCallRecordMessage.content(ownData, 'peer'), '通话时长 00:20');
-    final capped = GroupCallRecordMessage.fromMessage(
-        _message('capped', 'peer', group: 'group', seconds: 3601), 'peer')!;
-    expect(GroupCallRecordMessage.content(capped, 'peer'), '通话时长 1:00:00');
+    final long = GroupCallRecordMessage.fromMessage(
+        _message('long', 'peer', group: 'group', seconds: 3601), 'peer')!;
+    expect(GroupCallRecordMessage.content(long, 'peer'), '通话时长 01:00:01');
     final text = MessageInfo(msgID: 'text', messageType: MessageType.text);
     expect(
         GroupCallRecordMessage.visibleMessages([own1, text, own2], 'peer')
             .map((message) => message.msgID),
         ['text', 'own-2']);
+  });
+
+  test('忙线文案一致，中断仅显示本人的累计时长', () {
+    const busy = GroupCallRecordOutcome.busy;
+    const interrupted = GroupCallRecordOutcome.interrupted;
+    for (final group in ['', 'group']) {
+      final busyMessage = _message('busy', 'caller',
+          group: group,
+          participantIds: ['caller', 'peer'],
+          outcome: busy,
+          outcomes: {'peer': busy});
+      for (final viewer in ['caller', 'peer']) {
+        expect(
+            GroupCallRecordMessage.content(
+                GroupCallRecordMessage.fromMessage(busyMessage, viewer)!,
+                viewer),
+            '忙线未接听');
+      }
+      final remote = _message('remote', 'caller',
+          group: group,
+          attemptId: 'attempt',
+          outcome: interrupted,
+          outcomes: {'peer': interrupted});
+      final start = _message('start', 'caller',
+          group: group,
+          attemptId: 'attempt',
+          outcome: GroupCallRecordOutcome.started);
+      final own = _message('own', 'peer',
+          group: group, attemptId: 'attempt', outcome: interrupted);
+      expect(GroupCallRecordMessage.fromMessage(remote, 'peer'), isNull);
+      expect(GroupCallRecordMessage.visibleMessages([start, remote], 'peer'),
+          [start]);
+      expect(
+          GroupCallRecordMessage.visibleMessages([start, remote, own], 'peer'),
+          [own]);
+      expect(
+          GroupCallRecordMessage.content(
+              GroupCallRecordMessage.fromMessage(own, 'peer')!, 'peer'),
+          '通话中断 00:12');
+    }
   });
 
   test('真实sender、群归属和单聊主被叫边界不可由自定义载荷绕过', () {
@@ -121,19 +210,35 @@ void main() {
     expect(hidden.excludeFromHistory, isTrue);
     expect(hidden.content, isEmpty);
   });
-  test('主叫先挂断仅说明其个人退出，未接被叫使用自身邀请结果', () {
-    final caller =
-        _message('caller-record', 'caller', group: 'group', outcomes: {
-      'peer': GroupCallRecordOutcome.completed,
-      'third': GroupCallRecordOutcome.unanswered,
-    });
-    final peer = GroupCallRecordMessage.fromMessage(caller, 'peer')!;
-    expect(GroupCallRecordMessage.content(peer, 'peer'), '发起人已结束通话');
+  test('群通话已接通的被叫等待本人终态，未接被叫使用自身邀请结果', () {
+    final start = _message('start', 'caller',
+        group: 'group',
+        attemptId: 'attempt',
+        outcome: GroupCallRecordOutcome.started);
+    final caller = _message('caller-record', 'caller',
+        group: 'group',
+        attemptId: 'attempt',
+        outcomes: {
+          'peer': GroupCallRecordOutcome.completed,
+          'third': GroupCallRecordOutcome.unanswered,
+        });
+    final peer = _message('peer-record', 'peer',
+        group: 'group', attemptId: 'attempt', seconds: 20);
+    expect(GroupCallRecordMessage.fromMessage(caller, 'peer'), isNull);
+    expect(GroupCallRecordMessage.visibleMessages([start, caller], 'peer'),
+        [start]);
+    expect(
+        GroupCallRecordMessage.visibleMessages([start, caller, peer], 'peer'),
+        [peer]);
+    expect(
+        GroupCallRecordMessage.content(
+            GroupCallRecordMessage.fromMessage(peer, 'peer')!, 'peer'),
+        '通话时长 00:20');
     final third = GroupCallRecordMessage.fromMessage(caller, 'third')!;
     expect(GroupCallRecordMessage.content(third, 'third'), '未接听');
   });
 
-  test('同次呼叫保留发起气泡与最新结果，双端文案按角色展示', () {
+  test('旧发起气泡被同场个人终态覆盖，其他请求独立展示', () {
     MessageInfo start(String id) => MessageInfo(
         msgID: id,
         from: MessageSenderInfo(userID: 'caller'),
@@ -152,35 +257,77 @@ void main() {
     for (final (outcome, callerText, calleeText) in [
       (GroupCallRecordOutcome.cancelled, '已取消', '对方已取消'),
       (GroupCallRecordOutcome.unanswered, '无人接听', '未接听'),
-      (GroupCallRecordOutcome.rejected, '对方已拒接', '已拒绝'),
+      (GroupCallRecordOutcome.rejected, '对方已拒绝', '已拒绝'),
       (GroupCallRecordOutcome.interrupted, '通话中断 00:12', '通话中断 00:12'),
     ]) {
       final caller = _message('caller-result', 'caller',
           group: 'group', attemptId: 'current', outcome: outcome);
       final peer = _message('peer-result', 'peer',
           group: 'group', attemptId: 'current', outcome: outcome);
-      expect(GroupCallRecordMessage.content(
-          GroupCallRecordMessage.fromMessage(caller, 'caller')!, 'caller'), callerText);
-      expect(GroupCallRecordMessage.content(
-          GroupCallRecordMessage.fromMessage(peer, 'peer')!, 'peer'), calleeText);
-      final previousPeer = _message('old-result', 'peer', group: 'group',
-          attemptId: 'current', outcome: outcome, revision: 1);
-      final latestPeer = _message('latest-result', 'peer', group: 'group',
-          attemptId: 'current', outcome: outcome, revision: 2);
-      expect(GroupCallRecordMessage.visibleMessages(
-          [start('previous'), start('current'), previousPeer, latestPeer], 'peer')
-          .map((message) => message.msgID),
-          ['previous', 'current', 'latest-result']);
+      expect(
+          GroupCallRecordMessage.content(
+              GroupCallRecordMessage.fromMessage(caller, 'caller')!, 'caller'),
+          callerText);
+      expect(
+          GroupCallRecordMessage.content(
+              GroupCallRecordMessage.fromMessage(peer, 'peer')!, 'peer'),
+          calleeText);
+      final previousPeer = _message('old-result', 'peer',
+          group: 'group', attemptId: 'current', outcome: outcome, revision: 1);
+      final latestPeer = _message('latest-result', 'peer',
+          group: 'group', attemptId: 'current', outcome: outcome, revision: 2);
+      expect(
+          GroupCallRecordMessage.visibleMessages([
+            start('previous'),
+            start('current'),
+            previousPeer,
+            latestPeer
+          ], 'peer')
+              .map((message) => message.msgID),
+          ['previous', 'latest-result']);
     }
     final elsewhere = _message('elsewhere', 'peer',
-        group: 'group', attemptId: 'current',
-        outcome: GroupCallRecordOutcome.otherDeviceAccepted, seconds: 0, revision: 9);
-    final complete = _message('complete', 'peer',
-        group: 'group', attemptId: 'current');
-    expect(GroupCallRecordMessage.content(
-        GroupCallRecordMessage.fromMessage(elsewhere, 'peer')!, 'peer'), '已在其它设备接听');
-    expect(GroupCallRecordMessage.visibleMessages(
-        [elsewhere, complete], 'peer').single, complete);
+        group: 'group',
+        attemptId: 'current',
+        outcome: GroupCallRecordOutcome.otherDeviceAccepted,
+        seconds: 0,
+        revision: 9);
+    final complete =
+        _message('complete', 'peer', group: 'group', attemptId: 'current');
+    expect(
+        GroupCallRecordMessage.content(
+            GroupCallRecordMessage.fromMessage(elsewhere, 'peer')!, 'peer'),
+        '已在其它设备接听');
+    expect(
+        GroupCallRecordMessage.visibleMessages([elsewhere, complete], 'peer')
+            .single,
+        complete);
+  });
+
+  test('新协议发起和个人结果乱序到达时也只显示一条', () {
+    for (final group in ['group', '']) {
+      final pending = _message('pending', 'caller',
+          group: group,
+          attemptId: 'current',
+          outcome: GroupCallRecordOutcome.started);
+      final next = _message('next', 'caller',
+          group: group,
+          attemptId: 'next',
+          outcome: GroupCallRecordOutcome.started);
+      final result =
+          _message('result', 'peer', group: group, attemptId: 'current');
+      expect(
+          GroupCallRecordMessage.visibleMessages([pending], 'peer'), [pending]);
+      expect(GroupCallRecordMessage.visibleMessages([pending], 'outsider'),
+          isEmpty);
+      for (final messages in [
+        [pending, result, next],
+        [result, pending, next]
+      ]) {
+        expect(GroupCallRecordMessage.visibleMessages(messages, 'peer'),
+            [result, next]);
+      }
+    }
   });
 
   testWidgets('群个人结果复用左右气泡，不变成系统提示也不误拨单人', (tester) async {
@@ -192,8 +339,8 @@ void main() {
           const AppNormalColorScheme(), Brightness.light),
       home: Scaffold(
           body: CallMessageWidget(
-        message: _message('group-own', 'peer',
-            group: 'group', attemptId: 'current'),
+        message:
+            _message('group-own', 'peer', group: 'group', attemptId: 'current'),
         viewerId: 'peer',
         isSelf: false,
         maxWidth: 390,

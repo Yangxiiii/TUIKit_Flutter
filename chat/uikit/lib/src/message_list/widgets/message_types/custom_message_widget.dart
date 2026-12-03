@@ -118,30 +118,29 @@ class CustomMessageWidget extends StatelessWidget {
                 TextSpan(text: welcome.suffix),
               ]),
               textAlign: TextAlign.center,
-              style: FontScheme.caption3Regular.copyWith(
-                color: colors.textSecondary,
+              style: chatSystemMessageTextStyle(context).copyWith(
                 height: 19 / 12,
               ),
             ),
           ),
         );
       }
-      // 仅离群通知校验群管理权限，邀请与管理员变更按原始投递范围展示。
-      if (notice.isGroupDeparture && !config.showGroupDepartureNotices) {
-        return const SizedBox.shrink();
-      }
+      // 成员变动通知由后端选择接收人，客户端按收到的事件渲染。
       if (notice.isGroupDeparture ||
           notice.isGroupInvitation ||
           notice.isGroupAdminChange) {
         final builder = config.groupMemberNoticeBuilder;
         if (builder != null) return builder(context, notice);
       }
-      final text = MessageUtil.conversationNoticeText(notice);
+      final groupInfo = MessageUtil.groupInfoNotice(message, context);
+      final text =
+          groupInfo?.text ?? MessageUtil.conversationNoticeText(notice);
       if (text.isEmpty) return const SizedBox.shrink();
       return SystemMessageWidget(
         message: message,
         customContent: text,
-        operator: notice.descriptionOperator(),
+        operator:
+            groupInfo == null ? null : (id: groupInfo.id, name: groupInfo.name),
         onOperatorTap: config.onGroupInfoOperatorTap,
       );
     }
@@ -155,13 +154,12 @@ class CustomMessageWidget extends StatelessWidget {
               TextSpan(children: [
                 TextSpan(
                     text: event.operatorName,
-                    style: TextStyle(color: colors.primary)),
-                TextSpan(
-                    text: ' ${event.actionText}',
-                    style: TextStyle(color: colors.textSecondary)),
+                    style: TextStyle(color: colors.chatMention)),
+                TextSpan(text: ' ${event.actionText}'),
               ]),
               textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 12, height: 19 / 12)));
+              style: chatSystemMessageTextStyle(context)
+                  .copyWith(height: 19 / 12)));
     }
     final colors = SemanticColorScheme.of(context);
     final atomicLocale = AppLocalization.of(context);

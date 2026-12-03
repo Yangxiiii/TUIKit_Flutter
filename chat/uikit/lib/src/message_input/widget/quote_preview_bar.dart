@@ -31,10 +31,17 @@ class QuotePreviewBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = SemanticColorScheme.of(context);
     final locale = AppLocalization.of(context);
-    final senderName = chatSenderDisplayName(context, quotedMessage);
+    final senderName =
+        chatSenderDisplayName(context, quotedMessage, showUserId: false);
     final appColors = context.appColors;
 
     if (compactReply) {
+      final prefix = senderName.isEmpty ? '' : '$senderName：';
+      final summary = quotedMessage.status == MessageStatus.revoked
+          ? '此消息已撤回'
+          : quotedMessage.messagePayload is FaceMessagePayload
+              ? _getContentSummary(locale)
+              : MessageUtil.getMessageAbstract(quotedMessage, context);
       return Container(
         padding: const EdgeInsets.symmetric(horizontal: 6),
         constraints: const BoxConstraints(minHeight: 32),
@@ -61,7 +68,7 @@ class QuotePreviewBar extends StatelessWidget {
             const SizedBox(width: 4),
             Expanded(
               child: ExtendedText(
-                '$senderName：${quotedMessage.status == MessageStatus.revoked ? '此消息已撤回' : quotedMessage.messagePayload is FaceMessagePayload ? _getContentSummary(locale) : MessageUtil.getMessageAbstract(quotedMessage, context)}',
+                '$prefix$summary',
                 specialTextSpanBuilder: ChatSpecialTextSpanBuilder(
                   colorScheme: colors,
                   onTapUrl: (_) {},

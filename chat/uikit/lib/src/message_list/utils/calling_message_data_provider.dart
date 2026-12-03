@@ -41,18 +41,26 @@ class CallingMessageDataProvider {
   CallProtocolType _protocolType = CallProtocolType.unknown;
   CallStreamMediaType _streamMediaType = CallStreamMediaType.unknown;
   CallParticipantType _participantType = CallParticipantType.unknown;
+
+  /// 当前查看者相对于原始呼叫的角色，用于气泡方向和结果文案。
   CallParticipantRole _participantRole = CallParticipantRole.unknown;
   CallMessageDirection _direction = CallMessageDirection.outcoming;
   bool _excludeFromHistory = false;
+
+  /// 气泡代表的原始发起人，旧单聊缺少邀请人时取信令发送者。
   String _callerId = '';
+
+  /// 信令外层保留原始邀请人，兼容业务数据未提供邀请人的记录。
+  String _signalInviterId = '';
+
   String _content = '';
   bool _isCallingSignal = false;
 
-  /// 自有终态报告有完整多人身份；不能把两人临时通话误识别为普通单聊。
+  /// OA 个人终态含完整多人身份，两人临时通话也不会被识别为普通单聊。
   GroupCallRecordData? _personalRecord;
 
-  /// 已核对发起人、会话及受邀范围的业务发起消息。
-  GroupCallStartData? _callStart;
+  /// 已校验的发起状态，升级前的发起消息可以缺少请求标识。
+  ({String? attemptId})? _callStart;
 
   CallProtocolType get protocolType => _protocolType;
 
@@ -82,7 +90,7 @@ class CallingMessageDataProvider {
   /// 经发送身份与会话校验的个人报告，展示资料不能作为权限依据。
   GroupCallRecordData? get personalRecord => _personalRecord;
 
-  /// 群发起通知和临时多人发起通知按实际发送者显示左右气泡。
+  /// 群聊及临时多人通话的初始待接听状态。
   bool get isCallStart => _callStart != null;
 
   /// 只有发起气泡随同场的 SDK 实时接通状态更新。
@@ -101,6 +109,17 @@ class CallingMessageDataProvider {
   String contentForAcceptedAttempt(String? acceptedAttempt) =>
       attemptId != null && attemptId == acceptedAttempt ? '已接听' : content;
 
+  /// 单聊摘要保留媒体类型，并与气泡共用实时接通状态。
+  String conversationPreview([String? acceptedAttempt]) {
+    final text = contentForAcceptedAttempt(acceptedAttempt);
+    if (text.isEmpty || participantType != CallParticipantType.c2c) return text;
+    final video = streamMediaType == CallStreamMediaType.video;
+    final label = atomicLocale.resolve(
+        video ? 'chat.uikit.callVideoPrefix' : 'chat.uikit.callAudioPrefix',
+        video ? '[视频通话]' : '[语音通话]');
+    return '$label $text';
+  }
+
   // 是否Call信令
   bool get isCallingSignal => _isCallingSignal;
 
@@ -109,14 +128,16 @@ class CallingMessageDataProvider {
   bool get isTemporaryMultiParty =>
       isCallingSignal &&
       _groupID.isEmpty &&
-      (_personalRecord != null || isCallStart || _inviteeList.toSet().length > 1);
+      (_personalRecord != null ||
+          isCallStart ||
+          _inviteeList.toSet().length > 1);
 
   late MessageInfo messageInfo;
   late AppLocalizedText atomicLocale;
 
   CallingMessageDataProvider._(this.messageInfo);
 
-  /// 识别腾讯群通话信令，聊天记录由独立的 OA 发起及结果消息承载。
+  /// 识别腾讯群通话信令，聊天气泡使用 OA 通话记录展示。
   static bool isSdkGroupCallSignal(MessageInfo message) {
     if (message.messagePayload is! CustomMessagePayload) return false;
     final signal = CallingMessageDataProvider._(message);
@@ -126,14 +147,19 @@ class CallingMessageDataProvider {
   /// 仅在解析腾讯信令的分支中使用，OA 通话消息单独校验展示范围。
   bool get _isSdkGroupCallSignal => _isCallingSignal && _groupID.isNotEmpty;
 
+  /// 优先解析 OA 通话气泡，其他消息再按腾讯原生信令识别。
   CallingMessageDataProvider(this.messageInfo, BuildContext context,
       {String? viewerId}) {
     atomicLocale = AppLocalization.of(context);
-    final account =
-        viewerId ?? LoginStore.shared.loginState.loginUserInfo?.userID ?? '';
     final payload = messageInfo.messagePayload;
-    if (payload is CustomMessagePayload &&
-        GroupCallStartData.isStart(payload.customData)) {
+    if (payload is! CustomMessagePayload) return;
+    // 冷启动离线时 IM 可能尚未登录，聊天仍应按宿主的当前账号判断左右侧。
+    final account = viewerId ??
+        AppUserAvatarScope.maybeOf(context)?.accountId ??
+        LoginStore.shared.loginState.loginUserInfo?.userID ??
+        '';
+    // 升级前的发起气泡继续用受邀范围校验，兼容没有请求标识的历史消息。
+    if (GroupCallStartData.isStart(payload.customData)) {
       _readCallStart(account);
       return;
     }
@@ -144,7 +170,12 @@ class CallingMessageDataProvider {
         _excludeFromHistory = true;
         return;
       }
-      _personalRecord = record;
+      // 发起人就是 SDK 发送者，发起阶段沿用其头像和昵称。
+      if (record.isStarted) {
+        _callStart = (attemptId: record.attemptId);
+      } else {
+        _personalRecord = record;
+      }
       _groupID = record.groupId;
       _callerId = record.callerId;
       _streamMediaType = record.mediaType == 'video'
@@ -158,6 +189,7 @@ class CallingMessageDataProvider {
           : CallParticipantRole.callee;
       _setDirection();
       _protocolType = switch (record.outcome) {
+        GroupCallRecordOutcome.started => CallProtocolType.send,
         GroupCallRecordOutcome.cancelled => CallProtocolType.cancel,
         GroupCallRecordOutcome.unanswered => CallProtocolType.timeout,
         GroupCallRecordOutcome.rejected => CallProtocolType.reject,
@@ -167,9 +199,12 @@ class CallingMessageDataProvider {
         GroupCallRecordOutcome.interrupted =>
           CallProtocolType.hangup,
       };
-      _content = GroupCallRecordMessage.content(record, account);
+      _content = record.isStarted
+          ? atomicLocale.startCall
+          : GroupCallRecordMessage.content(record, account);
       return;
     }
+    // 原生信令沿用 SDK 投递标记计算历史可见范围。
     _isExcludedFromLastMessage =
         messageInfo.rawMessage?.isExcludedFromLastMessage ?? false;
     _isExcludedFromUnreadCount =
@@ -179,7 +214,7 @@ class CallingMessageDataProvider {
     _setStreamMediaType();
     _setParticipantType();
     _setCallerId();
-    _setParticipantRole();
+    _setParticipantRole(account);
     _setDirection();
     _setExcludeFromHistory();
     _setContent();
@@ -193,7 +228,7 @@ class CallingMessageDataProvider {
       _excludeFromHistory = true;
       return;
     }
-    _callStart = start;
+    _callStart = (attemptId: start.attemptId);
     _groupID = start.groupId;
     _callerId = start.callerId;
     _participantType = start.groupId.isEmpty
@@ -224,6 +259,8 @@ class CallingMessageDataProvider {
       if (decoded is! Map<String, dynamic>) return false;
       _jsonData = decoded;
       _groupID = outer['groupID'] is String ? outer['groupID'] as String : '';
+      final inviter = outer['inviter'];
+      _signalInviterId = inviter is String ? inviter : '';
       _inviteeList = outer['inviteeList'] is List
           ? (outer['inviteeList'] as List).whereType<String>().toList()
           : [];
@@ -364,37 +401,30 @@ class CallingMessageDataProvider {
     }
   }
 
+  /// 以原始邀请人决定展示身份，旧单聊缺少邀请人时沿用实际发送者。
   void _setCallerId() {
-    if (_protocolType == CallProtocolType.unknown) {
-      return;
-    }
+    if (_protocolType == CallProtocolType.unknown) return;
 
-    final data = _jsonData['data'];
-    if (data != null) {
-      final inviter = data['inviter'];
-      if (inviter is String) {
-        _callerId = inviter;
-      }
-    }
-
-    if (_callerId.isEmpty) {
-      // 缺少发起人时不可把当前查看者当作发起人，避免群全员获得记录可见资格。
-      _callerId = _groupID.isEmpty
-          ? LoginStore.shared.loginState.loginUserInfo?.userID ?? ''
-          : _protocolType == CallProtocolType.send
-              ? messageInfo.from.userID
-              : '';
+    final inviter = _jsonData['data']?['inviter'];
+    if (inviter is String && inviter.isNotEmpty) {
+      _callerId = inviter;
+    } else if (_signalInviterId.isNotEmpty) {
+      _callerId = _signalInviterId;
+    } else if (_participantType == CallParticipantType.c2c ||
+        _protocolType == CallProtocolType.send) {
+      _callerId = messageInfo.from.userID;
     }
   }
 
-  void _setParticipantRole() {
-    final loginUserId = LoginStore.shared.loginState.loginUserInfo?.userID;
-
-    if (_callerId == loginUserId) {
-      _participantRole = CallParticipantRole.caller;
-    } else {
-      _participantRole = CallParticipantRole.callee;
-    }
+  /// 缺少账号的独立预览沿用单聊发送方向，已知发起人为对端时仍显示在对侧。
+  void _setParticipantRole(String account) {
+    final isCaller = account.isNotEmpty
+        ? _callerId == account
+        : _participantType == CallParticipantType.c2c &&
+            messageInfo.isSentBySelf &&
+            (_callerId.isEmpty || _callerId != messageInfo.to);
+    _participantRole =
+        isCaller ? CallParticipantRole.caller : CallParticipantRole.callee;
   }
 
   _setDirection() {

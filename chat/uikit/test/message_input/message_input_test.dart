@@ -16,8 +16,10 @@ import 'package:tencent_chat_uikit/src/message_input/rich_content_draft.dart';
 import 'package:tencent_chat_uikit/src/message_input/message_clipboard.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/rich_content_editor_sheet.dart';
 import 'package:tencent_chat_uikit/src/message_input/utils/image_size_reader.dart';
+import 'package:tencent_chat_uikit/src/message_list/utils/message_resender.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/rich_content_video_preview.dart';
+import 'package:tuikit_atomic_x/album_picker/album_picker_platform.dart';
 import 'package:tencent_cloud_chat_sdk/manager/v2_tim_conversation_manager.dart';
 import 'package:tencent_cloud_chat_sdk/manager/v2_tim_friendship_manager.dart';
 import 'package:tencent_cloud_chat_sdk/manager/v2_tim_manager.dart';
@@ -49,6 +51,8 @@ void main() {
           {RichContentAttachmentUploader? uploader,
           ChatMessageReplyConfig? replyConfig,
           ChatMentionPicker? mentionPicker,
+          ChatFileSelector? fileSelector,
+          ChatMediaSender? mediaSender,
           String conversationID = 'c2c_test',
           Widget? message,
           bool voicePreview = false,
@@ -71,6 +75,8 @@ void main() {
                 config: ChatMessageInputConfig(
                     actionGuard: ActionGuard(),
                     mentionPicker: mentionPicker,
+                    fileSelector: fileSelector,
+                    mediaSender: mediaSender,
                     previewVoiceBeforeSend: voicePreview,
                     enableReadReceipt: false,
                     richContentAttachmentUploader: uploader),
@@ -531,6 +537,95 @@ void main() {
     // 鸿蒙 Flutter 在视口位移动画后保留 500 毫秒的速度统计定时器。
     await tester.pump(const Duration(milliseconds: 500));
   }, variant: const TargetPlatformVariant({TargetPlatform.ohos}));
+
+  testWidgets('收起富文本后相册按剩余名额追加到原草稿，拦截超额回调', (tester) async {
+    const method = MethodChannel('atomic_x/album_picker');
+    const events = MethodChannel('atomic_x/album_picker_events');
+    const codec = StandardMethodCodec();
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final limits = <int>[];
+    messenger.setMockMethodCallHandler(events, (_) async => null);
+    addTearDown(() async {
+      await AlbumPickerPlatform.dispose();
+      messenger.setMockMethodCallHandler(method, null);
+      messenger.setMockMethodCallHandler(events, null);
+    });
+    messenger.setMockMethodCallHandler(method, (call) async {
+      final args = call.arguments as Map;
+      limits.add(args['maxCount'] as int);
+      expect(args['pickMode'], 2);
+      Future<void> emit(String type, [Map<String, Object?> fields = const {}]) =>
+          messenger.handlePlatformMessage(
+            events.name,
+            codec.encodeSuccessEnvelope({
+              'sessionId': args['sessionId'],
+              'type': type,
+              ...fields,
+            }),
+            (_) {},
+          );
+
+      if (limits.length == 1) {
+        // 模拟原生错误地多返回一项，图片和视频仍只能追加四项。
+        await emit('onPickConfirm', {
+          'pickedAlbumMedias': [
+            for (var id = 10; id <= 14; id++)
+              {'id': id, 'mediaType': id % 2},
+          ],
+        });
+        await emit('onMediaProcessed');
+      } else {
+        await emit('onCancel');
+      }
+      return null;
+    });
+
+    await mount(tester);
+    sdk.conversations.completeDraft('');
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+    await tester.pumpAndSettle();
+    final editor = tester.state<RichContentEditorSheetState>(
+      find.byType(RichContentEditorSheet),
+    );
+    for (var id = 1; id <= 5; id++) {
+      expect(editor.beginMediaPreparation(AlbumMedia(
+        id: id,
+        mediaType: id.isEven ? AlbumMediaType.video : AlbumMediaType.image,
+      )), isNotNull);
+    }
+    await tester.pump();
+    await tester.tap(find.byTooltip('收起富文本编辑器'));
+    await tester.pump();
+
+    final album = find.bySemanticsIdentifier('tim.message_input_toolbar.album');
+    final controller = tester.widget<ExtendedTextField>(
+      find.byKey(const Key('message_input_text_field')),
+    ).controller!;
+    Iterable<RegExpMatch> tokens() =>
+        richContentAttachmentTokenPattern.allMatches(controller.text);
+    expect(tokens(), hasLength(5));
+    await tester.tap(album);
+    await tester.pump();
+    expect(limits, [4]);
+    expect(tokens(), hasLength(9));
+    expect(sdk.messages.sentIds, isEmpty);
+
+    await tester.tap(album);
+    await tester.pump();
+    expect(limits, [4]);
+    final removed = tokens().last;
+    controller.value = TextEditingValue(
+      text: controller.text.replaceRange(removed.start, removed.end, ''),
+      selection: TextSelection.collapsed(offset: removed.start),
+    );
+    await tester.pump();
+    await tester.tap(album);
+    await tester.pump();
+    expect(limits, [4, 1]);
+    expect(tokens(), hasLength(8));
+  });
 
   testWidgets('表情与系统键盘在同一区域切换，焦点选区和输入连接持续保留', (tester) async {
     EmojiManager.configure(assetPackage: 'tuikit_atomic_x', emojis: const [
@@ -1027,6 +1122,94 @@ void main() {
     semantics.dispose();
   });
 
+  testWidgets('混选聊天与手机文件时逐条转发原消息，只有手机文件走上传', (tester) async {
+    final original = _Message('remote-file');
+    final originalBig = _Message('remote-big');
+    final file = MessageInfo(
+      msgID: 'remote-file',
+      status: MessageStatus.sendSuccess,
+      messageType: MessageType.file,
+      messagePayload: FileMessagePayload(fileName: '未下载.pdf', fileSize: 4),
+    );
+    final bigFile = MessageInfo(
+      msgID: 'remote-big',
+      status: MessageStatus.sendSuccess,
+      messageType: MessageType.custom,
+      messagePayload: CustomMessagePayload(
+        customData: const BigFileMessage(
+          url: 'https://files.test/big',
+          name: '大文件.zip',
+          size: 104857601,
+        ).toCustomData(),
+      ),
+    );
+    // ignore: invalid_use_of_internal_member
+    file.rawMessage = original;
+    // ignore: invalid_use_of_internal_member
+    bigFile.rawMessage = originalBig;
+    final phone = MessageInfo(
+      messageType: MessageType.file,
+      messagePayload: FileMessagePayload(
+        filePath: '/phone.pdf',
+        fileName: 'phone.pdf',
+      ),
+    );
+    final uploads = <MessageInfo>[];
+    await mount(
+      tester,
+      fileSelector: (_) async => [file, bigFile, phone],
+      mediaSender: (request) {
+        uploads.add(request.message);
+        return request.send(request.payload);
+      },
+    );
+    sdk.conversations.completeDraft('');
+    await tester.pump();
+    await tester.tap(
+        find.bySemanticsIdentifier('tim.message_input_toolbar.file'));
+    await tester.pump();
+    expect(sdk.messages.forwardSources, [original]);
+    expect(sdk.messages.sentIds, ['forward_remote-file']);
+
+    sdk.messages.completeSend();
+    await tester.pump();
+    expect(sdk.messages.forwardSources, [original, originalBig]);
+    expect(sdk.messages.sentIds, ['forward_remote-file', 'forward_remote-big']);
+
+    sdk.messages.completeSend();
+    await tester.pump();
+    expect(sdk.messages.sentIds,
+        ['forward_remote-file', 'forward_remote-big', 'test_1']);
+    expect(sdk.messages.receivers, ['test', 'test', 'test']);
+    expect(uploads, [phone]);
+    expect(sdk.messages.filePaths, ['/phone.pdf']);
+    sdk.messages.completeSend();
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('聊天文件的失败行重试时复用 SDK 转发副本', (tester) async {
+    final failed = MessageInfo(
+      msgID: 'failed-forward',
+      status: MessageStatus.sendFail,
+      messageType: MessageType.file,
+      messagePayload: FileMessagePayload(fileName: '未下载.pdf'),
+    );
+    // ignore: invalid_use_of_internal_member
+    failed.rawMessage = _Message('failed-forward')..isForwardMessage = true;
+    final retry = MessageResender.resend(
+      message: failed,
+      conversationID: 'c2c_test',
+      mediaSender: (_) => throw StateError('转发重试不应上传附件'),
+    );
+    await tester.pump();
+    expect(sdk.messages.sentIds, ['failed-forward']);
+    expect(sdk.messages.filePaths, isEmpty);
+    sdk.messages.completeSend();
+    await retry;
+    expect(failed.status, MessageStatus.sendSuccess);
+  });
+
   testWidgets('聊天输入框移动光标同步嵌套格式，末尾沿用且主动切换有效', (tester) async {
     const source = '**粗体** 普通 ~**~~*组合*~~**~';
     await mount(tester);
@@ -1270,23 +1453,47 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('标题折叠时只展示，展开编辑时可发送并可跳转正文', (tester) async {
+  testWidgets('普通输入可修改富文本标题和正文，展开后保留草稿', (tester) async {
     await mount(tester);
     sdk.conversations.completeDraft(RichContentDraft(
       title: '通知',
       blocks: [const RichContentDraftTextBlock(0, '正文')],
     ).toPersistedString());
     await tester.pumpAndSettle();
-    final inlineTitle = find.text('通知');
+    final inlineTitle = find.bySemanticsIdentifier('tim.input.title');
     final inlineBody = find.byKey(const Key('message_input_text_field'));
     expect(tester.getTopLeft(inlineTitle).dy,
         lessThan(tester.getTopLeft(inlineBody).dy));
     expect(find.byType(TextField), findsNothing);
     expect(sendButton(tester).onPressed, isNotNull);
 
+    await tester.tap(inlineTitle);
+    await tester.pump();
+    final titleDecoration = tester.widget<InputDecorator>(
+      find.descendant(of: inlineTitle, matching: find.byType(InputDecorator)),
+    );
+    expect(titleDecoration.isFocused, isTrue);
+    expect(titleDecoration.decoration.focusedBorder, InputBorder.none);
+    tester.testTextInput.enterText('更新标题');
+    await tester.pump();
+    tester.testTextInput.log.clear();
+    await tester.testTextInput.receiveAction(TextInputAction.next);
+    await tester.pump();
+    expect(tester.widget<ExtendedTextField>(inlineBody).focusNode!.hasFocus,
+        isTrue);
+    expect(tester.testTextInput.log.map((call) => call.method),
+        isNot(contains('TextInput.clearClient')));
+    tester.testTextInput.enterText('更新正文');
+    await tester.pump(const Duration(seconds: 1));
+    final saved =
+        RichContentDraft.tryParsePersisted(sdk.conversations.saved.last!)!;
+    expect(saved.title, '更新标题');
+    expect(saved.plainTextPreview, '更新标题 更新正文');
+
     await tester.tap(find.byKey(const Key('open_rich_content_editor')));
     await tester.pumpAndSettle();
     final title = find.byKey(const Key('rich_content_title'));
+    expect(tester.widget<ExtendedTextField>(title).controller!.text, '更新标题');
     await tester.tap(title);
     await tester.pump();
     final overlay = find.byKey(const Key('rich_content_overlay_toolbar'));
@@ -1313,6 +1520,42 @@ void main() {
     expect(body.controller!.text.length, lessThan(pasted.length));
     expect(tester.widget<IconButton>(send).onPressed, isNotNull);
     await tester.pump(const Duration(seconds: 4));
+    await tester.tap(find.byTooltip('收起富文本编辑器'));
+    await tester.pumpAndSettle();
+    await tester.tap(inlineBody);
+    await tester.pump();
+    tester.testTextInput.enterText('发送正文');
+    await tester.pump();
+    sendButton(tester).onPressed!();
+    await tester.pump();
+    final sent = RichContentMessage.tryParse(sdk.messages.customData.single)!;
+    expect(sent.title, '更新标题');
+    expect(sent.plainTextPreview, contains('发送正文'));
+    sdk.messages.completeSend();
+    await tester.pump();
+    expect(inlineTitle, findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('仅有标题的富文本可在普通输入发送，成功后清除标题和发送状态', (tester) async {
+    await mount(tester);
+    sdk.conversations.completeDraft(
+        const RichContentDraft(title: '原始标题').toPersistedString());
+    await tester.pumpAndSettle();
+    final title = find.bySemanticsIdentifier('tim.input.title');
+    await tester.tap(title);
+    await tester.pump();
+    tester.testTextInput.enterText('新标题');
+    await tester.pump();
+    sendButton(tester).onPressed!();
+    await tester.pump();
+    expect(RichContentMessage.tryParse(sdk.messages.customData.single)!.title,
+        '新标题');
+
+    sdk.messages.completeSend();
+    await tester.pumpAndSettle();
+    expect(title, findsNothing);
+    expect(sendButton(tester).onPressed, isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -1471,6 +1714,10 @@ final class _Messages implements V2TIMMessageManager {
   final pushDescriptions = <String?>[];
   final textMessages = <String>[];
   final faceMessages = <({int index, String data})>[];
+  final forwardSources = <V2TimMessage>[];
+  final filePaths = <String>[];
+  final sentIds = <String?>[];
+  final receivers = <String?>[];
   final pending = <Completer<V2TimValueCallback<V2TimMessage>>>[];
 
   void completeSend({int code = 0}) => pending.removeAt(0).complete(
@@ -1480,9 +1727,21 @@ final class _Messages implements V2TIMMessageManager {
   @override
   dynamic noSuchMethod(Invocation call) {
     switch (call.memberName) {
+      case #createForwardMessage:
+        final source = call.namedArguments[#message] as V2TimMessage;
+        forwardSources.add(source);
+        return Future.value(V2TimValueCallback<V2TimMsgCreateInfoResult>(
+          code: 0,
+          desc: '',
+          data: V2TimMsgCreateInfoResult(
+            messageInfo: _Message('forward_${source.msgID}')
+              ..isForwardMessage = true,
+          ),
+        ));
       case #createTextMessage:
       case #createFaceMessage:
       case #createCustomMessage:
+      case #createFileMessage:
         if (call.memberName == #createTextMessage) {
           textMessages.add(call.namedArguments[#text] as String);
         } else if (call.memberName == #createFaceMessage) {
@@ -1495,6 +1754,9 @@ final class _Messages implements V2TIMMessageManager {
           customData.add(call.namedArguments[#data] as String);
           customDescriptions.add(call.namedArguments[#desc] as String);
         }
+        if (call.memberName == #createFileMessage) {
+          filePaths.add(call.namedArguments[#filePath] as String);
+        }
         created++;
         return Future.value(
           V2TimValueCallback<V2TimMsgCreateInfoResult>(
@@ -1506,6 +1768,8 @@ final class _Messages implements V2TIMMessageManager {
           ),
         );
       case #sendMessage:
+        sentIds.add((call.namedArguments[#message] as V2TimMessage?)?.msgID);
+        receivers.add(call.namedArguments[#receiver] as String?);
         pushDescriptions.add((call.namedArguments[#offlinePushInfo]
                 as sdk_model.OfflinePushInfo?)
             ?.desc);
@@ -1537,6 +1801,8 @@ final class _Message implements V2TimMessage {
   bool? isSupportMessageExtension;
   @override
   bool? needReadReceipt;
+  @override
+  bool? isForwardMessage;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

@@ -2,12 +2,16 @@ import 'dart:async';
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
 
-/// 撤回消息在原位置展示的文字提示；局部Timer仅控制链接到期隐藏。
+import 'message_types/system_message_widget.dart';
+
+/// 在原消息位置显示撤回人及名片入口，局部计时器负责隐藏到期的重新编辑操作。
 class MessageRecallNotice extends StatefulWidget {
   const MessageRecallNotice(
       {super.key,
       required this.messageId,
       required this.text,
+      this.operator,
+      this.onOperatorTap,
       this.editableUntil,
       this.onReedit});
 
@@ -16,6 +20,12 @@ class MessageRecallNotice extends StatefulWidget {
 
   /// 当前用户视角下的本人或他人撤回提示。
   final String text;
+
+  /// 群聊撤回人身份和名称，历史消息的名称沿用原有回退规则。
+  final ({String id, String name})? operator;
+
+  /// 由宿主按撤回人 ID 打开个人名片。
+  final void Function(BuildContext, String)? onOperatorTap;
 
   /// 宿主已经确认的原设备回填截止时间；null时只显示提示。
   final DateTime? editableUntil;
@@ -67,27 +77,42 @@ class _MessageRecallNoticeState extends State<MessageRecallNotice> {
 
   @override
   Widget build(BuildContext context) {
-    final colors = context.appColors;
+    final style = chatSystemMessageTextStyle(context).copyWith(height: 16 / 12);
+    // 本人原设备才附带重新编辑，和提示正文同行并允许自然换行。
+    final reedit = !_expired && widget.onReedit != null
+        ? Semantics(
+            identifier: 'tim.message.reedit.${widget.messageId}',
+            button: true,
+            child: GestureDetector(
+              onTap: widget.onReedit,
+              child: Text(' 重新编辑',
+                  style: style.copyWith(color: context.appColors.chatMention)),
+            ),
+          )
+        : null;
+    final operator = widget.operator;
+    if (operator != null &&
+        operator.id.isNotEmpty &&
+        widget.onOperatorTap != null &&
+        widget.text.startsWith(operator.name)) {
+      // 群系统通知的姓名和正文共用段落，名片链接只覆盖姓名。
+      return ConversationPeopleNotice(
+        parts: [
+          (text: operator.name, userId: operator.id),
+          (text: widget.text.substring(operator.name.length), userId: null),
+        ],
+        semanticsPrefix: 'tim.message.recall.${widget.messageId}',
+        onPersonTap: widget.onOperatorTap,
+        trailing: reedit,
+      );
+    }
     return Center(
         child: Wrap(
       alignment: WrapAlignment.center,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        Text(widget.text,
-            style: TextStyle(
-                fontSize: 12, height: 16 / 12, color: colors.textTertiary)),
-        // 本人原设备才附带重新编辑，提示与链接同一行，长文本允许自然换行。
-        if (!_expired && widget.onReedit != null)
-          Semantics(
-              identifier: 'tim.message.reedit.${widget.messageId}',
-              button: true,
-              child: GestureDetector(
-                  onTap: widget.onReedit,
-                  child: Text(' 重新编辑',
-                      style: TextStyle(
-                          fontSize: 12,
-                          height: 16 / 12,
-                          color: colors.primary)))),
+        Text(widget.text, style: style),
+        if (reedit != null) reedit,
       ],
     ));
   }

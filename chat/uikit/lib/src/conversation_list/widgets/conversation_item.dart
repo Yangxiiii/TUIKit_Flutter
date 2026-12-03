@@ -1,7 +1,8 @@
 import '../../chat_display_name.dart';
 import '../../message_list/utils/conversation_notice.dart';
 import '../../message_list/utils/group_announcement_message.dart';
-import 'package:app_ui/app_ui.dart' show AppColorBuildContext;
+import 'package:app_ui/app_ui.dart'
+    show AppColorBuildContext, AppUserAvatarScope;
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -82,6 +83,9 @@ class ConversationItem extends StatefulWidget {
 /// 维护会话摘要解析和按压交互，可见布局允许业务按设计替换。
 class _ConversationItemState extends State<ConversationItem> {
   late AppLocalizedText atomicLocale;
+
+  /// 会话行销毁时释放摘要节点，转场重建复用当前消息的语法解析。
+  final _richPreviewCache = RichContentConversationPreviewCache();
 
   @override
   void initState() {
@@ -205,13 +209,7 @@ class _ConversationItemState extends State<ConversationItem> {
         overflow: TextOverflow.ellipsis,
         text: TextSpan(
           children: [
-            if (atPrefix.isNotEmpty)
-              TextSpan(
-                text: atPrefix,
-                style: FontScheme.caption2Regular.copyWith(
-                  color: context.appColors.chatMention,
-                ),
-              ),
+            ..._mentionSpans(context, atPrefix),
             if (unreadPrefix.isNotEmpty)
               TextSpan(
                 text: unreadPrefix,
@@ -277,6 +275,7 @@ class _ConversationItemState extends State<ConversationItem> {
       context,
       lastMessage,
       style,
+      cache: _richPreviewCache,
     );
     // 以会话归属核对自定义公告，在线消息和离线缓存使用相同的摘要。
     final announcement = GroupAnnouncementMessage.fromConversation(
@@ -286,12 +285,20 @@ class _ConversationItemState extends State<ConversationItem> {
     final notice = lastMessage == null
         ? null
         : ConversationNotice.fromMessage(lastMessage);
+    final groupInfo = mention == null
+        ? MessageUtil.groupInfoNotice(lastMessage, context)
+        : null;
+    final adminNotice = notice?.isGroupAdminChange == true
+        ? _adminNoticeText(context, notice!)
+        : null;
     // 欢迎语中的群名是纯文本快照，保留原样供会话摘要展示。
     final welcomeText =
         notice?.groupWelcomeParts == null ? null : notice!.textFor(null);
     String replaceText = callPreview?.content ??
         announcement?.preview ??
         welcomeText ??
+        groupInfo?.text ??
+        adminNotice ??
         (richPreview != null
             ? ''
             : EmojiManager.createLocalizedStringFromEmojiCodes(
@@ -312,8 +319,9 @@ class _ConversationItemState extends State<ConversationItem> {
     // 回退的摘要可能来自其他人，只有原消息能提供提及操作者。
     final senderMessage = mention == null ? lastMessage : mention.message;
     // 欢迎语与管理员通知的摘要由事件正文生成，省略 IM 投递账号。
-    final omitSender =
-        welcomeText != null || notice?.isGroupAdminChange == true;
+    final omitSender = welcomeText != null ||
+        groupInfo != null ||
+        notice?.isGroupAdminChange == true;
     final sender = omitSender || senderMessage?.status == MessageStatus.revoked
         ? null
         : senderMessage?.from;
@@ -346,14 +354,7 @@ class _ConversationItemState extends State<ConversationItem> {
         overflow: TextOverflow.ellipsis,
         text: TextSpan(
           children: [
-            if (atPrefix.isNotEmpty)
-              TextSpan(
-                text: atPrefix.trimRight(),
-                style: FontScheme.caption2Regular.copyWith(
-                  // 会话行的按压色可以独立配置，提及仍使用聊天主题色。
-                  color: context.appColors.chatMention,
-                ),
-              ),
+            ..._mentionSpans(context, atPrefix.trimRight()),
             if (unreadPrefix.isNotEmpty)
               TextSpan(
                 text: unreadPrefix,
@@ -387,8 +388,45 @@ class _ConversationItemState extends State<ConversationItem> {
     );
   }
 
-  /// Build @ mention prefix based on groupAtInfoList
-  ///
+  /// 管理员通知优先补齐实名及昵称；旧事件缺少资料时保留消息给出的姓名快照。
+  String _adminNoticeText(BuildContext context, ConversationNotice notice) {
+    final conversationId = widget.conversation.conversationID;
+    final groupId = conversationId.startsWith('group_')
+        ? conversationId.substring(6)
+        : null;
+    return notice
+        .groupMemberParts()
+        .map((part) => part.userId == null
+            ? part.text
+            : AppUserAvatarScope.personName(
+                context,
+                part.userId,
+                groupId: groupId,
+                fallback: part.text,
+              ))
+        .join();
+  }
+
+  /// 只给定向提及着色，和「@所有人」同时出现时仍保持独立颜色。
+  List<TextSpan> _mentionSpans(BuildContext context, String prefix) {
+    if (prefix.isEmpty) return const [];
+    final colors = context.appColors;
+    final atMeStart = prefix.lastIndexOf(atomicLocale.conversationListAtMe);
+    final atAll = atMeStart < 0 ? prefix : prefix.substring(0, atMeStart);
+    return [
+      if (atAll.isNotEmpty)
+        TextSpan(
+          text: atAll,
+          style: FontScheme.caption2Regular.copyWith(color: colors.chatMention),
+        ),
+      if (atMeStart >= 0)
+        TextSpan(
+          text: prefix.substring(atMeStart),
+          style: FontScheme.caption2Regular.copyWith(color: colors.danger),
+        ),
+    ];
+  }
+
   /// 根据 groupAtInfoList 构建 @ 提及前缀。
   String _buildAtMentionPrefix() {
     // Only show @ tag when unreadCount > 0 and is group chat

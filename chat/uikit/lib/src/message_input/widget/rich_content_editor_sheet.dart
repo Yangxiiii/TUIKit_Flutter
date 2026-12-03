@@ -1,4 +1,5 @@
 import '../mention/mention_text_editing_controller.dart';
+import '../rich_content_album_picker.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
@@ -138,6 +139,9 @@ final class RichContentInputToolbar extends StatelessWidget {
   /// 当前工具条的键与无障碍标识前缀。
   final String _keyPrefix;
 
+  /// 与当前编辑器的标题和正文共用，避免置灰发送按钮被判定为输入区外。
+  final ExtendedKeyboardFocusGroup _keyboardFocusGroup;
+
   /// 为真时展示格式操作，为假时展示当前输入模式支持的快捷操作。
   final bool _showFormatting;
 
@@ -179,6 +183,7 @@ final class RichContentInputToolbar extends StatelessWidget {
     super.key,
     required Key switcherKey,
     required String keyPrefix,
+    required ExtendedKeyboardFocusGroup keyboardFocusGroup,
     required bool showFormatting,
     required Set<String> activeFormats,
     required bool canSend,
@@ -201,6 +206,7 @@ final class RichContentInputToolbar extends StatelessWidget {
     required VoidCallback? onSend,
   })  : _switcherKey = switcherKey,
         _keyPrefix = keyPrefix,
+        _keyboardFocusGroup = keyboardFocusGroup,
         _showFormatting = showFormatting,
         _activeFormats = activeFormats,
         _canSend = canSend,
@@ -383,16 +389,28 @@ final class RichContentInputToolbar extends StatelessWidget {
         ),
       );
 
-  /// 合并按钮语义，禁用时保留实心发送字形并关闭点击动作。
-  Widget _buildSendButton(SemanticColorScheme colors, String tooltip) =>
-      MergeSemantics(
-        child: Semantics(
-          identifier: 'tim.$_keyPrefix.send',
-          child: _iconButton(
-              AppIcons.send1, tooltip, _canSend ? _onSend : null, colors,
-              highlight: true, isSend: true),
+  /// 构建发送入口，置灰时保留输入焦点和禁用语义。
+  Widget _buildSendButton(SemanticColorScheme colors, String tooltip) {
+    final onPressed = _canSend ? _onSend : null;
+    final disabled = onPressed == null;
+    // 置灰时将按钮纳入输入区，并拦住聊天页用于收起键盘的外层点按。
+    return TextFieldTapRegion(
+      groupId: _keyboardFocusGroup,
+      enabled: disabled,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        excludeFromSemantics: true,
+        onTap: disabled ? () {} : null,
+        child: MergeSemantics(
+          child: Semantics(
+            identifier: 'tim.$_keyPrefix.send',
+            child: _iconButton(AppIcons.send1, tooltip, onPressed, colors,
+                highlight: true, isSend: true),
+          ),
         ),
-      );
+      ),
+    );
+  }
 
   Widget _iconButton(
     IconData icon,
@@ -550,10 +568,24 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
   /// 外部工具条在退场期间暂停响应点击。
   bool get isClosing => _isClosing;
 
+  /// 当前展开编辑的标题，与正文和附件一起回传给普通输入区。
   late final TextEditingController _titleController;
 
   /// 标题也能主动切回系统键盘，焦点生命周期与编辑器一致。
   final FocusNode _titleFocusNode = FocusNode();
+
+  /// 同一展开编辑器的标题和正文接力持有系统输入连接。
+  final _keyboardFocusGroup = ExtendedKeyboardFocusGroup();
+
+  /// 让覆盖层工具条与展开编辑器的输入框共享点击区域。
+  ExtendedKeyboardFocusGroup get keyboardFocusGroup => _keyboardFocusGroup;
+
+  /// 标题和正文共用表情面板的显示与返回过渡。
+  ExtendedKeyboardMode get _keyboardMode => _showEmojiPanel
+      ? ExtendedKeyboardMode.custom
+      : _keyboardPanel?.returningToSystem == true
+          ? ExtendedKeyboardMode.returningToSystem
+          : ExtendedKeyboardMode.system;
 
   /// 当前窗口的输入区域过渡，宿主通过只读入口复用几何，不复制其状态。
   InputKeyboardPanel? _keyboardPanel;
@@ -642,7 +674,10 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
       ..addListener(_refresh);
     _titleFocusNode.addListener(_refresh);
     _restoreDraft(widget.initialDraft);
-    if (_blocks.isEmpty) _blocks.add(_newTextBlock());
+    // 仅含标题或旧文件的草稿也需要正文焦点，供标题的下一项和后续输入使用。
+    if (!_blocks.any((block) => block is _TextEditorBlock)) {
+      _blocks.add(_newTextBlock());
+    }
     // 初始选区先于监听器恢复，避免覆盖层首帧创建时反向触发宿主setState。
     final initialBlock = _restoreInitialSelection();
     _activeTextBlockId = initialBlock.id;
@@ -1126,93 +1161,21 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
   }
 
   /// 确认选择即按光标顺序预留位置，导出、压缩和尺寸读取完成后只替换原占位。
-  Future<void> pickAlbumMedia() async {
-    // 各次选择独立记录原占位，重叠选择同一媒体时不能把旧结果写入新位置。
-    final placeholders = <int, RichContentDraftAttachmentBlock>{};
-    final completed = <int>{};
-    void reserve(AlbumMedia media) {
-      if (!mounted ||
-          placeholders.containsKey(media.id) ||
-          completed.contains(media.id)) {
-        return;
-      }
-      placeholders[media.id] = beginMediaPreparation(media)!;
-    }
-
-    final locale = Localizations.localeOf(context);
-    final platform = Theme.of(context).platform;
-    await AlbumPicker.pickMedia(
-      config: AlbumPickerConfig(
-        mediaFilter: AlbumPickerMediaFilter.imageAndVideo,
-        maxSelectionCount: 9,
-        itemsPerRow: 3,
-        showsCameraItem: platform == TargetPlatform.iOS ||
-            platform == TargetPlatform.android,
-        // 图文附件在宿主上传，相册保留本地导出能力。
-        maxOutputFileSizeInMB: AlbumPickerConfig.unrestrictedOutputFileSizeInMB,
-        iosInitialAlbum: AlbumPickerIosInitialAlbum.smartAlbumRecentlyAdded,
-        style: AlbumPickerStyle.likeWeChat,
-        language: locale.languageCode == 'zh'
-            ? AlbumPickerLanguage.zhHans
-            : AlbumPickerLanguage.en,
-      ),
-      theme:
-          AlbumPickerTheme(primaryColor: Theme.of(context).colorScheme.primary),
-      onPickConfirm: (media, _) {
-        for (final item in media) {
-          reserve(item);
-        }
-      },
-      onMediaProcessing: (media, progress, error) async {
-        if (completed.contains(media.id)) return;
-        // 兼容先到进度再到确认的系统回调，首次事件只预留一次，删除后不重新插入。
-        reserve(media);
-        final original = placeholders[media.id];
-        if (original == null || (!error && progress < 1)) return;
-        completed.add(media.id);
-        if (error) {
-          _publishPreparedMedia(
-              original,
-              original.copyWith(
-                  status: RichContentAttachmentStatus.preparationFailed));
-        } else {
-          await completeMediaPreparation(original, media);
-        }
-      },
-      onMediaProcessed: () {
-        // 原生流程已结束但没有成功结果的元素转为失败，不能永久显示 loading。
-        for (final entry in placeholders.entries) {
-          if (completed.add(entry.key)) {
-            _publishPreparedMedia(
-                entry.value,
-                entry.value.copyWith(
-                    status: RichContentAttachmentStatus.preparationFailed));
-          }
-        }
-      },
-    );
-  }
+  Future<void> pickAlbumMedia() => pickRichContentAlbumMedia(
+        context,
+        remaining: _buildDraft().remainingMediaCount,
+        reserve: beginMediaPreparation,
+        publish: _publishPreparedMedia,
+      );
 
   /// 在任何本地耗时处理之前插入可整体删除的占位，尚无沙盒路径时也可预留位置。
   @visibleForTesting
   RichContentDraftAttachmentBlock? beginMediaPreparation(AlbumMedia media) {
-    if (!mounted) return null;
-    final isImage = media.mediaType == AlbumMediaType.image;
+    if (!mounted || _isClosing || _buildDraft().remainingMediaCount == 0) {
+      return null;
+    }
     return _insertAttachment(
-        RichContentLocalAttachment(
-          type: isImage
-              ? RichContentAttachmentType.image
-              : RichContentAttachmentType.file,
-          localPath: media.mediaPath,
-          fileName: media.mediaPath.isNotEmpty
-              ? _fileName(media.mediaPath)
-              : 'media_${media.id}',
-          fileSize: media.fileSize,
-          mimeType: isImage
-              ? _mimeType(media.fileExtension, image: true)
-              : _videoMimeType(media.fileExtension),
-          durationMs: isImage ? null : math.max(0, media.duration),
-        ),
+        richContentAlbumAttachment(media),
         status: RichContentAttachmentStatus.preparing);
   }
 
@@ -1227,7 +1190,11 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
         !_insertedAlbumMediaIds.add(media.id)) {
       return false;
     }
-    final original = beginMediaPreparation(media)!;
+    final original = beginMediaPreparation(media);
+    if (original == null) {
+      _insertedAlbumMediaIds.remove(media.id);
+      return false;
+    }
     return completeMediaPreparation(original, media, readSize: readSize);
   }
 
@@ -1236,48 +1203,10 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
   Future<bool> completeMediaPreparation(
       RichContentDraftAttachmentBlock original, AlbumMedia media,
       {Future<ImageSize?> Function(String path)? readSize}) async {
-    try {
-      final isImage = media.mediaType == AlbumMediaType.image;
-      final previewPath = isImage ? media.mediaPath : media.videoThumbnailPath;
-      if (media.mediaPath.isEmpty ||
-          previewPath == null ||
-          previewPath.isEmpty) {
-        throw StateError('媒体预览不可用');
-      }
-      // 只在原生导出完成后读取实际预览尺寸；结果替换固定块 ID，不再移动光标或追加元素。
-      final size = await (readSize ?? ImageSizeReader.read)(previewPath);
-      if (size == null || size.width <= 0 || size.height <= 0) {
-        throw StateError('媒体尺寸不可用');
-      }
-      _publishPreparedMedia(
-          original,
-          RichContentDraftAttachmentBlock(
-            original.id,
-            attachment: RichContentLocalAttachment(
-              type: isImage
-                  ? RichContentAttachmentType.image
-                  : RichContentAttachmentType.file,
-              localPath: media.mediaPath,
-              fileName: _fileName(media.mediaPath),
-              fileSize: media.fileSize,
-              mimeType: isImage
-                  ? _mimeType(media.fileExtension, image: true)
-                  : _videoMimeType(media.fileExtension),
-              width: size.width,
-              height: size.height,
-              thumbnailPath: isImage ? null : previewPath,
-              durationMs: isImage ? null : math.max(0, media.duration),
-            ),
-          ));
-      return true;
-    } on Object {
-      // 失败占位可继续删除，禁止把未处理的文件作为可发送媒体。
-      _publishPreparedMedia(
-          original,
-          original.copyWith(
-              status: RichContentAttachmentStatus.preparationFailed));
-      return false;
-    }
+    final prepared =
+        await prepareRichContentAlbumMedia(original, media, readSize: readSize);
+    _publishPreparedMedia(original, prepared);
+    return prepared.status != RichContentAttachmentStatus.preparationFailed;
   }
 
   /// 编辑器不再存活时把迟到结果交给宿主，宿主按相同附件实例检查是否仍在当前草稿中。
@@ -1350,18 +1279,8 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
     );
     // 图片和视频共用原子令牌、换行、选区替换和删除；旧文件草稿仍保留独立块。
     if (attachment.isInlineMedia) {
-      final token = richContentAttachmentToken(attachmentBlock.id);
-      final leadingBreak = before.isEmpty || before.endsWith('\n') ? '' : '\n';
-      // 媒体独占一行；复用后文已有换行，光标落到下一行继续输入。
-      final trailingBreak = after.startsWith('\n') ? '' : '\n';
-      final inserted = '$leadingBreak$token$trailingBreak';
       _inlineMedia[attachmentBlock.id] = attachmentBlock;
-      active.controller.value = TextEditingValue(
-        text: '$before$inserted$after',
-        selection: TextSelection.collapsed(
-          offset: before.length + leadingBreak.length + token.length + 1,
-        ),
-      );
+      insertRichContentMediaToken(active.controller, attachmentBlock.id);
       active.focusNode.requestFocus();
     } else {
       final index = _blocks.indexOf(active);
@@ -1410,6 +1329,7 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
               child: RichContentInputToolbar(
                 switcherKey: const Key('rich_content_toolbar_switcher'),
                 keyPrefix: 'rich_content_toolbar',
+                keyboardFocusGroup: _keyboardFocusGroup,
                 showFormatting: _showFormatting,
                 activeFormats: _activeFormats,
                 canSend: canSend,
@@ -1511,6 +1431,7 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
     );
   }
 
+  /// 单行标题与收起入口同排，键盘的下一项将焦点交给首个正文块。
   Widget _buildTitle(SemanticColorScheme colors) {
     return SizedBox(
       height: 54,
@@ -1524,6 +1445,8 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
                 key: const Key('rich_content_title'),
                 controller: _titleController,
                 focusNode: _titleFocusNode,
+                groupId: _keyboardFocusGroup,
+                keyboardMode: _keyboardMode,
                 onTap: () {
                   if (_showEmojiPanel) {
                     _setEditorState(() => _showEmojiPanel = false);
@@ -1537,17 +1460,9 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
                     .first
                     .focusNode
                     .requestFocus(),
-                // 标题按可见字素截断，保留输入法的候选词合成过程。
-                inputFormatters: [
-                  FilteringTextInputFormatter.singleLineFormatter,
-                  LengthLimitingTextInputFormatter(40,
-                      maxLengthEnforcement:
-                          MaxLengthEnforcement.truncateAfterCompositionEnds),
-                  TextInputFormatter.withFunction((before, next) => _limitInput(
-                      before,
-                      next,
-                      (title) => _buildDraft(title: title).byteCount)),
-                ],
+                inputFormatters: richContentTitleInputFormatters(
+                    (before, next) => _limitInput(before, next,
+                        (title) => _buildDraft(title: title).byteCount)),
                 style: TextStyle(
                   color: colors.textColorPrimary,
                   fontSize: 18,
@@ -1574,6 +1489,7 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
     );
   }
 
+  /// 按草稿块顺序渲染正文与附件，正文焦点与标题使用同一键盘交接范围。
   Widget _buildBody(SemanticColorScheme colors) {
     return ListView.builder(
       key: const Key('rich_content_body'),
@@ -1616,11 +1532,8 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
                       }
                     },
                     focusNode: block.focusNode,
-                    keyboardMode: _showEmojiPanel
-                        ? ExtendedKeyboardMode.custom
-                        : _keyboardPanel?.returningToSystem == true
-                            ? ExtendedKeyboardMode.returningToSystem
-                            : ExtendedKeyboardMode.system,
+                    groupId: _keyboardFocusGroup,
+                    keyboardMode: _keyboardMode,
                     inputFormatters: [
                       _formatInputFormatter,
                       TextInputFormatter.withFunction((before, next) =>
@@ -1803,6 +1716,7 @@ final class RichContentAttachmentSpanBuilder
     required super.colorScheme,
     required super.mapMarkdownMarkers,
     super.mentionRanges,
+    super.linkifyHttpUrls = true,
   }) : assert(devicePixelRatio > 0);
 
   @override
@@ -2085,23 +1999,8 @@ Size richContentEditorImageSize(
   return Size(sourceWidth * scale, sourceHeight * scale);
 }
 
-String _fileName(String path) => path.split(Platform.pathSeparator).last;
-
-/// 视频媒体类型已由相册确认，扩展名只决定 MIME 子类型，不改变附件业务类型。
-String _videoMimeType(String extension) =>
-    switch (extension.toLowerCase().replaceFirst('.', '')) {
-      'mov' => 'video/quicktime',
-      'm4v' => 'video/x-m4v',
-      'avi' => 'video/x-msvideo',
-      'mkv' => 'video/x-matroska',
-      '3gp' => 'video/3gpp',
-      '' => 'video/*',
-      final value => 'video/$value',
-    };
-
-String _mimeType(String extension, {bool image = false}) {
+String _mimeType(String extension) {
   final normalized = extension.toLowerCase().replaceFirst('.', '');
-  if (image) return 'image/${normalized == 'jpg' ? 'jpeg' : normalized}';
   return switch (normalized) {
     'pdf' => 'application/pdf',
     'txt' => 'text/plain',

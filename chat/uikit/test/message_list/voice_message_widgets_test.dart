@@ -121,7 +121,7 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('己方语音回执位于气泡右侧', (tester) async {
+  testWidgets('单聊己方语音回执位于气泡右侧', (tester) async {
     await tester.pumpWidget(_host(MessageItem(
       message: MessageInfo(
         msgID: 'outgoing-voice',
@@ -142,6 +142,36 @@ void main() {
       tester.getTopLeft(find.byIcon(AppIcons.read)).dx,
       greaterThan(tester.getTopRight(find.byType(SoundMessageWidget)).dx),
     );
+  });
+
+  testWidgets('群聊己方语音回执位于气泡左下角', (tester) async {
+    const conversationId = 'group_g';
+    const receiptKey = ValueKey('group-voice-receipt');
+    final message = MessageInfo(
+      msgID: 'group-voice',
+      conversationType: ConversationType.group,
+      messageType: MessageType.audio,
+      messagePayload: AudioMessagePayload(audioDuration: 2),
+      isSentBySelf: true,
+      status: MessageStatus.sendSuccess,
+      needReadReceipt: true,
+    );
+    await tester.pumpWidget(_host(MessageItem(
+      message: message,
+      conversationID: conversationId,
+      isGroup: true,
+      messageListStore: MessageListStore.create(conversationID: conversationId),
+      isHighlighted: false,
+      config: ChatMessageListConfig(
+        enableReadReceipt: true,
+        groupReadReceiptBuilder: (_, __, ___) =>
+            const SizedBox(key: receiptKey, width: 18, height: 18),
+      ),
+    )));
+    final receipt = tester.getRect(find.byKey(receiptKey));
+    final bubble = tester.getRect(find.byType(SoundMessageWidget));
+    expect(receipt.right, lessThan(bubble.left));
+    expect(receipt.bottom, closeTo(bubble.bottom, 0.01));
   });
 
   testWidgets('群聊长按语音提供播放方式，可以隐藏和恢复已有识别结果', (tester) async {

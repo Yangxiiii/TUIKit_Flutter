@@ -188,37 +188,8 @@ void main() {
     login.dispose();
   });
 
-  testWidgets('鸿蒙群通话横幅使用群属性加入，无需 Flutter 通话状态', (tester) async {
+  testWidgets('鸿蒙未参会成员可通过群属性加入，无需 Flutter 通话状态', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.ohos;
-    final login = _LoginStore('a');
-    final observer = _JoinObserver();
-    TUIEventBus.shared.subscribe('call.startJoin', null, observer);
-    try {
-      await tester.pumpWidget(_host(JoinInGroupCallWidget(
-        userIDs: const ['a', 'b'],
-        mediaType: CallMediaType.audio,
-        groupId: 'group',
-        callId: 'call-1',
-        loginStore: login,
-        memberNameLoader: (_, __) async => '甲',
-      )));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('立即加入'));
-      expect(observer.calls, ['call-1']);
-      login.account = 'guest';
-      await tester.pump();
-      expect(find.text('立即加入'), findsNothing);
-      await tester.pumpWidget(const SizedBox.shrink());
-      await tester.pump(const Duration(milliseconds: 500));
-    } finally {
-      debugDefaultTargetPlatformOverride = null;
-      TUIEventBus.shared.unsubscribe('call.startJoin', null, observer);
-      login.dispose();
-    }
-  });
-
-  testWidgets('非参与者默认隐藏，当前账号同场有效状态才可恢复，退出后立即失效', (tester) async {
-    final store = _CallStore();
     final login = _LoginStore('guest');
     final observer = _JoinObserver();
     TUIEventBus.shared.subscribe('call.startJoin', null, observer);
@@ -228,40 +199,82 @@ void main() {
         mediaType: CallMediaType.audio,
         groupId: 'group',
         callId: 'call-1',
+        loginStore: login,
+        memberNameLoader: (_, __) async => '甲',
+      )));
+      await tester.pumpAndSettle();
+      expect(find.text('甲等2人正在语音通话'), findsOneWidget);
+      await tester.tap(find.text('立即加入'));
+      expect(observer.calls, ['call-1']);
+      expect(observer.mediaTypes, [CallMediaType.audio]);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 500));
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+      TUIEventBus.shared.unsubscribe('call.startJoin', null, observer);
+      login.dispose();
+    }
+  });
+
+  testWidgets('未参会成员可加入同一场次，已接通后可返回，退出登录后隐藏', (tester) async {
+    final store = _CallStore();
+    final login = _LoginStore('guest');
+    final semantics = tester.ensureSemantics();
+    final summary = find.text('甲等2人正在视频通话');
+    final action = find.bySemanticsIdentifier('tim.groupCallBanner.action');
+    final observer = _JoinObserver();
+    TUIEventBus.shared.subscribe('call.startJoin', null, observer);
+    try {
+      await tester.pumpWidget(_host(JoinInGroupCallWidget(
+        userIDs: const ['a', 'b'],
+        mediaType: CallMediaType.video,
+        groupId: 'group',
+        callId: 'call-1',
         callStore: store,
         loginStore: login,
         memberNameLoader: (_, __) async => '甲',
       )));
       await tester.pumpAndSettle();
-      expect(find.text('立即加入'), findsNothing);
+      expect(summary, findsOneWidget);
+      expect(action, findsOneWidget);
+      await tester.tap(find.text('立即加入'));
+      expect(observer.calls, ['call-1']);
+      expect(observer.mediaTypes, [CallMediaType.video]);
       store.state.activeCall.value = _CallInfo('call-1');
       store.state.selfInfo.value =
           _Participant(CallParticipantStatus.accept, id: 'guest');
       await tester.pump();
       expect(find.text('已加入'), findsOneWidget);
+      await tester.tap(find.text('已加入'));
+      expect(observer.calls, ['call-1', 'call-1']);
       final staleAction =
           tester.widget<TextButton>(find.byType(TextButton)).onPressed!;
 
-      // 登录变化先于下一帧，旧按钮回调也必须被资格校验拦住。
+      // 切换账号后，旧按钮不能用新账号发起请求。
       login.account = 'other-account';
       staleAction();
       await tester.pump();
-      expect(observer.calls, isEmpty);
-      expect(find.text('已加入'), findsNothing);
+      expect(observer.calls, ['call-1', 'call-1']);
+      expect(summary, findsOneWidget);
+      expect(find.text('立即加入'), findsOneWidget);
       login.account = 'guest';
       store.state.selfInfo.value =
           _Participant(CallParticipantStatus.none, id: 'guest');
       await tester.pump();
-      expect(find.text('立即加入'), findsNothing);
-
-      // 群属性确认的参与者可加入，但退出登录后不能继续显示或响应。
-      login.account = 'a';
-      await tester.pump();
+      expect(summary, findsOneWidget);
       expect(find.text('立即加入'), findsOneWidget);
+
+      // 即使登出后的第一帧尚未渲染，旧按钮也不能提交加入请求。
+      final lastAction =
+          tester.widget<FilledButton>(find.byType(FilledButton)).onPressed!;
       login.account = null;
+      lastAction();
       await tester.pump();
-      expect(find.text('立即加入'), findsNothing);
+      expect(observer.calls, ['call-1', 'call-1']);
+      expect(summary, findsNothing);
+      expect(action, findsNothing);
     } finally {
+      semantics.dispose();
       TUIEventBus.shared.unsubscribe('call.startJoin', null, observer);
       await tester.pumpWidget(const SizedBox.shrink());
       store.dispose();

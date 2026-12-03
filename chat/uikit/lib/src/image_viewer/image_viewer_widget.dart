@@ -48,31 +48,35 @@ class _PlayButtonView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: () {
-        if (element.hasVideoFile) {
-          onPlayTap();
-        } else if (!isDownloading) {
-          onDownloadTap();
-        }
-      },
-      child: isDownloading
-          ? const AppVideoLoadingIndicator()
-          : Container(
-              width: 80,
-              height: 80,
-              decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: .6),
-                shape: BoxShape.circle,
-              ),
-              child: Center(
-                child: Icon(
-                  element.hasVideoFile ? Icons.play_arrow : Icons.download,
-                  color: Colors.white,
-                  size: 40,
+    final hasVideo = element.hasVideoFile;
+    final action = hasVideo ? 'play' : 'download';
+    final id = element.mediaId;
+    return Semantics(
+      identifier: 'tim.mediaViewer.$action${id == null ? '' : '.$id'}',
+      label: isDownloading ? '下载中' : (hasVideo ? '播放' : '下载'),
+      button: true,
+      enabled: !isDownloading,
+      child: GestureDetector(
+        // 文件正在下载或校验时，当前入口只提供进度，不再发起操作。
+        onTap: isDownloading ? null : (hasVideo ? onPlayTap : onDownloadTap),
+        child: isDownloading
+            ? const AppVideoLoadingIndicator()
+            : Container(
+                width: 80,
+                height: 80,
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: .6),
+                  shape: BoxShape.circle,
+                ),
+                child: Center(
+                  child: Icon(
+                    hasVideo ? Icons.play_arrow : Icons.download,
+                    color: Colors.white,
+                    size: 40,
+                  ),
                 ),
               ),
-            ),
+      ),
     );
   }
 }
@@ -1121,6 +1125,7 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
   }
 
   /// 合并同一媒体的下载交互，失败恢复入口，关闭后的迟到结果不再更新页面。
+  /// 正文和富文本视频共用下载态；只有文件可用后才交给播放器。
   void _downloadVideo(ImageElement element) {
     if (!element.isVideo ||
         element.hasVideoFile ||
@@ -1132,13 +1137,14 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
       _downloadingVideoElements.add(element.resourceKey);
     });
 
-    _onDownloadVideo(element, (videoPath) {
+    _onDownloadVideo(element, (videoPath) async {
+      final playable = await canPlayLocalVideo(videoPath);
       if (!mounted) return;
       setState(() {
         _downloadingVideoElements.remove(element.resourceKey);
       });
 
-      if (videoPath != null && videoPath.isNotEmpty) {
+      if (playable) {
         final index = _imageElements
             .indexWhere((e) => e.resourceKey == element.resourceKey);
         if (index != -1) {
@@ -1146,6 +1152,7 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
             _imageElements[index] = ImageElement(
               type: element.type,
               imagePath: element.imagePath,
+              fallbackImagePaths: element.fallbackImagePaths,
               videoPath: videoPath,
               mediaId: element.mediaId,
             );

@@ -1,4 +1,5 @@
 import 'package:tencent_chat_uikit/src/message_list/utils/big_file_message.dart';
+import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
 import 'package:app_ui/app_ui.dart'
     show AppColorBuildContext, AppUserAvatarScope;
 import 'package:atomic_x_core/atomicxcore.dart';
@@ -22,6 +23,9 @@ class QuoteMessagePreview extends StatelessWidget {
   /// Web 回复使用单行摘要并可独立定位原消息；未指定时沿用原生富媒体预览。
   final String? compactIdentifier;
 
+  /// 单行引用的竖条可随气泡方向变色，接收侧默认沿用主题描边。
+  final Color? compactDividerColor;
+
   /// 外层气泡来源群，单聊引用为空。
   final String? groupId;
 
@@ -32,6 +36,7 @@ class QuoteMessagePreview extends StatelessWidget {
     this.onTap,
     this.maxWidth = 200,
     this.compactIdentifier,
+    this.compactDividerColor,
   });
 
   @override
@@ -61,8 +66,11 @@ class QuoteMessagePreview extends StatelessWidget {
             margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
             padding: const EdgeInsets.only(left: 6),
             decoration: BoxDecoration(
-              border:
-                  Border(left: BorderSide(color: colors.strokeColorPrimary)),
+              border: Border(
+                left: BorderSide(
+                  color: compactDividerColor ?? colors.strokeColorPrimary,
+                ),
+              ),
             ),
             child: ExtendedText(text,
                 specialTextSpanBuilder: ChatSpecialTextSpanBuilder(
@@ -344,15 +352,21 @@ class QuoteMessagePreview extends StatelessWidget {
   /// 引用只带发送者快照，使用外层气泡的群 ID 获取对应群名片。
   String _getSenderName(BuildContext context) {
     final sender = quoteInfo.sender;
-    return AppUserAvatarScope.personName(
+    final userId = sender.userID.trim();
+    final name = AppUserAvatarScope.personName(
       context,
-      sender.userID,
-      nickname: sender.nickname,
+      userId,
+      nickname: sender.nickname?.trim() == userId ? null : sender.nickname,
       groupId: groupId,
-      groupNickname: groupId == null ? null : sender.nameCard,
+      groupNickname: groupId == null || sender.nameCard?.trim() == userId
+          ? null
+          : sender.nameCard,
     );
+    // 资料补齐前省略账号占位，资料缓存更新时会重新生成展示名。
+    return name == userId ? '' : name;
   }
 
+  /// 原生引用复用正文中的表情令牌，非文本内容按已有类型摘要展示。
   String _getContentSummary(MessagePayload payload, AppLocalizedText locale) {
     switch (payload) {
       case TextMessagePayload p:
@@ -373,6 +387,9 @@ class QuoteMessagePreview extends StatelessWidget {
             ? p.faceData!
             : locale.messageTypeSticker;
       case CustomMessagePayload p:
+        final text =
+            RichContentMessage.tryParse(p.customData)?.plainTextPreview;
+        if (text != null && text.isNotEmpty) return text;
         return BigFileMessage.tryParse(p.customData)?.name ??
             p.description ??
             locale.messageTypeCustom;

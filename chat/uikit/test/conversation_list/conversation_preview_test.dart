@@ -9,6 +9,44 @@ import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 import '../fixtures/emoji_fixture.dart';
 
 void main() {
+  testWidgets('会话摘要隐藏群描述提示，行仍可打开会话', (tester) async {
+    var openedChats = 0;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: ConversationItem(
+          conversation: ConversationInfo(
+            conversationID: 'group_team',
+            type: ConversationType.group,
+            lastMessage: MessageInfo(
+              msgID: 'notice',
+              messageType: MessageType.custom,
+              conversationType: ConversationType.group,
+              messagePayload: CustomMessagePayload(customData: '''
+{"businessID":"oa_system_notice","version":1,"eventId":"notice",
+ "type":"group.description_changed","occurredAt":"2026-12-01T12:00:00Z",
+ "data":{"operator":{"userId":"operator","nameSnapshot":"张三(小张)"},
+         "newDescription":"新描述"}}
+'''),
+            ),
+          ),
+          config: const ChatConversationActionConfig(),
+          contentBuilder: (_, subtitle) =>
+              SizedBox(width: 400, child: subtitle),
+          onTap: () => openedChats++,
+        ),
+      ),
+    ));
+    final summary = find.text('张三(小张) 更新了群描述：新描述');
+    expect(summary, findsNothing);
+    expect(
+        find.bySemanticsIdentifier(
+          'tim.conversation.groupInfoOperator.group_team',
+        ),
+        findsNothing);
+    await tester.tap(find.byType(ConversationItem));
+    expect(openedChats, 1);
+  });
+
   test('语音会话摘要保留空格和设计秒号，历史未知秒数不伪造', () {
     expect(voiceConversationPreview('[语音]', 10), "[语音] 10''");
     expect(voiceConversationPreview('[语音]', 60), "[语音] 60''");
@@ -59,6 +97,33 @@ void main() {
               context, message, const TextStyle(fontSize: 14)),
           isNull);
     }
+  });
+
+  testWidgets('已缓存的摘要跟随原地编辑、主题样式及撤回状态刷新', (tester) async {
+    late BuildContext context;
+    await tester.pumpWidget(MaterialApp(home: Builder(builder: (value) {
+      context = value;
+      return const SizedBox();
+    })));
+    final cache = RichContentConversationPreviewCache();
+    final payload = CustomMessagePayload(
+      customData:
+          const RichContentMessage([RichTextBlock('**原文**')]).toCustomData(),
+    );
+    final message = MessageInfo(
+      messageType: MessageType.custom,
+      messagePayload: payload,
+    );
+    TextSpan? read(Color color) => richContentConversationPreview(
+        context, message, TextStyle(color: color),
+        cache: cache);
+    expect(read(Colors.black)!.toPlainText(), '原文');
+    expect(read(Colors.red)!.style!.color, Colors.red);
+    payload.customData =
+        const RichContentMessage([RichTextBlock('修改')]).toCustomData();
+    expect(read(Colors.black)!.toPlainText(), '修改');
+    message.status = MessageStatus.revoked;
+    expect(read(Colors.black), isNull);
   });
 
   testWidgets('会话行保留富文本格式及全部块顺序，媒体显示占位且点击进入会话', (tester) async {

@@ -38,6 +38,9 @@ enum ExtendedKeyboardMode {
   returningToSystem,
 }
 
+/// 同一编辑器内共享键盘的输入框标识，不同编辑器各自持有实例。
+final class ExtendedKeyboardFocusGroup {}
+
 /// 渲染带原文映射的特殊文本，并提供实例级键盘切换策略。
 class ExtendedTextField extends _TextField {
   /// 未指定时沿用标准输入行为，聊天面板仅对自己的输入框切换此模式。
@@ -304,6 +307,7 @@ class ExtendedTextField extends _TextField {
   }
 }
 
+/// 组装特殊文本输入、选区手势和点击区域，使同组字段共享焦点交接范围。
 class ExtendedTextFieldState extends _TextFieldState {
   ExtendedTextField get extenedTextField => widget as ExtendedTextField;
 
@@ -621,6 +625,7 @@ class ExtendedTextFieldState extends _TextFieldState {
       onEnter: (PointerEnterEvent event) => _handleHover(true),
       onExit: (PointerExitEvent event) => _handleHover(false),
       child: TextFieldTapRegion(
+        groupId: widget.groupId,
         child: IgnorePointer(
           ignoring: widget.ignorePointers ?? !_isEnabled,
           child: AnimatedBuilder(

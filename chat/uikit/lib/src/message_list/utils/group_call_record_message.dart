@@ -1,8 +1,9 @@
+import 'dart:convert';
+
 import 'package:app_api/app_api_models.dart';
-import 'package:app_core/app_core.dart' show formatCallDuration;
 import 'package:atomic_x_core/atomicxcore.dart';
 
-/// 校验个人通话结果的发送身份和会话范围，并合并同场各端报告。
+/// 校验通话记录的发送身份和会话范围，为每次呼叫选出一条可见记录。
 abstract final class GroupCallRecordMessage {
   /// 畸形的已知协议也不回退为普通自定义消息，避免暴露原始参与者载荷。
   static bool isMessage(MessageInfo message) {
@@ -11,8 +12,9 @@ abstract final class GroupCallRecordMessage {
         GroupCallRecordData.isRecord(payload.customData);
   }
 
-  /// 校验发起气泡的真实发件人及受邀范围，支持群聊和独立多人单聊。
-  static GroupCallStartData? startFromMessage(MessageInfo message, String viewerId) {
+  /// 校验升级前发起气泡的真实发件人及受邀范围，供历史消息合并。
+  static GroupCallStartData? startFromMessage(
+      MessageInfo message, String viewerId) {
     final payload = message.messagePayload;
     final group = message.conversationType == ConversationType.group;
     if (payload is! CustomMessagePayload ||
@@ -29,13 +31,14 @@ abstract final class GroupCallRecordMessage {
         (viewerId != start.callerId && !start.inviteeIds.contains(viewerId))) {
       return null;
     }
-    return group || message.to == start.callerId ||
+    return group ||
+            message.to == start.callerId ||
             message.to == start.inviteeIds.single
         ? start
         : null;
   }
 
-  /// 只允许受邀本人查看所属群或主叫与被叫之间的消息，不从载荷授予会控权限。
+  /// 校验消息归属和查看权限，只返回可以展示给当前账号的通话记录。
   static GroupCallRecordData? fromMessage(
       MessageInfo message, String viewerId) {
     final payload = message.messagePayload;
@@ -51,11 +54,17 @@ abstract final class GroupCallRecordMessage {
     if (record == null || !record.participantIds.contains(viewerId)) {
       return null;
     }
+    if (record.reporterId != viewerId) {
+      final outcome = _outcomeForViewer(record, viewerId);
+      // 正常结束和中断都等本人上报，保留原气泡直至收到可展示的终态。
+      if (outcome == GroupCallRecordOutcome.completed ||
+          outcome == GroupCallRecordOutcome.interrupted) {
+        return null;
+      }
+    }
     if (record.groupId.isNotEmpty) {
-      // 群里其他成员的个人离开不代表本人结束；只接受本人报告或主叫的目标结果。
-      if (record.reporterId != viewerId &&
-          (record.reporterId != record.callerId ||
-              !record.outcomesByUserId.containsKey(viewerId))) {
+      // 受邀者可查看主叫发起状态，结束后只显示本人结果或主叫给出的邀请结果。
+      if (!record.isVisibleInGroup(viewerId)) {
         return null;
       }
       return message.conversationType == ConversationType.group &&
@@ -71,19 +80,60 @@ abstract final class GroupCallRecordMessage {
         : null;
   }
 
-  /// 保留独立的发起气泡，同场个人结果只展示优先级最高的一条。
+  /// 判断终态是否应覆盖当前会话摘要里的发起气泡，兼容升级前的发起协议。
+  static bool replacesStart(
+      MessageInfo start, MessageInfo result, String viewerId) {
+    final record = fromMessage(result, viewerId);
+    if (record == null || record.isStarted || record.attemptId == null) {
+      return false;
+    }
+    final pending = fromMessage(start, viewerId);
+    final startKey = pending != null && pending.isStarted
+        ? _recordAttemptKey(pending)
+        : _legacyAttemptKey(start, viewerId);
+    return startKey == _recordAttemptKey(record);
+  }
+
+  /// 同场只展示一条，个人终态优先于发起状态，保留真实结果消息用于历史和操作。
   static List<MessageInfo> visibleMessages(
       Iterable<MessageInfo> messages, String viewerId) {
     final visible = <MessageInfo>[];
     final removed = <int>{};
     final selected = <String, ({int index, GroupCallRecordData record})>{};
+    final pending = <String, int>{};
+    final finished = <String>{};
+    // 先按真实场次合并个人报告，同时收集已结束请求，兼容收发及缓存加载乱序。
     for (final message in messages) {
-      if (!isMessage(message)) {
+      final payload = message.messagePayload;
+      if (payload is! CustomMessagePayload) {
         visible.add(message);
         continue;
       }
-      final record = fromMessage(message, viewerId);
-      if (record == null) continue;
+      final isRecord = isMessage(message);
+      final record = isRecord ? fromMessage(message, viewerId) : null;
+      if (record == null || record.isStarted) {
+        if (record == null && !GroupCallStartData.isStart(payload.customData)) {
+          if (!isRecord) visible.add(message);
+          continue;
+        }
+        final startKey = record != null
+            ? _recordAttemptKey(record)
+            : _legacyAttemptKey(message, viewerId);
+        if (startKey == null) continue;
+        final oldIndex = pending[startKey];
+        if (oldIndex != null) {
+          // 同次请求重发时，已发送的气泡优先于本地失败或在途副本。
+          if (visible[oldIndex].status == MessageStatus.sendSuccess ||
+              message.status != MessageStatus.sendSuccess) {
+            continue;
+          }
+          removed.add(oldIndex);
+        }
+        pending[startKey] = visible.length;
+        visible.add(message);
+        continue;
+      }
+      if (record.attemptId != null) finished.add(_recordAttemptKey(record));
       final key = record.conversationRecordKey;
       final old = selected[key];
       if (old == null) {
@@ -96,20 +146,44 @@ abstract final class GroupCallRecordMessage {
         visible.add(message);
       }
     }
+    // 只压掉同群或同主被叫配对中的发起消息，相邻重呼和其他被叫单聊独立展示。
+    for (final key in finished) {
+      if (pending[key] case final index?) removed.add(index);
+    }
     return [
       for (final (index, message) in visible.indexed)
         if (!removed.contains(index)) message
     ];
   }
 
+  /// 终态按真实场次去重，发起阶段按请求标识与会话配对关联。
+  static String _recordAttemptKey(GroupCallRecordData record) => jsonEncode(
+      [record.groupId, record.callerId, record.calleeId, record.attemptId]);
+
+  /// 旧消息缺少请求标识时保留原气泡，避免误合并同一主叫的多次历史呼叫。
+  static String? _legacyAttemptKey(MessageInfo message, String viewerId) {
+    final start = startFromMessage(message, viewerId);
+    if (start == null) return null;
+    if (start.attemptId == null) return jsonEncode([message.msgID]);
+    return jsonEncode([
+      start.groupId,
+      start.callerId,
+      start.groupId.isEmpty ? start.inviteeIds.single : '',
+      start.attemptId,
+    ]);
+  }
+
+  /// 同场以查看者自己的真实结果优先，再比较同一报告人的版本和时间。
   static bool _prefer(
       GroupCallRecordData next, GroupCallRecordData old, String viewerId) {
     final own = next.reporterId == viewerId;
     final previousOwn = old.reporterId == viewerId;
     if (own != previousOwn) return own;
     // 另一台设备的真实个人结果优先于本机的接听提示，即使 IM 送达顺序颠倒。
-    final elsewhere = next.outcome == GroupCallRecordOutcome.otherDeviceAccepted;
-    final wasElsewhere = old.outcome == GroupCallRecordOutcome.otherDeviceAccepted;
+    final elsewhere =
+        next.outcome == GroupCallRecordOutcome.otherDeviceAccepted;
+    final wasElsewhere =
+        old.outcome == GroupCallRecordOutcome.otherDeviceAccepted;
     if (elsewhere != wasElsewhere) return !elsewhere;
     if (next.reporterId == old.reporterId && next.revision != old.revision) {
       return next.revision > old.revision;
@@ -117,34 +191,56 @@ abstract final class GroupCallRecordMessage {
     return next.endedAtMs > old.endedAtMs;
   }
 
-  /// 对端报告只提供结果，不把对方的累计时长显示成本人的通话时长。
+  /// 为经过展示校验的聊天气泡和会话摘要生成文案，时长只使用本人报告。
   static String content(GroupCallRecordData record, String viewerId) {
     final caller = record.callerId == viewerId;
     final own = record.reporterId == viewerId;
-    final group = record.groupId.isNotEmpty;
-    final outcome = group && !own
-        ? record.outcomesByUserId[viewerId] ?? record.outcome
-        : record.outcome;
-    final time = formatCallDuration(record.durationSeconds);
+    final outcome = _outcomeForViewer(record, viewerId);
+    // 历史记录保留累计时长，并按文档补足小时位。
+    final duration = Duration(seconds: record.durationSeconds);
+    final time = [
+      if (duration.inHours > 0) duration.inHours,
+      duration.inMinutes % 60,
+      duration.inSeconds % 60,
+    ].map((part) => part.toString().padLeft(2, '0')).join(':');
     return switch (outcome) {
       GroupCallRecordOutcome.cancelled => caller ? '已取消' : '对方已取消',
+      GroupCallRecordOutcome.started => '发起通话',
       GroupCallRecordOutcome.unanswered => caller ? '无人接听' : '未接听',
-      GroupCallRecordOutcome.rejected => caller ? '对方已拒接' : '已拒绝',
-      GroupCallRecordOutcome.otherDeviceAccepted =>
-        caller ? '已接听' : '已在其它设备接听',
-      GroupCallRecordOutcome.busy => caller && !group ? '对方忙线' : '忙线未接听',
-      GroupCallRecordOutcome.completed => own
-          ? '通话时长 $time'
-          : group
-              ? '发起人已结束通话'
-              : '对方已结束通话',
-      GroupCallRecordOutcome.interrupted => own
-          ? '通话中断 $time'
-          : (group && record.outcome != GroupCallRecordOutcome.interrupted
-                  ? '通话状态未确认'
-                  : group
-                      ? '发起人通话中断'
-                      : '对方通话中断'),
+      GroupCallRecordOutcome.rejected => caller ? '对方已拒绝' : '已拒绝',
+      GroupCallRecordOutcome.otherDeviceAccepted => caller ? '已接听' : '已在其它设备接听',
+      GroupCallRecordOutcome.busy => '忙线未接听',
+      GroupCallRecordOutcome.completed => own ? '通话时长 $time' : '',
+      GroupCallRecordOutcome.interrupted => own ? '通话中断 $time' : '',
     };
+  }
+
+  /// 主叫本人可汇总多人未接通结果；被叫查看主叫记录时采用对应的邀请状态。
+  static GroupCallRecordOutcome _outcomeForViewer(
+      GroupCallRecordData record, String viewerId) {
+    if (record.reporterId != viewerId) {
+      return record.outcomesByUserId[viewerId] ?? record.outcome;
+    }
+    return record.callerId == viewerId && record.participantIds.length > 2
+        ? _callerFailureOutcome(record)
+        : record.outcome;
+  }
+
+  /// 仅汇总由超时、拒绝或忙线结束的多人邀请，保留接通与主动取消的结果。
+  static GroupCallRecordOutcome _callerFailureOutcome(
+      GroupCallRecordData record) {
+    const priority = [
+      GroupCallRecordOutcome.unanswered,
+      GroupCallRecordOutcome.rejected,
+      GroupCallRecordOutcome.busy,
+    ];
+    final inviteeOutcomes = record.outcomesByUserId.values;
+    // 只有受邀结果均落在可比较的未接通状态，才用它们覆盖 SDK 的单个结束原因。
+    if (!priority.contains(record.outcome) ||
+        inviteeOutcomes.isEmpty ||
+        !inviteeOutcomes.every(priority.contains)) {
+      return record.outcome;
+    }
+    return priority.firstWhere(inviteeOutcomes.contains);
   }
 }

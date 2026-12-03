@@ -1,3 +1,4 @@
+import AVFoundation
 import Flutter
 import UIKit
 
@@ -35,6 +36,12 @@ public class TencentChatUikitPlugin: NSObject, FlutterPlugin {
     switch call.method {
     case "getPlatformVersion":
       result("iOS " + UIDevice.current.systemVersion)
+    case "canPlayLocalVideo":
+      guard let path = call.arguments as? String, !path.isEmpty else {
+        result(false)
+        return
+      }
+      checkLocalVideo(path, result: result)
     case "writeMessageClipboard":
       guard let args = call.arguments as? [String: String],
             let text = args["text"], let token = args["token"] else {
@@ -52,6 +59,17 @@ public class TencentChatUikitPlugin: NSObject, FlutterPlugin {
       result(data.flatMap { String(data: $0, encoding: .utf8) })
     default:
       result(FlutterMethodNotImplemented)
+    }
+  }
+
+  /// 加载本地文件的可播状态及视频轨；结果回 Flutter 前切回主线程。
+  private func checkLocalVideo(_ path: String, result: @escaping FlutterResult) {
+    let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+    let keys = ["playable", "tracks"]
+    asset.loadValuesAsynchronously(forKeys: keys) {
+      let loaded = keys.allSatisfy { asset.statusOfValue(forKey: $0, error: nil) == .loaded }
+      let playable = loaded && asset.isPlayable && !asset.tracks(withMediaType: .video).isEmpty
+      DispatchQueue.main.async { result(playable) }
     }
   }
 

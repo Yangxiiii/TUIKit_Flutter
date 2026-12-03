@@ -5,6 +5,7 @@ import 'utils/calling_message_data_provider.dart';
 import 'utils/conversation_notice.dart';
 import 'utils/group_call_control_message.dart';
 import 'utils/group_call_record_message.dart';
+import 'utils/group_message_window_repeat_filter.dart';
 import 'utils/sticky_message_event.dart';
 import 'utils/local_message_window.dart';
 import 'utils/upload_message_order.dart';
@@ -59,6 +60,11 @@ export 'utils/recent_emoji_manager.dart';
 export 'widgets/message_tongue_widget.dart';
 
 typedef OnUserClick = void Function(String userID);
+
+/// 通知宿主当前聊天首屏已经完成布局，可以开始路由位移。
+final class ChatInitialViewportReadyNotification extends Notification {
+  const ChatInitialViewportReadyNotification();
+}
 
 /// Callback when user long presses on avatar (for @ mention feature)
 /// [userID] is the user ID of the message sender
@@ -161,6 +167,9 @@ class MessageList extends StatefulWidget {
   /// 最新窗口先显示本机记录；显式定位和进程内浏览快照仍优先。
   final Future<List<MessageInfo>> Function()? localMessagesLoader;
 
+  /// 宿主等待本机首屏布局后滑入；有本机内容时等转场结束再请求云端。
+  final bool prepareEntryViewport;
+
   /// 普通进入时显示最新消息，显式定位和当前页面的离线重连可指定位置。
   final bool startAtLatest;
 
@@ -228,6 +237,9 @@ class MessageList extends StatefulWidget {
   /// SDK批量删除成功后向宿主发布明确的删除事实。
   final ValueChanged<List<String>>? onMessagesDeleted;
 
+  /// 首屏就绪后上报入屏的他人气泡，跟普通回执共用可见比例。
+  final ValueChanged<MessageInfo>? onMessageVisible;
+
   /// Multi-select mode change callback
   ///
   /// 多选模式变化回调
@@ -258,6 +270,7 @@ class MessageList extends StatefulWidget {
     this.backgroundColor,
     this.initialSelection,
     this.localMessagesLoader,
+    this.prepareEntryViewport = false,
     this.startAtLatest = false,
     this.scrollToLatestRevision = 0,
     this.offlineViewport,
@@ -283,6 +296,7 @@ class MessageList extends StatefulWidget {
     this.customActions = const [],
     this.onMessagesChanged,
     this.onMessagesDeleted,
+    this.onMessageVisible,
     this.onMultiSelectModeChanged,
     this.onMultiSelectStateChanged,
     this.groupAtInfoList,
@@ -369,7 +383,7 @@ class _NavReloadingLatest extends _NavigationState {
   const _NavReloadingLatest();
 }
 
-/// 协调消息分页、可见性已读回执与列表内跳转状态。
+/// 协调聊天首屏与路由转场，以及消息分页、可见性已读回执和列表内跳转。
 class _MessageListState extends State<MessageList>
     with TickerProviderStateMixin, AutomaticKeepAliveClientMixin {
   /// 每个锚点两侧各缓存 20 条，与 SDK 双向分页的单侧页大小保持一致。
@@ -378,6 +392,9 @@ class _MessageListState extends State<MessageList>
   /// 以“登录用户 + 会话”隔离快照，避免切换账号后复用其他用户的消息窗口。
   static final Map<String, MessageViewportSnapshot> _viewportSnapshots = {};
 
+  /// 普通群聊对照前一次 SDK 展示状态，局部事件和新配置使其失效。
+  final _repeatFilter = GroupMessageWindowRepeatFilter();
+
   static String _viewportKey(String userID, String conversationID) =>
       '$userID\u0000$conversationID';
 
@@ -385,6 +402,7 @@ class _MessageListState extends State<MessageList>
   @override
   void didUpdateWidget(covariant MessageList oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _repeatFilter.reset();
     if (oldWidget.pageInteractions != widget.pageInteractions) {
       oldWidget.pageInteractions
           ?.removeListener(_locationHighlight.onUserInteraction);
@@ -394,8 +412,17 @@ class _MessageListState extends State<MessageList>
     if (widget.offlineMessages case final cached?) {
       // 本地缓存更新时沿用当前列表，隐藏记录仍由宿主删除状态过滤。
       _messages = _visibleMessages(cached);
+      if (widget.prepareEntryViewport && !oldWidget.prepareEntryViewport) {
+        _notifyInitialViewportAfterLayout();
+      }
       if (widget.initialSelection != null && _retainSelection(_messages)) {
         _notifySelectionAfterLayout();
+      }
+      // 离线只定位已经缓存的目标，沿用同一套高亮和视口规则。
+      final target = widget.locateMessage;
+      if (target != null && !identical(target, oldWidget.locateMessage)) {
+        final index = _findLocatedMessageIndex(target);
+        if (index >= 0) _scrollToMessageAndHighlight(_messages[index].msgID);
       }
       return;
     }
@@ -514,21 +541,40 @@ class _MessageListState extends State<MessageList>
   /// 每次进入只记下第一个实际进入消息视口的布局结果。
   bool _tracedFirstMessage = false;
 
-  /// 群聊采样复用当前列表生命周期，正常运行不执行采样分支。
-  bool get _traceGroupEntry => ChatEntryTrace.enabled &&
+  bool get _isGroupConversation =>
       widget.conversationID.startsWith(groupConversationIDPrefix);
 
-  /// 普通在线群聊先从最新消息进入，屏外只预建 Flutter 默认范围。
-  bool get _useCompactGroupCache =>
+  /// 群聊保留现有首屏策略，单聊由宿主的首屏转场显式开启。
+  bool get _usesEntryViewport =>
+      _isGroupConversation || widget.prepareEntryViewport;
+
+  /// 聊天采样复用当前列表生命周期，正常运行不执行采样分支。
+  bool get _traceEntry => ChatEntryTrace.enabled && _usesEntryViewport;
+
+  /// 普通在线聊天先显示可见消息，首屏就绪后再预建 Flutter 默认屏外范围。
+  bool get _useCompactEntryCache =>
       widget.startAtLatest &&
       widget.localMessagesLoader != null &&
       widget.offlineMessages == null &&
       widget.locateMessage == null &&
       widget.initialSelection == null &&
-      widget.conversationID.startsWith(groupConversationIDPrefix);
+      _usesEntryViewport;
 
-  /// 只在首轮进场监听当前路由，动画完成后恢复普通滚动的屏外缓冲。
-  Animation<double>? _groupEntryAnimation;
+  /// iOS 进场后首屏仍只布局可见区，初始消息加载结束后恢复滚动缓冲。
+  double? get _entryCacheExtent {
+    if (!_useCompactEntryCache) return null;
+    final initialIosLayout =
+        _isInitialLoad && Theme.of(context).platform == TargetPlatform.iOS;
+    return _entryAnimation != null || initialIosLayout
+        ? 0
+        : RenderAbstractViewport.defaultCacheExtent;
+  }
+
+  /// 只在首轮进场监听当前路由，用于限制屏外布局并安排首屏后的 SDK 刷新。
+  Animation<double>? _entryAnimation;
+
+  /// 已显示本机消息时等入场结束；路由退回或列表销毁时取消此次刷新。
+  Completer<bool>? _entryFinished;
 
   /// 一帧内的窗口通知共用一次回调，结束时读取最终消息窗口。
   bool _windowNotificationScheduled = false;
@@ -769,6 +815,7 @@ class _MessageListState extends State<MessageList>
       _messages = _visibleMessages(cached);
       if (_isMultiSelectMode) _retainSelection(_messages);
       _isInitialViewportReady = true;
+      _notifyInitialViewportAfterLayout();
       _itemPositionsListener.itemPositions.addListener(_scrollListenerCallback);
       return;
     }
@@ -797,7 +844,8 @@ class _MessageListState extends State<MessageList>
     // Initialize listener references
     //
     // 初始化监听器引用
-    _messageListStateChangedListener = _onMessageListStateChanged;
+    _messageListStateChangedListener =
+        () => _onMessageListStateChanged(fromSdk: true);
     _joinedGroupListChangedListener = _onJoinedGroupListChanged;
 
     _messageListStore =
@@ -867,7 +915,8 @@ class _MessageListState extends State<MessageList>
 
   @override
   void dispose() {
-    _groupEntryAnimation?.removeStatusListener(_onGroupEntryStatus);
+    _entryAnimation?.removeStatusListener(_onEntryStatus);
+    _entryFinished?.complete(false);
     widget.pageInteractions
         ?.removeListener(_locationHighlight.onUserInteraction);
     _locationHighlight.clear();
@@ -961,9 +1010,11 @@ class _MessageListState extends State<MessageList>
         positions: positions,
       );
       if (viewportAnchor != null) {
-        if (_traceGroupEntry && !_tracedFirstMessage) {
+        if (_traceEntry && !_tracedFirstMessage) {
           _tracedFirstMessage = true;
-          ChatEntryTrace.mark('group.first_message_layout');
+          ChatEntryTrace.mark(_isGroupConversation
+              ? 'group.first_message_layout'
+              : 'direct.first_message_layout');
         }
         _consumeVisibleUnread(positions);
         _currentViewportAnchor = viewportAnchor;
@@ -1044,13 +1095,7 @@ class _MessageListState extends State<MessageList>
         }
       }
     } else {
-      // Not scrolled past threshold — only hide tongue types that require
-      // the threshold (atMention).  Keep newMessages and backToLatest tongue
-      // visible: the user is NOT at bottom (handled above) so they should
-      // still see the indicator to jump back to the latest position.
-      //
-      // 没有滚动超过阈值 —— 只隐藏那些需要阈值的小舌头类型（如 @提及）。保持 newMessages 和 backToLatest
-      // 小舌头可见：用户不在底部（前面已经处理），所以他们仍然应该看到指示器以跳回最新位置。
+      // 未超过滚动阈值时仍保留有效的返回入口和待处理提及。
       if (_tongueType != TongueType.none &&
           _tongueType != TongueType.newMessages &&
           _tongueType != TongueType.backToLatest &&
@@ -1063,9 +1108,9 @@ class _MessageListState extends State<MessageList>
     }
   }
 
+  /// 右下优先展示待处理的提及，右上普通未读使用独立状态。
   TongueType _computeTongueType() {
-    if (_remainingAtInfoList.isNotEmpty && _unreadTongueType == TongueType.none)
-      return TongueType.atMention;
+    if (_remainingAtInfoList.isNotEmpty) return TongueType.atMention;
     if (_newMessageCount > 0) return TongueType.newMessages;
     return TongueType.backToLatest;
   }
@@ -1074,7 +1119,7 @@ class _MessageListState extends State<MessageList>
   Future<void> _loadInitialMessages() async {
     if (isLoading) return;
 
-    if (_traceGroupEntry) {
+    if (_traceEntry) {
       ChatEntryTrace.mark('list.initial');
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) ChatEntryTrace.mark('list.first_frame');
@@ -1123,31 +1168,44 @@ class _MessageListState extends State<MessageList>
       } else {
         // 普通进入先显示本机最新消息，再以同一位置接收 SDK 刷新。
         final loader = widget.localMessagesLoader;
+        var deferEntryRefresh = false;
         if (loader != null) {
           try {
             final local = await loader();
             if (!mounted) return;
-            if (_traceGroupEntry) ChatEntryTrace.mark('list.local_merge.start');
+            if (_traceEntry) ChatEntryTrace.mark('list.local_merge.start');
             _localWindow.seed(local);
             setState(() {
               _messages = _visibleMessages(_localWindow
                   .merge(_messageListStore.state.messageList.value.reversed));
               _isInitialViewportReady = true;
             });
-            if (_traceGroupEntry) ChatEntryTrace.mark('list.local_merge.end');
+            if (_traceEntry) ChatEntryTrace.mark('list.local_merge.end');
             // 云端刷新可能失败，已显示的本机首屏也要交给宿主保存。
             _notifyEditWindow();
+            // 空窗口和断线恢复仍立即请求；已有可见本机正文时让出转场。
+            deferEntryRefresh = _useCompactEntryCache &&
+                !widget.connectionUnavailable &&
+                local.isNotEmpty &&
+                _messages.isNotEmpty;
             // 本地先提交一帧，再启动云端；这一帧不触发新增的清未读或回执。
             await WidgetsBinding.instance.endOfFrame;
+            if (mounted && _messages.isNotEmpty && _useCompactEntryCache) {
+              const ChatInitialViewportReadyNotification().dispatch(context);
+            }
           } on Object catch (error) {
             debugPrint('messageList, local bootstrap failed: $error');
           }
         }
         if (!mounted) return;
-        debugPrint('messageList, _loadInitialMessages->_loadLatestMessages');
-        if (_traceGroupEntry) ChatEntryTrace.mark('list.refresh.start');
-        loadSucceeded = await _loadLatestMessages();
-        if (_traceGroupEntry) ChatEntryTrace.mark('list.refresh.end');
+        if (deferEntryRefresh && !await _waitForEntry()) return;
+        // 等待期间若用户已指定定位，后续窗口由定位请求负责，不能再切回最新。
+        if (!deferEntryRefresh || widget.locateMessage == null) {
+          debugPrint('messageList, _loadInitialMessages->_loadLatestMessages');
+          if (_traceEntry) ChatEntryTrace.mark('list.refresh.start');
+          loadSucceeded = await _loadLatestMessages();
+          if (_traceEntry) ChatEntryTrace.mark('list.refresh.end');
+        }
       }
     } on Object catch (error) {
       // 原生加载异常与失败返回都不清未读，页面继续保留已有消息窗口。
@@ -1175,6 +1233,7 @@ class _MessageListState extends State<MessageList>
       _isInitialRenderComplete = initialRenderComplete;
       _isInitialViewportReady = true;
     });
+    _notifyInitialViewportAfterLayout();
 
     // 首屏窗口就绪后再交给UIKit定位高亮，避免提前通知时列表尚未挂载。
     final target = widget.locateMessage;
@@ -1190,8 +1249,8 @@ class _MessageListState extends State<MessageList>
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !_itemScrollController.isAttached) return;
         if (widget.startAtLatest) {
-          // 群未读提示先按首屏可见范围结算，再决定是否显示提及提醒。
-          if (!_pendingUnreadCheck) _activateAtMentionTongueIfNeeded();
+          // 普通未读按视口另行结算，提及入口在首屏就绪后即可显示。
+          _activateAtMentionTongueIfNeeded();
         } else {
           unawaited(_onAtMentionTongueTap());
         }
@@ -1210,6 +1269,21 @@ class _MessageListState extends State<MessageList>
     if (_pendingUnreadCheck && initialRenderComplete) {
       _scheduleUnreadTongueVisibilityCheck();
     }
+  }
+
+  /// 无本机正文时由 SDK 或离线窗口提交的首屏解除宿主的进场等待。
+  void _notifyInitialViewportAfterLayout() {
+    if (!widget.startAtLatest ||
+        widget.locateMessage != null ||
+        widget.initialSelection != null ||
+        !_usesEntryViewport) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        const ChatInitialViewportReadyNotification().dispatch(context);
+      }
+    });
   }
 
   /// 将稳定消息标识转换为本次消息窗口内的初始列表索引。
@@ -1248,13 +1322,30 @@ class _MessageListState extends State<MessageList>
   }
 
   /// SDK 窗口接管本地同 ID 消息，并复用已有导航和锚点补偿处理新增项。
-  void _onMessageListStateChanged() {
+  void _onMessageListStateChanged({bool fromSdk = false}) {
     _notifyEditWindow();
+    final state = _messageListStore.state;
+    // 本机接管和定位必须完整刷新，只有最新端的稳定 SDK 窗口可复用布局。
+    if (fromSdk &&
+        widget.conversationID.startsWith(groupConversationIDPrefix) &&
+        widget.localMessagesLoader != null &&
+        widget.startAtLatest &&
+        widget.locateMessage == null &&
+        _isInitialViewportReady &&
+        _navigationState is _NavIdle &&
+        _refreshViewportAnchor == null &&
+        !_localWindow.hasPendingMessages &&
+        !_isMultiSelectMode &&
+        !_isLoadingNewer &&
+        widget.config.fileTransfers.isEmpty) {
+      if (_repeatFilter.isRepeat(state.messageList.value)) return;
+    } else {
+      _repeatFilter.reset();
+    }
     final locatingLoaded = _navigationState is _NavToLoadedMessage;
     if (_navigationState is! _NavIdle && !locatingLoaded && !_archiveLoaded) {
       _localWindow.clear();
     }
-    final state = _messageListStore.state;
     final visibleWindow = _visibleMessages(
       widget.localMessagesLoader == null && !_archiveLoaded
           ? state.messageList.value.reversed
@@ -1339,11 +1430,10 @@ class _MessageListState extends State<MessageList>
           _messages = _visibleMessages(state.messageList.value.reversed);
           isLoading = false;
         });
-        _scrollToSeq(targetSeq, alignment: 0);
-        final idx = _messages.indexWhere((m) {
-          final seq = int.tryParse(m.rawMessage?.seq ?? '') ?? 0;
-          return seq == targetSeq;
-        });
+        // 反向列表贴底会与悬浮提示重叠，给定位后的消息留出空间。
+        _scrollToSeq(targetSeq, alignment: 0.3);
+        final idx =
+            _messages.indexWhere((message) => message.sequence == targetSeq);
         if (idx != -1) {
           setState(() {
             _locationHighlight.show(_messages[idx].msgID);
@@ -1453,18 +1543,16 @@ class _MessageListState extends State<MessageList>
     switch (event) {
       case OnReceiveNewMessage(:final message):
         // 聊天窗口隐藏的提示及静默失效包不触发滚动或新消息提示。
+        final sticky = StickyMessageEvent.fromMessage(message);
         if (ConversationNotice.hidesMessage(message, inChatWindow: true) ||
-            StickyMessageEvent.fromMessage(message)?.isControl == true) {
+            sticky?.isControl == true) {
           return;
         }
         debugPrint('messageList, onReceiveNewMessage: ${message.msgID}');
         final notice = ConversationNotice.fromMessage(message);
-        // 通知按投递策略计数，不通过提示消息清空会话未读。
+        // 重复通知沿用原行，不触发滚动或新消息反馈。
         if (notice != null &&
-            ((notice.isGroupDeparture &&
-                    !widget.config.showGroupDepartureNotices) ||
-                notice.usesOriginalMessage ||
-                notice.matchesNativeDescriptionIn(_messages) ||
+            (notice.usesOriginalMessage ||
                 (notice.eventId.isNotEmpty &&
                     _messages.any((item) =>
                         item.msgID != message.msgID &&
@@ -1472,7 +1560,13 @@ class _MessageListState extends State<MessageList>
                             notice.eventId)))) {
           return;
         }
-        if (notice == null && StickyMessageEvent.fromMessage(message) == null) {
+        // 群系统消息仍进聊天历史，但不增加新消息条数或清空普通未读。
+        final isGroupNotice = widget.conversationID.startsWith('group_') &&
+            (notice != null ||
+                sticky != null ||
+                message.messageType == MessageType.tips ||
+                message.status == MessageStatus.revoked);
+        if (!isGroupNotice && notice == null && sticky == null) {
           _clearUnreadCount();
         }
         // 用户尚未操作时保留定位目标，新增消息交给提醒入口。
@@ -1481,7 +1575,9 @@ class _MessageListState extends State<MessageList>
             _isUserAtBottom();
         if (!isLoading && isAtBottom) {
           _scrollToBottom();
-        } else if (!isAtBottom && widget.config.isSupportTongue) {
+        } else if (!isAtBottom &&
+            !isGroupNotice &&
+            widget.config.isSupportTongue) {
           final atType = message.conversationType == ConversationType.group &&
                   !message.isSentBySelf
               ? resolveGroupAtType(
@@ -1845,8 +1941,20 @@ class _MessageListState extends State<MessageList>
         _navigationState = const _NavIdle();
         return;
       }
-      // 反向列表的零点贴近输入区，留出下方悬浮提示空间再展示目标。
-      _itemScrollController.jumpTo(index: targetIndex, alignment: 0.3);
+      // 已完整显示的消息原地高亮，避免重设反向列表锚点导致整屏上移。
+      final positions = _itemPositionsListener.itemPositions.value;
+      final fullyVisible = positions.any((position) =>
+          position.index == targetIndex &&
+          position.itemLeadingEdge >= 0 &&
+          position.itemTrailingEdge <= 1);
+      if (!fullyVisible) {
+        // 向最新端定位时贴近输入区，避免固定比例对齐在底部带出额外留白。
+        final towardBottom = targetIndex == 0 ||
+            (positions.isNotEmpty &&
+                positions.every((position) => position.index >= targetIndex));
+        _itemScrollController.jumpTo(
+            index: targetIndex, alignment: towardBottom ? 0 : 0.3);
+      }
       setState(() => _locationHighlight.show(messageID));
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !identical(_navigationState, navigation)) return;
@@ -1883,9 +1991,6 @@ class _MessageListState extends State<MessageList>
     final message = _messages[index];
 
     if (StickyMessageEvent.fromMessage(message)?.isControl == true ||
-        (!widget.config.showGroupDepartureNotices &&
-            ConversationNotice.fromMessage(message)?.isGroupDeparture ==
-                true) ||
         (!widget.config.isShowSystemMessage && _isSystemMessage(message))) {
       return const SizedBox.shrink();
     }
@@ -2033,34 +2138,44 @@ class _MessageListState extends State<MessageList>
       ),
     );
 
-    // 回执发送完成后只停用检测，保留菜单打开时要测量的原气泡。
+    // 宿主消费的是本人的阅读事实，本机历史即使没有请求 SDK 回执也可上报。
+    final onVisible = widget.onMessageVisible;
+    final reportVisibility = onVisible != null &&
+        _isInitialViewportReady &&
+        widget.initialSelection == null &&
+        message.status == MessageStatus.sendSuccess &&
+        _isIncomingBubble(message);
+    final trackReceipt = _shouldTrackVisibility(message);
+
+    // 可见门槛只判一次；回执和宿主各自处理持久化，菜单仍可测量原气泡。
     return VisibilityDetector(
       key: Key('visibility_${message.msgID}'),
-      onVisibilityChanged: _shouldTrackVisibility(message)
+      onVisibilityChanged: trackReceipt || reportVisibility
           ? (info) {
-              if (info.visibleFraction > 0.5) {
-                _handleMessageAppear(message);
-              }
+              if (!mounted || info.visibleFraction <= 0.5) return;
+              if (trackReceipt) _handleMessageAppear(message);
+              if (reportVisibility) onVisible(message);
             }
           : null,
       child: messageWidget,
     );
   }
 
+  /// 系统提示及撤回占位没有可消费的消息气泡。
+  bool _isIncomingBubble(MessageInfo message) =>
+      !message.isSentBySelf &&
+      message.messageType != MessageType.tips &&
+      ConversationNotice.fromMessage(message) == null &&
+      message.status != MessageStatus.revoked;
+
+  /// 普通回执需等 SDK 首屏提交，并且由发送端请求。
   bool _shouldTrackVisibility(MessageInfo message) {
     // 草稿浏览不发送已读回执，普通聊天在首屏提交后才检测可见性。
     if (!_isInitialRenderComplete || widget.initialSelection != null) {
       return false;
     }
 
-    if (message.isSentBySelf) return false;
-
-    if (!message.needReadReceipt) return false;
-
-    if (message.messageType == MessageType.tips ||
-        ConversationNotice.fromMessage(message) != null) return false;
-
-    if (message.status == MessageStatus.revoked) return false;
+    if (!message.needReadReceipt || !_isIncomingBubble(message)) return false;
 
     final msgID = message.msgID;
     if (msgID == null) return false;
@@ -2154,11 +2269,7 @@ class _MessageListState extends State<MessageList>
                           itemPositionsListener: _itemPositionsListener,
                           initialScrollIndex: _initialScrollIndex,
                           initialAlignment: _initialScrollAlignment,
-                          cacheExtent: _useCompactGroupCache
-                              ? _groupEntryAnimation != null
-                                  ? 0
-                                  : RenderAbstractViewport.defaultCacheExtent
-                              : null,
+                          cacheExtent: _entryCacheExtent,
                           // 反向列表的最后一项位于最上方，消息索引保持不变。
                           itemCount: _messages.length +
                               (_showOlderHistoryEntry ? 1 : 0),
@@ -2307,6 +2418,7 @@ class _MessageListState extends State<MessageList>
     _activateAtMentionTongueIfNeeded();
   }
 
+  /// 缓存入场时确认的提及，列表布局完成后才开放跳转。
   void _initAtMentionTongue() {
     final atInfoList = widget.groupAtInfoList;
     if (atInfoList == null || atInfoList.isEmpty) return;
@@ -2321,11 +2433,7 @@ class _MessageListState extends State<MessageList>
       ..sort((a, b) => a.msgSeq.compareTo(b.msgSeq));
     if (_remainingAtInfoList.isEmpty) return;
 
-    // Don't show @mention tongue immediately; it will be shown
-    // after the unread tongue is consumed or if there's no unread tongue
-    // and the @messages are not visible on screen
-    //
-    // 不要立即显示 @提及气泡；只有在未读气泡被处理后，或者如果没有未读气泡且屏幕上看不到 @消息时，它才会显示
+    // 最早的提及作为首次跳转目标，后续按同一顺序消费。
     final oldest = _remainingAtInfoList.first;
     _atMessageSeq = oldest.msgSeq;
 
@@ -2379,6 +2487,7 @@ class _MessageListState extends State<MessageList>
     });
   }
 
+  /// 首屏只结算右上的普通未读数量，提及队列沿用各自的跳转状态。
   void _checkUnreadTongueVisibility() {
     if (!_pendingUnreadCheck) return;
     _pendingUnreadCheck = false;
@@ -2412,27 +2521,19 @@ class _MessageListState extends State<MessageList>
     }
     final remainingUnreadCount = _initialUnreadCount - visibleUnreadCount;
 
-    if (remainingUnreadCount <= 0) {
-      // All unread messages are visible, no need for the tongue
-      // _unreadTongueType remains TongueType.none — tongue was never shown
-      //
-      // 所有未读消息都可见，不需要显示提示 _unreadTongueType 仍然是 TongueType.none — 提示从未显示过
-      _activateAtMentionTongueIfNeeded();
-    } else {
-      // Unread messages exceed visible area, NOW show the tongue
-      //
-      // 未读消息超过可见区域，现在显示提示
-      setState(() {
-        _unreadTongueCount = remainingUnreadCount;
-        _unreadTongueType = TongueType.unreadMessages;
-        if (visibleUnreadSequences.isNotEmpty) {
-          visibleUnreadSequences.sort();
-          _viewedUnreadMinSequence = visibleUnreadSequences.first;
-          _viewedUnreadMaxSequence = visibleUnreadSequences.last;
-        }
-      });
-      _computeOldestUnreadSeq();
-    }
+    if (remainingUnreadCount <= 0) return;
+
+    // 首屏之外还有普通未读时，右上提示记录待查看数量和已进入视口的范围。
+    setState(() {
+      _unreadTongueCount = remainingUnreadCount;
+      _unreadTongueType = TongueType.unreadMessages;
+      if (visibleUnreadSequences.isNotEmpty) {
+        visibleUnreadSequences.sort();
+        _viewedUnreadMinSequence = visibleUnreadSequences.first;
+        _viewedUnreadMaxSequence = visibleUnreadSequences.last;
+      }
+    });
+    _computeOldestUnreadSeq();
   }
 
   /// Compute the seq of the oldest unread message based on the latest message seq and unread count
@@ -2506,15 +2607,15 @@ class _MessageListState extends State<MessageList>
     super.didChangeDependencies();
     _atomicLocale = AppLocalization.of(context);
 
-    // 只推迟首轮屏外布局，消息查询和可见气泡仍与路由并行。
-    if (!_initialLoadStarted && _useCompactGroupCache) {
+    // 本机查询与路由并行；首轮屏外布局和非空窗口的 SDK 刷新等入场后执行。
+    if (!_initialLoadStarted && _useCompactEntryCache) {
       final route = ModalRoute.of(context);
       final animation = route?.animation;
       // Hero 预布局时路由处于离屏状态，代理动画会短暂报告已完成。
       if (animation != null &&
           (route?.offstage == true || !animation.isCompleted)) {
-        _groupEntryAnimation = animation;
-        animation.addStatusListener(_onGroupEntryStatus);
+        _entryAnimation = animation;
+        animation.addStatusListener(_onEntryStatus);
       }
     }
 
@@ -2530,11 +2631,30 @@ class _MessageListState extends State<MessageList>
     _startInitialLoad();
   }
 
-  /// 进场结束只更新消息视口，从此恢复 Flutter 默认滚动缓冲。
-  void _onGroupEntryStatus(AnimationStatus status) {
-    if (status != AnimationStatus.completed) return;
-    _groupEntryAnimation?.removeStatusListener(_onGroupEntryStatus);
-    if (mounted) setState(() => _groupEntryAnimation = null);
+  /// 进场最后一帧完成后才发起 SDK 刷新；侧滑取消时继续等待实际的完成或退出。
+  Future<bool> _waitForEntry() async {
+    if (_entryAnimation == null) return true;
+    final completion = _entryFinished ??= Completer<bool>();
+    if (!await completion.future || !mounted) return false;
+    await WidgetsBinding.instance.endOfFrame;
+    return mounted;
+  }
+
+  /// 只处理可见路由的最终状态；Hero 离屏预布局的完成状态不代表入场结束。
+  void _onEntryStatus(AnimationStatus status) {
+    if (status != AnimationStatus.completed &&
+        status != AnimationStatus.dismissed) {
+      return;
+    }
+    if (ModalRoute.of(context)?.offstage == true) return;
+    _entryAnimation?.removeStatusListener(_onEntryStatus);
+    final entered = status == AnimationStatus.completed;
+    _entryFinished?.complete(entered);
+    _entryFinished = null;
+    if (entered && _traceEntry) {
+      ChatEntryTrace.mark('list.entry_animation.end');
+    }
+    setState(() => _entryAnimation = null);
   }
 
   /// 保证依赖变化或重复构建期间只触发一次首屏加载。
@@ -2572,11 +2692,9 @@ class _MessageListState extends State<MessageList>
     }
   }
 
-  /// Handle tap on the top-right unread messages tongue
-  ///
-  /// 处理点击右上角未读消息提示的操作
+  /// 跳到普通未读起点；已有跳转时不抢占消息窗口。
   Future<void> _onUnreadTongueTap() async {
-    if (_unreadTongueCount <= 0) return;
+    if (_navigationState is! _NavIdle || _unreadTongueCount <= 0) return;
 
     if (_oldestUnreadMessageSeq == null || _oldestUnreadMessageSeq! <= 0) {
       _computeOldestUnreadSeq();
@@ -2597,7 +2715,7 @@ class _MessageListState extends State<MessageList>
       _newMessageCount += unreadMovedBelow;
       _viewedUnreadMinSequence = targetSeq;
       _viewedUnreadMaxSequence = targetSeq;
-      if (_newMessageCount > 0) _tongueType = TongueType.newMessages;
+      if (_newMessageCount > 0) _tongueType = _computeTongueType();
     });
 
     if (targetIndex != -1) {
@@ -2700,9 +2818,7 @@ class _MessageListState extends State<MessageList>
     }
   }
 
-  /// Activate @mention tongue if there are remaining @messages
-  ///
-  /// 如果还有 @消息，就激活 @mention 小舌头
+  /// 将右下按钮对准剩余最早的提及，消费完后恢复普通的返回入口。
   void _activateAtMentionTongueIfNeeded() {
     if (_remainingAtInfoList.isEmpty) {
       setState(() {
@@ -2711,19 +2827,11 @@ class _MessageListState extends State<MessageList>
       return;
     }
 
-    // Show tongue for the oldest remaining @message
-    //
-    // 对最早的剩余@消息显示小舌头
     final nextAt = _remainingAtInfoList.first;
     setState(() {
       _atMessageSeq = nextAt.msgSeq;
       _atMentionText = _getAtMentionTextForType(nextAt.atType);
-      // Only show @mention tongue when unread tongue is not displayed
-      //
-      // 仅当未读小舌头未显示时显示@提及小舌头
-      if (_unreadTongueType == TongueType.none) {
-        _tongueType = TongueType.atMention;
-      }
+      _tongueType = TongueType.atMention;
     });
   }
 
@@ -3049,42 +3157,37 @@ class _MessageListState extends State<MessageList>
     }
   }
 
+  /// 定位当前提及；两个提示共用消息窗口，同时只处理一次跳转。
   Future<void> _onAtMentionTongueTap() async {
-    if (_atMessageSeq == null || _remainingAtInfoList.isEmpty) return;
+    if (_navigationState is! _NavIdle ||
+        _atMessageSeq == null ||
+        _remainingAtInfoList.isEmpty) {
+      return;
+    }
 
     final targetSeq = _atMessageSeq!;
     debugPrint(
         'messageList, _onAtMentionTongueTap, targetSeq: $targetSeq, messagesCount: ${_messages.length}');
 
-    // Try to find the @message in the current list
-    //
-    // 尝试在当前列表中找到 @message
-    final targetIndex = _messages.indexWhere((m) {
-      final seq = int.tryParse(m.rawMessage?.seq ?? '') ?? 0;
-      return seq == targetSeq;
-    });
+    // 优先匹配当前窗口，只有缺少该序列号时才回查历史。
+    final targetIndex =
+        _messages.indexWhere((message) => message.sequence == targetSeq);
 
     if (targetIndex != -1) {
-      // Message found in current list
-      //
-      // 在当前列表中找到消息
       final targetMessage = _messages[targetIndex];
-      if (targetMessage.msgID != null) {
-        // Only scroll if target is not already visible on screen
-        //
-        // 只有当目标在屏幕上不可见时才滚动
-        final positions = _itemPositionsListener.itemPositions.value;
-        final isVisible = positions.any((pos) => pos.index == targetIndex);
-        if (!isVisible) {
-          _itemScrollController.jumpTo(index: targetIndex, alignment: 0);
-        }
-        setState(() {
-          _locationHighlight.show(targetMessage.msgID);
-        });
+      // 布局缓存也会报告屏外消息，只有实际完整可见时才省略滚动。
+      final positions = _itemPositionsListener.itemPositions.value;
+      final isVisible = positions.any((pos) =>
+          pos.index == targetIndex &&
+          pos.itemLeadingEdge >= 0 &&
+          pos.itemTrailingEdge <= 1);
+      if (!isVisible) {
+        _itemScrollController.jumpTo(index: targetIndex, alignment: 0.3);
       }
-      // Mark this @message as consumed, activate next
-      //
-      // 将此 @message 标记为已使用，并激活下一个
+      setState(() {
+        _locationHighlight.show(targetMessage.msgID);
+      });
+      // 定位后只消耗当前目标，其余提及继续按序等待。
       _remainingAtInfoList.removeWhere((info) => info.msgSeq == targetSeq);
       _consumeNewMessagesThrough(targetSeq);
       _activateAtMentionTongueIfNeeded();

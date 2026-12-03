@@ -908,7 +908,7 @@ void main() {
     expect(titleText('(0)'), findsNothing);
 
     final muteIcon = find.descendant(
-        of: header, matching: find.byIcon(AppIcons.doNotDisturb));
+        of: header, matching: find.byIcon(AppIcons.allowNotifications));
     expect(muteIcon, findsNothing);
     await show(count: 1234, subtitle: ' $description ', muted: true);
     await tester.pumpAndSettle();
@@ -2369,7 +2369,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('重新进入群聊从最新消息加载，旧提及等用户点击后跳转', (tester) async {
+  testWidgets('群聊大量未读时同时显示普通未读和提及，点击可跳到首屏外的原消息', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final original = TencentImSDKPlugin.v2TIMManager;
     final sdk = _Sdk('/layout');
@@ -2379,15 +2379,19 @@ void main() {
     addTearDown(MessageList.clearViewportSnapshots);
     V2TimMessage message(int number) => _Message('group-message-$number',
         groupId: 'visual', timestampOverride: 1700000000 + number);
-    sdk.messages.chronologicalHistory = List.generate(20, (i) => message(i + 1));
+    sdk.messages
+      ..limitHistoryPages = true
+      ..chronologicalHistory = List.generate(50, (i) => message(i + 1));
 
-    Widget page({List<GroupAtInfo>? mentions}) => MaterialApp(
+    Widget page({List<GroupAtInfo>? mentions, int unreadCount = 0}) =>
+        MaterialApp(
           home: ProviderScope(
             child: ChatPage(
               conversation: ConversationInfo(
                 conversationID: 'group_visual',
                 type: ConversationType.group,
                 groupAtInfoList: mentions,
+                unreadCount: unreadCount,
               ),
             ),
           ),
@@ -2395,30 +2399,44 @@ void main() {
 
     await tester.pumpWidget(page());
     await tester.pumpAndSettle();
-    expect(find.text('group-message-20').hitTestable(), findsOneWidget);
+    expect(find.text('group-message-50').hitTestable(), findsOneWidget);
     await tester.drag(
         find.byType(ScrollablePositionedList), const Offset(0, 700));
     await tester.pumpAndSettle();
-    expect(find.text('group-message-20').hitTestable(), findsNothing);
+    expect(find.text('group-message-50').hitTestable(), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
 
     // 退出后有新消息及历史提及，重新进入优先读取最新一页。
     sdk.messages.historyCursors.clear();
-    sdk.messages.chronologicalHistory!.add(message(21));
-    await tester.pumpWidget(page(mentions: [
-      GroupAtInfo(msgSeq: 4, atType: GroupAtType.atMe),
-    ]));
+    sdk.messages.chronologicalHistory!.add(message(51));
+    await tester.pumpWidget(page(
+      unreadCount: 48,
+      mentions: [
+        GroupAtInfo(msgSeq: 4, atType: GroupAtType.atMe),
+        GroupAtInfo(msgSeq: 8, atType: GroupAtType.atAll),
+      ],
+    ));
     await tester.pumpAndSettle();
     expect(sdk.messages.historyCursors.first, isNull);
-    expect(find.text('group-message-21').hitTestable(), findsOneWidget);
+    expect(find.text('group-message-51').hitTestable(), findsOneWidget);
     expect(find.text('group-message-4').hitTestable(), findsNothing);
-    final mention = find.byWidgetPredicate((widget) =>
+    final unread = find.byWidgetPredicate((widget) =>
         widget is MessageTongueWidget &&
-        widget.tongueState.type == TongueType.atMention);
+        widget.tongueState.type == TongueType.unreadMessages);
+    final mention = find.bySemanticsIdentifier('tim.groupMention.jump');
+    expect(unread, findsOneWidget);
+    expect(find.text('有2条@你'), findsOneWidget);
+    expect(tester.getBottomRight(mention),
+        tester.getBottomRight(find.byType(MessageList)) - const Offset(16, 16));
     await tester.tap(mention);
     await tester.pumpAndSettle();
     expect(find.text('group-message-4').hitTestable(), findsOneWidget);
+    expect(find.text('有1条@你'), findsOneWidget);
+    await tester.tap(mention);
+    await tester.pumpAndSettle();
+    expect(find.text('group-message-8').hitTestable(), findsOneWidget);
+    expect(mention, findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -2604,6 +2622,72 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     }
   });
+
+  for (final isGroup in [true, false]) {
+    for (final (hasLocal, popDuringEntry, description) in [
+      (true, false, '有本机消息时，入场后才刷新和确认首屏已读'),
+      (true, true, '转场中返回时取消等待中的消息刷新'),
+      (false, false, '本机窗口为空时，转场期间立即请求消息'),
+    ]) {
+      testWidgets('${isGroup ? '群聊' : '单聊'}：$description', (tester) async {
+        final sdk = _Sdk('/layout');
+        final original = TencentImSDKPlugin.v2TIMManager;
+        TencentImSDKPlugin.v2TIMManager = sdk;
+        addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+        final groupId = isGroup ? 'entry-transition' : null;
+        final local = _Message('本机消息', groupId: groupId);
+        sdk.messages.chronologicalHistory = [
+          _Message('云端消息', groupId: groupId),
+        ];
+        final navigator = GlobalKey<NavigatorState>();
+        var loaded = 0;
+        var viewportReady = false;
+        await tester.pumpWidget(MaterialApp(
+          navigatorKey: navigator,
+          home: const Scaffold(),
+        ));
+        final route = MaterialPageRoute<void>(
+          builder: (_) =>
+              NotificationListener<ChatInitialViewportReadyNotification>(
+            onNotification: (_) {
+              viewportReady = true;
+              return true;
+            },
+            child: Scaffold(
+              body: Column(children: [
+                MessageList(
+                  conversationID: isGroup ? 'group_$groupId' : 'c2c_visual',
+                  prepareEntryViewport: !isGroup,
+                  startAtLatest: true,
+                  localMessagesLoader: () async =>
+                      hasLocal ? [ChatUtil.convertToUIMessage(local)] : [],
+                  onInitialMessagesLoaded: () => loaded++,
+                ),
+              ]),
+            ),
+          ),
+        );
+        unawaited(navigator.currentState!.push(route));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(route.animation!.isCompleted, isFalse);
+        if (hasLocal) {
+          expect(find.text('本机消息'), findsOneWidget);
+          expect(viewportReady, isTrue);
+          expect(sdk.messages.historyCalls, 0);
+          expect(loaded, 0);
+        } else {
+          expect(sdk.messages.historyCalls, 1);
+        }
+
+        if (popDuringEntry) navigator.currentState!.pop();
+        await tester.pumpAndSettle();
+        expect(sdk.messages.historyCalls, popDuringEntry ? 0 : 1);
+        expect(loaded, popDuringEntry ? 0 : 1);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+  }
 
   testWidgets('群消息列表上下滚动只为新入屏的未确认消息发送回执', (tester) async {
     tester.view.physicalSize = const Size(390, 500);
@@ -3163,6 +3247,70 @@ void main() {
     });
   }
 
+  for (final scrollAway in [false, true]) {
+    testWidgets('星标定位底部消息时${scrollAway ? '回到自然底部' : '原地高亮'}',
+        (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 600);
+      addTearDown(tester.view.reset);
+      final original = TencentImSDKPlugin.v2TIMManager;
+      final sdk = _Sdk('/history');
+      TencentImSDKPlugin.v2TIMManager = sdk;
+      addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+      final target = ValueNotifier<MessageInfo?>(null);
+      addTearDown(target.dispose);
+      final targetId = scrollAway ? 'history-20' : 'history-19';
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Column(children: [
+            ValueListenableBuilder(
+              valueListenable: target,
+              builder: (_, selected, __) => MessageList(
+                conversationID: 'c2c_history_visual',
+                startAtLatest: true,
+                locateMessage: selected,
+                floatingMessageAction: MessageTongueWidget.highlighted(
+                  text: '1 条星标消息',
+                  icon: AppIcons.starFull,
+                  onTap: () => target.value =
+                      ChatUtil.convertToUIMessage(_Message(targetId)),
+                  semanticsIdentifier: 'tim.star.locate',
+                  semanticsLabel: '定位最新星标消息',
+                ),
+              ),
+            ),
+          ]),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      final targetRow = find.byWidgetPredicate(
+          (widget) => widget is MessageItem && widget.message.msgID == targetId);
+      final adjacent = find.byWidgetPredicate((widget) =>
+          widget is MessageItem && widget.message.msgID == 'history-18');
+      final targetPosition = tester.getTopLeft(targetRow);
+      final adjacentPosition = tester.getTopLeft(adjacent);
+      if (scrollAway) {
+        await tester.drag(
+            find.byType(ScrollablePositionedList), const Offset(0, 630));
+        await tester.pumpAndSettle();
+        expect(targetRow.hitTestable(), findsNothing);
+      }
+
+      await tester.tap(find.bySemanticsIdentifier('tim.star.locate'));
+      for (var frame = 0; frame < 3; frame++) {
+        await tester.pump(const Duration(milliseconds: 16));
+        if (!scrollAway) {
+          expect(tester.getTopLeft(targetRow), targetPosition);
+          expect(tester.getTopLeft(adjacent), adjacentPosition);
+        }
+      }
+      expect(tester.getTopLeft(targetRow), targetPosition);
+      expect(tester.getTopLeft(adjacent), adjacentPosition);
+      expect(tester.widget<MessageItem>(targetRow).isHighlighted, isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
   testWidgets('同一发送人连续消息定位到指定气泡，并避开右下角星标入口', (tester) async {
     final original = TencentImSDKPlugin.v2TIMManager;
     final sdk = _Sdk('/history');
@@ -3405,6 +3553,46 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('群系统提示显示在聊天中，浏览历史时只提醒普通新消息条数', (tester) async {
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/history');
+    sdk.messages.chronologicalHistory = [
+      for (var index = 1; index <= 20; index++)
+        _Message('old-$index', groupId: 'visual'),
+    ];
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    MessageList.clearViewportSnapshots();
+    addTearDown(MessageList.clearViewportSnapshots);
+    await tester.pumpWidget(const MaterialApp(
+      home: Scaffold(
+        body: Column(children: [MessageList(conversationID: 'group_visual')]),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.drag(
+        find.byType(ScrollablePositionedList), const Offset(0, 400));
+    await tester.pumpAndSettle();
+
+    sdk.messages.listener!.onRecvNewMessage(_Message('new-21',
+        groupId: 'visual',
+        custom: V2TimCustomElem(data: '''
+{"businessID":"oa_system_notice","version":1,"eventId":"welcome",
+"type":"group.welcome","occurredAt":"2026-12-02T10:00:00Z",
+"data":{"member":{"userId":"member"},
+"group":{"groupId":"visual","nameSnapshot":"项目群"}}}
+''')));
+    await tester.pumpAndSettle();
+    expect(find.text('1 条新消息'), findsNothing);
+
+    sdk.messages.listener!.onRecvNewMessage(_Message('new-22', groupId: 'visual'));
+    await tester.pumpAndSettle();
+    expect(find.text('1 条新消息'), findsOneWidget);
+    await tester.tap(find.text('1 条新消息'));
+    await tester.pumpAndSettle();
+    expect(find.text('欢迎加入 项目群 群组', findRichText: true), findsOneWidget);
+  });
+
   testWidgets('普通输入键盘打开时回到最新消息，后续尺寸变化允许继续浏览历史', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
@@ -3455,6 +3643,72 @@ void main() {
     expect(latest, findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  for (final expanded in [false, true]) {
+    final editor = expanded ? '展开编辑器' : '普通输入框';
+    testWidgets('$editor点击置灰发送按钮保留输入焦点和键盘', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final original = TencentImSDKPlugin.v2TIMManager;
+      TencentImSDKPlugin.v2TIMManager = _Sdk('/layout');
+      addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+
+      await tester.pumpWidget(ProviderScope(
+        child: MaterialApp(
+          home: ChatPage(
+            conversation: ConversationInfo(
+              conversationID: 'c2c_visual',
+              type: ConversationType.c2c,
+            ),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+
+      if (expanded) {
+        await tester.tap(find.bySemanticsIdentifier('tim.input.expand'));
+        await tester.pumpAndSettle();
+      }
+      final input = find.byKey(Key(
+        expanded ? 'rich_content_text_1' : 'message_input_text_field',
+      ));
+      await tester.tap(
+        expanded ? input : find.bySemanticsIdentifier('tim.input.text'),
+      );
+      await tester.pumpAndSettle();
+      final send = find.bySemanticsIdentifier(expanded
+          ? 'tim.rich_content_overlay_toolbar.send'
+          : 'tim.message_input_toolbar.send');
+      final focus = tester.widget<ExtendedTextField>(input).focusNode!;
+      expect(send, findsOneWidget);
+      expect(
+          tester
+              .getSemantics(send)
+              .getSemanticsData()
+              .hasAction(ui.SemanticsAction.tap),
+          isFalse);
+      expect(focus.hasFocus, isTrue);
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      for (final kind in [
+        ui.PointerDeviceKind.touch,
+        ui.PointerDeviceKind.mouse,
+      ]) {
+        await tester.tap(send, kind: kind);
+        await tester.pumpAndSettle();
+        expect(focus.hasFocus, isTrue, reason: kind.name);
+        expect(tester.testTextInput.isVisible, isTrue, reason: kind.name);
+      }
+
+      if (!expanded) {
+        // 点按消息区仍可收起键盘，确认点击保护只作用于发送按钮。
+        await tester.tap(find.byType(MessageList));
+        await tester.pumpAndSettle();
+        expect(focus.hasFocus, isFalse);
+        expect(tester.testTextInput.isVisible, isFalse);
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   for (final keyboardVisible in [false, true]) {
     final keyboardState = keyboardVisible ? '键盘已打开' : '键盘未打开';
@@ -3691,16 +3945,23 @@ final class _Messages implements V2TIMMessageManager {
     if (cursor != null && olderGate != null) return olderGate.future;
     final history = chronologicalHistory;
     if (history != null) {
-      // SDK 旧消息页倒序、新消息页正序，且两页均不重复返回游标自身。
-      final index = history.indexWhere((message) => message.msgID == cursor);
-      assert(cursor == null || index >= 0);
+      // SDK 按群序列号查询时包含起点，按原消息作为游标时排除起点。
+      final sequence = call.namedArguments[#lastMsgSeq] as int? ?? -1;
+      final includeAnchor = cursor == null && sequence > 0;
+      final index = history.indexWhere((message) =>
+          includeAnchor ? message.seq == '$sequence' : message.msgID == cursor);
+      assert((cursor == null && !includeAnchor) || index >= 0);
       final newer = call.namedArguments[#getType] ==
           HistoryMsgGetTypeEnum.V2TIM_GET_CLOUD_NEWER_MSG;
-      final messages = cursor == null
+      final messages = cursor == null && !includeAnchor
           ? history.reversed.toList()
           : newer
-              ? history.skip(index + 1).toList()
-              : history.take(index).toList().reversed.toList();
+              ? history.skip(includeAnchor ? index : index + 1).toList()
+              : history
+                  .take(includeAnchor ? index + 1 : index)
+                  .toList()
+                  .reversed
+                  .toList();
       return Future.value(
           V2TimValueCallback(code: 0, desc: '', data: limitHistoryPages
               ? messages.take(call.namedArguments[#count] as int).toList()

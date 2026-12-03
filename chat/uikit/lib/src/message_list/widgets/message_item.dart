@@ -9,7 +9,6 @@ import 'package:tencent_chat_uikit/src/message_list/message_list.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/asr_display_manager.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/big_file_message.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/calling_message_data_provider.dart';
-import 'package:tencent_chat_uikit/src/message_list/utils/group_call_record_message.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/message_resender.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/message_utils.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/oa_announcement_message.dart';
@@ -202,12 +201,23 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
     if (record != null) {
       // 报告由本人发送，但气泡代表原始来电；不能把被叫本人的头像当作发起人。
       avatarURL = record.callerAvatarURL;
-      senderName = AppUserAvatarScope.personName(
-        context,
-        record.callerId,
-        groupId: isGroup ? message.to : null,
-        fallback: record.callerName,
-      );
+      // 群聊宿主已按发起人套用名称策略时直接复用，避免通话结果改回混合姓名。
+      senderName = groupName ??
+          AppUserAvatarScope.personName(
+            context,
+            record.callerId,
+            groupId: isGroup ? message.to : null,
+            fallback: record.callerName,
+          );
+    } else if (isOutgoingCall != null &&
+        isOutgoingCall != message.isSentBySelf) {
+      // 信令发送者与展示者不同时，改用本人资料或等待获取对端头像。
+      final sender = MessageUtil.avatarSender(message, context, call: provider);
+      final self =
+          isOutgoingCall ? LoginStore.shared.loginState.loginUserInfo : null;
+      avatarURL = self?.avatarURL ?? '';
+      senderName = AppUserAvatarScope.personName(context, sender.userId,
+          nickname: self?.nickname);
     }
 
     // 通话方向跟随发起人，建群草稿沿用消息头像以保留整行勾选。
@@ -617,18 +627,11 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
     );
   }
 
-  /// 个人记录的头像操作仍指向原始发起人，不能误打开本端报告者的名片。
-  String get _displaySenderId =>
-      GroupCallRecordMessage.fromMessage(
-              message, LoginStore.shared.loginState.loginUserInfo?.userID ?? '')
-          ?.callerId ??
-      message.from.userID;
-
   /// 各种对齐方式共用头像交互。多选时头像仅用于切换消息选择。
   Widget _buildSenderAvatar(
       BuildContext context, String? avatarUrl, String senderName,
       {required bool isSelf}) {
-    final userID = _displaySenderId;
+    final userID = MessageUtil.avatarSender(message, context).userId;
     final openContact = isGroup
         ? config.onGroupSenderAvatarTap
         : config.onDirectSenderAvatarTap;
@@ -659,7 +662,10 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
       child: Avatar(
         size: AvatarSize.s,
         userID: userID,
-        content: AvatarImageContent(url: avatarUrl, name: senderName),
+        content: AvatarImageContent(
+          url: AppUserAvatarScope.avatarUrlFor(context, userID, avatarUrl),
+          name: senderName,
+        ),
       ),
     );
     return _groupAvatar(
@@ -828,7 +834,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
     );
   }
 
-  /// 己方语音及通话记录把发送状态和回执放在正文右侧。
+  /// 状态标记与主气泡底边对齐，群聊语音回执沿用普通消息的左下角布局。
   Widget _buildRightBubbleRow(
     BuildContext context,
     Widget bubble, {
@@ -838,9 +844,11 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
     required double statusGap,
     required bool isSelf,
   }) {
+    // 单聊语音、通话记录和群聊语音的发送提示沿用右侧布局。
     final trailing = isSelf &&
         (receipt != null || status != null) &&
-        (message.messageType == MessageType.audio ||
+        ((message.messageType == MessageType.audio &&
+                (!isGroup || status != null)) ||
             (message.messageType == MessageType.custom &&
                 CallingMessageDataProvider(message, context).isCallingSignal));
     final body = Flexible(child: bubble);

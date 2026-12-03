@@ -6,6 +6,7 @@ import 'package:flutter/rendering.dart';
 
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart'
     show EmojiManager, EmojiPicker, EmojiPickerModelItem;
@@ -351,6 +352,103 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(EmojiPicker), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('相册扣除已有图片和视频，满额时阻止打开，删除后释放名额', (tester) async {
+    const picker = MethodChannel('atomic_x/album_picker');
+    const events = MethodChannel('atomic_x/album_picker_events');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final limits = <int>[];
+    messenger.setMockMethodCallHandler(events, (_) async => null);
+    messenger.setMockMethodCallHandler(picker, (call) async {
+      if (call.method == 'pickMedia') {
+        limits.add((call.arguments as Map)['maxCount'] as int);
+      }
+      return null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(events, null);
+      messenger.setMockMethodCallHandler(picker, null);
+    });
+
+    final key = GlobalKey<RichContentEditorSheetState>();
+    await tester.pumpWidget(_testApp(const RichContentDraft(),
+        editorKey: key, onSend: (_) async => false));
+    final editor = key.currentState!;
+    // 已确认但尚未处理完成的图片也已经占用发送名额。
+    for (var id = 1; id <= 5; id++) {
+      expect(editor.beginMediaPreparation(
+          AlbumMedia(id: id, mediaType: AlbumMediaType.image)), isNotNull);
+    }
+    await editor.pickAlbumMedia();
+    expect(limits, [4]);
+    expect(editor.beginMediaPreparation(
+        AlbumMedia(id: 6, mediaType: AlbumMediaType.video)), isNotNull);
+    await editor.pickAlbumMedia();
+    expect(limits, [4, 3]);
+    for (var id = 7; id <= 9; id++) {
+      expect(editor.beginMediaPreparation(
+          AlbumMedia(id: id, mediaType: AlbumMediaType.video)), isNotNull);
+    }
+    expect(editor.beginMediaPreparation(
+        AlbumMedia(id: 10, mediaType: AlbumMediaType.image)), isNull);
+    expect(editor.beginMediaPreparation(
+        AlbumMedia(id: 11, mediaType: AlbumMediaType.video)), isNull);
+    await editor.pickAlbumMedia();
+    expect(limits, [4, 3]);
+
+    await tester.pump();
+    final controller =
+        tester.widget<ExtendedTextField>(_richBodyFields()).controller!;
+    final token = richContentAttachmentTokenPattern.allMatches(controller.text).last;
+    controller.value = TextEditingValue(
+      text: controller.text.replaceRange(token.start, token.end, ''),
+      selection: TextSelection.collapsed(offset: token.start),
+    );
+    await editor.pickAlbumMedia();
+    expect(limits, [4, 3, 1]);
+  });
+
+  test('富文本发送合计校验图片和视频，普通文件不占媒体额度', () {
+    RichContentDraft draftWith(int count) => RichContentDraft(blocks: [
+      for (var index = 0; index < count; index++)
+        RichContentDraftAttachmentBlock(
+          index,
+          attachment: RichContentLocalAttachment(
+            type: index.isEven ? RichContentAttachmentType.image : RichContentAttachmentType.file,
+            localPath: '',
+            fileName: index.isEven ? 'image.jpg' : 'video.mp4',
+            fileSize: 1,
+            mimeType: index.isEven ? 'image/jpeg' : 'video/mp4',
+            width: 120,
+            height: 60,
+          ),
+          remoteUrl: 'https://example.com/item',
+          thumbnailUrl: index.isEven ? null : 'https://example.com/cover.jpg',
+          status: RichContentAttachmentStatus.uploaded,
+        ),
+      const RichContentDraftAttachmentBlock(20,
+        attachment: RichContentLocalAttachment(
+          type: RichContentAttachmentType.file,
+          localPath: '',
+          fileName: '普通文件.txt',
+          fileSize: 1,
+          mimeType: 'text/plain',
+        ),
+        remoteUrl: 'https://example.com/file.txt',
+        status: RichContentAttachmentStatus.uploaded,
+      ),
+    ]);
+
+    final full = draftWith(9);
+    expect(full.mediaCount, 9);
+    expect(full.canSend, isTrue);
+    expect(full.canSubmit, isTrue);
+    final legacy = draftWith(10);
+    expect(legacy.remainingMediaCount, 0);
+    expect(legacy.canSend, isFalse);
+    expect(legacy.canSubmit, isFalse);
   });
 
   testWidgets('视频处理期间显示可整体删除的加载占位，删除后迟到结果不回填', (tester) async {
@@ -1426,10 +1524,28 @@ void main() {
     await tester.pump();
     expect(normal.controller!.text, '普通输入');
 
-    // 标题也可能持有当前输入连接，收起后继续在普通输入框编辑正文。
+    // 同一编辑器的标题和正文都在键盘打开时直接接管输入连接。
     await tester.tap(find.byKey(const Key('open_rich_content_editor')));
     await tester.pumpAndSettle();
     final titleFinder = find.byKey(const Key('rich_content_title'));
+    tester.testTextInput.log.clear();
+    await tester.tap(titleFinder);
+    await tester.pumpAndSettle();
+    expect(calls, contains('TextInput.setClient'));
+    expect(calls, isNot(contains('TextInput.clearClient')));
+    expect(calls, isNot(contains('TextInput.hide')));
+    tester.testTextInput.log.clear();
+    final bodyFinder = find.byKey(const Key('rich_content_text_1'));
+    await tester.tap(bodyFinder);
+    await tester.pumpAndSettle();
+    expect(calls, contains('TextInput.setClient'));
+    expect(calls, isNot(contains('TextInput.clearClient')));
+    expect(calls, isNot(contains('TextInput.hide')));
+    expect(
+        tester.widget<ExtendedTextField>(bodyFinder).focusNode!.hasPrimaryFocus,
+        isTrue);
+
+    // 收起时从持有连接的标题回到普通正文，保留两处的草稿。
     await tester.tap(titleFinder);
     await tester.pumpAndSettle();
     final title = tester.widget<ExtendedTextField>(titleFinder);

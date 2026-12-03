@@ -2,9 +2,38 @@ import 'dart:convert';
 
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_group_at_info.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
 
 import '../../message_list/message_reply_config.dart';
+import '../../message_list/utils/rich_content_message.dart';
 import 'mention_info.dart';
+
+/// 校验消息正文中的定向提及，用于 SDK 明细缺少提醒名单时的接收端通知。
+bool hasDirectCloudMention(V2TimMessage message, String accountId) {
+  if (accountId.isEmpty || accountId == MentionInfo.atAllUserID) return false;
+  final items = MessageMentions._readItems(message.cloudCustomData);
+  // 普通消息或仅提及其他人时，不需要解析富文本正文。
+  if (items is! List ||
+      !items.any((item) =>
+          item is Map &&
+          item['kind'] == 'user' &&
+          item['userID'] == accountId)) {
+    return false;
+  }
+  bool matches(String text, int index) => MessageMentions.decodeItems(
+        items,
+        text,
+        index,
+      ).any((mention) => !mention.isAtAll && mention.userID == accountId);
+  final text = message.textElem?.text;
+  if (text != null && matches(text, 0)) return true;
+  final rich = RichContentMessage.tryParse(message.customElem?.data);
+  return rich?.blocks.indexed.any((entry) {
+        final (index, block) = entry;
+        return block is RichTextBlock && matches(block.text, index);
+      }) ??
+      false;
+}
 
 /// 管理消息云端提及协议及最终正文的 UTF-16 定位校验。
 abstract final class MessageMentions {
@@ -39,18 +68,21 @@ abstract final class MessageMentions {
           : items.map((item) => item['userID'] as String).toSet().toList();
 
   /// 读取指定块内合法且不重叠的定位。无协议的历史文本保持原样。
-  static List<MentionInfo> read(MessageInfo message, String text, int block) {
-    final raw = ChatMessageReplyConfig.cloudDataOf(message);
-    if (raw == null || raw.isEmpty) return const [];
+  static List<MentionInfo> read(MessageInfo message, String text, int block) =>
+      decodeItems(
+          _readItems(ChatMessageReplyConfig.cloudDataOf(message)), text, block);
+
+  /// 仅接受当前版本的云端定位，回执或其他云端扩展不作为提及。
+  static Object? _readItems(String? raw) {
+    if (raw == null || raw.isEmpty) return null;
     try {
       final root = jsonDecode(raw);
       final envelope = root is Map ? root[key] : null;
-      final items = envelope is Map && envelope['version'] == 1
+      return envelope is Map && envelope['version'] == 1
           ? envelope['items']
           : null;
-      return decodeItems(items, text, block);
     } on FormatException {
-      return const [];
+      return null;
     }
   }
 

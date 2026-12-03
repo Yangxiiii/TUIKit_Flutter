@@ -23,11 +23,13 @@ TextStyle richContentMarkdownStyle(TextStyle base, Iterable<String> markers) {
 
 /// 两处展示共用的行内样式转换；compact 仅压缩块布局、替换媒体和本地化摘要表情。
 /// 链接识别器由聊天组件创建并释放，列表不传入以保留整行点击行为。
+/// 气泡传入链接色时只着色，外层显式格式继续继承。
 TextSpan richContentMarkdownSpan(
   BuildContext context,
   md.Node node,
   TextStyle style, {
   bool compact = false,
+  Color? linkColor,
   GestureRecognizer? Function(String? href)? linkRecognizer,
   GestureRecognizer? inheritedRecognizer,
   TextSpan? Function(
@@ -72,6 +74,7 @@ TextSpan richContentMarkdownSpan(
     'h6' =>
       richContentMarkdownStyle(style, const ['**']),
     'em' => richContentMarkdownStyle(style, const ['*']),
+    'a' when linkColor != null => style.copyWith(color: linkColor),
     'a' || 'u' => richContentMarkdownStyle(style, const ['~']),
     'del' => richContentMarkdownStyle(style, const ['~~']),
     'code' => style.copyWith(fontFamily: 'monospace'),
@@ -105,6 +108,7 @@ TextSpan richContentMarkdownSpan(
         TextSpan(text: node.tag == 'ul' ? '• ' : '${start + index}. '),
       richContentMarkdownSpan(context, child, nodeStyle,
           compact: compact,
+          linkColor: linkColor,
           linkRecognizer: linkRecognizer,
           inheritedRecognizer: recognizer,
           mentionSpan: mentionSpan),

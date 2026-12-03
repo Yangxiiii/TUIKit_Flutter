@@ -14,15 +14,19 @@ final class ConversationNotice {
   /// 已验证的事件类型，用于选择后端通知文案。
   final String type;
 
-  /// 由建群事件生成行内姓名与文案，正文保留全名，摘要可按当前账号称呼本人。
-  List<({String text, String? userId})> groupCreationParts({
-    String? viewerId,
-  }) {
+  /// 群描述的修改和清空共用同一个事件类型。
+  static const _descriptionChanged = 'group.description_changed';
+
+  /// 识别仍可能出现在历史消息和旧缓存中的后端群描述提示。
+  bool get isGroupDescriptionChange => type == _descriptionChanged;
+
+  /// 由建群事件生成行内姓名与文案，发起人和受邀人均保留姓名快照。
+  List<({String text, String? userId})> groupCreationParts() {
     if (type != 'group.created') return const [];
     ({String text, String? userId}) person(Map user) {
       final id = user['userId'] as String;
       return (
-        text: id == viewerId ? '你' : user['nameSnapshot'] as String,
+        text: user['nameSnapshot'] as String,
         userId: id,
       );
     }
@@ -49,7 +53,7 @@ final class ConversationNotice {
     ];
   }
 
-  /// 成员退群与移出消息共享群内通知的受众策略。
+  /// 退群和移出事件共用成员通知的渲染与摘要。
   bool get isGroupDeparture =>
       type == 'group.member_left' || type == 'group.members_removed';
 
@@ -86,7 +90,7 @@ final class ConversationNotice {
     );
   }
 
-  /// 管理员身份变更面向全群，不受退群通知的展示开关限制。
+  /// 区分管理员任免事件，当前展示范围取决于 IM 实际投递。
   bool get isGroupAdminChange => type == _adminAdded || type == _adminRemoved;
 
   /// 设置群管理员的自定义通知类型。
@@ -95,11 +99,10 @@ final class ConversationNotice {
   /// 撤销群管理员的自定义通知类型。
   static const _adminRemoved = 'group.remove_manager';
 
-  /// 返回成员变动行内片段，摘要可将当前账号称为「你」。
-  List<({String text, String? userId})> groupMemberParts({String? viewerId}) {
+  /// 返回成员变动的姓名快照和名片身份，正文与摘要共用同一称呼。
+  List<({String text, String? userId})> groupMemberParts() {
     ({String text, String? userId}) person(Map user) => (
-          text:
-              user['userId'] == viewerId ? '你' : user['nameSnapshot'] as String,
+          text: user['nameSnapshot'] as String,
           userId: user['userId'] as String
         );
     if (type == 'group.member_left') {
@@ -133,9 +136,9 @@ final class ConversationNotice {
     ];
   }
 
-  /// 群描述和群名变更统一展示操作人姓名，该身份也用于打开名片。
+  /// 从后端描述变更提取操作人及姓名快照，供通知格式化使用。
   ({String id, String name})? descriptionOperator() {
-    if (type != 'group.description_changed') return null;
+    if (!isGroupDescriptionChange) return null;
     final operator = _data['operator'] as Map;
     return (
       id: operator['userId'] as String,
@@ -175,8 +178,18 @@ final class ConversationNotice {
     final payload = message.messagePayload;
     if (payload is CustomMessagePayload &&
         payload.customData.trimLeft().startsWith('{')) {
-      return ChatUtil.jsonData2Dictionary(payload.customData)?['businessID'] ==
-          legacyGroupCreationBusinessId;
+      final data = ChatUtil.jsonData2Dictionary(payload.customData);
+      final protocol = data?['businessID'];
+      if (protocol != businessId) {
+        return protocol == legacyGroupCreationBusinessId;
+      }
+      // 后端描述变更与 SDK 原生提示都不进入聊天正文和会话摘要。
+      if (data?['type'] == _descriptionChanged) {
+        return true;
+      }
+      // 未识别的群系统事件暂不展示；避免系统投递账号被绘制成普通群聊气泡。
+      return message.conversationType == ConversationType.group &&
+          tryParse(payload.customData) == null;
     }
     return hidesNativeMessage(message, inChatWindow: inChatWindow);
   }
@@ -192,9 +205,13 @@ final class ConversationNotice {
       tip is PinGroupMessage ||
       tip is UnpinGroupMessage;
 
-  /// 聊天窗口额外隐藏头像变更，会话摘要仍只过滤由后端接管的提示。
+  /// 仅隐藏描述变更和已由后端接管的原生事件，混合提示保留其他变更。
+  static bool isHiddenInConversationTip(GroupTipsInfo tip) =>
+      tip is ChangeGroupIntroduction || isBackendOwnedTip(tip);
+
+  /// 头像变更只在会话摘要中展示，聊天窗口同时应用摘要的过滤规则。
   static bool isHiddenInChatWindowTip(GroupTipsInfo tip) =>
-      tip is ChangeGroupAvatar || isBackendOwnedTip(tip);
+      tip is ChangeGroupAvatar || isHiddenInConversationTip(tip);
 
   /// 混合提示中只要还有可见事件，就保留该消息供对应界面展示。
   static bool hidesNativeMessage(
@@ -207,56 +224,13 @@ final class ConversationNotice {
     final tips = payload.groupTips;
     return tips != null &&
         tips.isNotEmpty &&
-        tips.every(inChatWindow ? isHiddenInChatWindowTip : isBackendOwnedTip);
-  }
-
-  /// 两种来源的描述通知只有在操作人、正文和事件时间一致时才合并。
-  ({String operatorId, String description, int second})?
-      get _descriptionChange {
-    if (type != 'group.description_changed') return null;
-    return (
-      operatorId: (_data['operator'] as Map)['userId'] as String,
-      description: _data['newDescription'] as String,
-      second: occurredAt!.millisecondsSinceEpoch ~/ 1000,
-    );
-  }
-
-  /// 仅用有效的原生消息匹配同一群里的后端描述通知。
-  static Iterable<({String operatorId, String description, int second})>
-      _nativeDescriptionChanges(MessageInfo message) sync* {
-    final second = message.timestamp;
-    final payload = message.messagePayload;
-    if (message.status == MessageStatus.revoked ||
-        message.status == MessageStatus.deleted ||
-        second == null ||
-        second <= 0 ||
-        payload is! TipsMessagePayload) {
-      return;
-    }
-    for (final tip in payload.groupTips ?? const <GroupTipsInfo>[]) {
-      if (tip is ChangeGroupIntroduction) {
-        yield (
-          operatorId: tip.opUser.userID,
-          description: tip.groupIntroduction,
-          second: second,
+        tips.every(
+          inChatWindow ? isHiddenInChatWindowTip : isHiddenInConversationTip,
         );
-      }
-    }
   }
 
-  /// 原生变更已经展示时，迟到的后端副本不再触发实时新消息反馈。
-  bool matchesNativeDescriptionIn(Iterable<MessageInfo> messages) {
-    final change = _descriptionChange;
-    return change != null &&
-        messages.expand(_nativeDescriptionChanges).contains(change);
-  }
-
-  /// 过滤隐藏提示，描述变更优先展示同一事件的 IM 原生提示。
-  /// 同一事件保留最早收到的版本，缺少事件标识时保留各自独立的通知。
+  /// 过滤聊天窗口隐藏的提示，同一事件保留最早收到的可见通知，缺少标识时各自保留。
   static List<MessageInfo> visibleMessages(List<MessageInfo> messages) {
-    // 提前收集原生事件，避免 SDK 与后端副本的到达顺序影响结果。
-    final nativeDescriptions =
-        messages.expand(_nativeDescriptionChanges).toSet();
     final seen = <String>{};
     final visible = <MessageInfo>[];
     for (final message in messages.reversed) {
@@ -264,7 +238,6 @@ final class ConversationNotice {
       final notice = fromMessage(message);
       if (notice == null ||
           (!notice.usesOriginalMessage &&
-              !nativeDescriptions.contains(notice._descriptionChange) &&
               (notice.eventId.isEmpty || seen.add(notice.eventId)))) {
         visible.add(message);
       }
@@ -343,7 +316,7 @@ final class ConversationNotice {
       'group.welcome' => _named(data['group'], 'groupId') &&
           member is Map &&
           _nonEmpty(member['userId']),
-      'group.description_changed' =>
+      _descriptionChanged =>
         _person(data['operator']) && data['newDescription'] is String,
       _ => false,
     };
@@ -402,15 +375,18 @@ final class ConversationNotice {
           ? '$operator 清空了群描述'
           : '$operator 更新了群描述：$description';
 
-  /// 成员类提示按账号称呼本人，资料变更和欢迎语使用事件中的名称快照。
+  /// 群通知保留姓名快照，撤回和旧手机号查看协议仍沿用原有称呼。
   String textFor(String? viewerId) {
     final welcome = groupWelcomeParts;
     if (welcome != null) {
       return '${welcome.prefix}${welcome.groupName}${welcome.suffix}';
     }
 
-    String name(Map user) =>
-        user['userId'] == viewerId ? '你' : user['nameSnapshot'] as String;
+    final useViewerAlias =
+        type == 'message.recalled' || type == 'member.phone_viewed';
+    String name(Map user) => useViewerAlias && user['userId'] == viewerId
+        ? '你'
+        : user['nameSnapshot'] as String;
     String person(String key) => name(_data[key] as Map);
     String people(String key) {
       final seen = <Object?>{};
@@ -427,8 +403,7 @@ final class ConversationNotice {
       'message.unpinned' => '${person('operator')} 移除了置顶内容',
       _viewPhoneBusinessId => phoneViewParts().map((part) => part.text).join(),
       'member.phone_viewed' => '${person('viewer')}查看了${person('target')}的手机号',
-      'group.created' =>
-        groupCreationParts(viewerId: viewerId).map((part) => part.text).join(),
+      'group.created' => groupCreationParts().map((part) => part.text).join(),
       'group.members_invited' =>
         '${person('operator')} 邀请 ${people('members')} 加入了群组',
       'group.members_joined' => '${people('members')} 加入了群组',
@@ -437,8 +412,8 @@ final class ConversationNotice {
         '${person('operator')} 将 ${people('members')} 移出了群组',
       _adminAdded ||
       _adminRemoved =>
-        groupMemberParts(viewerId: viewerId).map((part) => part.text).join(),
-      'group.description_changed' => groupDescriptionText(
+        groupMemberParts().map((part) => part.text).join(),
+      _descriptionChanged => groupDescriptionText(
           descriptionOperator()!.name,
           _data['newDescription'] as String,
         ),

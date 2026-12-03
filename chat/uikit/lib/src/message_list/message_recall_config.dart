@@ -1,19 +1,67 @@
+import 'package:app_core/app_core.dart' show formatPersonName;
+import 'package:app_ui/app_ui.dart'
+    show AppChatLocalizedText, AppLocalization, AppUserAvatarScope;
 import 'package:flutter/widgets.dart';
 import '../chat_display_name.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
 import '../message_input/rich_content_draft.dart';
 import 'utils/big_file_message.dart';
+import 'utils/oa_announcement_message.dart';
 import 'utils/rich_content_message.dart';
 
-/// 聊天提示和会话摘要共用身份事实，摘要按设计省去姓名后的空格。
+/// 群聊正文和摘要展示实际撤回人；单聊摘要沿用紧凑格式。
 String chatMessageRecallText(MessageInfo message,
     {bool compact = false, BuildContext? context}) {
+  if (OaAnnouncementMessage.isRecalled(message)) {
+    return OaAnnouncementMessage.recalledText;
+  }
+  if (message.conversationType == ConversationType.group) {
+    return chatGroupRecallPresentation(message, context: context).text;
+  }
+
   if (message.isSentBySelf) return '你撤回了一条消息';
   final name = message.from.nickname;
   final displayName = context == null
       ? (name?.isNotEmpty == true ? name : message.from.userID)
       : chatSenderDisplayName(context, message);
   return '“$displayName”${compact ? '' : ' '}撤回了一条消息';
+}
+
+/// 为群聊撤回提示提供同一撤回人的显示名称和名片目标，摘要共用完整文案。
+({String text, ({String id, String name}) operator})
+    chatGroupRecallPresentation(MessageInfo message, {BuildContext? context}) {
+  // 管理员可撤回他人的消息，历史记录缺撤回人 ID 时才回退到原发送者。
+  final revoker = message.revokerInfo;
+  final sender = message.from;
+  final revokerId = revoker?.userID;
+  final operatorId =
+      revokerId == null || revokerId.isEmpty ? sender.userID : revokerId;
+  final isSender = operatorId == sender.userID;
+  final revokerNickname = revoker?.nickname;
+  final nickname = revokerNickname?.trim().isNotEmpty == true
+      ? revokerNickname
+      : (isSender ? sender.nickname : null);
+  final groupNickname = isSender ? sender.nameCard : null;
+  // 名片身份沿用消息携带的 ID，名称随当前群昵称规则解析。
+  final localizations = context == null ? null : AppLocalization.of(context);
+  final fallback = localizations?.groupMember ?? '群成员';
+  final name = context == null
+      ? formatPersonName(null, nickname,
+          groupNickname: groupNickname, fallback: fallback)
+      : AppUserAvatarScope.personName(
+          context,
+          operatorId,
+          nickname: nickname,
+          groupId: message.to,
+          groupNickname: groupNickname,
+          fallback: fallback,
+        );
+  final reason = message.revokeReason;
+  final text = localizations?.messageRevokedByUser(name) ?? '$name 撤回了一条消息';
+  return (
+    text: reason == null || reason.isEmpty ? text : '$text: $reason',
+    operator: (id: operatorId, name: name),
+  );
 }
 
 /// 撤回原文回填普通输入框所需的内容；富文本保留完整有序块，不使用纯文本摘要。

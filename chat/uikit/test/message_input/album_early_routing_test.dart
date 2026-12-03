@@ -35,24 +35,38 @@ void main() {
       messenger.setMockMethodCallHandler(events, null);
     });
 
-    await tester.pumpWidget(const MaterialApp(
-        home: Scaffold(
-            body: Column(
-      children: [Spacer(), MessageInput(conversationID: 'c2c_album_camera')],
-    ))));
+    const chat = Scaffold(
+      body: Column(
+        children: [Spacer(), MessageInput(conversationID: 'c2c_album_camera')],
+      ),
+    );
+    final richAlbum =
+        find.bySemanticsIdentifier('tim.rich_content_overlay_toolbar.album');
+    await tester.pumpWidget(const MaterialApp(home: chat));
     await tester
         .tap(find.bySemanticsIdentifier('tim.message_input_toolbar.album'));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('open_rich_content_editor')));
     await tester.pumpAndSettle();
-    await tester.tap(
-        find.bySemanticsIdentifier('tim.rich_content_overlay_toolbar.album'));
+    await tester.tap(richAlbum);
     await tester.pumpAndSettle();
     expect(cameraFlags, [true, true]);
     final expected = defaultTargetPlatform == TargetPlatform.iOS
         ? 'smartAlbumRecentlyAdded'
         : null;
     expect(initialAlbums, [expected, expected]);
+
+    // 保留桌面测试的模拟通道，用鸿蒙主题验证富文本传入的拍摄开关。
+    await tester.pumpWidget(MaterialApp(
+      key: const ValueKey('ohos_album_app'),
+      theme: ThemeData(platform: TargetPlatform.ohos),
+      home: chat,
+    ));
+    await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+    await tester.pumpAndSettle();
+    await tester.tap(richAlbum);
+    await tester.pumpAndSettle();
+    expect(cameraFlags, [true, true, true]);
   },
       variant: const TargetPlatformVariant(
           {TargetPlatform.android, TargetPlatform.iOS}));

@@ -33,8 +33,12 @@ void main() {
     TencentImSDKPlugin.v2TIMManager = original;
   });
 
+  /// 可从离线窗口验证头像入口，不依赖 SDK 异步拉取会话资料。
   Future<void> mount(WidgetTester tester, MessageInfo message,
-          {String alignment = 'two-sided', bool merged = false}) =>
+          {String alignment = 'two-sided',
+          bool merged = false,
+          bool offline = false,
+          void Function(BuildContext, String)? onAvatarTap}) =>
       tester.pumpWidget(MaterialApp(
         builder: AppDialog.init(),
         navigatorObservers: [AppDialog.observer],
@@ -44,14 +48,54 @@ void main() {
           body: MessageItem(
             message: message,
             conversationID: 'c2c_caller',
-            messageListStore: _ListStore(),
+            messageListStore: offline ? null : _ListStore(),
             isHighlighted: false,
             isInMergedDetailView: merged,
             config: ChatMessageListConfig(
-                alignment: alignment, enableReadReceipt: false),
+                alignment: alignment,
+                enableReadReceipt: false,
+                isShowRightAvatar: onAvatarTap != null,
+                onDirectSenderAvatarTap: onAvatarTap),
           ),
         ),
       ));
+
+  testWidgets('单聊拒绝信令头像和名片都跟随气泡代表的人', (tester) async {
+    for (final caller in ['caller', 'callee']) {
+      final sentBySelf = caller == 'caller';
+      final opened = <String>[];
+      final message = MessageInfo(
+          msgID: 'reject-$caller',
+          from: MessageSenderInfo(
+              userID: sentBySelf ? 'callee' : 'caller', nickname: '信令发送者'),
+          to: 'caller',
+          conversationType: ConversationType.c2c,
+          isSentBySelf: sentBySelf,
+          status: MessageStatus.sendSuccess,
+          messageType: MessageType.custom,
+          messagePayload: CustomMessagePayload(
+              customData: jsonEncode({
+            'groupID': '',
+            'actionType': 4,
+            'data': jsonEncode({
+              'businessID': 'rtc_call',
+              'call_type': 1,
+              'data': {'cmd': 'audioCall', 'inviter': caller},
+            }),
+          })));
+      await mount(tester, message,
+          offline: true, onAvatarTap: (_, userId) => opened.add(userId));
+      expect(tester.widget<MessageBubble>(find.byType(MessageBubble)).isSelf,
+          !sentBySelf);
+      final avatar =
+          find.bySemanticsIdentifier('tim.message.avatar.${message.msgID}');
+      await tester.tap(avatar);
+      expect(opened, [caller]);
+      expect(tester.widget<Avatar>(find.byType(Avatar)).userID, caller);
+      expect(tester.widget<AppUserAvatar>(find.byType(AppUserAvatar)).name,
+          caller);
+    }
+  });
 
   testWidgets('被叫本人失败报告保留来电方向与发起人头像，三个布局都有重发入口', (tester) async {
     final message = _report();
@@ -125,16 +169,41 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets('群通话结果标题沿用群名称策略，缺少群策略时保留原发起人名称', (tester) async {
+    final report = _report(groupId: 'room', status: MessageStatus.sendSuccess);
+    for (final (label, expected) in [('发起人昵称', '发起人昵称'), (null, '发起人')]) {
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: MessageItem(
+            message: report,
+            conversationID: 'group_room',
+            isGroup: true,
+            isHighlighted: false,
+            messageListStore: null,
+            config: ChatMessageListConfig(
+              alignment: AppBuilder.MESSAGE_ALIGNMENT_TWO_SIDED,
+              isShowLeftNickname: true,
+              groupSenderNameBuilder: label == null ? null : (_, __) => label,
+            ),
+          ),
+        ),
+      ));
+      expect(find.text(expected), findsOneWidget);
+    }
+  });
 }
 
 MessageInfo _report(
-    {bool own = true, MessageStatus status = MessageStatus.sendFail}) {
+    {bool own = true,
+    String groupId = '',
+    MessageStatus status = MessageStatus.sendFail}) {
   final record = GroupCallRecordData(
       callId: 'call',
-      groupId: '',
+      groupId: groupId,
       callerId: 'caller',
       callerName: '发起人',
-      calleeId: 'callee',
+      calleeId: groupId.isEmpty ? 'callee' : '',
       reporterId: own ? 'callee' : 'caller',
       participantIds: const ['caller', 'callee'],
       mediaType: 'audio',
@@ -146,9 +215,10 @@ MessageInfo _report(
       msgID: 'record',
       status: status,
       from: MessageSenderInfo(userID: record.reporterId),
-      to: own ? 'caller' : 'callee',
+      to: groupId.isEmpty ? (own ? 'caller' : 'callee') : groupId,
       isSentBySelf: own,
-      conversationType: ConversationType.c2c,
+      conversationType:
+          groupId.isEmpty ? ConversationType.c2c : ConversationType.group,
       messageType: MessageType.custom,
       messagePayload:
           CustomMessagePayload(customData: jsonEncode(record.toJson())));

@@ -4,6 +4,7 @@ import 'package:tencent_cloud_chat_sdk/enum/message_status.dart' as sdk_status;
 import 'mention/message_mentions.dart';
 import 'mention/mention_text_editing_controller.dart';
 import 'chat_media_sender.dart';
+import 'rich_content_album_picker.dart';
 import 'rich_content_attachment_upload.dart';
 import 'widget/call_selection_sheet.dart';
 import '../message_list/message_reply_config.dart';
@@ -151,9 +152,25 @@ class MessageInputState extends State<MessageInput>
   late MentionTextEditingController _textEditingController;
   final FocusNode _textEditingFocusNode = FocusNode();
 
+  /// 普通输入区持有标题原文，提交时和正文一起生成富文本草稿。
+  final _titleController = TextEditingController();
+
+  /// 标题独立保留光标，正文操作读取自己的选区。
+  final _titleFocusNode = FocusNode();
+
+  /// 普通输入区的标题和正文共用连接交接范围。
+  final _keyboardFocusGroup = ExtendedKeyboardFocusGroup();
+
+  /// 当前普通输入的键盘归属，切换标题和正文时两者视为同一输入区。
+  FocusNode? get _focusedInlineField => _titleFocusNode.hasFocus
+      ? _titleFocusNode
+      : _textEditingFocusNode.hasFocus
+          ? _textEditingFocusNode
+          : null;
+
   /// 仅普通输入接收系统键盘时为真，展开编辑器或自定义面板各自处理布局。
   bool get hasSystemInputFocus =>
-      _textEditingFocusNode.hasFocus &&
+      _focusedInlineField != null &&
       !_isRichContentEditorOpen &&
       !_showEmojiPanel &&
       !_showMorePanel;
@@ -353,6 +370,7 @@ class MessageInputState extends State<MessageInput>
     );
     _textEditingController.addListener(_onTextChanged);
     _textEditingFocusNode.addListener(_onFocusChanged);
+    _titleFocusNode.addListener(_onTitleFocusChanged);
     _loadDraft();
     _extractGroupID();
     _localSendSubscription =
@@ -647,8 +665,9 @@ class MessageInputState extends State<MessageInput>
     }
   }
 
+  /// 输入区整体失焦才收起面板，字段间切换保留现有编辑模式。
   void _onFocusChanged() {
-    if (!_textEditingFocusNode.hasFocus) {
+    if (_focusedInlineField == null) {
       _keyboardPanel?.clear();
       // If we are actively switching to emoji/more panel, do NOT collapse panels.
       if (_isSwitchingPanel) {
@@ -676,7 +695,8 @@ class MessageInputState extends State<MessageInput>
         needsRebuild = true;
       }
       if (_inputMode == _InputMode.text &&
-          _textEditingController.text.isEmpty) {
+          _textEditingController.text.isEmpty &&
+          _titleController.text.trim().isEmpty) {
         _inputMode = _InputMode.idle;
         needsRebuild = true;
       }
@@ -684,6 +704,12 @@ class MessageInputState extends State<MessageInput>
         setState(() {});
       }
     }
+  }
+
+  /// 刷新标题的占位和正文工具条，再沿用输入区整体的失焦处理。
+  void _onTitleFocusChanged() {
+    setState(() {});
+    _onFocusChanged();
   }
 
   /// Collapse all panels (emoji, more). Called externally when user taps blank area.
@@ -703,8 +729,9 @@ class MessageInputState extends State<MessageInput>
       needsRebuild = true;
     }
     if (_inputMode == _InputMode.text) {
-      _textEditingFocusNode.unfocus();
-      if (_textEditingController.text.isEmpty) {
+      _focusedInlineField?.unfocus();
+      if (_textEditingController.text.isEmpty &&
+          _titleController.text.trim().isEmpty) {
         _inputMode = _InputMode.idle;
       }
       needsRebuild = true;
@@ -815,7 +842,10 @@ class MessageInputState extends State<MessageInput>
   @override
   void dispose() {
     _richContentEditorLayout.dispose();
+    _titleFocusNode.removeListener(_onTitleFocusChanged);
     if (widget.readOnly) {
+      _titleController.dispose();
+      _titleFocusNode.dispose();
       _textEditingController.dispose();
       _textEditingFocusNode.dispose();
       super.dispose();
@@ -833,6 +863,8 @@ class MessageInputState extends State<MessageInput>
     _draftSaveTimer?.cancel();
     // 离开时补存用户已编辑内容；尚未读取的草稿不能被默认空输入覆盖。
     _saveDraftImmediately();
+    _titleController.dispose();
+    _titleFocusNode.dispose();
     _textEditingController.dispose();
     _textEditingFocusNode.dispose();
     super.dispose();
@@ -970,7 +1002,7 @@ class MessageInputState extends State<MessageInput>
     );
     if (_inlineRichContentEnabled ||
         _inlineRichContentAttachments.isNotEmpty ||
-        _richContentDraft.title.isNotEmpty) {
+        _titleController.text.isNotEmpty) {
       _richContentDraft = _buildInlineRichContentDraft();
     }
     // 普通正文按实际发送的文本计数；富文本按当前序列化结果计数。
@@ -1287,8 +1319,11 @@ class MessageInputState extends State<MessageInput>
       await _handleTextSendMessagePayload();
       return;
     }
+    // 标题和正文的候选词都提交后，才可发送完整草稿。
     final composing = _textEditingController.value.composing;
-    if (composing.isValid && !composing.isCollapsed) return;
+    final titleComposing = _titleController.value.composing;
+    if ((composing.isValid && !composing.isCollapsed) ||
+        (titleComposing.isValid && !titleComposing.isCollapsed)) return;
     await _sendRichContentDraft(_buildInlineRichContentDraft());
   }
 
@@ -1303,12 +1338,15 @@ class MessageInputState extends State<MessageInput>
     _textEditingController.clearMentions();
     _inlineRichContentAttachments.clear();
     _richContentDraft = const RichContentDraft();
+    if (_titleFocusNode.hasFocus) _textEditingFocusNode.requestFocus();
+    _titleController.clear();
     _textEditingController.isInternalUpdate = true;
     _textEditingController.clear();
     _textEditingController.isInternalUpdate = false;
     _clearDraft();
     setState(() {
       _inlineRichContentEnabled = false;
+      _showSendButton = false;
       _showTextFormattingToolbar = false;
       _activeInlineFormats.clear();
     });
@@ -1323,13 +1361,14 @@ class MessageInputState extends State<MessageInput>
     final selection = _textEditingController.selection;
     final hasSystemKeyboard = View.of(context).viewInsets.bottom > 0;
     final isIOS = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+    final focusedField = _focusedInlineField;
     final keepNormalInputLayout = !keepEmoji &&
-        _textEditingFocusNode.hasPrimaryFocus &&
+        focusedField?.hasPrimaryFocus == true &&
         hasSystemKeyboard;
     final initialFocusSource =
-        isIOS && keepNormalInputLayout ? _textEditingFocusNode : null;
+        isIOS && keepNormalInputLayout ? focusedField : null;
     // 正文接管焦点时，普通输入框的失焦回调应保留当前编辑模式。
-    if (_textEditingFocusNode.hasFocus) _isSwitchingPanel = true;
+    if (focusedField != null) _isSwitchingPanel = true;
     setState(() {
       // 展开时沿用当前正文作为比较基准，首帧同步不算一次新编辑。
       _richContentDraft = _buildInlineRichContentDraft();
@@ -1593,8 +1632,8 @@ class MessageInputState extends State<MessageInput>
     if (_richContentEditorBuilder != null) _richContentEditorLayout.value++;
   }
 
-  /// 把普通输入框的文字与附件令牌还原为有序富文本草稿。
-  RichContentDraft _buildInlineRichContentDraft({String? body}) {
+  /// 从普通标题、正文和附件令牌生成有序草稿，也允许试算当前输入的预算。
+  RichContentDraft _buildInlineRichContentDraft({String? body, String? title}) {
     final blocks = <RichContentDraftBlock>[];
     final text = body ?? _textEditingController.text;
     var nextId = _inlineRichContentAttachments.values.fold<int>(
@@ -1620,13 +1659,18 @@ class MessageInputState extends State<MessageInput>
       blocks.add(RichContentDraftTextBlock(nextId, trailing,
           mentions: _textEditingController.mentionsIn(offset, text.length)));
     }
-    return RichContentDraft(title: _richContentDraft.title, blocks: blocks);
+    return RichContentDraft(
+        title: title ?? _titleController.text, blocks: blocks);
   }
 
-  /// 把展开编辑器的有序块转为普通输入框可编辑的附件令牌。
+  /// 回填标题和正文，附件转换为可在普通输入框内编辑的令牌。
   void _restoreInlineRichContentDraft(RichContentDraft draft,
       {TextSelection? selection}) {
     _richContentDraft = draft;
+    // 同一标题沿用现有选区，展开和收起无需重新设置控制器。
+    if (_titleController.text != draft.title) {
+      _titleController.text = draft.title;
+    }
     _inlineRichContentAttachments.clear();
     final text = StringBuffer();
     _textEditingController.clearMentions();
@@ -1734,7 +1778,7 @@ class MessageInputState extends State<MessageInput>
         },
       );
 
-  /// 按当前输入模式打开相册，普通媒体交给既有发送流程。
+  /// 富文本相册插入草稿，普通输入的相册继续发送独立媒体消息。
   void _onPickAlbum() async {
     if (!kIsWeb &&
         defaultTargetPlatform == TargetPlatform.ohos &&
@@ -1747,6 +1791,14 @@ class MessageInputState extends State<MessageInput>
     // 点击时重新判断模式，避免切换帧内残留的普通回调把图片作为独立消息发送。
     if (_isRichContentEditorOpen) {
       await _richContentEditorKey.currentState?.pickAlbumMedia();
+      return;
+    }
+    if (_inlineRichContentEnabled) {
+      try {
+        await _pickInlineRichContentAlbum();
+      } on Exception {
+        if (mounted) Toast.error(context, atomicLocale.sendMessageFail);
+      }
       return;
     }
     final locale = Localizations.localeOf(context);
@@ -1787,6 +1839,53 @@ class MessageInputState extends State<MessageInput>
     }
   }
 
+  /// 收起编辑器后继续把相册结果插入同一草稿，完成时按原占位身份更新。
+  Future<void> _pickInlineRichContentAlbum() {
+    final conversationId = widget.conversationID;
+    return pickRichContentAlbumMedia(
+      context,
+      remaining: _buildInlineRichContentDraft().remainingMediaCount,
+      reserve: (media) {
+        if (!mounted ||
+            widget.conversationID != conversationId ||
+            !_inlineRichContentEnabled) {
+          return null;
+        }
+        // 相册返回前若已展开，使用展开态当前草稿复查名额并预留。
+        if (_isRichContentEditorOpen) {
+          return _richContentEditorKey.currentState?.beginMediaPreparation(media);
+        }
+        return _reserveInlineRichContentMedia(media);
+      },
+      publish: (original, result) {
+        if (mounted && widget.conversationID == conversationId) {
+          _acceptPreparedRichContentMedia(original, result);
+        }
+      },
+    );
+  }
+
+  /// 在原生确认回调时检查剩余数量；准备中的图片和视频立即占用名额。
+  RichContentDraftAttachmentBlock? _reserveInlineRichContentMedia(
+      AlbumMedia media) {
+    if (_buildInlineRichContentDraft().remainingMediaCount == 0) return null;
+    final id = _inlineRichContentAttachments.keys.fold<int>(
+      1,
+      (next, existing) => existing >= next ? existing + 1 : next,
+    );
+    final block = RichContentDraftAttachmentBlock(
+      id,
+      attachment: richContentAlbumAttachment(media),
+      status: RichContentAttachmentStatus.preparing,
+    );
+    _inlineRichContentAttachments[id] = block;
+    insertRichContentMediaToken(_textEditingController, id);
+    if (_inputMode != _InputMode.text) {
+      setState(() => _inputMode = _InputMode.text);
+    }
+    return block;
+  }
+
   AlbumPickerLanguage _localeToAlbumPickerLanguage(Locale? locale) {
     if (locale == null) return AlbumPickerLanguage.system;
     if (locale.languageCode == 'zh') {
@@ -1799,14 +1898,15 @@ class MessageInputState extends State<MessageInput>
     return AlbumPickerLanguage.system;
   }
 
-  /// 所有独立消息在此组合引用与推送选项，再交给宿主统一分流媒体。
+  /// 统一组装独立消息的引用和推送选项，再交给对应的发送通道。
   /// 自动发送录音可通过 onMessageCreated 在消息进入聊天列表时关闭浮层。
   Future<CompletionHandler> _sendMessage(MessageInfo messageInfo,
       {MessageInfo? albumUploadPlaceholder,
       List<Map<String, Object>> mentions = const [],
       Future<void> Function()? beforeSend,
       void Function(MessageInfo)? onMessageCreated,
-      bool includeQuote = true}) async {
+      bool includeQuote = true,
+      bool forwardOriginal = false}) async {
     // 录音和相册可能在断网或禁言后才返回，提交前重新校验发送状态。
     if (widget.connectionUnavailable || widget.sendMuted) {
       if (widget.sendMuted && albumUploadPlaceholder != null) {
@@ -1816,8 +1916,10 @@ class MessageInputState extends State<MessageInput>
         ..errorCode = -1
         ..errorMessage = widget.sendMuted ? '当前成员被禁言' : '网络未连接';
     }
-    final payload = _convertToSendPayload(messageInfo.messagePayload);
-    if (payload == null) {
+    final payload = forwardOriginal
+        ? null
+        : _convertToSendPayload(messageInfo.messagePayload);
+    if (!forwardOriginal && payload == null) {
       return CompletionHandler()
         ..errorCode = -1
         ..errorMessage = "Unsupported payload";
@@ -1840,27 +1942,32 @@ class MessageInputState extends State<MessageInput>
     Future<CompletionHandler> sendMention() =>
         _sendMentionMessage(messageInfo, option, mentions);
 
-    // @ 发送绕过媒体入口，需要在此保留本次回复目标和失败反馈。
-    final result = mentions.isNotEmpty && _isGroupChat
-        ? await (quotedMsg == null
-            ? sendMention()
-            : widget.replyConfig?.sendMentionReply
-                    ?.call(quotedMsg.msgID, sendMention) ??
-                sendMention())
-        : await sendChatMedia(
-            message: messageInfo,
-            conversationID: widget.conversationID,
-            sender: widget.config.mediaSender,
-            albumUploadPlaceholder: albumUploadPlaceholder,
-            beforeSend: beforeSend,
-            onMessageCreated: onMessageCreated,
-            onRetryFailure: () {
-              if (mounted) Toast.error(context, atomicLocale.sendMessageFail);
-            },
-            store: _messageInputStore,
-            payload: payload,
-            option: option,
-          );
+    // 历史附件由 SDK 转发原消息；各发送通道共用失败反馈。
+    final CompletionHandler result;
+    if (forwardOriginal) {
+      result = await _forwardPickedFile(messageInfo, option, beforeSend);
+    } else if (mentions.isNotEmpty && _isGroupChat) {
+      result = await (quotedMsg == null
+          ? sendMention()
+          : widget.replyConfig?.sendMentionReply
+                  ?.call(quotedMsg.msgID, sendMention) ??
+              sendMention());
+    } else {
+      result = await sendChatMedia(
+        message: messageInfo,
+        conversationID: widget.conversationID,
+        sender: widget.config.mediaSender,
+        albumUploadPlaceholder: albumUploadPlaceholder,
+        beforeSend: beforeSend,
+        onMessageCreated: onMessageCreated,
+        onRetryFailure: () {
+          if (mounted) Toast.error(context, atomicLocale.sendMessageFail);
+        },
+        store: _messageInputStore,
+        payload: payload!,
+        option: option,
+      );
+    }
     if (!result.isSuccess) {
       if (mounted) {
         final failure = quotedMsg == null
@@ -2218,10 +2325,17 @@ class MessageInputState extends State<MessageInput>
   /// 仅在普通输入模式选择并发送文件，富文本编辑器展开期间不接受文件操作。
   void _onPickFile() async {
     if (_isRichContentEditorOpen) return;
+    // 选择页异步返回时，结果仍须属于发起选择的账号和会话。
+    final account = LoginStore.shared.loginState.loginUserInfo?.userID;
+    final conversation = widget.conversationID;
+    bool isCurrentSelection() =>
+        mounted &&
+        widget.conversationID == conversation &&
+        LoginStore.shared.loginState.loginUserInfo?.userID == account;
     final selector = widget.config.fileSelector;
     if (selector != null) {
       final messages = await selector(context);
-      if (mounted) await _sendPickedFiles(messages);
+      if (isCurrentSelection()) await _sendPickedFiles(messages);
       return;
     }
     // 宿主未接管文件选择时使用 SDK 选择器，仍按独立文件消息逐份发送。
@@ -2230,7 +2344,7 @@ class MessageInputState extends State<MessageInput>
       config: FilePickerConfig(maxCount: 10),
     );
 
-    if (!mounted) return;
+    if (!isCurrentSelection()) return;
     await _sendPickedFiles([
       for (final file in filePickerResults)
         MessageInfo(
@@ -2244,15 +2358,20 @@ class MessageInputState extends State<MessageInput>
     ]);
   }
 
-  /// 选择器返回后立即提交整批任务。实际发送仍逐条等待前一条完成。
+  /// 立即登记整批任务，逐条转发或上传，首个手机文件可携带当前引用。
   Future<void> _sendPickedFiles(List<MessageInfo> messages) async {
     final account = LoginStore.shared.loginState.loginUserInfo?.userID;
     Future<CompletionHandler>? previous;
+    var includeQuote = true;
     for (final message in messages) {
+      // 历史附件保有原始 SDK 消息，即使本机已有缓存也走转发通道。
+      // ignore: invalid_use_of_internal_member
+      final forwardOriginal = message.rawMessage != null;
       final preceding = previous;
       previous = _sendMessage(
         message,
-        includeQuote: preceding == null,
+        includeQuote: !forwardOriginal && includeQuote,
+        forwardOriginal: forwardOriginal,
         beforeSend: preceding == null
             ? null
             : () async {
@@ -2264,8 +2383,63 @@ class MessageInputState extends State<MessageInput>
                 }
               },
       );
+      if (!forwardOriginal) includeQuote = false;
     }
     await previous;
+  }
+
+  /// 按原消息创建转发副本，并通过输入存储发送到当前会话以同步消息状态。
+  Future<CompletionHandler> _forwardPickedFile(
+    MessageInfo source,
+    SendMessageOption option,
+    Future<void> Function()? beforeSend,
+  ) async {
+    final input = _messageInputStore as MessageInputStoreImpl;
+    final account = LoginStore.shared.loginState.loginUserInfo?.userID;
+    final conversation = widget.conversationID;
+    bool canSend() =>
+        LoginStore.shared.loginState.loginUserInfo?.userID == account &&
+        (!mounted ||
+            (widget.conversationID == conversation &&
+                !widget.connectionUnavailable &&
+                !widget.sendMuted));
+    try {
+      // 等待前一条发送完成后再创建副本，保证混选时的发送顺序。
+      if (beforeSend != null) await beforeSend();
+      // ignore: invalid_use_of_internal_member
+      final raw = source.rawMessage;
+      if (!canSend() ||
+          raw == null ||
+          source.status != MessageStatus.sendSuccess ||
+          source.msgID.isEmpty) {
+        return CompletionHandler()..errorCode = -1;
+      }
+      final created = await TencentImSDKPlugin.v2TIMManager
+          .getMessageManager()
+          .createForwardMessage(message: raw, msgID: source.msgID);
+      final forward = created.data?.messageInfo;
+      if (created.code != 0 || forward == null) {
+        return CompletionHandler()
+          ..errorCode = created.code == 0 ? -1 : created.code
+          ..errorMessage = created.desc;
+      }
+      // 创建期间可能退出账号，发送时再次核对，原历史消息仍供选择器使用。
+      if (!canSend()) return CompletionHandler()..errorCode = -1;
+      final outgoing = MessageInfo(
+        messageType: source.messageType,
+        messagePayload: source.messagePayload,
+        needReadReceipt: option.needReadReceipt,
+        isExtensionEnabled: option.isExtensionEnabled,
+        offlinePushInfo: option.offlinePushInfo,
+      );
+      // ignore: invalid_use_of_internal_member
+      outgoing.rawMessage = forward;
+      // ignore: invalid_use_of_internal_member
+      return await input.sendMessageInternal(outgoing);
+    } on Object {
+      // SDK 异常交给输入框统一反馈，批次仍可处理后续附件。
+      return CompletionHandler()..errorCode = -1;
+    }
   }
 
   /// 宿主可接管群通话，其他会话保留已有媒体选择流程。
@@ -3318,10 +3492,13 @@ class MessageInputState extends State<MessageInput>
       keyPrefix: key == const Key('rich_content_overlay_toolbar')
           ? 'rich_content_overlay_toolbar'
           : 'message_input_toolbar',
+      keyboardFocusGroup: richEditor?.keyboardFocusGroup ?? _keyboardFocusGroup,
       showFormatting: _isRichContentEditorOpen
           ? richEditor?.showFormatting ?? _showTextFormattingToolbar
           : _showTextFormattingToolbar,
-      enabled: !_isRichContentEditorOpen || richEditor?.isTitleFocused != true,
+      enabled: _isRichContentEditorOpen
+          ? richEditor?.isTitleFocused != true
+          : !_titleFocusNode.hasFocus,
       activeFormats: _isRichContentEditorOpen
           ? richEditor?.activeFormats ?? _activeInlineFormats
           : _activeInlineFormats,
@@ -3384,8 +3561,9 @@ class MessageInputState extends State<MessageInput>
   /// 根据输入状态创建文本框，空闲时移除文本输入连接以便键盘及时收起。
   Widget _buildTextInputArea(SemanticColorScheme colorsTheme,
       {MessageInfo? reply}) {
-    final title = _richContentDraft.title.trim();
-    if (_inputMode == _InputMode.idle && reply == null && title.isEmpty) {
+    final showTitle =
+        _titleController.text.trim().isNotEmpty || _titleFocusNode.hasFocus;
+    if (_inputMode == _InputMode.idle && reply == null && !showTitle) {
       return _buildIdleInputArea(colorsTheme);
     }
     return Container(
@@ -3394,26 +3572,59 @@ class MessageInputState extends State<MessageInput>
         color: colorsTheme.bgColorOperate,
         borderRadius: BorderRadius.circular(8),
       ),
-      // 折叠态把标题显示在正文上方；编辑标题时使用展开态的输入框。
+      // 已有标题在正文上方就地编辑，清空后保留输入位置直到用户移开光标。
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (title.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-              child: Text(title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: FontScheme.body3Medium
-                      .copyWith(color: colorsTheme.textColorPrimary)),
-            ),
+          if (showTitle) _buildInlineTitle(colorsTheme),
           if (reply != null) _buildQuoteBlock(reply),
           _buildInputTextField(colorsTheme: colorsTheme),
         ],
       ),
     );
   }
+
+  /// 编辑普通输入区的标题，沿用展开态的单行限制和整份草稿字节预算。
+  Widget _buildInlineTitle(SemanticColorScheme colorsTheme) => Semantics(
+        identifier: 'tim.input.title',
+        label: '标题',
+        child: ExtendedTextField(
+          controller: _titleController,
+          focusNode: _titleFocusNode,
+          groupId: _keyboardFocusGroup,
+          keyboardMode: _inlineKeyboardMode,
+          textInputAction: TextInputAction.next,
+          onEditingComplete: _textEditingFocusNode.requestFocus,
+          onTap: () => _onInlineFieldTap(_titleFocusNode),
+          // 标题变化也推进草稿版本，避免迟到加载或发送结果覆盖本次编辑。
+          onChanged: (_) {
+            _draftRevision++;
+            _onTextChanged();
+          },
+          inputFormatters: richContentTitleInputFormatters((before, next) {
+            final limited = limitRichContentInput(
+                before,
+                next,
+                (title) =>
+                    _buildInlineRichContentDraft(title: title).byteCount);
+            if (limited != next) _scheduleTextLimitToast();
+            return limited;
+          }),
+          style: FontScheme.body3Medium
+              .copyWith(color: colorsTheme.textColorPrimary),
+          decoration: InputDecoration(
+            filled: false,
+            isDense: true,
+            hintText: '无标题',
+            hintStyle: TextStyle(color: colorsTheme.textColorTertiary),
+            border: InputBorder.none,
+            // 标题和正文共用输入区背景，聚焦时覆盖主题的独立边框。
+            focusedBorder: InputBorder.none,
+            contentPadding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+          ),
+        ),
+      );
 
   /// 展开和折叠时复用同一引用块，关闭动作只移除待发送的引用。
   Widget _buildQuoteBlock(MessageInfo reply) => Padding(
@@ -3508,7 +3719,7 @@ class MessageInputState extends State<MessageInput>
         //
         // 切换到语音模式：隐藏键盘和面板
         _inputMode = _InputMode.voice;
-        _textEditingFocusNode.unfocus();
+        _focusedInlineField?.unfocus();
         _showEmojiPanel = false;
         _showMorePanel = false;
       } else {
@@ -3542,8 +3753,9 @@ class MessageInputState extends State<MessageInput>
       collapseAllPanels();
       return;
     }
-    _isSwitchingPanel = _textEditingFocusNode.hasFocus;
-    _textEditingFocusNode.unfocus();
+    final focusedField = _focusedInlineField;
+    _isSwitchingPanel = focusedField != null;
+    focusedField?.unfocus();
     _keyboardPanel?.clear();
     setState(() {
       _showEmojiPanel = false;
@@ -3639,11 +3851,8 @@ class MessageInputState extends State<MessageInput>
       onPaste: (editor) => _restoreCopiedMessage(editor: editor),
       onPlatformTextChanged: _onPlatformTextChanged,
       focusNode: _textEditingFocusNode,
-      keyboardMode: _showEmojiPanel
-          ? ExtendedKeyboardMode.custom
-          : _keyboardPanel?.returningToSystem == true
-              ? ExtendedKeyboardMode.returningToSystem
-              : ExtendedKeyboardMode.system,
+      keyboardFocusGroup: _keyboardFocusGroup,
+      keyboardMode: _inlineKeyboardMode,
       inputFormatter: _messageInputFormatter,
       inlineAttachments: _inlineRichContentAttachments,
       videoPlayIcon: widget.config.videoPlayIcon,
@@ -3653,19 +3862,28 @@ class MessageInputState extends State<MessageInput>
       hintText:
           '发送给 ${widget.conversationDisplayName ?? _conversationInfo?.title ?? widget.conversationID}',
       onExpand: _openRichContentEditor,
-      onTap: () {
-        if (_showEmojiPanel ||
-            _showMorePanel ||
-            _inputMode != _InputMode.text) {
-          setState(() {
-            _showEmojiPanel = false;
-            _showMorePanel = false;
-            _inputMode = _InputMode.text;
-          });
-          _keyboardPanel!.showSystem(_textEditingFocusNode);
-        }
-      },
+      onTap: () => _onInlineFieldTap(_textEditingFocusNode),
     );
+  }
+
+  /// 标题和正文共享表情面板的占位与返回过渡。
+  ExtendedKeyboardMode get _inlineKeyboardMode => _showEmojiPanel
+      ? ExtendedKeyboardMode.custom
+      : _keyboardPanel?.returningToSystem == true
+          ? ExtendedKeyboardMode.returningToSystem
+          : ExtendedKeyboardMode.system;
+
+  /// 点击目标字段时收起业务面板，系统键盘已显示时沿用该连接。
+  void _onInlineFieldTap(FocusNode focus) {
+    if (!_showEmojiPanel && !_showMorePanel && _inputMode == _InputMode.text) {
+      return;
+    }
+    setState(() {
+      _showEmojiPanel = false;
+      _showMorePanel = false;
+      _inputMode = _InputMode.text;
+    });
+    _keyboardPanel!.showSystem(focus);
   }
 
   Widget _buildRichContentExpandButton(SemanticColorScheme colorsTheme) {
@@ -3720,6 +3938,9 @@ class _MentionTextField extends StatefulWidget {
   /// 由父输入区释放，切换编辑模式时保持同一焦点身份。
   final FocusNode focusNode;
 
+  /// 与普通标题输入共用连接交接范围，由父输入区持有。
+  final ExtendedKeyboardFocusGroup keyboardFocusGroup;
+
   /// 表情面板仅抑制此输入框的系统键盘显示，不修改全局输入绑定。
   final ExtendedKeyboardMode keyboardMode;
 
@@ -3762,6 +3983,7 @@ class _MentionTextField extends StatefulWidget {
     required this.onPaste,
     required this.onPlatformTextChanged,
     required this.focusNode,
+    required this.keyboardFocusGroup,
     this.keyboardMode = ExtendedKeyboardMode.system,
     required this.colorsTheme,
     this.onTap,
@@ -3923,6 +4145,7 @@ class _MentionTextFieldState extends State<_MentionTextField> {
                             key: const Key('message_input_text_field'),
                             onTap: widget.onTap,
                             focusNode: widget.focusNode,
+                            groupId: widget.keyboardFocusGroup,
                             keyboardMode: widget.keyboardMode,
                             controller: widget.controller,
                             onPlatformTextChanged: widget.onPlatformTextChanged,
