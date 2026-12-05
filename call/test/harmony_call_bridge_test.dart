@@ -9,8 +9,12 @@ import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
 import 'package:tencent_calls_uikit/tencent_calls_uikit.dart';
 import 'package:tuikit_atomic_x/base_component/utils/tui_event_bus.dart';
 
+import 'support/call_fakes.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  late FakeCallGroupAttributes groupAttributes;
+  setUp(() => groupAttributes = FakeCallGroupAttributes());
 
   test('鸿蒙来电使用当前登录者查询对端，登出后丢弃迟到资料', () async {
     const channel = MethodChannel('harmony_call_organization_login_test');
@@ -105,7 +109,8 @@ void main() {
       events.add(call.method);
       if (call.method == 'harmonyCalls' && rejectFirstCall) {
         rejectFirstCall = false;
-        throw PlatformException(code: 'CALL_FAILED', message: '当前正在通话中');
+        groupAttributes.attributes = FakeCallGroupAttributes.occupied;
+        throw PlatformException(code: 'CALL_FAILED', message: '发起通话失败');
       }
       return null;
     });
@@ -125,10 +130,20 @@ void main() {
 
     expect((await kit.login(123, 'self', 'sig')).isSuccess, isTrue);
     final params = CallParams(chatGroupId: 'group');
-    final failed = await kit.calls(['peer'], CallMediaType.video, params);
-    expect(failed.isSuccess, isFalse);
-    expect(failed.errorMessage, '当前正在通话中');
+    groupAttributes.attributes = FakeCallGroupAttributes.occupied;
+    final blocked = await kit.calls(['peer'], CallMediaType.video, params);
+    expect(blocked.errorCode, -1203);
+    expect(blocked.errorMessage, '当前正在通话中，无法发起新通话');
+    expect(requests.where((call) => call.method == 'harmonyCalls'), isEmpty);
     expect(starts, isEmpty);
+
+    groupAttributes.attributes = const {};
+    final failed = await kit.calls(['peer'], CallMediaType.video, params);
+    expect(failed.errorCode, -1203);
+    expect(failed.errorMessage, '当前正在通话中，无法发起新通话');
+    expect(starts, isEmpty);
+
+    groupAttributes.attributes = const {};
     expect(
       (await kit.calls(['peer'], CallMediaType.video, params)).isSuccess,
       isTrue,
@@ -136,7 +151,7 @@ void main() {
     final outgoing = requests.last.arguments as Map<Object?, Object?>;
     expect(outgoing['chatGroupId'], 'group');
     expect(outgoing['mediaType'], 'video');
-    expect(outgoing['isEphemeralCall'], isFalse);
+    expect(outgoing['isEphemeralCall'], isTrue);
     final attempt = GroupCallMetadata.attemptId(outgoing['userData'] as String);
     expect(attempt, isNotNull);
     final (group, caller, media, ids, id) = starts.single;
@@ -146,6 +161,30 @@ void main() {
     );
     expect(ids, ['peer']);
     expect(params.userData, isEmpty);
+
+    // 经过公开宿主绑定验证普通发起气泡、横幅和个人结果共用同次邀请。
+    final result = Completer<GroupCallResultReport>();
+    kit.setGroupCallResultHandler((report) async => result.complete(report));
+    final nativeKit = kit as TUICallKitImpl;
+    void receive(String status, Map<String, Object> details) {
+      nativeKit.handleHarmonyCallMessageState(
+        account: 'self', callId: 'room', status: status,
+        userData: outgoing['userData'] as String, details: details,
+      );
+    }
+    receive('groupBegin', {
+      'group': 'group', 'caller': 'self', 'invitees': ['peer'], 'video': true,
+    });
+    receive('groupProgress', {
+      'atMs': 1000, 'connected': true, 'joined': ['peer'], 'waiting': [],
+    });
+    expect(kit.acceptedCallAttempt.value, attempt);
+    expect(kit.callMessageDeviceState.value.connectedCallId, 'room');
+    receive('groupResult', {'atMs': 4000, 'reason': 1, 'user': 'self'});
+    expect((await result.future).durationSeconds, 3);
+    expect(kit.acceptedCallAttempt.value, isNull);
+    expect(kit.callMessageDeviceState.value.connectedCallId, isNull);
+    kit.setGroupCallResultHandler(null);
 
     await kit.join('room', mediaType: CallMediaType.video);
     expect(requests.last.arguments, {'callId': 'room', 'mediaType': 'video'});
@@ -260,11 +299,13 @@ void main() {
     const channel = MethodChannel('harmony_join_event_test');
     final pending = Completer<void>();
     final methods = <String>[];
+    final arguments = <Object?>[];
     var delayJoin = false;
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(channel, (call) async {
       methods.add(call.method);
+      arguments.add(call.arguments);
       if (call.method == 'harmonyJoin' && delayJoin) await pending.future;
       return null;
     });
@@ -279,11 +320,20 @@ void main() {
     void publish() => TUIEventBus.shared.publish(
       'call.startJoin',
       null,
-      PublishParams(data: {'callId': 'call', 'mediaType': CallMediaType.audio}),
+      PublishParams(data: {
+        'callId': 'call',
+        'mediaType': CallMediaType.audio,
+        'activeParticipantAccount': 'self',
+      }),
     );
     publish();
     await Future<void>.delayed(Duration.zero);
     expect(methods, ['harmonyLogin', 'harmonyJoin']);
+    expect(arguments.last, {
+      'callId': 'call',
+      'mediaType': 'audio',
+      'activeParticipantAccount': 'self',
+    });
     delayJoin = true;
     final joining = bridge.join('call', CallMediaType.audio);
     final lateFailure = expectLater(joining, throwsStateError);
@@ -432,7 +482,23 @@ void main() {
     });
     await call();
     expect(requests, hasLength(2));
+    await bridge.retryGroupCall('group', CallMediaType.audio);
+    expect(requests, hasLength(3));
+    expect(requests.last, requests[1]);
+    await bridge.retryGroupCall(
+      'group',
+      CallMediaType.audio,
+      extraUserIds: ['b', 'c'],
+    );
+    expect(requests.last, {
+      ...requests[1],
+      'userIds': ['a', 'b', 'c'],
+    });
     await bridge.logout();
+    await expectLater(
+      bridge.retryGroupCall('group', CallMediaType.audio),
+      throwsStateError,
+    );
     await expectLater(call(), throwsStateError);
   });
 

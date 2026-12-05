@@ -15,11 +15,12 @@ import 'package:tencent_cloud_chat_sdk/models/v2_tim_callback.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_user_full_info.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_value_callback.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
+import 'package:tuikit_atomic_x/base_component/utils/tui_event_bus.dart';
 
 import 'support/call_fakes.dart';
 
 void main() {
-  testWidgets('加入失败先于其他设备接听回调时保留同场确认，其他场次仍显示短提示', (tester) async {
+  testWidgets('群属性或 SDK 回调可确认跨端接听，其他账号或场次仍按普通失败处理', (tester) async {
     TUICallEngine.instance = _Engine();
     await AppServiceLocator.registerOrReplace(ActionGuard());
     final originalIm = TencentImSDKPlugin.v2TIMManager;
@@ -52,6 +53,23 @@ void main() {
     const callId = 'pc-answered-call';
     const confirmed = '已在其它设备接听';
     const failed = '加入通话失败，请稍后重试';
+
+    // PC 主动发起同一账号的通话时，手机只有群属性，没有其他设备接听回调。
+    TUIEventBus.shared.publish(
+      'call.startJoin',
+      null,
+      PublishParams(data: {
+        'callId': 'pc-started-call',
+        'mediaType': CallMediaType.video,
+        'activeParticipantAccount': 'join-test-account',
+      }),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text(confirmed), findsOneWidget);
+    expect(find.text(failed), findsNothing);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+
     active.value = FakeCallInfo(callId: callId, chatGroupId: 'group');
     self.value = FakeParticipant(
       'join-test-account',
@@ -80,7 +98,8 @@ void main() {
     await kit.join(callId);
     await tester.pumpAndSettle();
     expect(find.text(confirmed), findsOneWidget);
-    final unrelatedJoin = kit.join('different-call');
+    final unrelatedJoin =
+        kit.join('different-call', activeParticipantAccount: 'previous-account');
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
     await unrelatedJoin;

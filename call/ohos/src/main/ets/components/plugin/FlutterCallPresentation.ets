@@ -1,8 +1,10 @@
 import { common } from '@kit.AbilityKit';
+import { avSession } from '@kit.AVSessionKit';
+import { audio } from '@kit.AudioKit';
 import { MethodChannel } from '@ohos/flutter_ohos';
 import {
   AudioRoute, CallMediaType, CallParticipantInfo, CallParticipantStatus, CallState, CallStore,
-  DeviceStatus, DeviceStore, NetworkQuality,
+  DeviceStatus, DeviceStore, LoginStore, NetworkQuality,
 } from '@tencentcloud/atomicxcore';
 import { Permission } from '../../common/utils/Permission';
 import { Logger } from '../../common/utils/Logger';
@@ -16,6 +18,8 @@ import { CallRoute, ViewState } from '../../state/ViewState';
 
 /** 将单聊和多人展示交给 Flutter，设备、成员和信令仍取自鸿蒙 SDK。 */
 export class FlutterCallPresentation {
+  /** 主叫和等待中的受邀者均计入腾讯群通话人数上限。 */
+  private static readonly maxParticipants: number = 9;
   /** 页面会话序号只随通话开始和结束变化，SDK 更新信令 ID 时沿用原序号。 */
   private presentationSequence: number = 0;
   private presentationId: string = '';
@@ -25,9 +29,23 @@ export class FlutterCallPresentation {
   private initializedId: string = '';
   /** 原生 SDK 时长暂未更新时，使用接通时间补齐展示，单位为毫秒。 */
   private connectedAt: number = 0;
+  /** 无人接听前的主叫群快照，SDK 清空成员后仍可还原头像。 */
+  private outgoingGroup: Map<string, Object> | null = null;
+  /** SDK 已终结的只读结果，新通话、换号或取消后丢弃。 */
+  private unanswered: Map<string, Object> | null = null;
 
   private readonly channel: MethodChannel;
   private readonly context: common.UIAbilityContext;
+  /** 系统外设选择器只在用户点外设入口后创建，供窗口存续期间回收和复用。 */
+  private audioPicker: avSession.AVCastPickerHelper | null = null;
+  /** 内置路由切换和恢复按顺序执行，避免旧通话的清理覆盖新通话的选择。 */
+  private audioOutputTransition: Promise<void> = Promise.resolve();
+  /** 通话发起的音频会话由本类释放，SDK 或其他功能已激活的会话保持有效。 */
+  private ownsAudioSession: boolean = false;
+  /** 共享音频会话原有的默认设备，退出通话展示后恢复。 */
+  private previousAudioOutput: audio.DeviceType | null = null;
+  /** 用户已操作音频输出时，迟到的单聊媒体初始化不再设置默认路由。 */
+  private audioOutputSelected: boolean = false;
   /** 构建指定原生回退时，视频全屏不经过 Flutter 的纹理合成。 */
   private readonly nativeVideo: boolean;
 
@@ -38,16 +56,23 @@ export class FlutterCallPresentation {
   }
 
   /** Flutter 承载单聊和多人页面。显式视频回退时继续使用原生窗口。 */
-  present(route: CallRoute): boolean {
+  present(route: CallRoute, unansweredCallId?: string): boolean {
     if (route === CallRoute.none) {
-      this.clearPresentation();
+      const outgoing = this.outgoingGroup;
+      // SDK 偶尔重复上报结束，同场终态继续使用已冻结的结果。
+      if (this.unanswered !== null && unansweredCallId === this.unanswered.get('callId')) return false;
+      const result = unansweredCallId !== undefined && unansweredCallId.length > 0 &&
+        outgoing?.get('callId') === unansweredCallId &&
+        this.connectedAt === 0 ? outgoing : null;
+      result?.set('unanswered', true);
+      this.clearPresentation(result);
       return false;
     }
     const state = CallStore.shared().state;
     const call = state.activeCall;
     if (this.usesNativeVideoWindow(route, call.mediaType)) {
       // 让 ArkUI 窗口直接合成 SDK 的视频 Surface，避免嵌入 Flutter 纹理后画面不可见。
-      if (this.presentationId.length > 0) {
+      if (this.presentationId.length > 0 || this.unanswered !== null) {
         this.clearPresentation();
         NetworkQualityToastManager.start();
       }
@@ -60,6 +85,7 @@ export class FlutterCallPresentation {
     if (call.callId.length === 0 && !outgoingWaiting) {
       return false;
     }
+    this.unanswered = null;
     if (this.presentationId.length === 0) {
       // 原生路由在结束时清空；同一通话的横幅与全屏沿用同一页面会话。
       this.presentationId = (++this.presentationSequence).toString();
@@ -86,16 +112,27 @@ export class FlutterCallPresentation {
   }
 
   /** 使旧浮层操作失效并通知 Flutter 移除界面。跨到原生窗口时保持同一通话。 */
-  private clearPresentation(): void {
+  private clearPresentation(result: Map<string, Object> | null = null): void {
     this.presentationId = '';
     this.observedSdkCallId = '';
     this.initializedId = '';
     this.connectedAt = 0;
-    this.channel.invokeMethod('harmonyPresentationChanged', false);
+    this.outgoingGroup = null;
+    this.unanswered = result;
+    this.audioPicker = null;
+    this.audioOutputSelected = false;
+    this.audioOutputTransition = this.audioOutputTransition.then((): Promise<void> => this.restoreAudioOutput());
+    this.channel.invokeMethod('harmonyPresentationChanged', result !== null);
+  }
+
+  /** 切号或关闭旧结果只清理结果页，当前通话仍由 SDK 负责回收。 */
+  dismissUnanswered(): void {
+    if (this.unanswered !== null) this.clearPresentation();
   }
 
   /** 只读投影共享界面需要的资料和设备事实。铃声监听沿用原生接通状态。 */
   snapshot(): Map<string, Object> | null {
+    if (this.unanswered !== null) return this.unanswered;
     if (this.presentationId.length === 0) return null;
     const state = CallStore.shared().state;
     const call = state.activeCall;
@@ -142,7 +179,7 @@ export class FlutterCallPresentation {
     data.set('accepted', accepted);
     data.set('incoming', !accepted && call.inviterId !== self.id);
     data.set('microphone', device.microphoneStatus === DeviceStatus.on);
-    data.set('speaker', device.currentAudioRoute === AudioRoute.speakerphone);
+    data.set('speaker', this.isSpeakerActive(call.mediaType));
     data.set('duration', accepted ? Math.max(call.duration, Math.floor((Date.now() - this.connectedAt) / 1000)) : 0);
     data.set('selfPoor', this.isPoor(state.networkQualities.get(self.id)));
     data.set('peerPoor', this.isPoor(state.networkQualities.get(peerId)));
@@ -150,6 +187,8 @@ export class FlutterCallPresentation {
     data.set('peer', peerData);
     if (group) {
       data.set('callId', call.callId);
+      // 云端录制使用同一原生场次的字符串房间号，Flutter 的通话 Store 不持有该场次。
+      data.set('roomId', call.roomId);
       data.set('groupId', call.chatGroupId);
       // 部分鸿蒙 SDK 在接通后返回十位 Unix 秒，桥接值统一为毫秒。
       const start = call.startTime;
@@ -157,7 +196,14 @@ export class FlutterCallPresentation {
       data.set('connectedAtMs', startMs > 0 ? startMs : this.connectedAt);
       data.set('chatGroup', call.chatGroupId.length > 0);
       data.set('inviterId', call.inviterId);
+      // 主叫只为初始邀请范围之外的实际参会成员单独创建记录。
+      data.set('inviteeIds', call.inviteeIds);
       data.set('members', this.groupMembers(state, accepted));
+      // 只缓存仍在等候的本组主叫，接通后不能恢复无人接听的结果页。
+      if (!accepted && self.id.length > 0 && self.id === call.inviterId &&
+        call.callId.length > 0 && self.status === CallParticipantStatus.waiting) {
+        this.outgoingGroup = data;
+      }
     }
     return data;
   }
@@ -182,7 +228,7 @@ export class FlutterCallPresentation {
     const ids = new Set<string>([call.inviterId, ...call.inviteeIds, ...Array.from(live.keys())]);
     const members: Array<Map<string, Object>> = [];
     ids.forEach((id: string): void => {
-      if (id.length === 0 || members.length >= 9) return;
+      if (id.length === 0 || members.length >= FlutterCallPresentation.maxParticipants) return;
       const member = live.get(id);
       if (member === undefined && accepted) return;
       const local = id === self.id;
@@ -199,8 +245,75 @@ export class FlutterCallPresentation {
     return members;
   }
 
+  /** 只向仍接通的原多人场次发邀请，以 SDK 实时占位校验选人期间的变化。 */
+  async invite(presentationId: string, callId: string, accountId: string, userIds: string[]): Promise<number> {
+    const store = CallStore.shared();
+    const state = store.state;
+    const self = state.selfInfo;
+    if (!this.isCurrent(presentationId) || callId.length === 0 || state.activeCall.callId !== callId ||
+      state.activeCall.mediaType === undefined || self.status !== CallParticipantStatus.accept ||
+      accountId.length === 0 || self.id !== accountId || LoginStore.shared().state.loginUserInfo?.userID !== accountId ||
+      !this.isGroupCall(state)) {
+      return 101002;
+    }
+    const occupied = new Set<string>([accountId]);
+    state.allParticipants.forEach((member: CallParticipantInfo): void => {
+      if (member.id.length > 0 && member.status !== CallParticipantStatus.none) occupied.add(member.id);
+    });
+    const targets = Array.from(new Set<string>(userIds)).filter((id: string): boolean => !occupied.has(id));
+    if (targets.length === 0) return 101002;
+    if (occupied.size + targets.length > FlutterCallPresentation.maxParticipants) return 101010;
+    await store.invite(targets, undefined);
+    return 0;
+  }
+
+  /** 按当前媒体类型查询实际首选输出和可用外设，设备断开后不再显示其入口。 */
+  audioOutputs(presentationId: string): Map<string, Object> | null {
+    const media = CallStore.shared().state.activeCall.mediaType;
+    if (!this.isCurrent(presentationId) || (media !== CallMediaType.audio && media !== CallMediaType.video)) {
+      return null;
+    }
+    const routing = audio.getAudioManager().getRoutingManager();
+    const outputs = routing.getAvailableDevices(audio.DeviceUsage.CALL_OUTPUT_DEVICES);
+    const external = outputs.some((device: audio.AudioDeviceDescriptor): boolean =>
+      device.deviceType !== audio.DeviceType.EARPIECE && device.deviceType !== audio.DeviceType.SPEAKER);
+    const current = this.preferredCallOutput(media);
+    const result = new Map<string, Object>([['external', external]]);
+    if (current === audio.DeviceType.SPEAKER) result.set('current', 'speaker');
+    else if (current === audio.DeviceType.EARPIECE) result.set('current', 'earpiece');
+    else if (current !== undefined && external) result.set('current', 'external');
+    return result;
+  }
+
+  /** 查询与拨号音和当前通话匹配的系统输出设备。 */
+  private preferredCallOutput(media: CallMediaType): audio.DeviceType | undefined {
+    const renderer: audio.AudioRendererInfo = {
+      usage: media === CallMediaType.video
+        ? audio.StreamUsage.STREAM_USAGE_VIDEO_COMMUNICATION : audio.StreamUsage.STREAM_USAGE_VOICE_COMMUNICATION,
+      rendererFlags: 0,
+    };
+    return audio.getAudioManager().getRoutingManager().getPreferredOutputDeviceForRendererInfoSync(renderer)[0]?.deviceType;
+  }
+
+  /** 手动切换后用系统输出更新按钮，系统暂时无法查询时沿用 SDK。 */
+  private isSpeakerActive(media: CallMediaType | undefined): boolean {
+    if (this.audioOutputSelected && media !== undefined) {
+      try {
+        const current = this.preferredCallOutput(media);
+        if (current !== undefined) return current === audio.DeviceType.SPEAKER;
+      } catch (error) {
+        // 音频服务暂不可用时仍需向 Flutter 提供通话快照。
+      }
+    }
+    return DeviceStore.shared().state.currentAudioRoute === AudioRoute.speakerphone;
+  }
+
   /** 将 Flutter 按钮转为当前通话的 SDK 操作，权限返回后再次校验通话标识。 */
   async action(presentationId: string, action: string): Promise<void> {
+    if (action === 'end' && this.unanswered?.get('id') === presentationId) {
+      this.dismissUnanswered();
+      return;
+    }
     if (!this.isCurrent(presentationId)) {
       // 已结束或换场时不能把未执行的到期挂断回报为成功。
       if (action === 'endAtDurationLimit') throw new Error('原通话已结束');
@@ -216,11 +329,14 @@ export class FlutterCallPresentation {
         break;
       case 'accept': {
         // 权限弹窗结束时，原邀请可能已取消或在其他设备接听。
-        if (store.state.selfInfo.status !== CallParticipantStatus.waiting ||
+        const callId = store.state.activeCall.callId;
+        if (callId.length === 0 || store.state.selfInfo.status !== CallParticipantStatus.waiting ||
           store.state.activeCall.inviterId === store.state.selfInfo.id) return;
         const mediaType = store.state.activeCall.mediaType ?? CallMediaType.audio;
         if (!await Permission.hasPermission(this.context, mediaType) || !this.isCurrent(presentationId) ||
-          store.state.selfInfo.status !== CallParticipantStatus.waiting) return;
+          store.state.activeCall.callId !== callId || store.state.selfInfo.status !== CallParticipantStatus.waiting) {
+          return;
+        }
         await store.accept();
         if (!this.isCurrent(presentationId)) return;
         CallingBellFeature.shared().stopAll();
@@ -261,8 +377,25 @@ export class FlutterCallPresentation {
         }
         break;
       case 'speaker':
-        devices.setAudioRoute(devices.state.currentAudioRoute === AudioRoute.speakerphone ?
-          AudioRoute.earpiece : AudioRoute.speakerphone);
+        await this.selectBuiltInAudioOutput(presentationId,
+          this.isSpeakerActive(store.state.activeCall.mediaType) ? AudioRoute.earpiece : AudioRoute.speakerphone);
+        break;
+      case 'selectSpeaker':
+        await this.selectBuiltInAudioOutput(presentationId, AudioRoute.speakerphone);
+        break;
+      case 'selectEarpiece':
+        await this.selectBuiltInAudioOutput(presentationId, AudioRoute.earpiece);
+        break;
+      case 'selectExternalAudio':
+        // 鸿蒙的公开设备接口只能直接选择内置路由，外设交由系统设备选择器。
+        if (this.audioOutputs(presentationId)?.get('external') !== true) {
+          throw new Error('当前没有可用的外接音频设备');
+        }
+        this.audioPicker ??= new avSession.AVCastPickerHelper(this.context);
+        // 与创建 AVSession 时的媒体类型一致，语音外设不走视频会话。
+        const sessionType: avSession.AVSessionType =
+          store.state.activeCall.mediaType === CallMediaType.video ? 'video_call' : 'voice_call';
+        await this.audioPicker.select({ sessionType: sessionType });
         break;
       case 'camera':
         if (devices.state.cameraStatus === DeviceStatus.on) {
@@ -274,6 +407,59 @@ export class FlutterCallPresentation {
       case 'flip':
         if (devices.state.cameraStatus === DeviceStatus.on) ViewState().flipCamera();
         break;
+    }
+  }
+
+  /** 串行处理内置设备选择，同时更新腾讯 SDK 和鸿蒙通话音频会话。 */
+  private selectBuiltInAudioOutput(presentationId: string, route: AudioRoute): Promise<void> {
+    this.audioOutputSelected = true;
+    const selection = this.audioOutputTransition.then(async (): Promise<void> => {
+      if (!this.isCurrent(presentationId)) return;
+      const session = audio.getAudioManager().getSessionManager();
+      // 鸿蒙要求音频会话先激活才接受应用级路由，媒体 AVSession 与此会话相互独立。
+      if (!session.isAudioSessionActivated()) {
+        session.setAudioSessionScene(audio.AudioSessionScene.AUDIO_SESSION_SCENE_VOICE_COMMUNICATION);
+        await session.activateAudioSession({ concurrencyMode: audio.AudioConcurrencyMode.CONCURRENCY_MIX_WITH_OTHERS });
+        this.ownsAudioSession = true;
+      } else if (!this.ownsAudioSession && this.previousAudioOutput === null) {
+        this.previousAudioOutput = session.getDefaultOutputDevice();
+      }
+      if (!this.isCurrent(presentationId)) return;
+
+      // SDK 更新通话设备，系统应用级设置让同场的拨号音和通话流也使用该设备。
+      DeviceStore.shared().setAudioRoute(route);
+      const speaker = route === AudioRoute.speakerphone;
+      const target = speaker ? audio.DeviceType.SPEAKER : audio.DeviceType.EARPIECE;
+      await session.setDefaultOutputDevice(target);
+      if (!this.isCurrent(presentationId)) return;
+      const current = this.audioOutputs(presentationId)?.get('current');
+      Logger.info('Harmony call audio output requested/current:', target, current ?? 'unknown');
+      // 外设的优先级由系统决定，保留真实设备勾选并让用户知道内置输出未接管。
+      if (current === 'external') throw new Error('当前正在使用外接音频设备');
+      if (session.getDefaultOutputDevice() !== target) throw new Error('系统未接受音频输出设置');
+    });
+    this.audioOutputTransition = selection.catch((): void => {});
+    return selection;
+  }
+
+  /** 退出通话时撤销应用级输出设置，只停用本场创建的系统音频会话。 */
+  private async restoreAudioOutput(): Promise<void> {
+    const owned = this.ownsAudioSession;
+    const previous = this.previousAudioOutput;
+    this.ownsAudioSession = false;
+    this.previousAudioOutput = null;
+    if (!owned && previous === null) return;
+    try {
+      const session = audio.getAudioManager().getSessionManager();
+      if (!session.isAudioSessionActivated()) return;
+      try {
+        // 默认设备设置可跨会话激活保留，需要显式归还路由选择权。
+        await session.setDefaultOutputDevice(previous ?? audio.DeviceType.DEFAULT);
+      } finally {
+        if (owned) await session.deactivateAudioSession();
+      }
+    } catch (error) {
+      Logger.warn('Harmony call audio output restore failed', error);
     }
   }
 
@@ -324,7 +510,7 @@ export class FlutterCallPresentation {
     try {
       if (!await Permission.hasPermission(this.context, mediaType) || !this.isCurrent(presentationId)) return;
       const devices = DeviceStore.shared();
-      this.setDefaultAudioRoute(mediaType);
+      if (!this.audioOutputSelected) this.setDefaultAudioRoute(mediaType);
       await devices.openLocalMicrophone();
       if (mediaType === CallMediaType.video && this.isCurrent(presentationId)) {
         await devices.openLocalCamera(ViewState().isFrontCamera);

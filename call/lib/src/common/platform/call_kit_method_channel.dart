@@ -18,9 +18,7 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
   );
 
   MethodChannelTUICallKit() {
-    methodChannel.setMethodCallHandler((call) async {
-      _handleNativeCall(call);
-    });
+    methodChannel.setMethodCallHandler(_handleNativeCall);
     _voipActionChannel.setMethodCallHandler((call) async {
       final callId = call.arguments;
       if (callId is! String || callId.isEmpty) return;
@@ -130,16 +128,66 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
     methodChannel.invokeMethod<void>('finishVoIPCall', callId).ignore();
   }
 
-  /// 原生只回传开始观察时的场次标识，以便拒绝迟到的接听事件。
+  /// iOS 按场次撤下横幅，SDK 通话及其外部电话观察继续运行。
   @override
-  void observeSystemPhoneDuring(String? callId) {
-    if (!kIsWeb && Platform.isAndroid) {
-      methodChannel.invokeMethod<void>('observeSystemPhoneDuring', callId).ignore();
+  void dismissIncomingVoIP(String callId) {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.iOS || callId.isEmpty) {
+      return;
+    }
+    methodChannel.invokeMethod<void>('dismissIncomingVoIP', callId).ignore();
+  }
+
+  /// 原生确认同一场的接听动作已开始后，Flutter 才能提交 SDK 信令。
+  @override
+  Future<bool?> joinIncomingVoIP(String callId) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.iOS || callId.isEmpty) {
+      return null;
+    }
+    try {
+      return await methodChannel.invokeMethod<bool>('joinIncomingVoIP', callId);
+    } on MissingPluginException {
+      // 旧原生插件没有此入口，沿用普通应用内接听。
+      return null;
     }
   }
 
-  void _handleNativeCall(MethodCall call) {
+  /// 释放本场未完成的系统动作，系统界面的结束回调仍独立处理。
+  @override
+  void failVoIPAnswer(String callId) {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.iOS || callId.isEmpty) {
+      return;
+    }
+    methodChannel.invokeMethod<void>('failVoIPAnswer', callId).ignore();
+  }
+
+  /// 最多等十秒。系统未激活时保留已接通的通话与手动设备入口。
+  @override
+  Future<bool> waitForVoIPAudio(String callId) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.iOS) return true;
+    if (callId.isEmpty) return false;
+    return await methodChannel.invokeMethod<bool>('waitForVoIPAudio', callId)
+            .timeout(const Duration(seconds: 10), onTimeout: () => false) ??
+        false;
+  }
+
+  /// 原生只回传开始观察时的场次标识，以便拒绝迟到的接听事件。
+  @override
+  void observeSystemPhoneDuring(String? callId) {
+    if (!kIsWeb &&
+        (Platform.isAndroid || defaultTargetPlatform == TargetPlatform.iOS)) {
+      methodChannel
+          .invokeMethod<void>('observeSystemPhoneDuring', callId)
+          .ignore();
+    }
+  }
+
+  /// 系统接听回调等待挂断处理结束，iOS 收到回执后才释放后台执行时间。
+  Future<void> _handleNativeCall(MethodCall call) async {
     switch (call.method) {
+      case "videoAudioRoutePickerOpened":
+        // iOS 系统面板独立切换蓝牙路由，接通时须保留用户在振铃阶段的选择。
+        CallManager.instance.preserveAudioRouteSelection();
+        break;
       case "voipMute":
         _handleVoipChangeMute(call);
         break;
@@ -149,7 +197,7 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
       case "systemPhoneConnected":
         final callId = call.arguments;
         if (callId is String && callId.isNotEmpty) {
-          CallManager.instance.endForSystemPhone(callId).ignore();
+          await CallManager.instance.endForSystemPhone(callId);
         }
         break;
       case "fcmReject":

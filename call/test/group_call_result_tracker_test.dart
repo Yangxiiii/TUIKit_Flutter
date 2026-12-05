@@ -1,9 +1,73 @@
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tencent_calls_uikit/src/manager/group_call_attendance_tracker.dart';
 import 'package:tencent_calls_uikit/src/manager/group_call_result_tracker.dart';
 import 'package:tencent_calls_uikit/src/state/group_call_snapshot.dart';
 
 void main() {
+  test('主叫只为中途成员计时，重复快照不重复写，同场重入累加', () async {
+    var now = DateTime.utc(2026);
+    final reports = <GroupCallAttendanceReport>[];
+    final tracker = GroupCallAttendanceTracker(
+      now: () => now,
+      onError: (error, stack) => Error.throwWithStackTrace(error, stack),
+    )..setHandler((report) async => reports.add(report));
+
+    /// 模拟主叫所见的当前 SDK 在席名单，初始受邀者保持独立的旧记录流程。
+    void observe(List<String> joined) => tracker.observe(
+      callId: 'call',
+      groupId: 'group',
+      callerId: 'caller',
+      mediaType: CallMediaType.audio,
+      inviteeIds: ['invited'],
+      joinedIds: joined,
+    );
+
+    observe(['caller', 'invited']);
+    expect(reports, isEmpty);
+    observe(['invited', 'late']);
+    observe(['late', 'invited']);
+    now = now.add(const Duration(seconds: 7));
+    observe(['invited']);
+    observe(['invited']);
+    now = now.add(const Duration(seconds: 30));
+    observe(['late', 'invited']);
+    now = now.add(const Duration(seconds: 4));
+    tracker.finish('wrong-call');
+    tracker.finish('call');
+    tracker.finish('call');
+
+    expect(reports.map((report) => report.attendeeId), everyElement('late'));
+    expect(reports.map((report) => report.revision), [1, 2, 3, 4]);
+    expect(reports.map((report) => report.elapsed.inSeconds), [0, 7, 7, 11]);
+    expect(reports[0].endedAt, isNull);
+    expect(reports[1].interrupted, isFalse);
+    expect(reports[2].endedAt, isNull);
+    expect(reports[3].interrupted, isTrue);
+  });
+
+  test('横幅加入且没有原始邀请时，加入端挂断不发布个人记录', () async {
+    final session = GroupCallSession();
+    final reports = <GroupCallResultReport>[];
+    final tracker =
+        GroupCallResultTracker(session: session, accountId: () => 'joiner')
+          ..setHandler((report) async => reports.add(report));
+    addTearDown(session.dispose);
+    addTearDown(tracker.dispose);
+    session.begin(
+      callId: 'active-call',
+      groupId: 'group',
+      groupName: '',
+      inviterId: '',
+      mediaType: CallMediaType.audio,
+      memberIds: ['joiner', 'peer'],
+    );
+    session.updateMember('joiner', GroupCallMemberStatus.joined);
+    session.end('active-call', CallEndReason.hangup, isCaller: false);
+    await tracker.onEnded('active-call', CallEndReason.hangup);
+    expect(reports, isEmpty);
+  });
+
   test('本人迟到接通、离开重入累计本人区间，重复结束不重复发布', () async {
     final session = GroupCallSession();
     var now = DateTime.utc(2026);

@@ -61,7 +61,43 @@ HarmonyGroupCall? decodeHarmonyGroup(
   );
 }
 
-/// 复用其他 Flutter 端的多人宫格和控制区，视频和操作均由鸿蒙通话层提供。
+/// 将同一份鸿蒙成员快照投影到宫格和管理列表。
+List<GroupCallMember> projectHarmonyGroupMembers(
+  BuildContext context,
+  HarmonyGroupCall group, {
+  required String? groupId,
+  required String inviterOrganization,
+  required bool incoming,
+  required bool unanswered,
+}) => [
+  for (final member in group.members)
+    GroupCallMember(
+      id: member.id,
+      name: AppUserAvatarScope.personName(
+        context,
+        member.id,
+        groupId: groupId,
+        fallback: member.name,
+      ),
+      avatarUrl: member.avatarUrl,
+      subtitle: member.id == group.inviterId && incoming
+          ? inviterOrganization
+          : member.organization,
+      // 终态只展示头像和邀请结果；主叫没有待处理的邀请。
+      status: unanswered
+          ? member.id == group.inviterId
+              ? GroupCallMemberStatus.unansweredCaller
+              : GroupCallMemberStatus.noResponse
+          : member.joined
+              ? GroupCallMemberStatus.joined
+              : GroupCallMemberStatus.waiting,
+      microphoneOn: member.microphone,
+      cameraOn: member.camera,
+      volume: member.volume,
+    ),
+];
+
+/// 复用多人宫格和控制区，设备操作交给鸿蒙通话层，录制交给宿主云端接口。
 class HarmonyGroupCallView extends StatefulWidget {
   const HarmonyGroupCallView({
     super.key,
@@ -79,6 +115,14 @@ class HarmonyGroupCallView extends StatefulWidget {
     required this.videoBuilder,
     required this.onAction,
     this.control,
+    this.unanswered = false,
+    this.onRetry,
+    this.onManage,
+    this.onAudioOutput,
+    this.recording = false,
+    this.recordingScheduled = false,
+    this.recordingPending = false,
+    this.onRecord,
   });
 
   /// 鸿蒙原生 SDK 提供的群来源和成员状态。
@@ -90,7 +134,7 @@ class HarmonyGroupCallView extends StatefulWidget {
   /// 原生场次的来源群 ID，临时多人通话为空。
   final String? groupId;
 
-  /// 只用于区分本端与远端，不能作为主持身份。
+  /// 用于区分本端和远端，并与 SDK 发起人标识对照确定录制资格。
   final String selfId;
 
   /// SDK 已接通的通话时长，单位为秒。
@@ -110,6 +154,30 @@ class HarmonyGroupCallView extends StatefulWidget {
 
   /// 由浮层统一校验场次并将操作交还 SDK。
   final ValueChanged<String> onAction;
+
+  /// 原生确认本场无人接听，页面只显示结果及重呼入口。
+  final bool unanswered;
+
+  /// 使用原呼叫参数发起新场次，由外层重新校验登录状态。
+  final VoidCallback? onRetry;
+
+  /// 从当前群通话打开共享成员管理页。
+  final VoidCallback? onManage;
+
+  /// 将扬声器按钮位置传给鸿蒙系统输出源菜单。
+  final ValueChanged<Rect>? onAudioOutput;
+
+  /// 服务端已经确认本场片段开始。
+  final bool recording;
+
+  /// 等待远端入会的录制预约，展示固定零秒并提供取消按钮。
+  final bool recordingScheduled;
+
+  /// 云端录制请求未返回时锁定操作并显示进度。
+  final bool recordingPending;
+
+  /// 录制条件满足时由浮层提交，执行前重新校验当前场次和发起身份。
+  final VoidCallback? onRecord;
 
   @override
   State<HarmonyGroupCallView> createState() => _HarmonyGroupCallViewState();
@@ -134,33 +202,23 @@ class _HarmonyGroupCallViewState extends State<HarmonyGroupCallView> {
 
   @override
   Widget build(BuildContext context) {
-    final members = [
-      for (final member in widget.group.members)
-        GroupCallMember(
-          id: member.id,
-          name: AppUserAvatarScope.personName(
-            context,
-            member.id,
-            groupId: widget.groupId,
-            fallback: member.name,
-          ),
-          avatarUrl: member.avatarUrl,
-          subtitle: member.id == widget.group.inviterId && widget.incoming
-              ? widget.inviterOrganization
-              : member.organization,
-          status: member.joined
-              ? GroupCallMemberStatus.joined
-              : GroupCallMemberStatus.waiting,
-          microphoneOn: member.microphone,
-          cameraOn: member.camera,
-          volume: member.volume,
-        ),
-    ];
+    final members = projectHarmonyGroupMembers(
+      context,
+      widget.group,
+      groupId: widget.groupId,
+      inviterOrganization: widget.inviterOrganization,
+      incoming: widget.incoming,
+      unanswered: widget.unanswered,
+    );
     // 视频布局和设备按钮沿用共享组件，鸿蒙动作走原生场次通道。
     return GroupCallScene(
       title: widget.group.chatGroup ? '群通话' : '多人通话',
       status: Text(
-        widget.accepted
+        widget.unanswered
+            ? '呼叫超时，无人接听'
+            : widget.recordingScheduled
+            ? const TimerWidget().formatDuration(0)
+            : widget.accepted
             ? const TimerWidget().formatDuration(widget.duration)
             : '正在呼叫…',
         style: TextStyle(
@@ -172,21 +230,32 @@ class _HarmonyGroupCallViewState extends State<HarmonyGroupCallView> {
       inviterId: widget.group.inviterId,
       selfId: widget.selfId,
       incoming: widget.incoming,
+      onManage: widget.onManage,
       showMemberOrganizations:
-          !widget.accepted && widget.group.inviterId == widget.selfId,
+          !widget.unanswered &&
+          !widget.accepted &&
+          widget.group.inviterId == widget.selfId,
       video: widget.video,
       videoBuilder: (id) =>
-          widget.video &&
+          !widget.unanswered &&
+              widget.video &&
               members.any((member) => member.id == id && member.joined)
           ? widget.videoBuilder(id)
           : const SizedBox.shrink(),
       controls: GroupCallControls(
+        video: widget.video,
         incoming: widget.incoming,
         connected: widget.accepted,
-        ended: false,
-        retryable: false,
-        showRecording: false,
-        microphoneOn: widget.microphone,
+        ended: widget.unanswered,
+        retryable: widget.unanswered,
+        // 管理权限可以交接，录制仍只归原发起人。
+        showRecording: widget.selfId.isNotEmpty &&
+            widget.selfId == widget.group.inviterId,
+        recording: widget.recording,
+        recordingScheduled: widget.recordingScheduled,
+        recordingPending: widget.recordingPending,
+        onRecord: widget.onRecord,
+        microphoneOn: !widget.unanswered && widget.microphone,
         canOpenMicrophone: widget.control?.canOpenMicrophone ?? true,
         canOpenCamera: widget.control?.canOpenCamera ?? false,
         microphonePending:
@@ -214,12 +283,14 @@ class _HarmonyGroupCallViewState extends State<HarmonyGroupCallView> {
           GroupControlDevice.camera,
         ),
         speakerOn: widget.speaker,
-        cameraOn: widget.camera,
+        cameraOn: !widget.unanswered && widget.camera,
         canFlip: widget.video && _canFlip,
         onEnd: () => widget.onAction('end'),
         onAccept: () => widget.onAction('accept'),
         onMicrophone: () => widget.onAction('microphone'),
         onSpeaker: () => widget.onAction('speaker'),
+        onAudioOutput: widget.onAudioOutput,
+        onRetry: widget.onRetry,
         onCamera: () => widget.onAction('camera'),
         onFlip: () => widget.onAction('flip'),
       ),

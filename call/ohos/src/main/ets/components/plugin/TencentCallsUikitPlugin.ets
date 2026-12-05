@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { camera } from '@kit.CameraKit';
 import {
   AbilityAware,
@@ -104,12 +105,22 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
           // 缺省值兼容尚未传入显示模式的旧宿主，保留已验证的原生窗口。
           const presentation = new FlutterCallPresentation(channel, context, call.argument('nativeVideo') !== false);
           this.presentation = presentation;
-          RouterManager.bindFlutterPresenter((route): boolean => presentation.present(route));
+          RouterManager.bindFlutterPresenter((route, unansweredCallId): boolean =>
+            presentation.present(route, unansweredCallId));
           // 通话窗口关闭后 Dart 浮层仍存在，可安全呈现结束提示。
           Toast.bindPresenter((message: string, durationMs: number): void => {
             channel.invokeMethod('harmonyToast',
               new Map<string, Object>([['message', message], ['durationMs', durationMs]]));
           });
+          // 聊天状态沿用展示通道，原生全屏时仍转发本机接听事实。
+          TUICallKit.createInstance(context).setChatCallStatusListener(
+            (accountId: string, callId: string, status: string, userData: string, details?: Map<string, Object>): void => {
+              const event = new Map<string, Object>([
+                ['accountId', accountId], ['callId', callId], ['status', status], ['userData', userData],
+              ]);
+              if (details !== undefined) event.set('details', details);
+              channel.invokeMethod('harmonyCallMessageState', event);
+            });
         }
         result.success(this.presentation.snapshot());
         return;
@@ -117,6 +128,15 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
       case 'harmonyPresentationSnapshot':
         result.success(this.presentation?.snapshot() ?? null);
         return;
+      case 'harmonyPresentationAudioOutputs': {
+        const id = call.argument('id') as string;
+        try {
+          result.success(typeof id === 'string' ? this.presentation?.audioOutputs(id) ?? null : null);
+        } catch (error) {
+          result.error('AUDIO_OUTPUT_QUERY_FAILED', (error as Error).message, null);
+        }
+        return;
+      }
       case 'harmonyPresentationAction': {
         const presentation = this.presentation;
         const id = call.argument('id') as string;
@@ -130,6 +150,28 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
           .catch((error: Error): void => {
             Logger.warn('Flutter call action failed:', action, error);
             result.error('CALL_ACTION_FAILED', error.message, null);
+          });
+        return;
+      }
+      case 'harmonyPresentationInvite': {
+        const presentation = this.presentation;
+        const id = call.argument('id') as string;
+        const callId = call.argument('callId') as string;
+        const accountId = call.argument('accountId') as string;
+        const userIds = call.argument('userIds') as string[];
+        // 通道参数可能来自过期页面，原生提交前逐项校验类型、内容与当前场次。
+        if (presentation === null || typeof id !== 'string' || typeof callId !== 'string' ||
+          typeof accountId !== 'string' || !Array.isArray(userIds) ||
+          userIds.some((userId: string): boolean =>
+            typeof userId !== 'string' || userId.trim().length === 0 || userId !== userId.trim())) {
+          result.success(101002);
+          return;
+        }
+        void presentation.invite(id, callId, accountId, userIds)
+          .then((code: number): void => result.success(code))
+          .catch((error: BusinessError): void => {
+            Logger.warn('Flutter group call invite failed', error.code);
+            result.success(error.code ?? -3301);
           });
         return;
       }
@@ -151,8 +193,9 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
         return;
       }
       case 'harmonyLogin':
+        this.presentation?.dismissUnanswered();
         ViewState().clearPeerOrganization();
-        TUICallKit.createInstance(context).resetJoinFeedback();
+        TUICallKit.createInstance(context).beginLoginSession();
         this.login(call, context, result);
         return;
       case 'harmonyResetPeerOrganization': {
@@ -166,8 +209,7 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
         return;
       }
       case 'harmonyLogout':
-        TUICallKit.createInstance(context).resetJoinFeedback();
-        this.logout(result);
+        void this.logout(TUICallKit.createInstance(context), result);
         return;
       case 'harmonyCalls':
         this.calls(call, context, result);
@@ -183,6 +225,8 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
   /** 引擎或 Ability 离开后清除 Flutter 接管，后续由原生窗口处理通话。 */
   private detachPresentation(): void {
     if (this.presentation !== null) {
+      const context = this.context;
+      if (context !== null) TUICallKit.createInstance(context).setChatCallStatusListener(null);
       RouterManager.bindFlutterPresenter(null);
       Toast.bindPresenter(null);
       this.presentation = null;
@@ -215,20 +259,12 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
     }
   }
 
-  /** 原生登录仍有效时先通知对端结束；挂断失败也要注销本机会话。 */
-  private async logout(result: MethodResult): Promise<void> {
+  /** 与原生互踢共用结束动作，通话清理失败也必须注销本机账号。 */
+  private async logout(kit: TUICallKit, result: MethodResult): Promise<void> {
+    this.presentation?.dismissUnanswered();
     ViewState().clearPeerOrganization();
-    const store = CallStore.shared();
-    const self = store.state.selfInfo;
-    const active = store.state.activeCall;
     try {
-      if (active.callId.length > 0 && self.status !== CallParticipantStatus.none) {
-        if (self.status === CallParticipantStatus.waiting && active.inviterId !== self.id) {
-          await store.reject();
-        } else {
-          await store.hangup();
-        }
-      }
+      await kit.endSessionCall();
     } catch (error) {
       Logger.warn('退出会话前结束通话失败', error);
     }
@@ -270,20 +306,26 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
     }
     TUICallKit.createInstance(context).calls(userIds, mediaType, params)
       .then((): void => result.success(null))
-      .catch((error: Error): void => result.error('CALL_FAILED', error.message, null));
+      .catch((error: BusinessError): void => {
+        // 保留 SDK 明确的忙线和重复提交码，Flutter 可直接选择对应提示。
+        const code = error.code === -1203 || error.code === -1204 ? `${error.code}` : 'CALL_FAILED';
+        result.error(code, error.message, null);
+      });
   }
 
-  /** 仅转发真实 callId；原生展示已确认的跨端结果，其他失败交给 Flutter。 */
+  /** 转发真实场次及群属性参会账号；原生核对本端状态后展示跨端结果。 */
   private join(call: MethodCall, context: common.UIAbilityContext, result: MethodResult): void {
     const callId = call.argument('callId') as string;
     const media = call.argument('mediaType') as string;
-    if (typeof callId !== 'string' || (media != null && media !== 'audio' && media !== 'video')) {
+    const activeParticipantAccount = call.argument('activeParticipantAccount') as string | null;
+    if (typeof callId !== 'string' || (media != null && media !== 'audio' && media !== 'video') ||
+      (activeParticipantAccount != null && typeof activeParticipantAccount !== 'string')) {
       result.error('INVALID_ARGUMENT', '通话场次或媒体类型无效', null);
       return;
     }
     // 兼容只传 callId 的调用。未知媒体时先申请麦克风，摄像头按原生页面读到的实际类型申请。
     const mediaType = media === 'video' ? CallMediaType.video : CallMediaType.audio;
-    TUICallKit.createInstance(context).join(callId, mediaType)
+    TUICallKit.createInstance(context).join(callId, mediaType, activeParticipantAccount ?? undefined)
       .then((): void => result.success(null))
       .catch((error: Error): void => {
         Logger.warn('加入群通话失败', error);

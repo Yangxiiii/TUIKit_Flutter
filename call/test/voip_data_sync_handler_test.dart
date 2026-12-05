@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_calls_uikit/src/bridge/voip/voip_data_sync_handler.dart';
+import 'package:tencent_calls_uikit/src/common/platform/call_kit_platform_interface.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
 
 void main() {
@@ -149,5 +150,32 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
       messenger.setMockMethodCallHandler(channel, null);
     }
+  });
+
+  test('iOS 通话状态可主动注册和撤销原生系统电话监听', () async {
+    const channel = MethodChannel('tencent_calls_uikit');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final requests = <(String, Object?)>[];
+    final previousPlatform = debugDefaultTargetPlatformOverride;
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      requests.add((call.method, call.arguments));
+      return null;
+    });
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = previousPlatform;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+
+    final platform = TUICallKitPlatform.instance;
+    platform.observeSystemPhoneDuring('connected-call');
+    platform.observeSystemPhoneDuring(null);
+    await Future<void>.delayed(Duration.zero);
+
+    expect(requests, [
+      ('observeSystemPhoneDuring', 'connected-call'),
+      ('observeSystemPhoneDuring', null),
+    ]);
   });
 }

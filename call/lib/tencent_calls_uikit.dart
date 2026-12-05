@@ -11,3 +11,5 @@ export 'src/control/group_control_transport.dart'
     show GroupControlTransport, GroupControlInbound;
 export 'src/manager/group_call_result_tracker.dart'
     show GroupCallResultReport, GroupCallResultOutcome, GroupCallResultHandler;
+export 'src/manager/group_call_attendance_tracker.dart'
+    show GroupCallAttendanceReport, GroupCallAttendanceHandler;

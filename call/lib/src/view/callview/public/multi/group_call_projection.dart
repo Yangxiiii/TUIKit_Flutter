@@ -15,6 +15,7 @@ List<GroupCallMember> projectGroupCallMembers({
   required Map<String, int> volumes,
   String Function(String id, String? nickname, String? fallback)? resolveName,
 }) {
+  // SDK 结束后可能清空实时成员，此时仍按场次快照还原头像和姓名。
   final live = {for (final member in participants) member.id: member};
   if (self.id.isNotEmpty) live[self.id] = self;
   final history = {
@@ -47,6 +48,11 @@ List<GroupCallMember> projectGroupCallMembers({
                 call.inviterId == self.id &&
                 self.status != CallParticipantStatus.none))) {
       status = GroupCallMemberStatus.joined;
+    } else if (snapshot?.canRetry == true &&
+        id == snapshot?.inviterId &&
+        status == GroupCallMemberStatus.waiting) {
+      // 全员未接时主叫可能仍是等待态；只修正卡片展示，保留实际接通记录。
+      status = GroupCallMemberStatus.unansweredCaller;
     }
     return GroupCallMember(
       id: id,

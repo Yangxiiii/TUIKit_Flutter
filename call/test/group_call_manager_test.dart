@@ -1,11 +1,15 @@
 import 'dart:async';
 import 'package:app_core/app_core.dart';
 import 'package:app_service/app_service.dart';
+import 'package:app_ui/app_ui.dart';
+import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tencent_calls_uikit/src/bridge/bootloader/bootloader.dart';
 import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
 import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
+import 'package:tencent_calls_uikit/src/manager/call_page_router.dart';
 import 'package:tencent_calls_uikit/src/manager/group_control_controller.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/state/group_call_metadata.dart';
@@ -16,6 +20,7 @@ import 'support/call_fakes.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late FakeCallStore store;
+  late FakeCallGroupAttributes groupAttributes;
   late CallManager manager;
   late String account;
   Future<PermissionType?> Function(CallMediaType)? permission;
@@ -24,6 +29,7 @@ void main() {
     await AppServiceLocator.registerOrReplace(ActionGuard());
     GlobalState.instance.clearGroupCall();
     store = FakeCallStore();
+    groupAttributes = FakeCallGroupAttributes();
     account = 'self';
     permission = null;
     groupTitle = null;
@@ -41,10 +47,12 @@ void main() {
 
   group('系统接听媒体权限', () {
     const channel = MethodChannel('atomic_x/permission');
+    const callChannel = MethodChannel('tencent_calls_uikit');
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     late AppLifecycleState? originalLifecycle;
     late List<String> requests;
+    late int settingsOpened;
     late Map<String, String> statuses;
     late Map<String, String> answers;
     final lifecycle = AppLifecycle.instance;
@@ -53,16 +61,22 @@ void main() {
       originalLifecycle = lifecycle.currentState.value;
       lifecycle.didChangeAppLifecycleState(AppLifecycleState.paused);
       requests = [];
+      settingsOpened = 0;
       statuses = {'microphone': 'granted', 'camera': 'granted'};
       answers = {};
+      messenger.setMockMethodCallHandler(callChannel, (_) async => null);
       messenger.setMockMethodCallHandler(channel, (method) async {
+        if (method.method == 'openAppSettings') {
+          settingsOpened++;
+          return true;
+        }
         if (method.method == 'checkPermissionStatus') {
           return statuses[method.arguments['permission']];
         }
         final permission =
             (method.arguments['permissions'] as List).single as String;
         requests.add(permission);
-        return {permission: answers[permission]};
+        return {permission: answers[permission] ?? statuses[permission]};
       });
       manager = CallManager.testing(store: store, accountId: () => account);
       store.state.activeCall.value = FakeCallInfo(
@@ -76,6 +90,7 @@ void main() {
 
     tearDown(() {
       messenger.setMockMethodCallHandler(channel, null);
+      messenger.setMockMethodCallHandler(callChannel, null);
       lifecycle.didChangeAppLifecycleState(
         originalLifecycle ?? AppLifecycleState.resumed,
       );
@@ -101,7 +116,141 @@ void main() {
       expect(store.responses, ['accept']);
     });
 
-    test('单聊视频的摄像头权限已关闭时及时拒绝系统接听', () async {
+    testWidgets('系统接听信令失败显示接听提示', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: (_, child) => AppToast.host(child!),
+          navigatorObservers: [Bootloader.instance],
+          home: const Scaffold(body: Text('来电')),
+        ),
+      );
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      store.operation = () async => CompletionHandler()..errorCode = -3301;
+
+      expect(await manager.accept(fromSystem: true), isFalse);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('接听失败，请重试'), findsOneWidget);
+      expect(find.textContaining('发起通话失败'), findsNothing);
+      await tester.pumpAndSettle(const Duration(seconds: 3));
+    });
+
+    test('iOS 锁屏接听单聊视频时，缺少摄像头权限仍提交接听', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      statuses['camera'] = 'notDetermined';
+      store.state.activeCall.value = FakeCallInfo(
+        callId: 'system-incoming',
+        mediaType: CallMediaType.video,
+        inviterId: 'peer',
+      );
+      store.operation = () async {
+        // 模拟接听信令提交后场次立即结束，后续媒体准备应停止。
+        store.state.activeCall.value = FakeCallInfo();
+        return CompletionHandler();
+      };
+      final accepting = manager.accept(fromSystem: true);
+      await Future<void>.delayed(Duration.zero);
+      expect(store.responses, ['accept']);
+      expect(requests, isEmpty);
+      expect(await accepting, isTrue);
+    });
+
+    test('无匹配的系统会话时保留 App 内接听和旧横幅清理顺序', () async {
+      final voipRequests = <MethodCall>[];
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      messenger.setMockMethodCallHandler(callChannel, (call) async {
+        voipRequests.add(call);
+        return null;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(callChannel, null);
+        debugDefaultTargetPlatformOverride = null;
+      });
+
+      expect(await manager.accept(fromSystem: true), isTrue);
+      expect(voipRequests, isEmpty);
+      statuses['microphone'] = 'permanentlyDenied';
+      expect(await manager.accept(), isFalse);
+      expect(voipRequests, isEmpty);
+
+      statuses['microphone'] = 'granted';
+      expect(await manager.accept(), isTrue);
+      expect(voipRequests.map((call) => call.method), [
+        'joinIncomingVoIP',
+        'dismissIncomingVoIP',
+      ]);
+      expect(voipRequests.map((call) => call.arguments), [
+        'system-incoming',
+        'system-incoming',
+      ]);
+      expect(store.responses, ['accept', 'accept']);
+      expect(store.hangups, 0);
+    });
+
+    test('iOS 应用内接听可在系统动作或 SDK 信令失败后重试', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final requests = <String>[];
+      var systemWillJoin = false;
+      messenger.setMockMethodCallHandler(callChannel, (call) async {
+        expect(call.arguments, 'system-incoming');
+        requests.add(call.method);
+        return call.method == 'joinIncomingVoIP' ? systemWillJoin : null;
+      });
+
+      expect(await manager.accept(), isFalse);
+      expect(store.responses, isEmpty);
+      expect(requests, ['joinIncomingVoIP']);
+
+      systemWillJoin = true;
+      store.operation = () async => CompletionHandler()..errorCode = -3301;
+      expect(await manager.accept(), isFalse);
+      expect(store.responses, ['accept']);
+      expect(requests, [
+        'joinIncomingVoIP',
+        'joinIncomingVoIP',
+        'failVoIPAnswer',
+      ]);
+
+      store.operation = null;
+      expect(await manager.accept(), isTrue);
+      expect(store.responses, ['accept', 'accept']);
+      expect(requests.last, 'joinIncomingVoIP');
+      expect(store.hangups, 0);
+    });
+
+    test('iOS 等待系统接听期间换场时释放旧动作且不提交新场接听', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final joining = Completer<bool>();
+      final started = Completer<void>();
+      final requests = <MethodCall>[];
+      messenger.setMockMethodCallHandler(callChannel, (call) async {
+        requests.add(call);
+        if (call.method != 'joinIncomingVoIP') return null;
+        started.complete();
+        return joining.future;
+      });
+
+      final accepting = manager.accept();
+      await started.future;
+      store.state.activeCall.value = FakeCallInfo(
+        callId: 'new-incoming',
+        mediaType: CallMediaType.video,
+        inviterId: 'peer',
+      );
+      joining.complete(true);
+
+      expect(await accepting, isFalse);
+      expect(store.responses, isEmpty);
+      expect(requests.map((call) => (call.method, call.arguments)), [
+        ('joinIncomingVoIP', 'system-incoming'),
+        ('failVoIPAnswer', 'system-incoming'),
+      ]);
+    });
+
+    test('单聊视频缺少摄像头权限时保持原来电', () async {
       store.state.activeCall.value = FakeCallInfo(
         callId: 'system-incoming',
         mediaType: CallMediaType.video,
@@ -110,15 +259,62 @@ void main() {
       statuses['camera'] = 'permanentlyDenied';
       expect(await manager.accept(fromSystem: true), isFalse);
       expect(requests, isEmpty);
-      expect(store.responses, ['reject']);
+      expect(store.responses, isEmpty);
     });
 
-    test('首次授权选择拒绝会结束来电', () async {
+    test('首次系统授权选择拒绝仅停止本次接听尝试', () async {
       statuses['microphone'] = 'notDetermined';
       answers['microphone'] = 'permanentlyDenied';
       lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
       expect(await manager.accept(fromSystem: true), isFalse);
       expect(requests, ['microphone']);
+      expect(store.responses, isEmpty);
+    });
+
+    testWidgets(
+      '打开系统设置保留视频邀请，返回授权后可在应用内接听',
+      (tester) async {
+        final navigatorKey = GlobalKey<NavigatorState>();
+        manager.bindPageManager(
+          CallPageRouter(navigatorGetter: () => navigatorKey.currentState),
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorKey: navigatorKey,
+            home: const Scaffold(body: Text('来电')),
+          ),
+        );
+        final fromSystem =
+            debugDefaultTargetPlatformOverride == TargetPlatform.iOS;
+        statuses['microphone'] = 'permanentlyDenied';
+        final denied = manager.accept(fromSystem: fromSystem);
+        await tester.pumpAndSettle();
+        expect(store.responses, isEmpty);
+
+        await tester.tap(find.bySemanticsIdentifier('call.permission.confirm'));
+        await tester.pumpAndSettle();
+        expect(await denied, isFalse);
+        expect(settingsOpened, 1);
+        expect(store.responses, isEmpty);
+        expect(store.hangups, 0);
+
+        // 系统设置返回后由用户主动重试，应用重新读取权限才发接听信令。
+        lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+        statuses['microphone'] = 'granted';
+        expect(await manager.accept(), isTrue);
+        expect(store.responses, ['accept']);
+      },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      }),
+    );
+
+    test('缺少权限时仍允许用户主动拒接', () async {
+      statuses['microphone'] = 'permanentlyDenied';
+      expect(await manager.accept(), isFalse);
+      expect(store.responses, isEmpty);
+      expect(await manager.reject(), isTrue);
       expect(store.responses, ['reject']);
     });
 
@@ -135,6 +331,44 @@ void main() {
       expect(requests, isEmpty);
       expect(store.responses, isEmpty);
     });
+  });
+
+  test('切换内置出音先同步 SDK，避免系统听筒被旧扬声器路由覆盖', () async {
+    const channel = MethodChannel('tencent_calls_uikit');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var sdkRoute = AudioRoute.speakerphone;
+    final sdkSelections = <AudioRoute>[];
+    final systemSelections = <String>[];
+    var current = 'speaker';
+    manager = CallManager.testing(
+      store: store,
+      accountId: () => account,
+      setAudioRoute: (route) {
+        sdkRoute = route;
+        sdkSelections.add(route);
+      },
+    );
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'selectCallAudioOutput');
+      final target = call.arguments as String;
+      systemSelections.add(target);
+      // 模拟通话 SDK 重新应用内置路由，外设继续由系统负责。
+      current = target == 'speaker' || target == 'earpiece'
+          ? (sdkRoute == AudioRoute.earpiece ? 'earpiece' : 'speaker')
+          : target;
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    await manager.selectMobileAudioOutput('earpiece');
+    expect(current, 'earpiece');
+    await manager.selectMobileAudioOutput('speaker');
+    expect(current, 'speaker');
+    await manager.selectMobileAudioOutput('device_1');
+    expect(current, 'device_1');
+    expect(sdkSelections, [AudioRoute.earpiece, AudioRoute.speakerphone]);
+    expect(systemSelections, ['earpiece', 'speaker', 'device_1']);
   });
 
   test('镜头翻转沿用本场方向，发起或加入新视频通话时恢复前置', () async {
@@ -243,13 +477,14 @@ void main() {
   test('SDK 挂断成功后结束录制，迟到的结束事件不会重复保存', () async {
     final recording = GlobalState.instance.groupCallRecording;
     final requests = <(String, String?)>[];
-    recording.setHandler((callId, seconds, recordId) async {
+    recording.setHandler((callId, seconds, recordId, _) async {
       requests.add((callId, recordId));
       return recordId ?? 'record';
     });
     addTearDown(() => recording.setHandler(null));
     await recording.toggle(
       callId: 'call',
+      roomId: 'room',
       connectedAtMs: DateTime.now().millisecondsSinceEpoch,
     );
     store.state.activeCall.value = FakeCallInfo(callId: 'call');
@@ -259,39 +494,94 @@ void main() {
     expect(requests, [('call', null), ('call', 'record')]);
   });
 
-  test('系统电话接通只挂断原场已接通的应用语音', () async {
-    store.state.activeCall.value = FakeCallInfo(
-      callId: 'audio',
+  for (final (platform, media, hangups) in [
+    (TargetPlatform.iOS, CallMediaType.audio, 1),
+    (TargetPlatform.iOS, CallMediaType.video, 1),
+    (TargetPlatform.android, CallMediaType.audio, 1),
+    (TargetPlatform.android, CallMediaType.video, 0),
+  ]) {
+    test('系统电话被接听时按平台处理原场通话（$platform / $media）', () async {
+      final previousPlatform = debugDefaultTargetPlatformOverride;
+      debugDefaultTargetPlatformOverride = platform;
+      addTearDown(() => debugDefaultTargetPlatformOverride = previousPlatform);
+      store.state.activeCall.value =
+          FakeCallInfo(callId: 'current', mediaType: media);
+      store.state.selfInfo.value =
+          FakeParticipant('self', status: CallParticipantStatus.waiting);
+      await manager.endForSystemPhone('current');
+      expect(store.hangups, 0);
+
+      store.state.selfInfo.value =
+          FakeParticipant('self', status: CallParticipantStatus.accept);
+      // 旧电话接通事件晚到时，当前的通话必须继续。
+      await manager.endForSystemPhone('previous');
+      expect(store.hangups, 0);
+
+      await manager.endForSystemPhone('current');
+      expect(store.hangups, hangups);
+    });
+  }
+
+  testWidgets('已接通单聊只在唯一对端离场且未收到结束回调时补挂', (tester) async {
+    final state = store.state;
+    const wait = Duration(seconds: 1);
+    final direct = FakeCallInfo(
+      callId: 'old',
       mediaType: CallMediaType.audio,
+      inviteeIds: ['peer'],
     );
-    store.state.selfInfo.value = FakeParticipant(
+    state.activeCall.value = direct;
+    state.selfInfo.value = FakeParticipant(
       'self',
-      status: CallParticipantStatus.waiting,
+      status: CallParticipantStatus.accept,
     );
-    await manager.endForSystemPhone('audio');
+    expect(await manager.endIfPeerLeft('other'), isFalse);
+
+    // 正常结束回调、换场、对端重入都应取消补挂。
+    final ended = manager.endIfPeerLeft('peer');
+    manager.invalidateDevicePreparation();
+    await tester.pump(wait);
+    expect(await ended, isFalse);
+    final changed = manager.endIfPeerLeft('peer');
+    state.activeCall.value = FakeCallInfo(callId: 'new');
+    await tester.pump(wait);
+    expect(await changed, isFalse);
+    state.activeCall.value = direct;
+    final rejoined = manager.endIfPeerLeft('peer');
+    state.allParticipants.value = [FakeParticipant('peer')];
+    await tester.pump(wait);
+    expect(await rejoined, isFalse);
     expect(store.hangups, 0);
 
+    // SDK 只移除成员时，挂断成功才能作为本场关页的依据。
+    state.allParticipants.value = [];
+    final left = manager.endIfPeerLeft('peer');
+    expect(store.hangups, 0);
+    await tester.pump(wait);
+    expect(await left, isTrue);
+    expect(store.hangups, 1);
+  });
+
+  test('群中仅剩两人或单聊仍在振铃时，离场通知不应挂断', () async {
+    store.state.activeCall.value = FakeCallInfo(
+      callId: 'group',
+      mediaType: CallMediaType.audio,
+      chatGroupId: 'team',
+      inviteeIds: ['peer'],
+    );
     store.state.selfInfo.value = FakeParticipant(
       'self',
       status: CallParticipantStatus.accept,
     );
+    expect(await manager.endIfPeerLeft('peer'), isFalse);
     store.state.activeCall.value = FakeCallInfo(
-      callId: 'video',
-      mediaType: CallMediaType.video,
-    );
-    await manager.endForSystemPhone('video');
-    expect(store.hangups, 0);
-
-    store.state.activeCall.value = FakeCallInfo(
-      callId: 'audio',
+      callId: 'waiting',
       mediaType: CallMediaType.audio,
+      inviteeIds: ['peer'],
     );
-    // 电话接通回调晚到时，新的语音场次必须继续通话。
-    await manager.endForSystemPhone('previous-audio');
+    store.state.selfInfo.value = FakeParticipant('self');
+    expect(await manager.endIfPeerLeft('peer'), isFalse);
     expect(store.hangups, 0);
-
-    await manager.endForSystemPhone('audio');
-    expect(store.hangups, 1);
   });
 
   test('空名单、空白 ID、本人及超过九人不会请求 SDK，重复 ID 只占一个名额', () async {
@@ -341,6 +631,62 @@ void main() {
             '{"zdoaCallScene":"multi","version":2}'),
         isFalse);
     expect(GroupCallMetadata.isTemporaryMulti('invalid'), isFalse);
+    expect(groupAttributes.queries, isEmpty);
+  });
+
+  test('同群已有其他成员通话时拒绝发起，属性清空后允许重试', () async {
+    final attempts = <String>[];
+    manager.onGroupCallStarted = (_, _, _, _, attempt) async {
+      attempts.add(attempt);
+    };
+    groupAttributes.attributes = FakeCallGroupAttributes.occupied;
+    final params = CallParams(chatGroupId: 'g');
+
+    final blocked = await manager.calls(['c'], CallMediaType.video, params);
+    expect(blocked.errorCode, -1203);
+    expect(store.starts, isEmpty);
+    expect(attempts, isEmpty);
+    expect(GlobalState.instance.groupCall.value, isNull);
+    expect(groupAttributes.queries.single.$1, 'g');
+    expect(groupAttributes.queries.single.$2, ['inner_attr_kit_info']);
+
+    groupAttributes.attributes = const {};
+    groupAttributes.code = 7008;
+    expect((await manager.calls(['c'], CallMediaType.video, params)).errorCode,
+        isNot(0));
+    expect(store.starts, isEmpty);
+    expect(attempts, isEmpty);
+
+    groupAttributes.code = 0;
+    expect((await manager.calls(['c'], CallMediaType.video, params)).errorCode,
+        0);
+    expect(store.starts, [['c']]);
+    expect(attempts, hasLength(1));
+  });
+
+  test('群属性迟于提交更新时，SDK 通用失败按已确认的原场次返回占用', () async {
+    final attempts = <String>[];
+    manager.onGroupCallStarted = (_, _, _, _, attempt) async {
+      attempts.add(attempt);
+    };
+    final params = CallParams(chatGroupId: 'g');
+    store.operation = () async => CompletionHandler()..errorCode = -1406;
+    expect((await manager.calls(['c'], CallMediaType.audio, params)).errorCode,
+        -1406);
+
+    store.operation = () async {
+      groupAttributes.attributes = FakeCallGroupAttributes.occupied;
+      return CompletionHandler()..errorCode = -1406;
+    };
+    expect((await manager.calls(['c'], CallMediaType.audio, params)).errorCode,
+        -1203);
+    groupAttributes.attributes = const {};
+    store.operation = () async => CompletionHandler()..errorCode = -1204;
+    expect((await manager.calls(['c'], CallMediaType.audio, params)).errorCode,
+        -1203);
+    expect(attempts, isEmpty);
+    expect(GlobalState.instance.groupCall.value, isNull);
+    expect(store.starts, hasLength(3));
   });
 
   test('权限等待期间换账号、收到新来电或代次失效均不发起旧请求', () async {
@@ -519,7 +865,8 @@ void main() {
     };
     final expected = ['g', 'self', CallMediaType.video, ['a', 'b']];
     await manager.calls(['a', 'b'], CallMediaType.video,
-        CallParams(chatGroupId: 'g', roomId: 'old-room', isEphemeralCall: true));
+        CallParams(chatGroupId: 'g', roomId: 'old-room'));
+    expect(store.lastParams!.isEphemeralCall, isTrue);
     expect(starts, [expected]);
     GlobalState.instance.groupCallSession
         .end('ended-call', CallEndReason.noResponse, isCaller: true);

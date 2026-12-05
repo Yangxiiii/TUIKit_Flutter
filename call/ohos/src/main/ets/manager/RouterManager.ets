@@ -2,23 +2,24 @@ import { ViewState, CallRoute } from '../state/ViewState';
 import { GlobalState } from '../state/GlobalState';
 import { Logger } from '../common/utils/Logger';
 
-type RouteListener = (next: CallRoute) => void;
+type RouteListener = (next: CallRoute, unansweredCallId?: string) => void;
+type FlutterPresenter = (route: CallRoute, unansweredCallId?: string) => boolean;
 
 let _routeListener: RouteListener | null = null;
-let flutterPresenter: ((route: CallRoute) => boolean) | null = null;
+let flutterPresenter: FlutterPresenter | null = null;
 
 /** 统一分发通话路由，由宿主选择 Flutter 或原生窗口承载。 */
 export class RouterManager {
   /** Flutter 宿主就绪后注册通话接管回调，销毁时解除绑定。 */
-  static bindFlutterPresenter(presenter: ((route: CallRoute) => boolean) | null): void {
+  static bindFlutterPresenter(presenter: FlutterPresenter | null): void {
     flutterPresenter = presenter;
     const route = ViewState().router;
     if (route !== CallRoute.none) _routeListener?.(route);
   }
 
   /** 只在 Flutter 确认接管时跳过原生窗口。 */
-  static presentInFlutter(route: CallRoute): boolean {
-    return flutterPresenter?.(route) ?? false;
+  static presentInFlutter(route: CallRoute, unansweredCallId?: string): boolean {
+    return flutterPresenter?.(route, unansweredCallId) ?? false;
   }
 
   /** 宿主已就绪时可使用共享的 Flutter 来电横幅。 */
@@ -47,11 +48,12 @@ export class RouterManager {
     }
   }
 
-  static closeView(): void {
+  /** 原生窗口始终关闭，Flutter 可用 SDK 确认的无人接听场次保留只读结果。 */
+  static closeView(unansweredCallId?: string): void {
     ViewState().reset();
     Logger.info('RouterManager: -> none');
     if (_routeListener !== null) {
-      _routeListener(CallRoute.none);
+      _routeListener(CallRoute.none, unansweredCallId);
     }
   }
 

@@ -57,6 +57,18 @@ abstract class TUICallKitPlatform extends PlatformInterface {
   /// 将 SDK 已结束的通话 ID 交给 iOS 系统通话界面收尾。
   void finishVoIPCall(String callId) {}
 
-  /// Android 在已接通的语音场次观察系统电话；空值撤销监听。
+  /// 应用内接听成功后，请求 iOS 撤下匹配的来电横幅。
+  void dismissIncomingVoIP(String callId) {}
+
+  /// 请求加入匹配的 iOS 系统来电；空值表示当前通话不受系统管理。
+  Future<bool?> joinIncomingVoIP(String callId) async => null;
+
+  /// SDK 接听失败时释放匹配的系统接听动作，允许原邀请重试。
+  void failVoIPAnswer(String callId) {}
+
+  /// 等待对应 iOS 系统通话的音频激活，其他平台可直接准备媒体。
+  Future<bool> waitForVoIPAudio(String callId) async => true;
+
+  /// 在符合平台条件的已接通场次观察系统电话，传空值撤销监听。
   void observeSystemPhoneDuring(String? callId) {}
 }

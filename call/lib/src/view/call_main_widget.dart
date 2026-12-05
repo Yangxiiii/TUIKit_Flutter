@@ -296,23 +296,18 @@ class _CallMainWidgetState extends State<CallMainWidget>
             await Permission.check(PermissionType.systemAlertWindow) !=
                 PermissionStatus.granted) {
           if (!mounted || !_canMinimize(callId)) return;
-          final text = AppLocalization.of(context);
-          final openSettings = await AppDialog.showAlert(
-            title: text.resolve(
-                'chat.uikit.callOverlayPermissionTitle', '未开启悬浮窗权限'),
-            content: text.resolve(
-                'chat.uikit.callOverlayPermissionContent', '请前往系统设置开启'),
-            confirmText: text.callGoToSettings,
-            showCancelButton: false,
-            semanticsIdentifier: 'call.overlayPermission',
-            theme: Theme.of(context),
-          );
-          if (openSettings != true || !_canMinimize(callId)) return;
-
-          // 安卓插件打开悬浮窗设置页，并在返回时读取实际授权状态。
+          // 悬浮窗没有运行时弹窗；直接进入系统专用授权页并在返回时核对权限。
           const permission = PermissionType.systemAlertWindow;
-          final permissions = await Permission.request([permission]);
-          if (permissions[permission] != PermissionStatus.granted) return;
+          final status = (await Permission.request([permission]))[permission];
+          if (!mounted || !_canMinimize(callId)) return;
+          if (status == PermissionStatus.permanentlyDenied) {
+            await Permission.showSettingsPrompt(
+              context,
+              permission,
+              isCurrent: () => _canMinimize(callId),
+            );
+          }
+          if (status != PermissionStatus.granted) return;
         }
         // 设置页面停留期间，旧通话可能结束或被另一通电话替换。
         if (_canMinimize(callId)) widget.callbacks?.onShowFloating?.call();

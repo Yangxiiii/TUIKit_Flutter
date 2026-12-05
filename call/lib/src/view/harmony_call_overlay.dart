@@ -1,13 +1,17 @@
 import 'dart:async';
 
+import 'package:app_core/app_core.dart' show ActionGuard;
+import 'package:app_service/app_service.dart' show AppServiceLocator, appLogger;
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show PlatformViewHitTestBehavior;
 import 'package:flutter/services.dart';
-import 'package:tuikit_atomic_x/atomicx.dart' show LoginStore;
+import 'package:tuikit_atomic_x/atomicx.dart' show CallMediaType, LoginStore;
 
+import '../common/utils/error_parser.dart';
 import '../control/harmony_group_control_media.dart';
 import '../manager/call_duration_limit.dart';
+import '../manager/call_manager.dart';
 import '../manager/group_control_lifecycle.dart';
 import '../state/global_state.dart';
 import '../state/group_control_state.dart';
@@ -15,6 +19,7 @@ import '../tui_call_kit.dart';
 import '../tui_call_kit_impl.dart';
 
 import 'call_presentation_theme.dart';
+import 'callview/public/controls/call_audio_output_menu.dart';
 import 'callview/public/controls/single_call_controls.dart';
 import 'callview/public/float/call_compact_widget.dart';
 import 'callview/public/float/call_minimize_button.dart';
@@ -22,9 +27,12 @@ import 'callview/public/float/call_scene.dart';
 import 'callview/public/hint/call_hint_messages.dart';
 import 'callview/public/hint/timer_widget.dart';
 import 'callview/public/multi/group_call_header_actions.dart';
+import 'callview/public/multi/group_call_management_flow.dart';
+import 'callview/public/multi/group_call_recording_action.dart';
 import 'callview/public/multi/group_device_open_dialog.dart';
 import 'callview/public/participant/call_participant_pane.dart';
 import 'component/incoming_banner/incoming_banner_widget.dart';
+import 'harmony_group_call_invitation.dart';
 import 'harmony_group_call_view.dart';
 
 /// 在鸿蒙宿主上用共享 Flutter 组件呈现单聊和多人通话，原生插件持有通话状态。
@@ -51,8 +59,15 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
     'OA_HARMONY_NATIVE_VIDEO',
   );
 
-  /// 最新原生快照。会话标识变化时重置小窗状态。
-  _HarmonyCallSnapshot? _call;
+  /// 最新原生快照，通话内的导航页和管理面板订阅同一来源。
+  final _callState = ValueNotifier<_HarmonyCallSnapshot?>(null);
+  _HarmonyCallSnapshot? get _call => _callState.value;
+
+  /// 群通话在宿主聊天导航之上，独立历史栈承载选人和管理面板。
+  final _groupNavigator = GlobalKey<NavigatorState>();
+
+  /// 无人接听后的新增名单只用于下次重呼，换场或关闭时清空。
+  final Set<String> _retryInvitees = {};
 
   /// SDK 只有开始和结束事件，通话期间轮询设备、资料和网络状态。
   Timer? _poll;
@@ -86,6 +101,9 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
   /// 当前通话中仅显示一个开启确认，超时或换场自动拒绝。
   ({GroupControlDevice device, Completer<bool> response})? _deviceRequest;
 
+  /// 当前通话的菜单锚点和设备事实，只在长按与当前场次存续时保留。
+  ({Rect anchor, bool external, String? current})? _audioMenu;
+
   @override
   void initState() {
     super.initState();
@@ -103,6 +121,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
     _channel.setMethodCallHandler(null);
     _poll?.cancel();
     _clearGroupControl();
+    _callState.dispose();
     super.dispose();
   }
 
@@ -111,8 +130,27 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
     if (state == AppLifecycleState.resumed) unawaited(_read(ready: true));
   }
 
-  /// 开始时立即取一帧，结束时先隐藏旧 UI，再作废在途读操作。
+  /// 处理原生通话展示和消息状态，结束界面时作废在途读操作。
   Future<Object?> _onNativeEvent(MethodCall event) async {
+    if (event.method == 'harmonyCallMessageState') {
+      final data = event.arguments;
+      // 校验原生参数后交给 CallKit 复核登录账号，避免旧窗口更新聊天状态。
+      if (mounted &&
+          data is Map &&
+          data['accountId'] is String &&
+          data['callId'] is String &&
+          data['status'] is String &&
+          data['userData'] is String) {
+        TUICallKitImpl.instance.handleHarmonyCallMessageState(
+          account: data['accountId'] as String,
+          callId: data['callId'] as String,
+          status: data['status'] as String,
+          userData: data['userData'] as String,
+          details: data['details'] is Map ? data['details'] as Map : null,
+        );
+      }
+      return null;
+    }
     if (event.method == 'harmonyToast') {
       final data = event.arguments;
       // 原生事件可能在卸载边缘到达，只有当前页面的有效文字进入根提示层。
@@ -149,9 +187,13 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
     _poll?.cancel();
     _poll = null;
     _clearGroupControl();
+    _finishRecording(_call);
     if (mounted && _call != null) {
+      _closeGroupRoutes();
       setState(() {
-        _call = null;
+        _callState.value = null;
+        _retryInvitees.clear();
+        _audioMenu = null;
       });
     }
   }
@@ -179,11 +221,34 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
         return;
       }
       final next = _HarmonyCallSnapshotCodec.fromMap(data, _call?.group);
-      _startPolling();
+      // 同一展示首次补齐 SDK 通话 ID 时保留预约；真正换场才收尾旧录制。
+      final previous = _call;
+      if (previous != null &&
+          previous.group != null &&
+          !_matchesGroupPresentation(previous, next)) {
+        _closeGroupRoutes();
+        _retryInvitees.clear();
+      }
+      if (previous != null &&
+          (next.unanswered ||
+              next.id != previous.id ||
+              (previous.sdkCallId.isNotEmpty &&
+                  next.sdkCallId.isNotEmpty &&
+                  next.sdkCallId != previous.sdkCallId))) {
+        _finishRecording(previous);
+      }
+      // 结束结果已经冻结，保留页面直到取消、重呼或收到新场次通知。
+      if (next.unanswered) {
+        _poll?.cancel();
+        _poll = null;
+      } else {
+        _startPolling();
+      }
       _syncGroupControl(next);
       if (next != _call) {
         setState(() {
           if (_call?.id != next.id) {
+            _retryInvitees.clear();
             _compact = false;
             _drag = Offset.zero;
             _localInMainView = false;
@@ -196,9 +261,11 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
             // 被叫接听成功后才展开，权限拒绝时保留待接听浮窗。
             _compact = false;
           }
-          _call = next;
+          if (next.unanswered || _call?.id != next.id) _audioMenu = null;
+          _callState.value = next;
         });
       }
+      _startScheduledRecording(next);
       // 快照无变化时也要复核群截止点，挂断失败可在下一次轮询重试。
       _checkDurationLimit(next);
     } on PlatformException catch (error) {
@@ -208,6 +275,84 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
     } finally {
       _reading = false;
     }
+  }
+
+  /// 关闭已结束场次的录制，晚到的开始回包由录制状态负责按结束时刻收尾。
+  void _finishRecording(_HarmonyCallSnapshot? call) {
+    if (call == null || call.group == null) return;
+    final generation = _generation;
+    unawaited(
+      GlobalState.instance.groupCallRecording
+          .end(call.sdkCallId, reservationKey: call.recordingReservationKey)
+          .catchError((Object error, StackTrace stack) {
+            appLogger.error('通话结束保存云端录制片段失败', error: error, stackTrace: stack);
+            if (mounted &&
+                generation == _generation &&
+                (_call == null || _call?.id == call.id)) {
+              AppToast.show('通话已结束，录制保存失败', context: context);
+            }
+          }),
+    );
+  }
+
+  /// 快照必须仍属于有效发起人，等待接听时也可操作本场预约。
+  bool _isRecordingInitiator(_HarmonyCallSnapshot call) {
+    final current = _call;
+    return mounted &&
+        current != null &&
+        current.id == call.id &&
+        (call.sdkCallId.isEmpty || current.sdkCallId == call.sdkCallId) &&
+        (call.roomId.isEmpty || current.roomId == call.roomId) &&
+        !current.unanswered &&
+        current.self.id.isNotEmpty &&
+        current.self.id == call.self.id &&
+        current.self.id == current.group?.inviterId;
+  }
+
+  /// 远端尚未入会时保持预约；接通起点优先读取同场会控，再回退到原生快照。
+  int? _recordingStart(_HarmonyCallSnapshot call) {
+    final remoteJoined = call.group?.members.any(
+      (member) => member.joined && member.id != call.self.id,
+    );
+    if (!call.accepted || remoteJoined != true) return null;
+    final control = GlobalState.instance.groupControl.value;
+    return (control?.callId == call.sdkCallId ? control?.connectedAtMs : null) ??
+        call.connectedAtMs;
+  }
+
+  /// 鸿蒙轮询在全屏和小窗都运行，远端真正入会后启动原场次的预约录制。
+  void _startScheduledRecording(_HarmonyCallSnapshot call) {
+    final recording = GlobalState.instance.groupCallRecording;
+    if (!recording.isScheduled(
+      call.sdkCallId,
+      reservationKey: call.recordingReservationKey,
+    )) {
+      return;
+    }
+    final connectedAtMs = _recordingStart(call);
+    if (connectedAtMs == null) return;
+    CallManager.instance.startScheduledGroupRecording(
+      callId: call.sdkCallId,
+      roomId: call.roomId,
+      connectedAtMs: connectedAtMs,
+      reservationKey: call.recordingReservationKey,
+      isCurrent: () => _isRecordingInitiator(call),
+    );
+  }
+
+  /// 使用当前原生状态提交录制，迟到的点击和提示仍按原场次隔离。
+  Future<void> _toggleRecording(_HarmonyCallSnapshot call) {
+    final current = _call;
+    if (current == null || !_isRecordingInitiator(call)) {
+      return Future<void>.value();
+    }
+    return toggleGroupCallRecording(
+      callId: current.sdkCallId,
+      roomId: current.roomId,
+      connectedAtMs: _recordingStart(current),
+      reservationKey: current.recordingReservationKey,
+      isCurrentInitiator: () => _isRecordingInitiator(current),
+    );
   }
 
   /// 仅本次接通可触发到期挂断，已开始手动结束时等待原请求结果。
@@ -367,6 +512,17 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
       if (mounted) await _read();
     } on PlatformException catch (error) {
       debugPrint('Harmony call action $action: ${error.code}');
+      if (mounted && _call?.id == id) {
+        // 音频菜单操作失败时，在原通话内提示并回读真实设备状态。
+        final message = switch (action) {
+          'selectExternalAudio' => '暂时无法打开系统音频设备选择',
+          'selectEarpiece' => '暂时无法切换至听筒',
+          'selectSpeaker' => '暂时无法切换至扬声器',
+          'speaker' => '暂时无法切换音频输出',
+          _ => null,
+        };
+        if (message != null) AppToast.show(message, context: context);
+      }
       if (mounted) await _read();
     } on MissingPluginException {
       debugPrint(
@@ -374,6 +530,213 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
       );
     } finally {
       _pending.remove('$id:$action');
+    }
+  }
+
+  /// 先打开听筒和扬声器选项，再按原生设备查询结果补充外设入口。
+  Future<void> _showAudioMenu(Rect anchor) async {
+    final call = _call;
+    if (call == null || call.unanswered) return;
+    setState(() => _audioMenu = (anchor: anchor, external: false, current: null));
+    try {
+      final data = await _channel.invokeMapMethod<String, Object?>(
+        'harmonyPresentationAudioOutputs',
+        {'id': call.id},
+      );
+      if (!mounted || _call?.id != call.id || _audioMenu?.anchor != anchor) {
+        return;
+      }
+      setState(() => _audioMenu = (
+        anchor: anchor,
+        external: data?['external'] == true,
+        current: data?['current'] as String?,
+      ));
+    } on PlatformException {
+      // 设备枚举失败时仍可选择内置路由。
+    } on MissingPluginException {
+      // 旧平台实现不提供设备枚举，保留已显示的内置选项。
+    }
+  }
+
+  /// 退出或换场时收起本场路由并完成选人和管理页的 Future。
+  void _closeGroupRoutes() {
+    _groupNavigator.currentState?.popUntil((route) => route.isFirst);
+  }
+
+  /// 等待期允许补齐 SDK ID；一旦确定信令或登录身份，就不能操作其他场次。
+  bool _isCurrentGroupCall(_HarmonyCallSnapshot expected) {
+    final current = _call;
+    return mounted &&
+        current != null &&
+        _matchesGroupPresentation(expected, current) &&
+        LoginStore.shared.loginState.loginUserInfo?.userID == expected.self.id;
+  }
+
+  /// 同一展示可以从振铃转为接通；终态或信令更换时，旧操作和路由一起失效。
+  bool _matchesGroupPresentation(
+    _HarmonyCallSnapshot previous,
+    _HarmonyCallSnapshot current,
+  ) =>
+      current.group != null &&
+      previous.id == current.id &&
+      previous.self.id == current.self.id &&
+      (previous.sdkCallId.isEmpty || previous.sdkCallId == current.sdkCallId) &&
+      previous.unanswered == current.unanswered;
+
+  /// 打开与另外两端相同的成员管理，设备事实和主持权持续来自当前场次。
+  Future<void> _openGroupManagement(
+    BuildContext context,
+    _HarmonyCallSnapshot shown,
+  ) {
+    bool isCurrent() => _isCurrentGroupCall(shown) && !shown.unanswered;
+    GroupControlState? readState() {
+      final state = GlobalState.instance.groupControl.value;
+      return state?.callId == _call?.sdkCallId ? state : null;
+    }
+
+    return GroupCallManagementFlow(
+      context: context,
+      updates: Listenable.merge([_callState, GlobalState.instance.groupControl]),
+      readMembers: () {
+        final call = isCurrent() ? _call! : shown;
+        final group = call.group!;
+        return projectHarmonyGroupMembers(
+          context,
+          group,
+          groupId: call.groupId,
+          inviterOrganization: call.peer.id == group.inviterId
+              ? call.peer.subtitle
+              : '',
+          incoming: call.incoming,
+          unanswered: call.unanswered,
+        );
+      },
+      onRetry: (id) => _inviteGroupMembers(context, _call!, [id]),
+      sessionKey: (this, shown.id),
+      selfId: shown.self.id,
+      isCurrent: isCurrent,
+      readState: readState,
+      readController: () => _groupControl?.controller,
+      isSelfDeviceOn: (device) => device == GroupControlDevice.microphone
+          ? _call!.microphone
+          : _call!.self.cameraOn,
+      closeSelfDevice: (device) async {
+        final submitted = await _channel.invokeMethod<bool>(
+          'harmonyPresentationGroupDevice',
+          {
+            'id': shown.id,
+            'callId': _call!.sdkCallId,
+            'device': device.name,
+            'enabled': false,
+          },
+        );
+        if (submitted != true) throw StateError('关闭设备失败');
+      },
+    ).open();
+  }
+
+  /// 追加邀请复用宿主目录，已加入和待接听的成员都占用名额。
+  Future<void> _pickGroupInvitees(
+    BuildContext context,
+    _HarmonyCallSnapshot shown,
+  ) async {
+    if (!_isCurrentGroupCall(shown) ||
+        (!shown.unanswered && (!shown.accepted || shown.sdkCallId.isEmpty))) {
+      return;
+    }
+    final selected = await pickHarmonyGroupInvitees(
+      context,
+      groupId: shown.groupId,
+      occupied: {
+        shown.self.id,
+        for (final member in shown.group!.members) member.id,
+        if (shown.unanswered) ..._retryInvitees,
+      },
+      isCurrent: () => _isCurrentGroupCall(shown),
+    );
+    if (selected == null || !context.mounted || !_isCurrentGroupCall(shown)) {
+      return;
+    }
+    if (shown.unanswered) {
+      // 超时结果没有活跃信令，选人只修改下次重呼名单。
+      _retryInvitees.addAll(selected);
+      AppToast.show(
+        AppLocalization.of(context).resolve(
+          'chat.uikit.groupCallRetryMembersAdded',
+          '已加入下次呼叫名单',
+        ),
+        context: context,
+      );
+    } else {
+      await _inviteGroupMembers(context, shown, selected);
+    }
+  }
+
+  /// 原生重新核对场次、登录与容量，成功后仍以 SDK 成员快照更新界面。
+  Future<void> _inviteGroupMembers(
+    BuildContext context,
+    _HarmonyCallSnapshot shown,
+    List<String> selected,
+  ) async {
+    final pendingKey = '${shown.id}:invite';
+    if (!_isCurrentGroupCall(shown) ||
+        _call?.accepted != true ||
+        !_pending.add(pendingKey)) {
+      return;
+    }
+    try {
+      final code = await _channel.invokeMethod<int>('harmonyPresentationInvite', {
+        'id': shown.id,
+        'callId': shown.sdkCallId,
+        'accountId': shown.self.id,
+        'userIds': selected,
+      });
+      if (code == 0 || !context.mounted || !_isCurrentGroupCall(shown)) return;
+      final text = AppLocalization.of(context);
+      AppToast.show(
+        ErrorParser.getErrorMessage(code ?? -3301, text) ??
+            text.callFailedToInitiateOrJoinCall,
+        context: context,
+      );
+    } on Object catch (error) {
+      debugPrint('鸿蒙群通话追加邀请失败：${error.runtimeType}');
+      if (context.mounted && _isCurrentGroupCall(shown)) {
+        AppToast.show(
+          AppLocalization.of(context).callFailedToInitiateOrJoinCall,
+          context: context,
+        );
+      }
+    } finally {
+      _pending.remove(pendingKey);
+    }
+  }
+
+  /// 只从当前超时结果发起新场次，失败时保留原结果供再次尝试。
+  Future<void> _retryUnanswered() async {
+    final result = _call;
+    if (result == null ||
+        !result.unanswered ||
+        !_pending.add('${result.id}:retry')) {
+      return;
+    }
+    try {
+      await TUICallKitImpl.instance.retryHarmonyGroupCall(
+        result.groupId,
+        result.video ? CallMediaType.video : CallMediaType.audio,
+        extraUserIds: List.of(_retryInvitees),
+      );
+    } catch (error) {
+      if (mounted && _call?.id == result.id && _call?.unanswered == true) {
+        final text = AppLocalization.of(context);
+        AppToast.show(
+          error is PlatformException && error.code == '-1203'
+              ? text.callCurrentlyOnCallCannotInitiateAnother
+              : '重新呼叫失败，请重试',
+          context: context,
+        );
+      }
+    } finally {
+      _pending.remove('${result.id}:retry');
     }
   }
 
@@ -389,10 +752,12 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
           offstage: call != null && !call.banner && !_compact,
           child: widget.child,
         ),
-        // 仅在通话层固定配色，底层页面继续继承全局外观。
+        // 通话层在导航器之外挂载，独立 Overlay 承载设备提示，底层聊天仍使用自己的导航。
         if (call != null)
-          CallPresentationTheme(
-            builder: (context) => _buildPresentation(context, call),
+          Overlay.wrap(
+            child: CallPresentationTheme(
+              builder: (context) => _buildPresentation(context, call),
+            ),
           ),
       ],
     );
@@ -428,9 +793,38 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
           )
         else if (_compact)
           _buildCompact(context, call)
+        else if (call.group != null)
+          HeroControllerScope.none(
+            child: Navigator(
+              key: _groupNavigator,
+              onGenerateRoute: (settings) => MaterialPageRoute<void>(
+                settings: settings,
+                builder: (context) => ValueListenableBuilder(
+                  valueListenable: _callState,
+                  builder: (context, current, _) => current?.group == null
+                      ? const SizedBox.shrink()
+                      : _buildFull(context, current!),
+                ),
+              ),
+            ),
+          )
         else
           _buildFull(context, call),
-        // 设备确认显示时阻挡通话层上的其他操作。
+        // 菜单锚定在扬声器上方，设备确认仍位于通话层顶端。
+        if (_audioMenu case final menu?)
+          Positioned.fill(
+            child: CallAudioOutputMenu(
+              anchor: menu.anchor,
+              speakerOn: call.speaker,
+              externalAvailable: menu.external,
+              current: menu.current,
+              onDismiss: () => setState(() => _audioMenu = null),
+              onSelect: (action) {
+                setState(() => _audioMenu = null);
+                unawaited(_act(action));
+              },
+            ),
+          ),
         if (_deviceRequest case final request?)
           _buildDeviceRequest(context, request.device, request.response),
       ],
@@ -439,6 +833,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
 
   /// 共享全屏布局仅注入原生状态和腾讯视频层。
   Widget _buildFull(BuildContext context, _HarmonyCallSnapshot call) {
+    final recording = GlobalState.instance.groupCallRecording;
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle.light,
       child: Material(
@@ -449,9 +844,22 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
             // 多人继续使用宫格、主画面和共享按钮，媒体由鸿蒙纹理提供。
             if (call.group case final group?)
               ListenableBuilder(
-                listenable: GlobalState.instance.groupControl,
+                listenable: Listenable.merge([
+                  GlobalState.instance.groupControl,
+                  recording,
+                ]),
                 builder: (context, _) {
                   final control = GlobalState.instance.groupControl.value;
+                  final currentControl =
+                      control?.callId == call.sdkCallId ? control : null;
+                  final canRecord =
+                      _isRecordingInitiator(call) &&
+                      recording.canToggle(
+                        call.sdkCallId,
+                        call.roomId,
+                        _recordingStart(call),
+                        reservationKey: call.recordingReservationKey,
+                      );
                   return HarmonyGroupCallView(
                     groupId: call.groupId,
                     key: ValueKey(call.id),
@@ -469,7 +877,18 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
                     camera: call.self.cameraOn,
                     videoBuilder: (id) => _participantVideo(call, id),
                     onAction: _groupAction,
-                    control: control?.callId == call.sdkCallId ? control : null,
+                    control: currentControl,
+                    unanswered: call.unanswered,
+                    onRetry: call.unanswered ? _retryUnanswered : null,
+                    onManage: () => _openGroupManagement(context, call),
+                    onAudioOutput: _showAudioMenu,
+                    recording: recording.isRecording(call.sdkCallId),
+                    recordingScheduled: recording.isScheduled(
+                      call.sdkCallId,
+                      reservationKey: call.recordingReservationKey,
+                    ),
+                    recordingPending: recording.isPending(call.sdkCallId),
+                    onRecord: canRecord ? () => _toggleRecording(call) : null,
                   );
                 },
               )
@@ -497,6 +916,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
                   onSpeaker: () => _act('speaker'),
                   onCamera: () => _act('camera'),
                   onFlip: () => _act('flip'),
+                  onAudioOutput: _showAudioMenu,
                 ),
                 hint: _buildHint(context, call),
                 timer: call.accepted
@@ -515,9 +935,14 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
               GroupCallHeaderActions(
                 incoming: call.incoming,
                 showMinimize: true,
-                showInvite: false,
-                inviteEnabled: false,
+                showInvite: !call.incoming,
+                inviteEnabled: call.sdkCallId.isNotEmpty || call.unanswered,
                 onMinimize: () => setState(() => _compact = true),
+                onInvite: () => AppServiceLocator.get<ActionGuard>()
+                    .throttleAsync<void>(
+                      ('call.harmony.group.picker', this, call.id),
+                      () => _pickGroupInvitees(context, call),
+                    ),
               )
             else
               CallMinimizeButton(
@@ -577,28 +1002,46 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
                   child: _buildCompactVideo(call),
                 )
               : CallCompactAudioSurface(
-                  child: CallCompactAudioContent(
-                    id: call.peer.id,
-                    name: AppUserAvatarScope.personName(
-                      context,
-                      call.peer.id,
-                      fallback: call.peer.name,
-                    ),
-                    avatarUrl: call.peer.avatarUrl,
-                    incoming: call.incoming,
-                    duration: call.accepted ? call.duration : null,
-                    onWaitingAction: () {
-                      // 卡片更新前的旧手势不能影响新通话或已接通的通话。
-                      if (_call?.id == call.id && _call?.accepted == false) {
-                        unawaited(_act(call.incoming ? 'accept' : 'end'));
-                      }
-                    },
-                  ),
+                  child: call.unanswered
+                      ? _buildUnansweredCompact(context, call)
+                      : CallCompactAudioContent(
+                          id: call.peer.id,
+                          name: AppUserAvatarScope.personName(
+                            context,
+                            call.peer.id,
+                            fallback: call.peer.name,
+                          ),
+                          avatarUrl: call.peer.avatarUrl,
+                          incoming: call.incoming,
+                          duration: call.accepted ? call.duration : null,
+                          onWaitingAction: () {
+                            // 卡片更新前的旧手势不能影响新通话或已接通的通话。
+                            if (_call?.id == call.id && _call?.accepted == false) {
+                              unawaited(_act(call.incoming ? 'accept' : 'end'));
+                            }
+                          },
+                        ),
                 ),
         ),
       ),
     );
   }
+
+  /// 小窗继续使用主叫头像和静态结果，点击可恢复完整重呼页。
+  Widget _buildUnansweredCompact(BuildContext context, _HarmonyCallSnapshot call) => Column(
+    mainAxisAlignment: MainAxisAlignment.center,
+    children: [
+      AppUserAvatar(
+        userId: call.self.id,
+        name: call.self.name,
+        url: call.self.avatarUrl,
+        size: 36,
+      ),
+      const SizedBox(height: 8),
+      Text('呼叫超时',
+        style: TextStyle(fontSize: 12, color: context.appColors.textPrimary)),
+    ],
+  );
 
   /// 等待接听时只显示本机，接通后保留当前主次画面顺序。
   Widget _buildCompactVideo(_HarmonyCallSnapshot call) {
@@ -694,11 +1137,13 @@ class _HarmonyVideo extends StatelessWidget {
 typedef _HarmonyCallSnapshot = ({
   String id,
   String sdkCallId,
+  String roomId,
   String groupId,
   int connectedAtMs,
   bool banner,
   bool video,
   bool accepted,
+  bool unanswered,
   bool incoming,
   bool microphone,
   bool speaker,
@@ -711,6 +1156,9 @@ typedef _HarmonyCallSnapshot = ({
 });
 
 extension _HarmonyCallSnapshotCodec on _HarmonyCallSnapshot {
+  /// 原生展示 ID 在等待和接通间保持一致，可用于尚无 SDK ID 的预约。
+  String get recordingReservationKey => 'harmony:$id';
+
   /// 平台通道只传输基本值，转换后交给共享界面。
   static _HarmonyCallSnapshot fromMap(
     Map<String, Object?> map,
@@ -718,11 +1166,13 @@ extension _HarmonyCallSnapshotCodec on _HarmonyCallSnapshot {
   ) => (
     id: map['id'] as String,
     sdkCallId: map['callId'] as String? ?? '',
+    roomId: map['roomId'] as String? ?? '',
     groupId: map['groupId'] as String? ?? '',
     connectedAtMs: (map['connectedAtMs'] as num?)?.toInt() ?? 0,
-    banner: map['banner'] == true,
+    banner: map['banner'] == true && map['unanswered'] != true,
     video: map['video'] == true,
-    accepted: map['accepted'] == true,
+    accepted: map['accepted'] == true && map['unanswered'] != true,
+    unanswered: map['unanswered'] == true,
     incoming: map['incoming'] == true,
     microphone: map['microphone'] == true,
     speaker: map['speaker'] == true,

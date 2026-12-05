@@ -39,15 +39,15 @@
     { "name": "TUICallKit_User_Exceed_Limit", "value": "当前通话最多支持 9 人同时在线" },
     { "name": "TUICallKit_have_new_invitation", "value": "您有一个新的通话" },
 
-    { "name": "TUICallKit_FailedToGetCameraPermission_Title", "value": "相机权限未开启" },
-    { "name": "TUICallKit_FailedToGetCameraPermission_Tips", "value": "相机权限未开启，无法开启视频通话，前往「设置 > %s」中打开相机权限" },
-    { "name": "TUICallKit_FailedToGetCameraPermission_Later", "value": "以后再说" },
-    { "name": "TUICallKit_FailedToGetCameraPermission_Enable", "value": "去开启" },
+    { "name": "TUICallKit_FailedToGetCameraPermission_Title", "value": "摄像头权限未开启" },
+    { "name": "TUICallKit_FailedToGetCameraPermission_Tips", "value": "无法使用视频功能，请前往系统设置开启摄像头权限。" },
+    { "name": "TUICallKit_FailedToGetCameraPermission_Later", "value": "暂不开启" },
+    { "name": "TUICallKit_FailedToGetCameraPermission_Enable", "value": "前往设置" },
 
     { "name": "TUICallKit_FailedToGetMicrophonePermission_Title", "value": "麦克风权限未开启" },
-    { "name": "TUICallKit_FailedToGetMicrophonePermission_Tips", "value": "麦克风权限未开启，无法开启音视频通话，前往「设置 > %s」中打开麦克风权限" },
-    { "name": "TUICallKit_FailedToGetMicrophonePermission_Later", "value": "以后再说" },
-    { "name": "TUICallKit_FailedToGetMicrophonePermission_Enable", "value": "去开启" },
+    { "name": "TUICallKit_FailedToGetMicrophonePermission_Tips", "value": "无法使用语音功能，请前往系统设置开启麦克风权限。" },
+    { "name": "TUICallKit_FailedToGetMicrophonePermission_Later", "value": "暂不开启" },
+    { "name": "TUICallKit_FailedToGetMicrophonePermission_Enable", "value": "前往设置" },
 
     { "name": "TUICallKit_unmuted", "value": "麦克风已开" },
     { "name": "TUICallKit_muted", "value": "麦克风已关" },

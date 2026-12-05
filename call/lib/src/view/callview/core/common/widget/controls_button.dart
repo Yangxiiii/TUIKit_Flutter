@@ -13,6 +13,7 @@ class ControlsButton extends StatelessWidget {
     this.semanticsIdentifier,
     this.tips = "",
     this.onTap,
+    this.onLongPress,
     this.imgHeight = 0,
     this.imgOffsetX = 0,
     this.imgOffsetY = 0,
@@ -55,6 +56,8 @@ class ControlsButton extends StatelessWidget {
   final double imgOffsetY;
   final String tips;
   final GestureTapCallback? onTap;
+  /// 扬声器可在原按钮上长按打开输出源菜单。
+  final GestureLongPressCallback? onLongPress;
   final Color? textColor;
   final bool? useAnimation;
   final Duration duration;
@@ -97,11 +100,12 @@ class ControlsButton extends StatelessWidget {
               clipBehavior: Clip.antiAlias,
               child: InkWell(
                 onTap: onTap,
+                onLongPress: onLongPress,
                 child: Semantics(
                     identifier: semanticsIdentifier,
                     label: tips,
                     button: true,
-                    enabled: onTap != null,
+                    enabled: onTap != null || onLongPress != null,
                     child: SizedBox.square(
                         dimension: dimension,
                         child: icon != null

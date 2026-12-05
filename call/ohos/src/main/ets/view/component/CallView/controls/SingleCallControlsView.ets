@@ -37,6 +37,7 @@ import {
 } from '@tencentcloud/atomicxcore';
 import { ControlsButton } from '../../../../common/widgets/ControlsButton';
 import { CallViewAudioRoutePicker } from './audioRoutePicker/CallViewAudioRoutePicker';
+import { VideoAudioRoutePicker } from '../../../../components/plugin/VideoAudioRoutePicker';
 import { CallKitBundle } from '../../../../common/CallKitBundle';
 import { TUICallKitLocalize } from '../../../../common/Localized';
 import { CallConstants } from '../../../../common/CallConstants';
@@ -358,7 +359,11 @@ export struct SingleCallControlsView {
 
   @Builder
   audioRoutePicker() {
-    CallViewAudioRoutePicker({ deviceState: this.deviceState });
+    if (this.mediaType === CallMediaType.video) {
+      VideoAudioRoutePicker()
+    } else {
+      CallViewAudioRoutePicker({ deviceState: this.deviceState });
+    }
   }
 
   /** Flutter `_getSwitchCameraButton` — large 60vp icon, used in videoWaitingCaller. */

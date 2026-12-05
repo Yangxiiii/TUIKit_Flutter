@@ -54,7 +54,7 @@ class InviteUserCallbacks {
   const InviteUserCallbacks({this.onShowCalling});
 }
 
-/// 以单一浮层协调通话、来电横幅与小窗，权限返回后核对邀请仍有效。
+/// 以单一浮层协调通话、来电横幅与小窗，权限提示只负责引导系统设置。
 class CallPageRouter {
   /// 每次浮层关闭后换键，防止同一帧的新浮层继承上一场的导航栈。
   GlobalKey<NavigatorState> _callNavigatorKey = GlobalKey<NavigatorState>();
@@ -684,36 +684,12 @@ class CallPageRouter {
     );
   }
 
-  /// 拒绝权限时只结束触发提示的旧邀请，不能拒绝权限弹窗期间新到达的通话。
-  Future<void> handleNoPermissionAndEndCall(
-      {PermissionType type = PermissionType.microphone}) async {
-    final blockedCallId = CallStore.shared.state.activeCall.value.callId;
-    await showMediaPermissionAlert(type, beforeOpenSettings: () async {
-      final current = CallStore.shared.state.activeCall.value;
-      final self = CallStore.shared.state.selfInfo.value;
-      if (blockedCallId.isEmpty ||
-          current.callId != blockedCallId ||
-          self.status != CallParticipantStatus.waiting) {
-        return;
-      }
-      if (current.inviterId == self.id) {
-        await CallStore.shared.hangup();
-      } else {
-        await CallStore.shared.reject();
-      }
-    });
-  }
-
-  /// 展示媒体权限及系统设置入口；需要随提示收尾的来电在跳转前完成。
-  Future<void> showMediaPermissionAlert(
-    PermissionType type, {
-    Future<void> Function()? beforeOpenSettings,
-  }) async {
+  /// 引导开启媒体权限，系统设置的跳转结果只决定是否需要展示手动操作指引。
+  Future<void> showMediaPermissionAlert(PermissionType type) async {
     final overlay = _navigatorGetter()?.overlay;
     if (overlay == null || !overlay.mounted) return;
     final camera = type == PermissionType.camera;
     final goSettings = await _showPermissionAlert(overlay, camera: camera);
-    await beforeOpenSettings?.call();
     if (goSettings && !await Permission.openAppSettings() && overlay.mounted) {
       await _showPermissionAlert(overlay, camera: camera, settingsFailed: true);
     }
@@ -732,35 +708,37 @@ class CallPageRouter {
 
     // 权限提示单独插入宿主浮层，需在同样的通话主题下读取颜色。
     Widget buildAlert(BuildContext context) {
+      if (!settingsFailed) {
+        return Material(
+          color: context.appColors.scrim.withValues(alpha: .7),
+          child: Permission.buildSettingsPrompt(
+            context,
+            camera ? PermissionType.camera : PermissionType.microphone,
+            semanticsIdentifier: 'call.permission',
+            onCancel: () => finish(false),
+            onConfirm: () => finish(true),
+          ),
+        );
+      }
       // 无法跳转设置时改为手动开启指引，且不再提供跳转按钮。
       final text = AppLocalization.of(context);
       final device = camera ? 'camera' : 'microphone';
-      final title = settingsFailed
-          ? text.resolve('chat.uikit.callSettingsFailedTitle', '无法自动跳转')
-          : text.resolve('chat.uikit.callPermissionTitle.$device',
-              camera ? '摄像头权限未开启' : '麦克风权限未开启');
       final guide = Platform.isIOS ? 'ios' : 'android';
-      final content = settingsFailed
-          ? text.resolve(
-              'chat.uikit.callSettingsGuide.$device.$guide',
-              camera
-                  ? '抱歉，系统未能自动为您打开设置页面。请手动前往系统设置，找到并允许本应用访问摄像头。\n\n操作指引：打开设置→应用管理，找到应用名称→权限，开启摄像头权限。'
-                  : '抱歉，系统未能自动为您打开设置页面。请手动前往系统设置，找到并允许本应用访问麦克风。\n\n操作指引：打开手机设置→应用管理，找到应用名称→权限，开启麦克风权限。')
-          : text.resolve('chat.uikit.callPermissionContent.$device',
-              camera ? '无法使用视频功能，请前往系统设置开启摄像头权限。' : '无法使用语音功能，请前往系统设置开启麦克风权限。');
+      final content = text.resolve(
+          'chat.uikit.callSettingsGuide.$device.$guide',
+          camera
+              ? '抱歉，系统未能自动为您打开设置页面。请手动前往系统设置，找到并允许本应用访问摄像头。\n\n操作指引：打开设置→应用管理，找到应用名称→权限，开启摄像头权限。'
+              : '抱歉，系统未能自动为您打开设置页面。请手动前往系统设置，找到并允许本应用访问麦克风。\n\n操作指引：打开手机设置→应用管理，找到应用名称→权限，开启麦克风权限。');
       return Material(
         color: context.appColors.scrim.withValues(alpha: .7),
         child: AppAlertDialog(
-            title: title,
+            title: text.resolve('chat.uikit.callSettingsFailedTitle', '无法自动跳转'),
             content: content,
             semanticsIdentifier: 'call.permission',
             cancelText: text.resolve('chat.uikit.callPermissionLater', '暂不开启'),
-            confirmText: settingsFailed
-                ? text.resolve('chat.uikit.callUnderstood', '我知道了')
-                : text.callGoToSettings,
-            showCancelButton: !settingsFailed,
-            onCancel: () => finish(false),
-            onConfirm: () => finish(!settingsFailed)),
+            confirmText: text.resolve('chat.uikit.callUnderstood', '我知道了'),
+            showCancelButton: false,
+            onConfirm: () => finish(false)),
       );
     }
 

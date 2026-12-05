@@ -1,5 +1,3 @@
-import 'package:app_core/app_core.dart';
-import 'package:app_service/app_service.dart';
 import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
@@ -11,6 +9,7 @@ import '../hint/timer_widget.dart';
 import '../participant/call_video_view.dart';
 import 'group_camera_capability.dart';
 import 'group_call_controls.dart';
+import 'group_call_recording_action.dart';
 import 'group_call_scene.dart';
 import 'group_call_member.dart';
 import 'group_call_management_flow.dart';
@@ -123,14 +122,25 @@ class _CallGridWidgetState extends State<CallGridWidget> {
       final cameraOn = control?.cameraOn ?? self.isCameraOpened;
       final ended = snapshot?.ended ?? false;
       final connected = !ended && self.status == CallParticipantStatus.accept;
-      // 被叫本地 SDK 时钟可能从重入重新开始，录像偏移必须使用整场通话的起点。
+      // 录制权限绑定 SDK 发起人；主持权交接不会转移录制入口。
+      final isInitiator = self.id.isNotEmpty && call.inviterId == self.id;
       final recording = GlobalState.instance.groupCallRecording;
-      final recordingStart = control?.connectedAtMs;
-      final isRecording = recording.isRecording(call.callId);
+      final reservationKey =
+          GlobalState.instance.groupCallSession.recordingReservationKey;
+      final recordingStart = _recordingStart(call, self);
+      final recordingScheduled = recording.isScheduled(
+        call.callId,
+        reservationKey: reservationKey,
+      );
       final canRecord =
-          recording.available &&
-          call.callId.isNotEmpty &&
-          (isRecording || recordingStart != null);
+          isInitiator &&
+          !ended &&
+          recording.canToggle(
+            call.callId,
+            call.roomId,
+            recordingStart,
+            reservationKey: reservationKey,
+          );
       final incoming =
           !ended &&
           call.inviterId != self.id &&
@@ -147,13 +157,15 @@ class _CallGridWidgetState extends State<CallGridWidget> {
       return GroupCallScene(
         key: ValueKey(snapshot?.callId ?? call.callId),
         title: title,
-        status: connected
+        status: connected && !recordingScheduled
             ? const TimerWidget(fontSize: 12)
             : Text(
                 ended
                     ? snapshot?.canRetry == true
                           ? '呼叫超时，无人接听'
                           : '通话已结束'
+                    : recordingScheduled
+                    ? const TimerWidget().formatDuration(0)
                     : incoming
                     ? '等待接听'
                     : '正在呼叫…',
@@ -186,6 +198,7 @@ class _CallGridWidgetState extends State<CallGridWidget> {
             : const SizedBox.shrink(),
         onRetry: !ended && call.callId.isNotEmpty ? _invite : null,
         controls: GroupCallControls(
+          video: call.mediaType == CallMediaType.video,
           incoming: incoming,
           connected: connected,
           ended: ended,
@@ -216,10 +229,12 @@ class _CallGridWidgetState extends State<CallGridWidget> {
             self.id,
             GroupControlDevice.camera,
           ),
-          recording: isRecording,
+          showRecording: isInitiator,
+          recording: recording.isRecording(call.callId),
+          recordingScheduled: recordingScheduled,
           recordingPending: recording.isPending(call.callId),
           onRecord: canRecord
-              ? () => _toggleRecording(call.callId, recordingStart)
+              ? () => _toggleRecording(call.callId, reservationKey)
               : null,
           canFlip: connected && cameraOn && (_cameraCount ?? 0) > 1,
           onEnd: () => _end(incoming: incoming, connected: connected),
@@ -242,42 +257,44 @@ class _CallGridWidgetState extends State<CallGridWidget> {
     },
   );
 
-  /// 保存云端录制片段，换场或旧页面离开时不再显示关联提示。
-  Future<void> _toggleRecording(String callId, int? connectedAtMs) {
+  /// 发起人尚在等待时只允许预约，接通后读取同场时间作为片段偏移的起点。
+  int? _recordingStart(CallInfo call, CallParticipantInfo self) =>
+      self.status != CallParticipantStatus.accept
+          ? null
+          : _control?.connectedAtMs ??
+              (call.startTime > 0 ? call.startTime : null);
+
+  /// 同一展示代次允许 SDK 补齐通话 ID，点击时读取最新通话及房间信息。
+  Future<void> _toggleRecording(String expectedCallId, String? reservationKey) {
     final epoch = CallManager.instance.sessionEpoch;
-    bool isCurrent() =>
-        mounted &&
-        epoch == CallManager.instance.sessionEpoch &&
-        (widget.isCurrentPresentation?.call() ?? true) &&
-        GlobalState.instance.groupCall.value?.ended != true &&
-        CallStore.shared.state.activeCall.value.callId == callId &&
-        CallStore.shared.state.selfInfo.value.status ==
-            CallParticipantStatus.accept;
-    return AppServiceLocator.get<ActionGuard>().singleFlight(
-      ('tim.call.recording', epoch, callId),
-      () async {
-        // 请求和结果提示共用守卫，快速重复点击也只产生一次提示。
-        if (!isCurrent()) return;
-        final recording = GlobalState.instance.groupCallRecording;
-        final stopping = recording.isRecording(callId);
-        try {
-          final finished = await recording.toggle(
-            callId: callId,
-            connectedAtMs: connectedAtMs,
-          );
-          if (finished && isCurrent()) AppToast.show('录制完成');
-        } catch (error, stack) {
-          appLogger.error('保存云端录制片段失败', error: error, stackTrace: stack);
-          if (isCurrent()) {
-            AppToast.show(stopping ? '结束录制失败，请重试' : '开始录制失败，请重试');
-          }
-        }
+    final state = CallStore.shared.state;
+    final active = state.activeCall.value;
+    return toggleGroupCallRecording(
+      callId: active.callId,
+      roomId: active.roomId,
+      connectedAtMs: _recordingStart(active, state.selfInfo.value),
+      reservationKey: reservationKey,
+      isCurrentInitiator: () {
+        final call = state.activeCall.value;
+        final self = state.selfInfo.value;
+        return mounted &&
+            epoch == CallManager.instance.sessionEpoch &&
+            (widget.isCurrentPresentation?.call() ?? true) &&
+            GlobalState.instance.groupCall.value?.ended != true &&
+            GlobalState.instance.groupCallSession.recordingReservationKey ==
+                reservationKey &&
+            (expectedCallId.isEmpty || expectedCallId == call.callId) &&
+            call.callId == active.callId &&
+            call.roomId == active.roomId &&
+            self.status != CallParticipantStatus.none &&
+            self.id.isNotEmpty &&
+            self.id == call.inviterId;
       },
     );
   }
 
   /// 导航和会控交互统一绑定当前浮层，确认返回后仍由编排层复核代次与策略。
-  GroupCallManagementFlow _management() => GroupCallManagementFlow(
+  GroupCallManagementFlow _management() => GroupCallManagementFlow.flutter(
     context: context,
     updates: _updates,
     readMembers: () => _members(context),
@@ -340,7 +357,12 @@ class _CallGridWidgetState extends State<CallGridWidget> {
   Future<void> _retry() async {
     final result = await CallManager.instance.retryGroupCall();
     if (mounted && result.errorCode != 0) {
-      AppToast.show('发起通话失败（${result.errorCode}），请重试');
+      final text = AppLocalization.of(context);
+      AppToast.show(
+        result.errorCode == -1203
+            ? text.callCurrentlyOnCallCannotInitiateAnother
+            : '发起通话失败（${result.errorCode}），请重试',
+      );
     }
   }
 }

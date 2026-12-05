@@ -39,15 +39,15 @@
     { "name": "TUICallKit_User_Exceed_Limit", "value": "Up to 9 people are supported in a single call" },
     { "name": "TUICallKit_have_new_invitation", "value": "You have a new call" },
 
-    { "name": "TUICallKit_FailedToGetCameraPermission_Title", "value": "No access to camera" },
-    { "name": "TUICallKit_FailedToGetCameraPermission_Tips", "value": "Camera permission not enabled, unable to start video call. Go to Settings > %s to enable camera permission" },
-    { "name": "TUICallKit_FailedToGetCameraPermission_Later", "value": "Later" },
-    { "name": "TUICallKit_FailedToGetCameraPermission_Enable", "value": "Authorize Now" },
+    { "name": "TUICallKit_FailedToGetCameraPermission_Title", "value": "Camera access is off" },
+    { "name": "TUICallKit_FailedToGetCameraPermission_Tips", "value": "Turn on camera access in system settings to use video." },
+    { "name": "TUICallKit_FailedToGetCameraPermission_Later", "value": "Not now" },
+    { "name": "TUICallKit_FailedToGetCameraPermission_Enable", "value": "Go to Settings" },
 
-    { "name": "TUICallKit_FailedToGetMicrophonePermission_Title", "value": "No access to microphone" },
-    { "name": "TUICallKit_FailedToGetMicrophonePermission_Tips", "value": "Microphone permission not enabled, unable to start audio/video call. Go to Settings > %s to enable microphone permission" },
-    { "name": "TUICallKit_FailedToGetMicrophonePermission_Later", "value": "Later" },
-    { "name": "TUICallKit_FailedToGetMicrophonePermission_Enable", "value": "Authorize Now" },
+    { "name": "TUICallKit_FailedToGetMicrophonePermission_Title", "value": "Microphone access is off" },
+    { "name": "TUICallKit_FailedToGetMicrophonePermission_Tips", "value": "Turn on microphone access in system settings to use audio." },
+    { "name": "TUICallKit_FailedToGetMicrophonePermission_Later", "value": "Not now" },
+    { "name": "TUICallKit_FailedToGetMicrophonePermission_Enable", "value": "Go to Settings" },
 
     { "name": "TUICallKit_unmuted", "value": "Microphone on" },
     { "name": "TUICallKit_muted", "value": "Microphone off" },

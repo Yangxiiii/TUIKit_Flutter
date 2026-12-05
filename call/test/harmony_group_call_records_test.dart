@@ -1,0 +1,236 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tencent_calls_uikit/src/manager/group_call_attendance_tracker.dart';
+import 'package:tencent_calls_uikit/src/manager/group_call_result_tracker.dart';
+import 'package:tencent_calls_uikit/src/manager/harmony_group_call_records.dart';
+import 'package:tencent_calls_uikit/src/state/group_call_metadata.dart';
+import 'package:tencent_calls_uikit/src/state/group_call_snapshot.dart';
+
+void main() {
+  const attempt = '0123456789abcdef0123456789abcdef';
+  final data = GroupCallMetadata.withAttempt('', attempt);
+  var account = 'peer';
+  late ValueNotifier<String?> accepted;
+  late List<GroupCallResultReport> reports;
+  late List<GroupCallAttendanceReport> attendance;
+  late HarmonyGroupCallRecords records;
+
+  setUp(() {
+    account = 'peer';
+    accepted = ValueNotifier(null);
+    attendance = [];
+    reports = [];
+    records = HarmonyGroupCallRecords(
+      () => account,
+      accepted,
+      GroupCallAttendanceTracker(
+        onError: (e, s) => Error.throwWithStackTrace(e, s),
+      )..setHandler((report) async => attendance.add(report)),
+    );
+    records.results.setHandler((report) async => reports.add(report));
+  });
+  tearDown(() {
+    records.clear();
+    records.results.dispose();
+    accepted.dispose();
+  });
+
+  Future<void> open(
+    String group, {
+    bool rejoin = false,
+    String id = 'room-call',
+    String? userData,
+  }) => records.handle(account, id, 'groupBegin', userData ?? data, {
+    'atMs': 1000,
+    'caller': 'caller',
+    'group': group,
+    'invitees': ['peer', 'other'],
+    'video': true,
+    'rejoin': rejoin,
+  });
+  Future<void> progress(
+    int second, {
+    List<String> joined = const [],
+    String id = 'room-call',
+  }) => records.handle(account, id, 'groupProgress', '', {
+    'atMs': second * 1000,
+    'joined': joined,
+    'waiting': [],
+    'connected': true,
+    'room': 'sdk-room',
+  });
+  Future<void> finish(
+    int second,
+    int reason, {
+    String id = 'room-call',
+    String user = 'peer',
+  }) => records.handle(account, id, 'groupResult', '', {
+    'atMs': second * 1000,
+    'reason': reason,
+    'user': user,
+  });
+
+  for (final group in ['group', '']) {
+    test('群标识「$group」本人等待到期与通用结束码合并为未接听', () async {
+      await open(group);
+      await finish(46, 9);
+      expect(reports.single.outcome, GroupCallResultOutcome.unanswered);
+      await open(group, id: 'legacy', userData: '');
+      records.signals.onReceiveNewInvitation('signal', 'caller', group, [
+        'peer',
+      ], '{"businessID":"rtc_call","call_id":"legacy"}');
+      records.signals.onInvitationTimeout('signal', ['peer']);
+      await finish(8, 1, id: 'legacy');
+      expect(reports.last.outcome, GroupCallResultOutcome.unanswered);
+      await open(group, id: 'native-missed', userData: '');
+      await records.handle(account, 'native-missed', 'groupResult', '', {
+        'atMs': 9000, 'reason': 0, 'missed': true, 'user': account,
+      });
+      expect(reports.last.outcome, GroupCallResultOutcome.unanswered);
+      await open(group, id: 'early-error');
+      records.signals.onInvitationTimeout('legacy', ['peer']);
+      await finish(7, 9, id: 'early-error');
+      expect(reports.last.outcome, GroupCallResultOutcome.interrupted);
+      await open(group, id: 'cancelled');
+      await finish(47, 6, id: 'cancelled');
+      expect(reports.last.outcome, GroupCallResultOutcome.cancelled);
+    });
+
+    test('群标识「$group」使用同一个邀请和个人时长，离场期间不累计', () async {
+      await open(group);
+      expect(accepted.value, isNull);
+      await progress(4);
+      expect(accepted.value, attempt);
+      await finish(7, 1);
+      await finish(8, 1);
+      expect(accepted.value, isNull);
+      expect(reports.single.durationSeconds, 3);
+      expect(reports.single.reporterId, account);
+      expect(reports.single.groupId, group);
+      expect(reports.single.outcome, GroupCallResultOutcome.completed);
+      await open(group, rejoin: true, userData: '');
+      await progress(12);
+      await finish(15, 9);
+      expect(reports.last.outcome, GroupCallResultOutcome.interrupted);
+      expect(reports.last.durationSeconds, 6);
+      expect(reports.last.revision, 2);
+      expect(reports.last.attemptId, attempt);
+    });
+
+    test('群标识「$group」未接通的全部结束原因和跨设备接听', () async {
+      for (final (reason, outcome) in [
+        (2, GroupCallResultOutcome.rejected),
+        (8, GroupCallResultOutcome.rejected),
+        (3, GroupCallResultOutcome.unanswered),
+        (4, GroupCallResultOutcome.unanswered),
+        (5, GroupCallResultOutcome.busy),
+        (6, GroupCallResultOutcome.cancelled),
+        (0, GroupCallResultOutcome.interrupted),
+      ]) {
+        final id = 'call-$reason';
+        await open(group, id: id, userData: '');
+        await finish(2, reason, id: id);
+        expect(reports.last.outcome, outcome);
+        expect(reports.last.durationSeconds, 0);
+        expect(reports.last.attemptId, isNull);
+      }
+      await open(group);
+      await finish(2, 7);
+      expect(reports, hasLength(7));
+    });
+  }
+
+  test('无初始邀请的群成员中途加入只接收定向参会，旧场和换号不产生个人报告', () async {
+    await open('group', rejoin: true);
+    await progress(2);
+    await finish(3, 1);
+    expect(reports, isEmpty);
+    await open('group');
+    await progress(4, id: 'old');
+    await finish(5, 6, id: 'old');
+    expect(accepted.value, isNull);
+    records.clear();
+    account = 'another';
+    await finish(7, 2);
+    expect(reports, isEmpty);
+  });
+
+  test('主叫保留不同被叫的已知邀请结果，同成员旧场拒接不覆盖本场结果', () async {
+    account = 'caller';
+    await open('group');
+    records.signals.onInviteeRejected(
+      'different',
+      'peer',
+      '{"businessID":"rtc_call","line_busy":1}',
+    );
+    records.signals.onInviteeRejected(
+      'room-call',
+      'peer',
+      '{"businessID":"rtc_call","line_busy":1}',
+    );
+    records.signals.onInviteeRejected(
+      'old',
+      'peer',
+      '{"businessID":"rtc_call","call_id":"old"}',
+    );
+    await finish(3, 2, user: 'other');
+    expect(
+      reports.single.invitationResults['peer'],
+      GroupCallMemberStatus.busy,
+    );
+    expect(
+      reports.single.invitationResults['other'],
+      GroupCallMemberStatus.rejected,
+    );
+  });
+
+  test('原主叫仅为中途成员维护参会记录，正常离场与观察结束分别结算', () async {
+    account = 'caller';
+    await open('group');
+    await progress(1, joined: ['peer', 'late']);
+    await progress(2, joined: ['peer']);
+    await progress(3, joined: ['peer', 'late']);
+    await finish(4, 1, user: 'caller');
+    expect(attendance.map((r) => r.attendeeId), everyElement('late'));
+    expect(attendance.map((r) => r.revision), [1, 2, 3, 4]);
+    expect(attendance.last.interrupted, isTrue);
+    expect(attendance.last.elapsed.inSeconds, 2);
+    expect(reports.single.durationSeconds, 3);
+  });
+
+  test('同场回执可关联独立的邀请标识，迟到的超时不会覆盖已接通成员', () async {
+    account = 'caller';
+    await open('group');
+    await progress(1, joined: ['peer']);
+    records.signals.onInviteeAccepted(
+      'invitation',
+      'peer',
+      '{"businessID":"rtc_call","data":{"room_id":"sdk-room"}}',
+    );
+    records.signals.onInvitationTimeout('invitation', ['peer', 'other']);
+    await finish(4, 1, user: 'caller');
+    expect(
+      reports.single.invitationResults['peer'],
+      GroupCallMemberStatus.joined,
+    );
+    expect(
+      reports.single.invitationResults['other'],
+      GroupCallMemberStatus.noResponse,
+    );
+  });
+
+  test('唯一被叫忙线时，SDK 返回空操作人仍能确定主叫看到的邀请结果', () async {
+    account = 'caller';
+    await records.handle(account, 'room-call', 'groupBegin', data, {
+      'caller': account,
+      'group': '',
+      'invitees': ['peer'],
+      'video': false,
+    });
+    await finish(3, 5, user: '');
+    expect(
+      reports.single.invitationResults['peer'],
+      GroupCallMemberStatus.busy,
+    );
+  });
+}

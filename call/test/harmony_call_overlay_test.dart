@@ -1,16 +1,250 @@
 import 'dart:async';
 
+import 'package:app_core/app_core.dart';
+import 'package:app_service/app_service.dart';
 import 'package:app_ui/app_ui.dart';
+import 'package:atomic_x_core/atomicxcore.dart' show LoginStore, UserProfile;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tencent_cloud_chat_sdk/manager/v2_tim_manager.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_callback.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_user_full_info.dart';
+import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
+import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/float/call_scene.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/float/call_compact_widget.dart';
+import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_controls.dart';
+import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_dots.dart';
+import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_members_sheet.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_scene.dart';
 import 'package:tencent_calls_uikit/src/view/component/incoming_banner/incoming_banner_widget.dart';
 import 'package:tencent_calls_uikit/src/view/harmony_call_overlay.dart';
 
+class _TestTimManager extends V2TIMManager {
+  @override
+  Future<V2TimCallback> setSelfInfo({
+    required V2TimUserFullInfo userFullInfo,
+  }) async => V2TimCallback(code: 0, desc: '');
+}
+
 void main() {
+  testWidgets('鸿蒙群通话复用选人和管理路由，接听前隐藏被叫入口', (tester) async {
+    await AppServiceLocator.registerOrReplace(ActionGuard());
+    final sdk = TencentImSDKPlugin.v2TIMManager;
+    TencentImSDKPlugin.v2TIMManager = _TestTimManager();
+    await LoginStore.shared.setSelfInfo(
+      userInfo: const UserProfile(userID: 'self'),
+    );
+    addTearDown(() async {
+      await LoginStore.shared.setSelfInfo(
+        userInfo: const UserProfile(userID: ''),
+      );
+      TencentImSDKPlugin.v2TIMManager = sdk;
+    });
+
+    const channel = MethodChannel('tencent_calls_uikit/harmony_presentation');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final self = {'id': 'self', 'name': '本人', 'avatar': '', 'joined': true};
+    final peer = {'id': 'peer', 'name': '远端成员', 'avatar': '', 'joined': false};
+    var snapshot = <String, Object?>{
+      'id': 'group-view',
+      'callId': 'group-call',
+      'groupId': 'chat-group',
+      'chatGroup': true,
+      'accepted': true,
+      'inviterId': 'self',
+      'duration': 1,
+      'self': self,
+      'peer': peer,
+      'members': [self, peer],
+    };
+    final invites = <Object?>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'harmonyPresentationInvite') {
+        invites.add(call.arguments);
+        return 0;
+      }
+      return snapshot;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    final state = GlobalState.instance;
+    final previousPicker = state.groupMemberPicker;
+    addTearDown(() => state.groupMemberPicker = previousPicker);
+    state.groupMemberPicker = (context, groupId, excluded, remaining) {
+      expect(groupId, 'chat-group');
+      expect(excluded, {'self', 'peer'});
+      expect(remaining, 7);
+      return Navigator.of(context).push<List<String>>(
+        MaterialPageRoute(
+          builder: (context) => Scaffold(
+            body: TextButton(
+              onPressed: () => Navigator.pop(context, ['new-peer']),
+              child: const Text('确认选人'),
+            ),
+          ),
+        ),
+      );
+    };
+
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (_, child) => HarmonyCallOverlay(child: child!),
+        home: const Scaffold(body: Text('聊天页')),
+      ),
+    );
+    await tester.pump();
+    final invite = find.bySemanticsIdentifier('call.group.invite');
+    final manage = find.bySemanticsIdentifier('call.group.manageMembers');
+    await tester.tap(invite);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 650));
+    await tester.tap(find.text('确认选人'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 650));
+    expect(invites, [
+      {
+        'id': 'group-view',
+        'callId': 'group-call',
+        'accountId': 'self',
+        'userIds': ['new-peer'],
+      },
+    ]);
+
+    expect(manage.hitTestable(), findsOneWidget);
+    await tester.tap(manage);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    final management = find.byType(GroupCallMembersSheet);
+    expect(management, findsOneWidget);
+    final initialMembers = tester
+        .widget<GroupCallMembersSheet>(management)
+        .members;
+    expect(initialMembers.where((member) => member.joined), hasLength(1));
+    expect(initialMembers.where((member) => !member.joined), hasLength(1));
+    snapshot = {
+      ...snapshot,
+      'members': [self, {...peer, 'joined': true}],
+    };
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pump();
+    final updatedMembers = tester
+        .widget<GroupCallMembersSheet>(management)
+        .members;
+    expect(updatedMembers.where((member) => member.joined), hasLength(2));
+
+    // 换成待接听的被叫场次时，旧管理表自动收起。
+    snapshot = {
+      ...snapshot,
+      'id': 'incoming-view',
+      'callId': 'incoming-call',
+      'inviterId': 'peer',
+      'video': true,
+      'accepted': false,
+      'incoming': true,
+    };
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(management, findsNothing);
+    expect(invite, findsNothing);
+    expect(manage, findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('鸿蒙首屏没有 SDK 通话 ID 也可预约，远端入会后开始录制', (tester) async {
+    const channel = MethodChannel('tencent_calls_uikit/harmony_presentation');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final members = [
+      {'id': 'self', 'name': '本人', 'avatar': '', 'joined': true},
+      {'id': 'peer', 'name': '其他成员', 'avatar': '', 'joined': false},
+    ];
+    Map<String, Object?>? snapshot = {
+      'id': 'group-presentation',
+      'callId': '',
+      'roomId': '',
+      'connectedAtMs': 0,
+      'chatGroup': true,
+      'inviterId': 'self',
+      'duration': 0,
+      'self': members.first,
+      'peer': members.last,
+      'members': members,
+    };
+    final recording = GlobalState.instance.groupCallRecording;
+    final requests = <(String, String?, String?)>[];
+    recording.setHandler((callId, _, recordId, roomId) async {
+      requests.add((callId, recordId, roomId));
+      return recordId ?? 'record';
+    });
+    addTearDown(() => recording.setHandler(null));
+    messenger.setMockMethodCallHandler(channel, (_) async => snapshot);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (_, child) => HarmonyCallOverlay(child: child!),
+        home: const Scaffold(),
+      ),
+    );
+    await tester.pump();
+    final record = find.bySemanticsIdentifier('call.group.record');
+    expect(record, findsOneWidget);
+    await tester.tap(record);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('取消录制'), findsOneWidget);
+    expect(find.text('00:00'), findsOneWidget);
+    expect(requests, isEmpty);
+
+    // 原生先补齐通话 ID 时预约仍保留，直到收到房间号和远端已加入状态。
+    snapshot = {...snapshot, 'callId': 'group-call', 'accepted': true, 'duration': 5};
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pump();
+    expect(requests, isEmpty);
+    expect(find.text('取消录制'), findsOneWidget);
+    expect(find.text('00:00'), findsOneWidget);
+
+    snapshot = {
+      ...snapshot,
+      'connectedAtMs': DateTime.now().millisecondsSinceEpoch,
+      'roomId': 'harmony-room',
+      'duration': 1,
+      'members': [members.first, {...members.last, 'joined': true}],
+    };
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pump();
+    final staleAction =
+        tester.widget<GroupCallControls>(find.byType(GroupCallControls)).onRecord;
+    expect(staleAction, isNotNull);
+    expect(find.text('结束录制'), findsOneWidget);
+    expect(find.text('00:01'), findsOneWidget);
+    expect(requests, [('group-call', null, 'harmony-room')]);
+
+    // 原生撤下场次后收尾，结束只使用服务端确认的片段 ID。
+    final next = {...snapshot, 'id': 'next-view', 'callId': 'next-call'};
+    snapshot = null;
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pump();
+    expect(requests, [
+      ('group-call', null, 'harmony-room'),
+      ('group-call', 'record', null),
+    ]);
+    snapshot = {...next, 'inviterId': 'peer', 'video': true};
+    await messenger.handlePlatformMessage(
+      channel.name,
+      const StandardMethodCodec().encodeMethodCall(
+        const MethodCall('harmonyPresentationChanged', true),
+      ),
+      (_) {},
+    );
+    await tester.pump();
+    expect(record, findsNothing);
+    staleAction!.call();
+    await tester.pump();
+    expect(requests, hasLength(2));
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('鸿蒙原生提示与应用提示共用同一底部浮层', (tester) async {
     const channel = MethodChannel('tencent_calls_uikit/harmony_presentation');
     final messenger = tester.binding.defaultBinaryMessenger;
@@ -85,14 +319,18 @@ void main() {
     messenger.setMockMethodCallHandler(channel, (_) async => snapshot);
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     await tester.pumpWidget(
-      const MaterialApp(
-        home: HarmonyCallOverlay(child: Scaffold(body: Text('聊天页'))),
+      MaterialApp(
+        // 宿主把通话层挂在路由之外，不能借用聊天导航器内部的 Overlay。
+        builder: (_, child) => HarmonyCallOverlay(child: child!),
+        home: const Scaffold(body: Text('聊天页')),
       ),
     );
     for (final video in [false, true]) {
       snapshot['video'] = video;
       await tester.pump(const Duration(milliseconds: 300));
       await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(find.bySemanticsIdentifier('call.group.microphone'), findsOneWidget);
       final scene = tester.widget<GroupCallScene>(find.byType(GroupCallScene));
       expect(scene.video, video);
       expect(find.text('本人部门'), findsNothing);
@@ -107,6 +345,154 @@ void main() {
       }
     }
   });
+
+  testWidgets('鸿蒙无人接听保留主叫头像、支持缩小恢复和关闭', (tester) async {
+    const channel = MethodChannel('tencent_calls_uikit/harmony_presentation');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final self = {'id': 'self', 'name': '测试主叫', 'avatar': ''};
+    final peer = {'id': 'peer', 'name': '受邀人', 'avatar': ''};
+    Map<String, Object?>? snapshot = {
+      'id': 'outgoing-harmony',
+      'callId': 'harmony-call',
+      'chatGroup': true,
+      'inviterId': 'self',
+      'duration': 0,
+      'self': self,
+      'peer': peer,
+      'members': [self, peer],
+    };
+    Future<void> notify(bool active) async {
+      await messenger.handlePlatformMessage(
+        channel.name,
+        const StandardMethodCodec().encodeMethodCall(
+          MethodCall('harmonyPresentationChanged', active),
+        ),
+        (_) {},
+      );
+      await tester.pump();
+    }
+
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'harmonyPresentationAction') {
+        expect(call.arguments['action'], 'end');
+        snapshot = null;
+        return null;
+      }
+      return snapshot;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.pumpWidget(MaterialApp(
+      builder: (_, child) => HarmonyCallOverlay(child: child!),
+      home: const Scaffold(body: Text('聊天页')),
+    ));
+    await tester.pump();
+    expect(find.byType(GroupCallDots), findsWidgets);
+
+    // 原生 SDK 已释放通话，平台快照只保留同一场次的只读结果。
+    snapshot = {...snapshot!, 'unanswered': true};
+    await notify(true);
+    await tester.pumpAndSettle();
+    final caller = find.bySemanticsIdentifier('call.group.member.self');
+    final callerAvatar = find.descendant(
+      of: caller,
+      matching: find.byType(AppUserAvatar),
+    );
+    expect(find.byType(GroupCallDots), findsNothing);
+    expect(find.descendant(of: callerAvatar, matching: find.text('主叫')), findsOneWidget);
+    expect(find.text('呼叫超时，无人接听'), findsOneWidget);
+    expect(find.text('已超时'), findsOneWidget);
+    expect(find.bySemanticsIdentifier('call.group.retry'), findsOneWidget);
+
+    await tester.tap(find.byIcon(AppIcons.collapseModal));
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsIdentifier('call.restore'), findsOneWidget);
+    expect(find.text('呼叫超时'), findsOneWidget);
+    await tester.tap(find.text('呼叫超时'));
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(find.text('呼叫超时，无人接听'), findsOneWidget);
+    await tester.tap(find.bySemanticsIdentifier('call.group.end'));
+    await tester.pumpAndSettle();
+    expect(find.text('聊天页'), findsOneWidget);
+  });
+
+  for (final (scene, group, video) in [
+    ('单聊语音', false, false),
+    ('单聊视频', false, true),
+    ('群聊语音', true, false),
+    ('群聊视频', true, true),
+  ]) {
+    testWidgets('鸿蒙$scene 支持短按扬声器和长按输出源菜单', (tester) async {
+      const channel = MethodChannel('tencent_calls_uikit/harmony_presentation');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final self = {'id': 'self', 'name': '本人', 'avatar': ''};
+      final peer = {'id': 'peer', 'name': '对端', 'avatar': ''};
+      final snapshot = <String, Object?>{
+        'id': 'audio-output',
+        'callId': 'call',
+        'chatGroup': group,
+        'inviterId': 'self',
+        'duration': 0,
+        'video': video,
+        'speaker': true,
+        'self': self,
+        'peer': peer,
+        if (group) 'members': [self, peer],
+      };
+      final actions = <Object?>[];
+      final devices = Completer<Map<String, Object?>>();
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'harmonyPresentationAudioOutputs') return devices.future;
+        if (call.method == 'harmonyPresentationAction') {
+          final action = call.arguments['action'];
+          actions.add(action);
+          snapshot['speaker'] = switch (action) {
+            'speaker' => snapshot['speaker'] != true,
+            'selectSpeaker' => true,
+            _ => false,
+          };
+          return null;
+        }
+        return snapshot;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      await tester.pumpWidget(MaterialApp(
+        builder: (_, child) => HarmonyCallOverlay(child: child!),
+        home: const Scaffold(body: Text('聊天页')),
+      ));
+      await tester.pump();
+      final speaker = find.bySemanticsIdentifier(
+        group ? 'call.group.speaker' : 'call.speaker',
+      );
+      final earpiece = find.bySemanticsIdentifier('call.audio.output.earpiece');
+      expect(find.text('扬声器已开'), findsOneWidget);
+      await tester.longPress(speaker);
+      await tester.pump();
+      // 原生设备查询尚未返回时菜单也已经可用，并位于原按钮的上方。
+      expect(earpiece, findsOneWidget);
+      expect(tester.getBottomLeft(earpiece).dy, lessThan(tester.getTopLeft(speaker).dy));
+      expect(find.bySemanticsIdentifier('call.audio.output.external'), findsNothing);
+      expect(actions, isEmpty);
+
+      devices.complete({'external': true, 'current': 'speaker'});
+      await tester.pump();
+      await tester.pump();
+      expect(find.bySemanticsIdentifier('call.audio.output.external'), findsOneWidget);
+      await tester.tap(earpiece);
+      await tester.pump();
+      await tester.pump();
+      expect(actions, ['selectEarpiece']);
+      expect(earpiece, findsNothing);
+      expect(find.text('扬声器已关'), findsOneWidget);
+      await tester.tap(speaker);
+      await tester.pump();
+      await tester.pump();
+      expect(actions, ['selectEarpiece', 'speaker']);
+      expect(find.text('扬声器已开'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets('鸿蒙多人来电、宫格和小窗复用共享界面，动作仍发送给原生场次', (tester) async {
     const channel = MethodChannel('tencent_calls_uikit/harmony_presentation');

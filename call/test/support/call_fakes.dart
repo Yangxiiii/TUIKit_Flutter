@@ -1,6 +1,43 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tencent_cloud_chat_sdk/manager/v2_tim_group_manager.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_value_callback.dart';
+import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import 'package:tuikit_atomic_x/atomicx.dart';
+
+/// 模拟腾讯群属性查询，不启动原生 IM，并在用例结束后恢复查询入口。
+final class FakeCallGroupAttributes extends V2TIMGroupManager {
+  FakeCallGroupAttributes() {
+    final manager = TencentImSDKPlugin.v2TIMManager;
+    final original = manager.v2TIMGroupManager;
+    manager.v2TIMGroupManager = this;
+    addTearDown(() => manager.v2TIMGroupManager = original);
+  }
+
+  /// 与发起者无关的两名成员已在同一场次中。
+  static const occupied = {
+    'inner_attr_kit_info': '{"business_type":"callkit","call_id":"existing",'
+        '"call_media_type":"audio","user_list":[{"userid":"a"},{"userid":"b"}]}',
+  };
+
+  /// 下次查询返回的群属性，清空后模拟原通话结束。
+  Map<String, String> attributes = const {};
+
+  /// 模拟 SDK 查询成功或失败，失败时仍可提供用于区分的响应数据。
+  int code = 0;
+
+  /// 记录原始群 ID 和属性键，供测试区分群发起、单聊和临时多人。
+  final queries = <(String, List<String>?)>[];
+
+  @override
+  Future<V2TimValueCallback<Map<String, String>>> getGroupAttributes({
+    required String groupID,
+    List<String>? keys,
+  }) async {
+    queries.add((groupID, keys));
+    return V2TimValueCallback(code: code, desc: '', data: attributes);
+  }
+}
 
 /// 提供不可通过公开构造函数创建的 SDK 通话资料，仅用于边界测试。
 class FakeCallInfo extends Fake implements CallInfo {

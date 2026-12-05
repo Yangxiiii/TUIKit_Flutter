@@ -30,7 +30,7 @@ class GroupCallResultReport {
   /// 群来源；临时多人为空，不创建群聊。
   final String groupId;
 
-  /// 真实发起人，主持权交接不改变单聊结果的收件人关系。
+  /// 真实发起人，主持权交接不改变收件人。
   final String callerId;
 
   /// SDK发起人资料，只影响记录头像和名称，不影响主持权限。
@@ -124,6 +124,10 @@ class GroupCallResultTracker {
   String? attemptForCall(String callId) =>
       _account == _accountId() ? _calls[callId]?.attemptId : null;
 
+  /// 横幅重入仅能恢复同账号此前已收到的邀请，首次旁听仍使用主叫的定向参会记录。
+  String? callerForCall(String callId) =>
+      _account == _accountId() ? _calls[callId]?.callerId : null;
+
   /// 每次SDK快照变化只维护计时，不在资料变化或重建时写聊天消息。
   void _refresh() {
     final account = _accountId();
@@ -158,6 +162,7 @@ class GroupCallResultTracker {
     _active = entry;
     entry.touchedAt = now;
     entry.attemptId ??= _session.attemptId;
+    if (snapshot.inviterId.isNotEmpty) entry.callerId = snapshot.inviterId;
     final self = snapshot.members.where((m) => m.id == account).firstOrNull;
     // 主叫自身waiting不表示接通；必须有SDK确认的首次通话建立。
     final joined = !snapshot.ended &&
@@ -193,9 +198,12 @@ class GroupCallResultTracker {
     entry.leave(now);
     // 其他设备接听只结束本端来电，实际参与通话的设备负责发布个人结果。
     if (reason == CallEndReason.otherDeviceAccepted) return;
+    // 从群聊横幅主动加入通常没有来电事件，个人记录由原主叫按 SDK 在场事件维护。
+    final callerId = entry.callerId;
+    if (callerId.isEmpty) return;
     final ids = snapshot.members.map((m) => m.id).toSet()
       ..add(_account)
-      ..add(snapshot.inviterId)
+      ..add(callerId)
       ..remove('');
     if (ids.length < 2) return;
     final outcome = entry.joinedOnce
@@ -213,13 +221,12 @@ class GroupCallResultTracker {
             CallEndReason.canceled => GroupCallResultOutcome.cancelled,
             _ => GroupCallResultOutcome.interrupted,
           };
-    // 每个端只报告自己的时长，宿主按主叫与各被叫关系发布，不产生被叫两两会话。
-    final caller =
-        snapshot.members.where((m) => m.id == snapshot.inviterId).firstOrNull;
+    // 每端只报告自己的时长，宿主按主被叫关系发布邀请结果。
+    final caller = snapshot.members.where((m) => m.id == callerId).firstOrNull;
     final report = GroupCallResultReport(
       callId: callId,
       groupId: snapshot.groupId,
-      callerId: snapshot.inviterId,
+      callerId: callerId,
       callerName: caller?.name ?? '',
       callerAvatarURL: caller?.avatarURL ?? '',
       reporterId: _account,
@@ -266,6 +273,9 @@ class _Participation {
 
   /// 同一 SDK 场次内保留，重新加入可继续更新原气泡。
   String? attemptId;
+
+  /// 首次来电或接通时取得的主叫，供同账号同场次再次主动加入使用。
+  String callerId = '';
 
   /// 最近SDK快照时间，用于一小时缓存淘汰。
   DateTime touchedAt;

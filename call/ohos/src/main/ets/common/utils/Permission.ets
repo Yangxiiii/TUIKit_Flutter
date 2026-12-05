@@ -1,206 +1,67 @@
-// CAMERA / MICROPHONE runtime permission check + request, with permanent-denial
-// fallback dialog guiding the user to system Settings.
-//
-// CAMERA / MICROPHONE 运行时权限检查+请求，如果永久拒绝会弹出引导用户前往系统设置的对话框。
-
 import { abilityAccessCtrl, common, bundleManager, Permissions } from '@kit.AbilityKit';
-import { CallStore, CallMediaType, CallParticipantStatus } from '@tencentcloud/atomicxcore';
-import { promptAction } from '@kit.ArkUI';
+import { CallMediaType } from '@tencentcloud/atomicxcore';
 import { Logger } from './Logger';
-import { TUICallKitLocalize } from '../Localized';
-import { CallEndedFlag } from '../../state/CallEndedFlag';
+import { confirmPermissionSettings } from './PermissionSettingsDialog';
 
 const CAMERA_PERM: Permissions = 'ohos.permission.CAMERA';
 const MIC_PERM: Permissions = 'ohos.permission.MICROPHONE';
 
-enum DeniedKind {
-  audio,
-  video,
-}
-
+/** 校验通话媒体权限并引导系统设置，通话信令由接听和结束入口负责。 */
 export class Permission {
-  /** audio → mic; video → mic + camera. Returns true when all required perms are granted. */
-
-  /* audio → 麦克风；video → 麦克风 + 摄像头。当所有必需权限都被授予时返回 true。 */
+  /** 语音要求麦克风，视频还要求摄像头，未授权时保持来电。 */
   static async hasPermission(
     context: common.UIAbilityContext,
     mediaType: CallMediaType,
   ): Promise<boolean> {
-    const required: Permissions[] = mediaType === CallMediaType.video
+    return Permission.authorize(context, mediaType === CallMediaType.video
       ? [MIC_PERM, CAMERA_PERM]
-      : [MIC_PERM];
-
-    const atManager = abilityAccessCtrl.createAtManager();
-    let tokenId: number = 0;
-    try {
-      const bundleInfo = await bundleManager.getBundleInfoForSelf(
-        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION,
-      );
-      tokenId = bundleInfo.appInfo.accessTokenId;
-    } catch (e) {
-      Logger.error('Permission: getBundleInfoForSelf failed', e);
-      return false;
-    }
-
-    let allGranted = true;
-    for (const p of required) {
-      const result = await atManager.checkAccessToken(tokenId, p);
-      if (result !== abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
-        allGranted = false;
-        break;
-      }
-    }
-    if (allGranted) {
-      return true;
-    }
-
-    try {
-      const result = await atManager.requestPermissionsFromUser(context, required);
-      const allOk = result.authResults.every((v: number): boolean => v === 0);
-      if (allOk) {
-        return true;
-      }
-      // Permanent denial → settings-guidance dialog.
-      // Prefer audio over video when both are denied (matches iOS behavior).
-      //
-      // 永久拒绝 → 弹出设置引导对话框。当音频和视频都被拒绝时优先考虑音频（和 iOS 行为一致）。
-      const deniedKind = Permission.resolveDeniedKind(required, result.authResults);
-      void Permission.showSettingsAlert(context, deniedKind);
-      return false;
-    } catch (e) {
-      Logger.error('Permission: requestPermissionsFromUser failed', e);
-      return false;
-    }
+      : [MIC_PERM]);
   }
 
+  /** 通话中单独开启摄像头时沿用同一权限流程。 */
   static async requestCameraInCall(context: common.UIAbilityContext): Promise<boolean> {
-    const atManager = abilityAccessCtrl.createAtManager();
-    let tokenId: number = 0;
-    try {
-      const bundleInfo = await bundleManager.getBundleInfoForSelf(
-        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION,
-      );
-      tokenId = bundleInfo.appInfo.accessTokenId;
-    } catch (e) {
-      Logger.error('Permission: getBundleInfoForSelf failed', e);
-      return false;
-    }
-
-    const checked = await atManager.checkAccessToken(tokenId, CAMERA_PERM);
-    if (checked === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
-      return true;
-    }
-
-    try {
-      const result = await atManager.requestPermissionsFromUser(context, [CAMERA_PERM]);
-      return result.authResults.length > 0 && result.authResults[0] === 0;
-    } catch (e) {
-      Logger.error('Permission: requestPermissionsFromUser (camera) failed', e);
-      return false;
-    }
+    return Permission.authorize(context, [CAMERA_PERM]);
   }
 
-  private static resolveDeniedKind(
-    requested: Permissions[],
-    authResults: number[],
-  ): DeniedKind {
-    for (let i = 0; i < requested.length; i++) {
-      if (requested[i] === MIC_PERM && authResults[i] !== 0) {
-        return DeniedKind.audio;
-      }
-    }
-    for (let i = 0; i < requested.length; i++) {
-      if (requested[i] === CAMERA_PERM && authResults[i] !== 0) {
-        return DeniedKind.video;
-      }
-    }
-    return DeniedKind.audio;
-  }
-
-  private static async showSettingsAlert(
+  /** 系统确认本轮没有弹窗时才引导用户去设置。 */
+  private static async authorize(
     context: common.UIAbilityContext,
-    deniedKind: DeniedKind,
-  ): Promise<void> {
-    const isVideo = deniedKind === DeniedKind.video;
-    const titleKey = isVideo
-      ? 'TUICallKit.FailedToGetCameraPermission.Title'
-      : 'TUICallKit.FailedToGetMicrophonePermission.Title';
-    const tipsKey = isVideo
-      ? 'TUICallKit.FailedToGetCameraPermission.Tips'
-      : 'TUICallKit.FailedToGetMicrophonePermission.Tips';
-    const laterKey = isVideo
-      ? 'TUICallKit.FailedToGetCameraPermission.Later'
-      : 'TUICallKit.FailedToGetMicrophonePermission.Later';
-    const enableKey = isVideo
-      ? 'TUICallKit.FailedToGetCameraPermission.Enable'
-      : 'TUICallKit.FailedToGetMicrophonePermission.Enable';
-
-    const appName = await Permission.appDisplayName(context);
-    const tipsTemplate = TUICallKitLocalize(tipsKey);
-    const message = tipsTemplate.replace(/%s|%@/g, appName);
-
-    promptAction.showDialog({
-      title: TUICallKitLocalize(titleKey),
-      message: message,
-      buttons: [
-        { text: TUICallKitLocalize(laterKey), color: '#666666' },
-        { text: TUICallKitLocalize(enableKey), color: '#006EFF' },
-      ],
-    })
-      .then((result: promptAction.ShowDialogSuccessResponse): void => {
-        Permission.endActiveCallOnDenied();
-        if (result.index === 1) {
-          Permission.openAppSettings(context);
-        }
-      })
-      .catch((e: Object): void => {
-        Logger.warn('Permission: showDialog failed', e);
-        Permission.endActiveCallOnDenied();
-      });
-  }
-
-  private static endActiveCallOnDenied(): void {
-    const status = CallStore.shared().state.selfInfo.status;
-    if (status === CallParticipantStatus.none) {
-      return;
-    }
-    CallEndedFlag().markSelfEnded();
-    if (status === CallParticipantStatus.waiting) {
-      CallStore.shared().reject().catch((e: Object): void => {
-        Logger.warn('Permission: reject after denial failed', e);
-      });
-    } else {
-      CallStore.shared().hangup().catch((e: Object): void => {
-        Logger.warn('Permission: hangup after denial failed', e);
-      });
-    }
-  }
-
-  private static async appDisplayName(context: common.UIAbilityContext): Promise<string> {
+    required: Permissions[],
+  ): Promise<boolean> {
+    const atManager = abilityAccessCtrl.createAtManager();
     try {
       const bundleInfo = await bundleManager.getBundleInfoForSelf(
         bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION,
       );
-      const labelId = bundleInfo.appInfo.labelId;
-      if (labelId && labelId !== 0) {
-        const name = context.resourceManager.getStringSync(labelId);
-        if (name && name.length > 0) {
-          return name;
+      const tokenId = bundleInfo.appInfo.accessTokenId;
+      const missing: Permissions[] = [];
+      for (const p of required) {
+        const status = await atManager.checkAccessToken(tokenId, p);
+        if (status !== abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) missing.push(p);
+      }
+      if (missing.length === 0) return true;
+      const result = await atManager.requestPermissionsFromUser(context, missing);
+      if (result.authResults.length !== missing.length) return false;
+      const firstDenied = result.authResults.findIndex((status: number): boolean => status !== 0);
+      if (firstDenied === -1) return true;
+      // 若系统刚询问过任一权限，避免连续叠加应用提示。下次点击再继续核对。
+      const shown = result.dialogShownResults;
+      if (shown?.length === missing.length && shown.every((value: boolean): boolean => !value)) {
+        if (await confirmPermissionSettings(context, missing[firstDenied] === CAMERA_PERM)) {
+          await Permission.openAppSettings(context);
         }
       }
-      const rawLabel = bundleInfo.appInfo.label;
-      if (rawLabel && rawLabel.length > 0 && !rawLabel.startsWith('$')) {
-        return rawLabel;
-      }
+      return false;
     } catch (e) {
-      Logger.warn('Permission: read app label failed', e);
+      Logger.error('Permission: media authorization failed', e);
+      return false;
     }
-    return 'App';
   }
 
-  private static openAppSettings(context: common.UIAbilityContext): void {
+  /** 打开本应用的系统权限页；跳转失败时仍由用户决定是否重试接听。 */
+  private static async openAppSettings(context: common.UIAbilityContext): Promise<void> {
     try {
-      void context.startAbility({
+      await context.startAbility({
         bundleName: 'com.huawei.hmos.settings',
         abilityName: 'com.huawei.hmos.settings.MainAbility',
         uri: 'application_info_entry',

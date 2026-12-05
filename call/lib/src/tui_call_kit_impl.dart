@@ -7,12 +7,17 @@ import 'package:flutter/services.dart' show PlatformException;
 import 'package:app_core/app_core.dart';
 import 'package:app_service/app_service.dart';
 import 'package:app_ui/app_ui.dart';
+import 'package:tencent_chat_uikit/tencent_chat_uikit.dart' show CallMessageDeviceState;
 import 'manager/call_duration_limit.dart';
+import 'manager/call_message_device_tracker.dart';
 import 'manager/call_peer_organization.dart';
 import 'manager/group_member_subtitle_cache.dart';
 import 'manager/group_control_lifecycle.dart';
 import 'control/group_control_transport.dart';
 import 'manager/group_call_result_tracker.dart';
+import 'manager/harmony_group_call_records.dart';
+import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
+import 'manager/group_call_attendance_tracker.dart';
 import 'state/group_call_metadata.dart';
 
 import 'package:tencent_calls_uikit/src/common/metrics/key_metrics.dart';
@@ -62,8 +67,20 @@ class TUICallKitImpl implements TUICallKit {
   /// 本人真实参与区间独立于房间计时，结束后通过宿主发布个人结果。
   late final GroupCallResultTracker _groupCallResultTracker;
 
+  /// 鸿蒙原生回调适配到共享个人结果逻辑，无需初始化 Flutter 通话引擎。
+  late final HarmonyGroupCallRecords? _harmonyRecords;
+
+  /// Flutter 引擎和鸿蒙原生快照共用的主叫参会计时，登出时作废。
+  final groupCallAttendance = GroupCallAttendanceTracker(
+    onError: (error, stack) =>
+        appLogger.error('中途参会记录更新失败', error: error, stackTrace: stack),
+  );
+
   /// 仅记录本端实际接通的呼叫标识，退出场次或登录时清除。
   final _acceptedCallAttempt = ValueNotifier<String?>(null);
+
+  /// 原生与 Flutter SDK 事件共用的本机聊天状态，退出账号时作废。
+  final _callMessageDeviceTracker = CallMessageDeviceTracker();
 
   /// 只记当前账号最近一次 SDK 确认的跨设备接听，用于同场横幅再次点击。
   ({String account, String callId})? _otherDeviceAcceptance;
@@ -71,17 +88,77 @@ class TUICallKitImpl implements TUICallKit {
   /// 加入失败后给同场结束事件留出的反馈窗口，成功加入无需等待。
   static const _joinResultGracePeriod = Duration(milliseconds: 750);
 
-  /// 登出时作废待展示的加入失败，即使随后重新登录同一个账号。
+  /// 登录失效或登出时作废待展示的加入失败，即使随后重新登录同一个账号。
   int _callSessionEpoch = 0;
+
+  /// 最多等待结束信令回包三秒，SDK 无回包时仍须注销。
+  static const _sessionEndTimeout = Duration(seconds: 3);
+
+  /// SDK 会先清空通话 Store 再通知登录失效，保留清空前的场次和结束动作。
+  ({String callId, bool reject})? _sessionCall;
+
+  /// 登录失效和宿主登出合并为同一次通话清理，新登录后才重新开放。
+  Future<void>? _sessionCallEnd;
+
+  /// 监听当前通话登录所属的 IM 会话，退出时取消仍在队列中的通知。
+  StreamSubscription<LoginEvent>? _callLoginEvents;
 
   /// iOS 从后台收到的 VoIP 来电 ID，用于在 SDK 接通前准备对应的完整来电页。
   String? _systemIncomingCallId;
 
-  /// Android 正在观察系统电话的语音场次；忽略时长等不改变场次的 SDK 状态更新。
+  /// 已要求 iOS 或 Android 观察系统电话的场次，重复的 SDK 状态更新无需再注册。
   String? _phoneObservedCallId;
 
   @override
   ValueListenable<String?> get acceptedCallAttempt => _acceptedCallAttempt;
+
+  @override
+  ValueListenable<CallMessageDeviceState> get callMessageDeviceState =>
+      _callMessageDeviceTracker;
+
+  /// 鸿蒙 SDK 事件须属于当前 IM 账号，再进入与 Flutter 引擎相同的聊天状态流程。
+  void handleHarmonyCallMessageState({
+    required String account,
+    required String callId,
+    required String status,
+    required String userData,
+    Map? details,
+  }) {
+    if (_harmonyBridge == null ||
+        account.isEmpty ||
+        account != _harmonyBridge.accountId ||
+        callId.isEmpty) {
+      return;
+    }
+    if (details != null) {
+      // 原生结束回调与窗口收起分开处理，写入失败不阻断来电清理。
+      final write = _harmonyRecords!.handle(account, callId, status, userData, details);
+      unawaited(write.catchError(
+        (Object error, StackTrace stack) {
+          appLogger.error('鸿蒙通话结果记录失败', error: error, stackTrace: stack);
+          if (_harmonyBridge.accountId == account) {
+            AppToast.show('通话已结束，结果记录保存失败');
+          }
+        },
+      ));
+    }
+    switch (status) {
+      case 'invited':
+        _callMessageDeviceTracker.invited(
+          callId,
+          GroupCallMetadata.attemptId(userData),
+          account: account,
+        );
+      case 'connected':
+      case 'groupProgress' when details != null && details['connected'] == true:
+        _callMessageDeviceTracker.connected(callId);
+      case 'ended':
+      case 'groupResult':
+        _callMessageDeviceTracker.ended(callId);
+      case 'acceptedElsewhere':
+        _callMessageDeviceTracker.acceptedElsewhere(callId);
+    }
+  }
 
   /// 时长限制独立于页面；群场次消费可信统一截止，SDK 时长仅作补充。
   late final _durationLimit = CallDurationLimit(
@@ -93,7 +170,7 @@ class TUICallKitImpl implements TUICallKit {
     },
   );
 
-  /// 成员回调补齐 Store 会移除的邀请结果，不传输自定义会控协议。
+  /// 用引擎回调补齐群成员结果，并处理安卓单聊仅收到对端离场的情况。
   late final TUICallObserver _groupObserver = TUICallObserver(
     onUserInviting: (id) => _onGroupMember(id, GroupCallMemberStatus.waiting),
     onUserJoin: (id) => _onGroupMember(id, GroupCallMemberStatus.joined),
@@ -101,24 +178,30 @@ class TUICallKitImpl implements TUICallKit {
     onUserNoResponse: (id) =>
         _onGroupMember(id, GroupCallMemberStatus.noResponse),
     onUserLineBusy: (id) => _onGroupMember(id, GroupCallMemberStatus.busy),
-    onUserLeave: (id) => _onGroupMember(id, GroupCallMemberStatus.left),
+    onUserLeave: (id) {
+      _onGroupMember(id, GroupCallMemberStatus.left);
+      if (Platform.isAndroid) unawaited(_finishCallIfPeerLeft(id));
+    },
     onCallBegin: (callId, mediaType, info) {
+      _callMessageDeviceTracker.connected(callId);
       if (_otherDeviceAcceptance?.callId == callId) {
         _otherDeviceAcceptance = null;
       }
       _syncGroupCall();
       final session = GlobalState.instance.groupCallSession;
-      session.updateMember(
-        CallStore.shared.state.selfInfo.value.id,
-        GroupCallMemberStatus.joined,
-      );
       if (session.value?.callId == callId && session.value?.ended == false) {
+        session.updateMember(
+          CallStore.shared.state.selfInfo.value.id,
+          GroupCallMemberStatus.joined,
+        );
         session.completeAttempt(
           GroupCallMetadata.attemptId(info.userData) ??
+              _callMessageDeviceTracker.value.connectedAttempt ??
               _groupCallResultTracker.attemptForCall(callId),
         );
         _acceptedCallAttempt.value = session.attemptId;
       }
+      _trackGroupAttendance();
       unawaited(CallManager.instance.refreshGroupCallTitle());
       // join 的早期 Store 事件尚无准确媒体类型，真实接通后补齐本端设备准备。
       unawaited(CallManager.instance.prepareJoinedCallDevices(callId));
@@ -129,10 +212,43 @@ class TUICallKitImpl implements TUICallKit {
   void _onGroupMember(String userId, GroupCallMemberStatus status) {
     _syncGroupCall();
     GlobalState.instance.groupCallSession.updateMember(userId, status);
+    if (status == GroupCallMemberStatus.joined) _startScheduledRecording();
+    _trackGroupAttendance();
+  }
+
+  /// 仅采用当前群场次的真实加入和离开事件；资料列表补齐不启动参会计时。
+  void _trackGroupAttendance() {
+    final session = GlobalState.instance.groupCallSession;
+    final call = session.value;
+    final state = CallStore.shared.state;
+    final active = state.activeCall.value;
+    if (call == null ||
+        call.ended ||
+        !call.hasConnected ||
+        call.inviterId != state.selfInfo.value.id ||
+        call.callId != active.callId) {
+      return;
+    }
+    groupCallAttendance.observe(
+      callId: call.callId,
+      groupId: call.groupId,
+      callerId: call.inviterId,
+      mediaType: call.mediaType,
+      inviteeIds: active.inviteeIds,
+      joinedIds: session.joinedIdsFromSdkEvents(call.callId),
+    );
+  }
+
+  /// 唯一对端离场且 SDK 已确认补充挂断时，释放仍停留在旧场次的界面和前台服务。
+  Future<void> _finishCallIfPeerLeft(String userId) async {
+    if (await CallManager.instance.endIfPeerLeft(userId)) {
+      _closePage();
+      ForegroundService.stop();
+    }
   }
 
   /// 从 SDK 补齐单聊对端或群成员资料，已结束的旧场次不再进入展示流程。
-  void _syncGroupCall({String? attemptId}) {
+  void _syncGroupCall() {
     final state = CallStore.shared.state;
     final call = state.activeCall.value;
     final global = GlobalState.instance;
@@ -170,7 +286,6 @@ class TUICallKitImpl implements TUICallKit {
     if (session.value == null) {
       if (!group) return;
       session.begin(
-        attemptId: attemptId,
         callId: call.callId,
         groupId: call.chatGroupId,
         groupName: GlobalState.instance.groupCallTitle(call.chatGroupId),
@@ -186,6 +301,68 @@ class TUICallKitImpl implements TUICallKit {
     }
     // 资料补齐不会删除已拒绝或超时成员，也不会重新激活已结束的场次。
     session.sync(call, participants);
+    // 被叫的 Store 与引擎通知可先后到达；同场本人的接听状态足以恢复原气泡。
+    if (call.callId.isNotEmpty &&
+        session.value?.callId == call.callId &&
+        self.status == CallParticipantStatus.accept &&
+        self.id.isNotEmpty &&
+        self.id != call.inviterId &&
+        _callMessageDeviceTracker.value.invitedAccounts[call.callId] ==
+            self.id) {
+      _callMessageDeviceTracker.connected(call.callId);
+      session.completeAttempt(_callMessageDeviceTracker.value.connectedAttempt);
+      _acceptedCallAttempt.value = session.attemptId;
+    }
+    _startScheduledRecording();
+  }
+
+  /// 接通与成员状态到达顺序可能不同，任一更新都可推动本场预约录制。
+  void _startScheduledRecording() {
+    final global = GlobalState.instance;
+    final state = CallStore.shared.state;
+    final call = state.activeCall.value;
+    final reservationKey = global.groupCallSession.recordingReservationKey;
+    if (reservationKey == null ||
+        !global.groupCallRecording.isScheduled(
+          call.callId,
+          reservationKey: reservationKey,
+        )) {
+      return;
+    }
+    final selfId = state.selfInfo.value.id;
+    final epoch = CallManager.instance.sessionEpoch;
+    bool isCurrent() =>
+        epoch == CallManager.instance.sessionEpoch &&
+        state.activeCall.value.callId == call.callId &&
+        state.activeCall.value.inviterId == selfId &&
+        state.selfInfo.value.id == selfId &&
+        state.selfInfo.value.status == CallParticipantStatus.accept &&
+        global.groupCall.value?.callId == call.callId &&
+        global.groupCallSession.recordingReservationKey == reservationKey;
+
+    // 主叫本地入房和受邀名册都不能触发录制，至少要确认一位远端已入会。
+    final remoteJoined =
+        global.groupCallSession
+            .joinedIdsFromSdkEvents(call.callId)
+            .any((id) => id != selfId) ||
+        state.allParticipants.value.any(
+          (participant) =>
+              participant.id.isNotEmpty &&
+              participant.id != selfId &&
+              participant.status == CallParticipantStatus.accept,
+        );
+    if (selfId.isEmpty || !remoteJoined) return;
+    final control = global.groupControl.value;
+    CallManager.instance.startScheduledGroupRecording(
+      callId: call.callId,
+      roomId: call.roomId,
+      connectedAtMs: call.startTime > 0
+          ? call.startTime
+          : (control?.callId == call.callId ? control?.connectedAtMs : null) ??
+                DateTime.now().millisecondsSinceEpoch,
+      reservationKey: reservationKey,
+      isCurrent: isCurrent,
+    );
   }
 
   /// 共享 Store 的场次回调，负责界面路由、设备准备及结束后的展示清理。
@@ -213,11 +390,19 @@ class TUICallKitImpl implements TUICallKit {
           } else {
             CallManager.instance.clearGroupRequest();
           }
-          _acceptedCallAttempt.value = null;
+          if (_callMessageDeviceTracker.value.connectedCallId != callId) {
+            _acceptedCallAttempt.value = null;
+          }
           // 腾讯真实群来源优先；展示标识只能补充独立多人，不能改写群关系或权限。
           final call = CallStore.shared.state.activeCall.value;
           final attemptId = GroupCallMetadata.attemptId(userData);
+          _callMessageDeviceTracker.invited(
+            callId,
+            attemptId,
+            account: LoginStore.shared.loginState.loginUserInfo?.userID ?? '',
+          );
           if (call.chatGroupId.isEmpty &&
+              GlobalState.instance.groupCallSession.value?.callId != callId &&
               GroupCallMetadata.isTemporaryMulti(userData)) {
             GlobalState.instance.groupCallSession.begin(
               attemptId: attemptId,
@@ -233,7 +418,13 @@ class TUICallKitImpl implements TUICallKit {
               },
             );
           }
-          _syncGroupCall(attemptId: attemptId);
+          _syncGroupCall();
+          final session = GlobalState.instance.groupCallSession;
+          // iOS 的场次快照可能先于带请求标识的来电事件。只补齐同场邀请。
+          if (session.value?.callId == callId &&
+              session.value?.ended == false) {
+            session.completeAttempt(attemptId);
+          }
           unawaited(CallManager.instance.refreshGroupCallTitle());
           // SDK 先通知待接听状态，再补充多人元数据；补齐资料不能把来电横幅强制展开。
           _showPage();
@@ -243,13 +434,29 @@ class TUICallKitImpl implements TUICallKit {
           }
         },
     onCallEnded: (callId, mediaType, reason, userId) {
+      if (_sessionCall?.callId == callId) _sessionCall = null;
+      // 只有同场的 SDK 确认事件能证明另一台设备已接听。
+      if (reason == CallEndReason.otherDeviceAccepted) {
+        _callMessageDeviceTracker.acceptedElsewhere(callId);
+      }
+      _callMessageDeviceTracker.ended(callId);
       if (_systemIncomingCallId == callId) _systemIncomingCallId = null;
       voIPDataSyncHandler.handleCallEnded(callId);
       CallingBellFeature.instance.clearSilencedIncomingCall(callId);
       if (CallStore.shared.state.activeCall.value.callId == callId) {
         GlobalState.instance.callPeerOrganization.clear();
       }
-      CallManager.instance.finishGroupRecording(callId);
+      final session = GlobalState.instance.groupCallSession;
+      final previous = session.value;
+      // 未接通的场次可能还没有 SDK 通话 ID，结束时仍需撤销同一展示代次的预约。
+      CallManager.instance.finishGroupRecording(
+        callId,
+        reservationKey:
+            previous != null &&
+                (previous.callId.isEmpty || previous.callId == callId)
+            ? session.recordingReservationKey
+            : null,
+      );
       _groupControlLifecycle.clear();
       CallManager.instance.invalidateDevicePreparation();
       unawaited(
@@ -262,8 +469,11 @@ class TUICallKitImpl implements TUICallKit {
         }),
       );
       aiTranscriberConfigManager.reset(preserveSettings: false);
-      final session = GlobalState.instance.groupCallSession;
       if (session.value?.callId == callId) _acceptedCallAttempt.value = null;
+      groupCallAttendance.finish(
+        callId,
+        departingId: reason == CallEndReason.hangup ? userId : null,
+      );
       session.end(
         callId,
         reason,
@@ -294,7 +504,7 @@ class TUICallKitImpl implements TUICallKit {
         AppServiceLocator.maybeGet<AppLogger>()?.info(
           '通话 SDK 已收到其他设备接听事件并清理本端来电',
         );
-      } else if (session.value?.canRetry == true) {
+      } else if (_sessionCallEnd == null && session.value?.canRetry == true) {
         // 只留下结果页；SDK 继续执行结束及设备回收，重呼会生成新场次。
         pageRouter.showCallingPage();
       } else {
@@ -341,10 +551,15 @@ class TUICallKitImpl implements TUICallKit {
                 )
               : null) {
     // 鸿蒙仍使用 Flutter 聊天，但不得初始化 Android 和 iOS 的通话引擎及监听。
-    if (_harmonyBridge != null) {
+    final harmony = _harmonyBridge;
+    if (harmony != null) {
+      final records = HarmonyGroupCallRecords(() => harmony.accountId ?? '', _acceptedCallAttempt, groupCallAttendance);
+      _harmonyRecords = records;
+      _groupCallResultTracker = records.results;
       _groupControlLifecycle = GroupControlLifecycle.harmony();
       return;
     }
+    _harmonyRecords = null;
     CallStore.shared;
     _groupCallResultTracker = GroupCallResultTracker(
       session: GlobalState.instance.groupCallSession,
@@ -359,13 +574,15 @@ class TUICallKitImpl implements TUICallKit {
         final state = CallStore.shared.state;
         final call = state.activeCall.value;
         final self = state.selfInfo.value;
+        // 受邀名单可能缺失，系统按钮与来电页共用由主叫和本机身份判定的通话方向。
         return (
           id: call.callId,
           status: self.status,
           incoming:
               call.mediaType != null &&
               self.id.isNotEmpty &&
-              call.inviteeIds.contains(self.id),
+              call.inviterId.isNotEmpty &&
+              call.inviterId != self.id,
         );
       },
       accept: () => CallManager.instance.accept(fromSystem: true),
@@ -392,6 +609,7 @@ class TUICallKitImpl implements TUICallKit {
     String userSig,
   ) async {
     if (_harmonyBridge case final harmony?) {
+      _clearHarmonyCallRecords();
       try {
         return await harmony.login(
           sdkAppId: sdkAppId,
@@ -436,6 +654,7 @@ class TUICallKitImpl implements TUICallKit {
     String userSig,
   ) async {
     if (_harmonyBridge case final harmony?) {
+      _clearHarmonyCallRecords();
       try {
         return await harmony.login(
           sdkAppId: sdkAppId,
@@ -457,10 +676,11 @@ class TUICallKitImpl implements TUICallKit {
       ..errorMessage = result.message;
   }
 
-  /// 仅释放通话资源，联合登录模式仍由原有登出事件清理聊天。
+  /// 先结束当前通话再释放通话资源，Flutter 聊天的退出由宿主负责。
   @override
   Future<void> logoutCallOnly() async {
     if (_harmonyBridge case final harmony?) {
+      _clearHarmonyCallRecords();
       _groupControlLifecycle.setTransport(null);
       _groupControlLifecycle.clear(clearAuthority: true);
       await harmony.logout(includeChat: false);
@@ -469,11 +689,18 @@ class TUICallKitImpl implements TUICallKit {
     await _detachCallSession();
   }
 
+  /// 登录代次变化时一起清空设备提示、个人计时以及原主叫的参会记录。
+  void _clearHarmonyCallRecords() {
+    _callMessageDeviceTracker.clear();
+    _harmonyRecords?.clear();
+  }
+
   /// 登出当前平台使用的通话和 IM 会话。
   @override
   Future<void> logout() {
     final harmony = _harmonyBridge;
     if (harmony == null) return logoutIm();
+    _clearHarmonyCallRecords();
     _groupControlLifecycle.setTransport(null);
     _groupControlLifecycle.clear(clearAuthority: true);
     return harmony.logout();
@@ -537,27 +764,52 @@ class TUICallKitImpl implements TUICallKit {
     );
   }
 
-  /// 加入群场次或恢复本机通话；跨设备接听时展示 SDK 确认的结果。
+  /// 原生确认群呼叫无人接听后，按原参数与补选名单发起新的鸿蒙场次。
+  Future<void> retryHarmonyGroupCall(
+    String groupId,
+    CallMediaType mediaType, {
+    Iterable<String> extraUserIds = const [],
+  }) {
+    final harmony = _harmonyBridge;
+    if (harmony == null) throw StateError('鸿蒙通话未初始化');
+    return harmony.retryGroupCall(groupId, mediaType, extraUserIds: extraUserIds);
+  }
+
+  /// 加入群场次或恢复本机通话；群属性的参会账号只适用于传入的 callId。
   @override
-  Future<void> join(String callId, {CallMediaType? mediaType}) {
+  Future<void> join(
+    String callId, {
+    CallMediaType? mediaType,
+    String? activeParticipantAccount,
+  }) {
     if (_harmonyBridge case final harmony?) {
-      return harmony.join(callId, mediaType);
+      return harmony.join(
+        callId,
+        mediaType,
+        activeParticipantAccount: activeParticipantAccount,
+      );
     }
     return AppServiceLocator.get<ActionGuard>().singleFlight(
       'tim.call.join',
       () async {
-        // 同场已接通只恢复；提示与路由必须留在防重过程内，避免多个调用者重复提示。
+        final account = LoginStore.shared.loginState.loginUserInfo?.userID;
+        final state = CallStore.shared.state;
+        final self = state.selfInfo.value;
+        // 先确认本机已接通，群属性也会列出本机的账号，直接恢复当前通话页。
         if (callId.isNotEmpty &&
-            CallStore.shared.state.activeCall.value.callId == callId &&
-            CallStore.shared.state.selfInfo.value.status ==
-                CallParticipantStatus.accept) {
+            state.activeCall.value.callId == callId &&
+            self.id == account &&
+            self.status == CallParticipantStatus.accept) {
           pageRouter.showCallingPage();
           return;
         }
-        final account = LoginStore.shared.loginState.loginUserInfo?.userID;
         final epoch = _callSessionEpoch;
         final target = (account: account, callId: callId);
-        if (_otherDeviceAcceptance == target) {
+        // 主叫的另一台设备可能没收到接听回调；群属性已确认参会时无需再发加入请求。
+        if (_otherDeviceAcceptance == target ||
+            (callId.isNotEmpty &&
+                account?.isNotEmpty == true &&
+                activeParticipantAccount == account)) {
           _showOtherDeviceAcceptance();
           return;
         }
@@ -656,6 +908,21 @@ class TUICallKitImpl implements TUICallKit {
   @override
   void setGroupCallResultHandler(GroupCallResultHandler? handler) {
     _groupCallResultTracker.setHandler(handler);
+    final records = _harmonyRecords;
+    if (records == null) return;
+    final signals = TencentImSDKPlugin.v2TIMManager.getSignalingManager();
+    // 每个宿主账号仅监听自己的 IM 结果，解绑时保留其他业务的信令监听。
+    if (handler == null) {
+      unawaited(signals.removeSignalingListener(listener: records.signals));
+      records.clear();
+    } else {
+      unawaited(signals.addSignalingListener(listener: records.signals));
+    }
+  }
+
+  @override
+  void setGroupCallAttendanceHandler(GroupCallAttendanceHandler? handler) {
+    groupCallAttendance.setHandler(handler);
   }
 
   /// 由当前平台在 SDK 接受多人呼叫后通知宿主发布起始消息。
@@ -729,6 +996,24 @@ class TUICallKitImpl implements TUICallKit {
 
   /// 通话引擎就绪后绑定监听并启用平台能力。
   Future<void> _attachCallSession() async {
+    final state = CallStore.shared.state;
+    _sessionCall = null;
+    _sessionCallEnd = null;
+    // 登录成功后只保留当前会话的监听，避免重复初始化订阅两次。
+    unawaited(_callLoginEvents?.cancel());
+    _callLoginEvents = LoginStore.shared.loginEventStream.listen((event) {
+      switch (event) {
+        case LoginEvent.kickedOffline:
+        case LoginEvent.loginExpired:
+          unawaited(_endSessionCall());
+      }
+    });
+    state.activeCall.removeListener(_rememberSessionCall);
+    state.selfInfo.removeListener(_rememberSessionCall);
+    state.activeCall.addListener(_rememberSessionCall);
+    state.selfInfo.addListener(_rememberSessionCall);
+    _rememberSessionCall();
+
     CallStore.shared.removeListener(callEventListener);
     CallStore.shared.addListener(callEventListener);
     // 先撤销旧观察者，避免同一会话重复收到群通话回调。
@@ -741,8 +1026,7 @@ class TUICallKitImpl implements TUICallKit {
     GlobalState.instance.groupControl.addListener(_checkDurationLimit);
     AppLifecycle.instance.currentState.removeListener(_onCallLifecycleChanged);
     AppLifecycle.instance.currentState.addListener(_onCallLifecycleChanged);
-    if (Platform.isAndroid) {
-      final state = CallStore.shared.state;
+    if (Platform.isAndroid || Platform.isIOS) {
       state.activeCall.removeListener(_updatePhoneObservation);
       state.selfInfo.removeListener(_updatePhoneObservation);
       state.activeCall.addListener(_updatePhoneObservation);
@@ -770,6 +1054,81 @@ class TUICallKitImpl implements TUICallKit {
     }
   }
 
+  /// 登录态已失效时保留最后一场，正常结束仍按 SDK 状态清除。
+  void _rememberSessionCall() {
+    if (_sessionCallEnd != null ||
+        LoginStore.shared.loginState.loginStatus != LoginStatus.logined) {
+      return;
+    }
+    final state = CallStore.shared.state;
+    final self = state.selfInfo.value;
+    final call = state.activeCall.value;
+    if (self.status == CallParticipantStatus.none || call.mediaType == null) {
+      _sessionCall = null;
+      return;
+    }
+    _sessionCall = (
+      callId: call.callId,
+      reject: self.status == CallParticipantStatus.waiting &&
+          call.inviterId.isNotEmpty &&
+          call.inviterId != self.id,
+    );
+  }
+
+  /// 先发结束信令，同时撤下本机界面并停止采集，失败也允许继续登出。
+  Future<void> _endSessionCall() {
+    if (_sessionCallEnd case final ending?) return ending;
+    final call = _sessionCall;
+    final callId = call?.callId ?? _systemIncomingCallId;
+    final engine = TUICallEngine.instance;
+    final signal = _sessionCallEnd = call == null
+        ? Future<void>.value()
+        : _sendSessionEndSignal(engine, reject: call.reject);
+
+    // 先作废在途接听与权限回调，防止失效后重新开麦或恢复通话页面。
+    _callSessionEpoch++;
+    _sessionCall = null;
+    _systemIncomingCallId = null;
+    voIPDataSyncHandler.clear();
+    CallManager.instance.invalidateDevicePreparation();
+    _durationLimit.reset();
+    CallingBellFeature.instance.dispose();
+    ForegroundService.stop();
+    if (callId != null && callId.isNotEmpty) {
+      voIPDataSyncHandler.handleCallEnded(callId);
+    }
+    _closePage();
+    if (call != null) {
+      // 结束信令依赖网络，本端采集与回包分开关闭。
+      unawaited(
+        Future.wait<void>([engine.closeMicrophone(), engine.closeCamera()])
+            .then<void>((_) {}, onError: (Object error) {
+          AppServiceLocator.maybeGet<AppLogger>()?.warning(
+            '退出会话前关闭采集设备失败（${error.runtimeType}）',
+          );
+        }),
+      );
+    }
+    return signal;
+  }
+
+  /// 调用底层引擎，避免迟到的 Store 成功回包清空重登后的通话快照。
+  Future<void> _sendSessionEndSignal(
+    TUICallEngine engine, {
+    required bool reject,
+  }) async {
+    final logger = AppServiceLocator.maybeGet<AppLogger>();
+    try {
+      final result = await (reject ? engine.reject() : engine.hangup())
+          .timeout(_sessionEndTimeout);
+      if (result.code != TUIError.success) {
+        logger?.warning('退出会话前结束通话失败（${result.code.rawValue}）');
+      }
+    } catch (error) {
+      logger?.warning('退出会话前结束通话失败（${error.runtimeType}）');
+    }
+  }
+
   /// 兼容 TUILogin 联合登出事件，聊天退出仍由原通话入口发起。
   void handleLogoutSuccess() async {
     try {
@@ -779,42 +1138,45 @@ class TUICallKitImpl implements TUICallKit {
     }
   }
 
-  /// 先使异步操作失效并清理通话状态，再发起原生引擎注销。
+  /// 先结束通话并清理本机会话，再发起原生引擎注销。
   Future<void> _detachCallSession() async {
-    // 清理页面及待处理动作，防止其在下一次登录中重新进入旧通话。
-    _systemIncomingCallId = null;
-    voIPDataSyncHandler.clear();
+    final ending = _endSessionCall();
+    final state = CallStore.shared.state;
+    state.activeCall.removeListener(_rememberSessionCall);
+    state.selfInfo.removeListener(_rememberSessionCall);
+    // 取消登录失效订阅，后续只能由新会话处理 SDK 登录事件。
+    unawaited(_callLoginEvents?.cancel());
+    _callLoginEvents = null;
+
+    // 清理当前场次的业务缓存，防止下一次登录继承旧记录和主持权限。
     _acceptedCallAttempt.value = null;
-    _callSessionEpoch++;
+    _callMessageDeviceTracker.clear();
     _otherDeviceAcceptance = null;
     setGroupCallRecordingHandler(null);
     _groupControlLifecycle.clear(clearAuthority: true);
     _groupCallResultTracker.clear();
-    CallManager.instance.invalidateDevicePreparation();
+    groupCallAttendance.clear();
     CallManager.instance.clearGroupRequest();
     _memberSubtitleCache.clear();
     GlobalState.instance.callPeerOrganization.clear();
     GlobalState.instance.clearGroupCall();
-    _closePage();
-    if (Platform.isAndroid) {
-      final state = CallStore.shared.state;
+    if (Platform.isAndroid || Platform.isIOS) {
       state.activeCall.removeListener(_updatePhoneObservation);
       state.selfInfo.removeListener(_updatePhoneObservation);
       _phoneObservedCallId = null;
       TUICallKitPlatform.instance.observeSystemPhoneDuring(null);
     }
-    CallStore.shared.state.activeCall.removeListener(_checkDurationLimit);
+    state.activeCall.removeListener(_checkDurationLimit);
     GlobalState.instance.groupControl.removeListener(_checkDurationLimit);
     AppLifecycle.instance.currentState.removeListener(_onCallLifecycleChanged);
-    _durationLimit.reset();
     CallStore.shared.removeListener(callEventListener);
-    CallingBellFeature.instance.dispose();
     if (Platform.isIOS && pictureInPictureFeature != null) {
       pictureInPictureFeature!.dispose();
       pictureInPictureFeature = null;
     }
     // 即使平台监听移除失败，也要发出通话引擎注销请求。
     try {
+      await ending;
       await TUICallEngine.instance.removeObserver(_groupObserver);
     } finally {
       // 原生引擎可能已注销却未返回回调，发出请求后继续清理会话。
@@ -831,6 +1193,8 @@ class TUICallKitImpl implements TUICallKit {
 
   /// SDK 每次更新时长时检查限制，挂断失败记录日志并等待下一次状态更新重试。
   void _checkDurationLimit() {
+    // 登录失效已提交结束信令，时长监听无需再次挂断。
+    if (_sessionCallEnd != null) return;
     final call = CallStore.shared.state.activeCall.value;
     final control = GlobalState.instance.groupControl.value;
     unawaited(
@@ -854,12 +1218,14 @@ class TUICallKitImpl implements TUICallKit {
     );
   }
 
-  /// 系统电话监听跟随 SDK 已接通的语音场次，后台来电和小窗均无需依赖通话页面。
+  /// 用实际接通状态绑定系统电话监听，不依赖页面或原生 SDK 的单次接通回调。
   void _updatePhoneObservation() {
     final state = CallStore.shared.state;
     final active = state.activeCall.value;
+    final canObserve = active.mediaType == CallMediaType.audio ||
+        (Platform.isIOS && active.mediaType == CallMediaType.video);
     final callId = active.callId.isNotEmpty &&
-            active.mediaType == CallMediaType.audio &&
+            canObserve &&
             state.selfInfo.value.status == CallParticipantStatus.accept
         ? active.callId
         : null;
@@ -898,26 +1264,24 @@ class TUICallKitImpl implements TUICallKit {
     state.selfInfo.addListener(() async {
       _syncGroupCall();
       final activeCall = state.activeCall.value;
-      if (activeCall.mediaType == null) {
-        return;
-      }
-
       final callStatus = state.selfInfo.value.status;
-
-      if (callStatus == CallParticipantStatus.waiting) {
+      // SDK 可能先清空媒体类型再通知本人空闲；此时仍须撤下旧页面。
+      if (callStatus == CallParticipantStatus.none) {
+        if (GlobalState.instance.groupCall.value?.canRetry != true) _closePage();
+      } else if (activeCall.mediaType == null) {
+        return;
+      } else if (callStatus == CallParticipantStatus.waiting) {
         _showPage();
       } else if (callStatus == CallParticipantStatus.accept) {
         voIPDataSyncHandler.clearConnectingCall(activeCall.callId);
         _showPage();
-      } else if (callStatus == CallParticipantStatus.none &&
-          GlobalState.instance.groupCall.value?.canRetry != true) {
-        _closePage();
       }
     });
   }
 
   /// 复用来电横幅和通话页路由，异步资料迟到不能恢复已经结束的来电。
   void _showPage() async {
+    if (_sessionCallEnd != null) return;
     final activeCall = CallStore.shared.state.activeCall.value;
     final self = CallStore.shared.state.selfInfo.value;
     if (activeCall.mediaType == null ||

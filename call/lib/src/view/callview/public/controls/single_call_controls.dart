@@ -1,6 +1,7 @@
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
 import '../../core/common/widget/controls_button.dart';
+import 'call_audio_route_button.dart';
 
 /// 只呈现单聊控件；生产和预览传入相同事实及动作，按钮不自行订阅 SDK。
 class SingleCallControls extends StatelessWidget {
@@ -17,7 +18,8 @@ class SingleCallControls extends StatelessWidget {
       required this.onMicrophone,
       required this.onSpeaker,
       required this.onCamera,
-      required this.onFlip});
+      required this.onFlip,
+      this.onAudioOutput});
 
   /// 当前媒体是否为视频。
   final bool video;
@@ -48,6 +50,9 @@ class SingleCallControls extends StatelessWidget {
 
   /// 切换声音路由。
   final VoidCallback onSpeaker;
+
+  /// 鸿蒙语音或视频通话长按时打开扬声器按钮上方的输出源菜单。
+  final ValueChanged<Rect>? onAudioOutput;
 
   /// 切换本端摄像头。
   final VoidCallback onCamera;
@@ -136,15 +141,23 @@ class SingleCallControls extends StatelessWidget {
     );
   }
 
+  /// 提供输出源菜单时，语音与视频共用扬声器的短按和长按操作。
   Widget _speaker(BuildContext context) {
-    final on = speakerOn;
     final text = AppLocalization.of(context);
-    return _button(
+    Widget button(bool on, VoidCallback select, {VoidCallback? onLongPress}) => _button(
       context,
       'speaker',
       on ? 'call_assets/handsfree_on.png' : 'call_assets/handsfree.png',
       on ? text.callSpeakerIsOn : text.callSpeakerIsOff,
-      onSpeaker,
+      select,
+      onLongPress: onLongPress,
+    );
+    return CallAudioRouteButton(
+      identifier: 'call.speaker',
+      speakerOn: speakerOn,
+      onSpeaker: onSpeaker,
+      buildSpeaker: button,
+      onAudioOutput: onAudioOutput,
     );
   }
 
@@ -169,6 +182,7 @@ class SingleCallControls extends StatelessWidget {
     VoidCallback? onTap, {
     Color background = Colors.transparent,
     double imageSize = 60,
+    VoidCallback? onLongPress,
   }) {
     final colors = context.appColors;
     return ControlsButton(
@@ -180,6 +194,7 @@ class SingleCallControls extends StatelessWidget {
       backgroundColor: background,
       textColor: colors.onScrim,
       onTap: onTap,
+      onLongPress: onLongPress,
     );
   }
 }

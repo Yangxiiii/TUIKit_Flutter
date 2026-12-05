@@ -45,8 +45,8 @@ export class SubWindowManager {
     // mutator). RouterManager forwards every transition to us.
     //
     // 通过 RouterManager（唯一变更者）订阅 ViewState.router 的变化。RouterManager 会把每次转换转发给我们。
-    RouterManager.bindRouteListener((next: CallRoute): void => {
-      this.applyRoute(next);
+    RouterManager.bindRouteListener((next: CallRoute, unansweredCallId?: string): void => {
+      this.applyRoute(next, unansweredCallId);
     });
 
     // Replay any in-flight route (e.g. cold-start dispatched a banner before
@@ -76,9 +76,9 @@ export class SubWindowManager {
    *
    * 应用一个新路由。每个分支都是幂等的。
    */
-  private applyRoute(next: CallRoute): void {
+  private applyRoute(next: CallRoute, unansweredCallId?: string): void {
     // 通话已由 Flutter 根视图承载时，避免同时显示可交互的原生页面。
-    if (RouterManager.presentInFlutter(next)) {
+    if (RouterManager.presentInFlutter(next, unansweredCallId)) {
       this._currentRoute = CallRoute.none;
       void this.teardownSubWindow();
       return;

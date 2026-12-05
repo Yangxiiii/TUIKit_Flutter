@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:app_core/app_core.dart';
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:tencent_chat_uikit/tencent_chat_uikit.dart'
+    show queryHasActiveGroupCall;
 import 'package:tuikit_atomic_x/atomicx.dart';
 import 'package:tuikit_atomic_x/base_component/utils/tui_event_bus.dart';
 
@@ -47,8 +49,14 @@ final class HarmonyCallBridge implements TUIObserver {
   /// 原生登录所属账号；登出后不允许迟到的选人结果发起呼叫。
   String? _accountId;
 
+  /// 仅成功登录后提供账号，登出开始即撤销原生通话记录的写入资格。
+  String? get accountId => _accountId;
+
   /// 登录和登出共同递增，迟到的原生登录不能恢复旧账号或订阅。
   int _sessionEpoch = 0;
+
+  /// 只保留当前登录代次最后一次成功发起的多人通话，重呼重新生成消息标识。
+  ({List<String> ids, CallMediaType mediaType, CallParams params})? _lastGroupCall;
 
   /// 更换宿主查询器时，旧数据来源不再交付已发起的请求。
   GroupMemberSubtitleLoader? _organizationLoader;
@@ -189,6 +197,7 @@ final class HarmonyCallBridge implements TUIObserver {
   /// 立即禁止业务呼叫并解除订阅，不等待原生登录或登出的异步返回。
   void _clearLoginState() {
     _accountId = null;
+    _lastGroupCall = null;
     if (_subscribed) {
       TUIEventBus.shared.unsubscribe('call.startCall', null, this);
       TUIEventBus.shared.unsubscribe('call.startJoin', null, this);
@@ -206,7 +215,27 @@ final class HarmonyCallBridge implements TUIObserver {
     () => _calls(userIds, mediaType, params ?? CallParams()),
   );
 
-  /// 去重后提交平台参数，真实错误交还调用方，不在事件桥伪造成功。
+  /// 合并结果页新增的成员，沿用原场次参数重新走通话准入和权限检查。
+  Future<void> retryGroupCall(
+    String groupId,
+    CallMediaType mediaType, {
+    Iterable<String> extraUserIds = const [],
+  }) =>
+      _guard.singleFlight('tim.call.admission', () async {
+        final last = _lastGroupCall;
+        if (last == null ||
+            last.mediaType != mediaType ||
+            last.params.chatGroupId != groupId) {
+          throw StateError('原通话资料已失效');
+        }
+        await _calls(
+          [...last.ids, ...extraUserIds],
+          last.mediaType,
+          last.params,
+        );
+      });
+
+  /// 去重并确认群占用后调用原生通话，真实错误交还调用方。
   Future<void> _calls(
     List<String> userIds,
     CallMediaType mediaType,
@@ -230,6 +259,27 @@ final class HarmonyCallBridge implements TUIObserver {
     // 有真实群标识时，即使只选中一人也仍然是群呼。
     final isTemporaryMulti = GroupCallMetadata.isTemporaryMulti(userData);
     final isGroup = groupId.isNotEmpty || ids.length > 1 || isTemporaryMulti;
+    // 保留透传原文，重呼需为新场次生成新的发起消息标识。
+    final retryParams = isGroup
+        ? (CallParams()
+            ..chatGroupId = groupId
+            ..roomId = params.roomId
+            ..userData = userData
+            ..isEphemeralCall = params.isEphemeralCall
+            ..cloudRecordPolicy = params.cloudRecordPolicy
+            ..offlinePushTitle = params.offlinePushTitle
+            ..offlinePushDescription = params.offlinePushDescription)
+        : null;
+    if (groupId.isNotEmpty) {
+      // 先检查其他成员的场次，再交给原生校验本机忙线和媒体权限。
+      final active = await queryHasActiveGroupCall(groupId);
+      _checkSession(epoch);
+      if (active == null) {
+        throw PlatformException(code: '-3301', message: '无法确认群通话状态，请稍后重试');
+      }
+      if (active) throw _callBusyError();
+    }
+    final outgoingParams = retryParams ?? params;
     final attemptId = onStarted != null && isGroup
         ? GroupCallMetadata.newAttemptId()
         : null;
@@ -239,19 +289,37 @@ final class HarmonyCallBridge implements TUIObserver {
         ? GroupCallMetadata.withAttempt(userData, attemptId)
         : userData;
     // 权限弹窗可能跨越账号切换；原生二次校验后，Flutter 还要校验发布消息的代次。
-    await _channel.invokeMethod<void>('harmonyCalls', {
+    final arguments = {
       'userIds': ids,
       'mediaType': mediaType == CallMediaType.video ? 'video' : 'audio',
       'chatGroupId': groupId,
       'timeout': 45,
-      'roomId': params.roomId,
+      'roomId': outgoingParams.roomId,
       'userData': outgoingUserData,
-      'isEphemeralCall': params.isEphemeralCall,
-      'cloudRecordPolicy': params.cloudRecordPolicy.name,
-      'offlinePushTitle': params.offlinePushTitle,
-      'offlinePushDescription': params.offlinePushDescription,
-    });
+      // 宿主已接管多人历史时，关闭 SDK 自动记录，普通单聊继续沿用请求参数。
+      'isEphemeralCall':
+          outgoingParams.isEphemeralCall || outgoingUserData != userData,
+      'cloudRecordPolicy': outgoingParams.cloudRecordPolicy.name,
+      'offlinePushTitle': outgoingParams.offlinePushTitle,
+      'offlinePushDescription': outgoingParams.offlinePushDescription,
+    };
+    try {
+      await _channel.invokeMethod<void>('harmonyCalls', arguments);
+    } on PlatformException catch (error) {
+      _checkSession(epoch);
+      if (error.code == '-1203' || error.code == '-1204') throw _callBusyError();
+      // 旧版原生层可能只返回 CALL_FAILED，只有查到同群场次才归为占用。
+      if (groupId.isNotEmpty) {
+        final active = await queryHasActiveGroupCall(groupId);
+        _checkSession(epoch);
+        if (active == true) throw _callBusyError();
+      }
+      rethrow;
+    }
     _checkSession(epoch);
+    _lastGroupCall = retryParams == null
+        ? null
+        : (ids: ids, mediaType: mediaType, params: retryParams);
     if (attemptId != null && onStarted != null) {
       // SDK 接受呼叫后才发群消息，消息发送失败不改变本次通话结果。
       unawaited(
@@ -264,29 +332,48 @@ final class HarmonyCallBridge implements TUIObserver {
     }
   }
 
-  /// 加入真实场次或恢复同场原生窗口；与新呼叫共用准入，失败交还调用方。
-  Future<void> join(String callId, CallMediaType? mediaType) =>
+  /// 将原生忙线和已确认的群占用统一返回给聊天发起及重呼入口。
+  PlatformException _callBusyError() => PlatformException(
+    code: '-1203',
+    message: '当前正在通话中，无法发起新通话',
+  );
+
+  /// 加入或恢复真实场次，由原生结合群属性参会账号与本端状态决定提示。
+  Future<void> join(
+    String callId,
+    CallMediaType? mediaType, {
+    String? activeParticipantAccount,
+  }) =>
       _guard.singleFlight('tim.call.admission', () async {
         if (_accountId == null) throw StateError('通话未登录');
         if (callId.isEmpty || callId != callId.trim()) {
           throw ArgumentError('通话场次无效');
         }
         final epoch = _sessionEpoch;
-        // 媒体类型来自腾讯群属性，仅用于权限；入会资格和场次容量由 SDK 校验。
+        // 媒体用于权限申请；参会账号由原生再次与当前登录账号核对。
         await _channel.invokeMethod<void>('harmonyJoin', {
           'callId': callId,
           if (mediaType != null)
             'mediaType': mediaType == CallMediaType.video ? 'video' : 'audio',
+          'activeParticipantAccount': ?activeParticipantAccount,
         });
         _checkSession(epoch);
       });
 
   /// 事件没有 Future 返回通道，因此在受保护过程内提示一次平台失败。
-  Future<void> _joinFromEvent(String callId, CallMediaType mediaType) =>
+  Future<void> _joinFromEvent(
+    String callId,
+    CallMediaType mediaType,
+    String? activeParticipantAccount,
+  ) =>
       _guard.singleFlight(('tim.call.join.event', callId), () async {
         final epoch = _sessionEpoch;
         try {
-          await join(callId, mediaType);
+          await join(
+            callId,
+            mediaType,
+            activeParticipantAccount: activeParticipantAccount,
+          );
         } catch (error, stackTrace) {
           _logger.error(
             'HarmonyOS 加入通话失败',
@@ -306,11 +393,14 @@ final class HarmonyCallBridge implements TUIObserver {
     if (event == 'call.startJoin') {
       final callId = data?['callId'];
       final mediaType = data?['mediaType'];
-      if (callId is! String || mediaType is! CallMediaType) {
+      final account = data?['activeParticipantAccount'];
+      if (callId is! String ||
+          mediaType is! CallMediaType ||
+          (account != null && account is! String)) {
         _logger.error('HarmonyOS 加入通话参数不完整');
         return;
       }
-      unawaited(_joinFromEvent(callId, mediaType));
+      unawaited(_joinFromEvent(callId, mediaType, account as String?));
       return;
     }
     if (event != 'call.startCall') return;

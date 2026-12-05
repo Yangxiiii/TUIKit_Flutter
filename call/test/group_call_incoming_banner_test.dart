@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:app_core/app_core.dart';
 import 'package:app_service/app_service.dart';
 import 'package:app_ui/app_ui.dart';
@@ -13,11 +15,13 @@ import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import 'package:tencent_calls_uikit/src/bridge/bootloader/bootloader.dart';
 import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
 import 'package:tencent_calls_uikit/src/feature/calling_bell_feature.dart';
+import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
 import 'package:tencent_calls_uikit/src/manager/call_page_router.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/state/group_call_metadata.dart';
 import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/float/call_compact_widget.dart';
+import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_dots.dart';
 import 'package:tencent_calls_uikit/src/view/component/incoming_banner/incoming_banner_widget.dart';
 
 import 'support/call_fakes.dart';
@@ -182,13 +186,32 @@ void main() {
       mediaType: CallMediaType.video,
       memberIds: ['self', 'a', 'b'],
     );
-    // 主叫已进入本地画面，对端尚未接通，超时结果应停止等待动画。
+    // 无人接听时主叫可能一直没有收到接通事件，结果页只能从快照恢复其资料。
     session.sync(
       FakeCallInfo(callId: 'ended', mediaType: CallMediaType.video),
-      [FakeParticipant('self', status: CallParticipantStatus.accept)],
+      [
+        FakeParticipant('self',
+            name: '测试主叫', status: CallParticipantStatus.waiting),
+      ],
     );
-    session.end('ended', CallEndReason.noResponse, isCaller: true);
     kit.pageRouter.showCallingPage();
+    await tester.pump();
+    final invitee = find.bySemanticsIdentifier('call.group.member.a');
+    final dots = find.byType(GroupCallDots);
+    expect(find.descendant(of: invitee, matching: dots), findsOneWidget);
+
+    session.end('ended', CallEndReason.noResponse, isCaller: true);
+    await tester.pump();
+    final caller = find.bySemanticsIdentifier('call.group.member.self');
+    final avatar = find.descendant(
+      of: caller,
+      matching: find.byType(AppUserAvatar),
+    );
+    expect(find.text('呼叫超时，无人接听'), findsOneWidget);
+    expect(find.descendant(of: caller, matching: dots), findsNothing);
+    expect(find.descendant(of: caller, matching: find.text('未加入')), findsNothing);
+    expect(find.descendant(of: avatar, matching: find.text('主叫')), findsOneWidget);
+    expect(find.text('已超时'), findsNWidgets(2));
     await tester.pumpAndSettle();
     final minimize = find.bySemanticsIdentifier('call.minimize');
     final invite = find.bySemanticsIdentifier('call.group.invite');
@@ -224,7 +247,7 @@ void main() {
     expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.banner);
     expect(find.byType(IncomingBannerContent), findsOneWidget);
     expect(find.text('呼叫超时'), findsNothing);
-  });
+  }, variant: TargetPlatformVariant({TargetPlatform.iOS, TargetPlatform.android}));
 
   testWidgets('群来电及两人临时多人均保留横幅，补充场景不会强制展开', (tester) async {
     // Store 仍用真实状态通知，仅替换原生观察者注册，测试无需加载音视频动态库。
@@ -437,13 +460,15 @@ void main() {
     }
   });
 
-  for (final (scenario, group, video) in [
-    ('群语音', true, false),
-    ('群视频', true, true),
-    ('单聊语音', false, false),
-    ('单聊视频', false, true),
+  for (final (scenario, group, video, hasInvitees, accept) in [
+    ('接听群语音', true, false, true, true),
+    ('接听群视频', true, true, true, true),
+    ('接听单聊语音', false, false, true, true),
+    ('接听单聊视频', false, true, true, true),
+    ('名单缺失时接听单聊', false, false, false, true),
+    ('名单缺失时拒接群聊', true, false, false, false),
   ]) {
-    testWidgets('iOS 后台点系统接听后直接提交 SDK：$scenario', (tester) async {
+    testWidgets('iOS 后台点击系统按钮后直接提交 SDK：$scenario', (tester) async {
       final engine = _Engine();
       TUICallEngine.instance = engine;
       await AppServiceLocator.registerOrReplace(ActionGuard());
@@ -457,8 +482,18 @@ void main() {
       final originalLifecycle = lifecycle.currentState.value;
       const permissions = MethodChannel('atomic_x/permission');
       const voipActions = 'tencent_calls_uikit/voip_actions';
+      const callChannel = MethodChannel('tencent_calls_uikit');
       final messenger =
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final systemAudio = Completer<bool>();
+      final audioRequests = <Object?>[];
+      if (accept && !group) {
+        messenger.setMockMethodCallHandler(callChannel, (call) async {
+          if (call.method != 'waitForVoIPAudio') return null;
+          audioRequests.add(call.arguments);
+          return systemAudio.future;
+        });
+      }
       messenger.setMockMethodCallHandler(permissions, (method) async {
         // 群视频即使尚未授权摄像头，也应先按会控策略接通。
         if (group && video && method.arguments['permission'] == 'camera') {
@@ -471,6 +506,7 @@ void main() {
       DeviceStore.shared.setFocus(DeviceFocusOwner.call);
       addTearDown(() {
         messenger.setMockMethodCallHandler(permissions, null);
+        messenger.setMockMethodCallHandler(callChannel, null);
         TencentImSDKPlugin.v2TIMManager = originalIM;
         kit.voIPDataSyncHandler.clear();
         kit.pageRouter.closeAllPage();
@@ -496,6 +532,7 @@ void main() {
         group ? 'group' : '',
         id: 'background-call',
         video: video,
+        hasInvitees: hasInvitees,
       );
       self.value = _Participant('');
       await tester.pump();
@@ -505,7 +542,7 @@ void main() {
       await messenger.handlePlatformMessage(
         voipActions,
         const StandardMethodCodec().encodeMethodCall(
-          const MethodCall('voipAccept', 'background-call'),
+          MethodCall(accept ? 'voipAccept' : 'voipHangup', 'background-call'),
         ),
         (_) {},
       );
@@ -515,10 +552,18 @@ void main() {
       // IM 随后才补齐本人身份，SDK 来电回调没有再次触发。
       self.value = _Participant('self');
       await tester.pump();
-      final backgroundOperations = switch ((group, video)) {
-        (true, _) => ['closeMicrophone', 'closeCamera', 'accept'],
-        (false, true) => ['accept', 'microphone'],
-        (false, false) => ['accept', 'microphone', 'closeCamera'],
+      if (accept && !group) {
+        // 信令先提交，麦克风和摄像头等待原生音频会话就绪。
+        expect(engine.operations, ['accept']);
+        expect(audioRequests, ['background-call']);
+        systemAudio.complete(true);
+        await tester.pump();
+      }
+      final backgroundOperations = switch ((accept, group, video)) {
+        (false, _, _) => ['reject'],
+        (true, true, _) => ['closeMicrophone', 'closeCamera', 'accept'],
+        (true, false, true) => ['accept', 'microphone'],
+        (true, false, false) => ['accept', 'microphone', 'closeCamera'],
       };
       expect(engine.operations, backgroundOperations);
       expect(lifecycle.isForeground, isFalse);
@@ -527,9 +572,85 @@ void main() {
       await tester.pump();
       expect(engine.operations, [
         ...backgroundOperations,
-        if (!group && video) 'camera',
+        if (accept && !group && video) 'camera',
       ]);
-    });
+    }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
+  }
+
+  for (final video in [false, true]) {
+    testWidgets('iOS 解锁后在 App 内接听 VoIP ${video ? '视频' : '语音'}', (
+      tester,
+    ) async {
+      final engine = _Engine();
+      TUICallEngine.instance = engine;
+      await AppServiceLocator.registerOrReplace(ActionGuard());
+      final state = CallStore.shared.state;
+      final active = state.activeCall as ValueNotifier<CallInfo>;
+      final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+      final originalCall = active.value;
+      final originalSelf = self.value;
+      final lifecycle = AppLifecycle.instance;
+      final originalLifecycle = lifecycle.currentState.value;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const permissions = MethodChannel('atomic_x/permission');
+      const callChannel = MethodChannel('tencent_calls_uikit');
+      final systemJoin = Completer<bool>();
+      final systemAudio = Completer<bool>();
+      final requests = <(String, Object?)>[];
+      final originalIM = TencentImSDKPlugin.v2TIMManager;
+      TencentImSDKPlugin.v2TIMManager = _IMMetrics();
+      DeviceStore.shared.setFocus(DeviceFocusOwner.call);
+      addTearDown(() {
+        active.value = originalCall;
+        self.value = originalSelf;
+        lifecycle.didChangeAppLifecycleState(
+          originalLifecycle ?? AppLifecycleState.resumed,
+        );
+        messenger.setMockMethodCallHandler(callChannel, null);
+        messenger.setMockMethodCallHandler(permissions, null);
+        TencentImSDKPlugin.v2TIMManager = originalIM;
+        DeviceStore.shared.setFocus(DeviceFocusOwner.none);
+      });
+      messenger.setMockMethodCallHandler(permissions, (_) async => 'granted');
+      messenger.setMockMethodCallHandler(callChannel, (call) async {
+        requests.add((call.method, call.arguments));
+        return switch (call.method) {
+          'joinIncomingVoIP' => systemJoin.future,
+          'waitForVoIPAudio' => systemAudio.future,
+          _ => null,
+        };
+      });
+
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.paused);
+      active.value = _Call('', id: 'locked-call', video: video);
+      self.value = _Participant('self');
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      final accepting = CallManager.instance.accept();
+      await tester.pump();
+      expect(engine.operations, isEmpty);
+      expect(requests, [('joinIncomingVoIP', 'locked-call')]);
+      // 系统接听与 App 操作同时到达时，共用一次 SDK 接听信令。
+      final concurrent = CallManager.instance.accept(fromSystem: true);
+
+      systemJoin.complete(true);
+      await tester.pump();
+      expect(engine.operations, ['accept']);
+      expect(requests.last, ('waitForVoIPAudio', 'locked-call'));
+      systemAudio.complete(true);
+      await tester.pump();
+      expect(await accepting, isTrue);
+      expect(await concurrent, isTrue);
+      expect(engine.operations, [
+        'accept',
+        'microphone',
+        if (video) 'camera' else 'closeCamera',
+      ]);
+      expect(requests.map((request) => request.$1), [
+        'joinIncomingVoIP',
+        'waitForVoIPAudio',
+      ]);
+    }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
   }
 
   testWidgets('多人视频文案及接听、拒绝、展开保持独立入口', (tester) async {
@@ -575,13 +696,20 @@ void main() {
 }
 
 class _Call extends FakeCallInfo {
-  _Call(String groupId, {bool video = false, bool outgoing = false, String? id})
-      : super(
+  _Call(
+    String groupId, {
+    bool video = false,
+    bool outgoing = false,
+    bool hasInvitees = true,
+    String? id,
+  }) : super(
             callId: id ?? 'call-$groupId',
             inviterId: outgoing ? 'self' : 'inviter',
             mediaType: video ? CallMediaType.video : CallMediaType.audio,
             chatGroupId: groupId,
-            inviteeIds: outgoing ? const ['invitee'] : const ['self']);
+            inviteeIds: [
+              if (hasInvitees) outgoing ? 'invitee' : 'self',
+            ]);
 
   @override
   String get roomId => '';
@@ -597,7 +725,7 @@ class _Participant extends FakeParticipant {
   String get remark => '';
 }
 
-/// 记录接听信令和本地媒体提交给 SDK 的顺序。
+/// 记录接听、拒接信令和本地媒体提交给 SDK 的顺序。
 class _Engine extends Fake implements TUICallEngine {
   /// 按发生顺序记录测试关注的 SDK 调用。
   final operations = <String>[];
@@ -605,6 +733,12 @@ class _Engine extends Fake implements TUICallEngine {
   @override
   Future<TUIActionCallback> accept() async {
     operations.add('accept');
+    return TUIActionCallback(code: TUIError.success, message: null);
+  }
+
+  @override
+  Future<TUIActionCallback> reject() async {
+    operations.add('reject');
     return TUIActionCallback(code: TUIError.success, message: null);
   }
 

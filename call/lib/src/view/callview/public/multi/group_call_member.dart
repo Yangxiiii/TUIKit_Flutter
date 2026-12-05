@@ -6,7 +6,10 @@ enum GroupCallMemberStatus {
   noResponse,
   busy,
   left,
-  canceled
+  canceled,
+
+  /// 全员未接时仅用于展示主叫头像，不代表 SDK 确认过接通。
+  unansweredCaller,
 }
 
 /// 成员卡与管理列表共用的不可变展示资料，不保存第二套可变通话状态。
@@ -36,7 +39,7 @@ class GroupCallMember {
   /// 有可信机构和岗位资料时展示，缺失则为空。
   final String subtitle;
 
-  /// 当前场次内的个人邀请结果。
+  /// 本场成员的展示状态，区分受邀结果和全员未接时的主叫身份。
   final GroupCallMemberStatus status;
 
   /// 本端来自DeviceStore，远端来自SDK音频可用事件。
@@ -68,7 +71,7 @@ class GroupCallMember {
         _ => false,
       };
 
-  /// 显示真实邀请结果，不由本地等待时间推断超时。
+  /// 根据场次快照显示成员状态，超时结果以 SDK 事件为准。
   String get statusLabel => switch (status) {
         GroupCallMemberStatus.waiting => '呼叫中',
         GroupCallMemberStatus.joined => '已加入',
@@ -77,5 +80,6 @@ class GroupCallMember {
         GroupCallMemberStatus.busy => '忙线',
         GroupCallMemberStatus.left => '已离开',
         GroupCallMemberStatus.canceled => '已取消',
+        GroupCallMemberStatus.unansweredCaller => '发起人',
       };
 }

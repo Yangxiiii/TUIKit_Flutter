@@ -2,6 +2,7 @@ import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/common/widget/controls_button.dart';
+import '../controls/call_audio_route_button.dart';
 
 /// 群/多人通话的两排操作区，录制按服务器确认的阶段展示。
 class GroupCallControls extends StatelessWidget {
@@ -21,7 +22,9 @@ class GroupCallControls extends StatelessWidget {
     required this.onFlip,
     this.onRetry,
     this.speakerOn = false,
+    this.video = false,
     this.onSpeaker,
+    this.onAudioOutput,
     this.canOpenMicrophone = true,
     this.canOpenCamera = true,
     this.microphonePending = false,
@@ -30,6 +33,7 @@ class GroupCallControls extends StatelessWidget {
     this.cameraHint,
     this.showRecording = true,
     this.recording = false,
+    this.recordingScheduled = false,
     this.recordingPending = false,
     this.onRecord,
   });
@@ -51,6 +55,12 @@ class GroupCallControls extends StatelessWidget {
 
   /// 由 SDK 当前音频路由决定扬声器是否开启。
   final bool speakerOn;
+
+  /// 视频场次可使用系统通话设备选择器，即使本机镜头已关闭。
+  final bool video;
+
+  /// 鸿蒙语音或视频通话长按时打开中间扬声器按钮上方的输出源菜单。
+  final ValueChanged<Rect>? onAudioOutput;
 
   /// 已知策略只限制开启；成员仍可关闭已经开启的本人设备。
   final bool canOpenMicrophone, canOpenCamera;
@@ -82,16 +92,19 @@ class GroupCallControls extends StatelessWidget {
   /// 可选的重新呼叫入口，创建新通话而不恢复旧场次。
   final VoidCallback? onRetry;
 
-  /// 平台提供录制界面时才显示入口，隐藏时保留左侧位置以让退出操作居中。
+  /// 由场次发起人身份决定入口显隐，隐藏时保留左侧位置让退出操作居中。
   final bool showRecording;
 
   /// 服务器已确认当前片段开始，按钮用于结束这个片段。
   final bool recording;
 
+  /// 发起人已选择在接通后录制，等待时可以撤销。
+  final bool recordingScheduled;
+
   /// 保存片段期间保留服务器最近确认的状态并禁止重复操作。
   final bool recordingPending;
 
-  /// 当前场次具备录像偏移和云端接口时，开始或结束一个片段。
+  /// 由当前场次处理预约、取消预约或实际片段的开始与结束。
   final VoidCallback? onRecord;
 
   @override
@@ -115,7 +128,7 @@ class GroupCallControls extends StatelessWidget {
           ]));
     }
     return Column(mainAxisSize: MainAxisSize.min, children: [
-      // 上排集中本机设备，扬声器显示当前播放路由。
+      // 上排集中本机设备，音频按钮按通话类型显示当前输出或设备入口。
       _row([
         _button(
             context,
@@ -129,15 +142,7 @@ class GroupCallControls extends StatelessWidget {
                 : 'call_assets/mute_on.png',
             pending: microphonePending,
             hint: microphoneHint),
-        _button(
-          context,
-          'speaker',
-          speakerOn ? l10n.callSpeakerIsOn : l10n.callSpeakerIsOff,
-          ended ? null : onSpeaker,
-          imagePath: speakerOn
-              ? 'call_assets/handsfree_on.png'
-              : 'call_assets/handsfree.png',
-        ),
+        _speakerButton(context),
         _button(
             context,
             'camera',
@@ -158,8 +163,12 @@ class GroupCallControls extends StatelessWidget {
           _button(
             context,
             'record',
-            recording ? '结束录制' : '录制通话',
-            connected && !ended && !recordingPending ? onRecord : null,
+            recording
+                ? '结束录制'
+                : recordingScheduled
+                    ? '取消录制'
+                    : '录制通话',
+            !ended && !recordingPending ? onRecord : null,
             icon: Icons.adjust,
             background: recording ? context.appColors.danger : null,
             pending: recordingPending,
@@ -201,6 +210,30 @@ class GroupCallControls extends StatelessWidget {
     ]);
   }
 
+  /// 已结束的场次只显示禁用按钮，避免原生选择器继续修改音频输出。
+  Widget _speakerButton(BuildContext context) {
+    final text = AppLocalization.of(context);
+    Widget button(bool on, VoidCallback? select, {VoidCallback? onLongPress}) => _button(
+      context,
+      'speaker',
+      on ? text.callSpeakerIsOn : text.callSpeakerIsOff,
+      select,
+      imagePath: on ? 'call_assets/handsfree_on.png' : 'call_assets/handsfree.png',
+      onLongPress: onLongPress,
+    );
+    final select = onSpeaker;
+    if (ended || select == null) {
+      return button(speakerOn, ended ? null : select);
+    }
+    return CallAudioRouteButton(
+      identifier: 'call.group.speaker',
+      speakerOn: speakerOn,
+      onSpeaker: select,
+      buildSpeaker: button,
+      onAudioOutput: onAudioOutput,
+    );
+  }
+
   Widget _row(List<Widget> children) => Center(
         child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 322),
@@ -225,6 +258,7 @@ class GroupCallControls extends StatelessWidget {
     bool pending = false,
     String pendingLabel = '正在等待设备确认',
     String? hint,
+    VoidCallback? onLongPress,
   }) {
     final colors = context.appColors;
     final button = Opacity(
@@ -245,11 +279,14 @@ class GroupCallControls extends StatelessWidget {
         imgColor: icon == null ? null : colors.onScrim,
         textColor: colors.onScrim,
         onTap: onTap,
+        onLongPress: onLongPress,
       ),
     );
     // 等待设备或录制结果时，在原圆钮上叠加进度提示。
     return Tooltip(
       message: hint ?? (pending ? pendingLabel : label),
+      // 音频菜单与提示共用一块按钮，长按交给系统输出源选择。
+      triggerMode: onLongPress != null ? TooltipTriggerMode.manual : null,
       child: Stack(
         alignment: Alignment.topCenter,
         children: [

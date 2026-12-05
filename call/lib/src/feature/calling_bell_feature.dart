@@ -4,7 +4,8 @@ import 'package:tuikit_atomic_x/atomicx.dart';
 import 'package:file/file.dart';
 import 'package:file/local.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/services.dart'
+    show MethodChannel, MissingPluginException, PlatformException, rootBundle;
 import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
 import 'package:tencent_calls_uikit/src/common/utils/logger.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
@@ -29,6 +30,7 @@ class CallingBellFeature {
   static const int _musicId = 1;
   static const int _loopCount = 6;
   static const int _volume = 100;
+  static const _channel = MethodChannel('tencent_calls_uikit');
 
   FileSystem fileSystem = const LocalFileSystem();
   bool isPlaying = false;
@@ -39,6 +41,9 @@ class CallingBellFeature {
 
   /// 用于区分异步准备中的铃声，防止上一通结束后开始响铃。
   int _ringGeneration = 0;
+
+  /// 安卓主叫拨号音由原生通信播放器负责，停止时必须使用相同的播放端。
+  bool _usesNativeDialing = false;
 
   /// 由 iOS 系统提示的来电，回到前台或收到迟到的等待事件时也不重新播放。
   String? _silencedIncomingCallId;
@@ -135,9 +140,16 @@ class CallingBellFeature {
       return;
     }
 
-    _playByTRTC(filePath, generation);
+    final incoming = _isCalled();
+    if (!incoming &&
+        defaultTargetPlatform == TargetPlatform.android &&
+        !kIsWeb) {
+      await _startAndroidDialing(filePath, generation);
+    } else {
+      unawaited(_playByTRTC(filePath, generation));
+    }
 
-    if (_isCalled()) {
+    if (incoming) {
       TUICallKitPlatform.instance.startVibration();
       isVibrating = true;
     }
@@ -153,12 +165,42 @@ class CallingBellFeature {
     isPlaying = false;
     _ringGeneration++;
 
-    _stopByTRTC();
-
+    // 先关闭本场振动，等待原生停止期间可能已经开始另一通来电。
     if (isVibrating) {
-      TUICallKitPlatform.instance.stopVibration();
       isVibrating = false;
+      TUICallKitPlatform.instance.stopVibration();
     }
+    if (_usesNativeDialing) {
+      _usesNativeDialing = false;
+      try {
+        await _channel.invokeMethod<void>('stopCallDialingTone');
+      } on PlatformException catch (error) {
+        Logger.error('停止安卓拨号音失败 ${error.code}');
+      } on MissingPluginException {
+        // 旧宿主不持有原生播放器。
+      }
+    } else {
+      unawaited(_stopByTRTC());
+    }
+  }
+
+  /// 安卓使用通信音轨跟随听筒选项，原生不可用时在原场次回退到 SDK 播放。
+  Future<void> _startAndroidDialing(String filePath, int generation) async {
+    _usesNativeDialing = true;
+    try {
+      await _channel.invokeMethod<void>('playCallDialingTone', {
+        'path': filePath,
+        'loopCount': _loopCount,
+      });
+      return;
+    } on PlatformException catch (error) {
+      Logger.error('启动安卓拨号音失败 ${error.code}');
+    } on MissingPluginException {
+      // 旧宿主仍可通过 SDK 播放拨号提示。
+    }
+    if (generation != _ringGeneration) return;
+    _usesNativeDialing = false;
+    await _playByTRTC(filePath, generation);
   }
 
   /// 主叫用拨打彩铃，被叫按当前场次的媒体类型使用默认铃声。

@@ -26,6 +26,7 @@ class SdkGroupControlMedia extends ChangeNotifier implements GroupControlMedia {
     CallStore? store,
     TUICallEngine? engine,
     Future<bool> Function(GroupControlDevice)? requestPermission,
+    Future<void> Function(PermissionType)? onPermissionBlocked,
     bool Function()? isFrontCamera,
     int? Function()? readLocalVideoView,
     Listenable? localVideoViewChanges,
@@ -33,6 +34,7 @@ class SdkGroupControlMedia extends ChangeNotifier implements GroupControlMedia {
   })  : _storeOverride = store,
         _engineOverride = engine,
         _permissionOverride = requestPermission,
+        _onPermissionBlocked = onPermissionBlocked,
         _readFrontCamera = isFrontCamera,
         _readLocalVideoView = readLocalVideoView,
         _localVideoViewChanges = localVideoViewChanges {
@@ -56,6 +58,9 @@ class SdkGroupControlMedia extends ChangeNotifier implements GroupControlMedia {
 
   /// 仅替换系统权限边界，权限异步完成后仍复核入会有效性。
   final Future<bool> Function(GroupControlDevice)? _permissionOverride;
+
+  /// 仅在本次入会仍有效且系统不会再询问时，交给通话浮层展示设置入口。
+  final Future<void> Function(PermissionType)? _onPermissionBlocked;
 
   /// 读取本场镜头方向，未提供时首次开启使用前置。
   final bool Function()? _readFrontCamera;
@@ -147,7 +152,7 @@ class SdkGroupControlMedia extends ChangeNotifier implements GroupControlMedia {
       if (!isCurrent() || _disposed) return _result(GroupControlStatus.expired);
       if (enabled) {
         final permitted = await (_permissionOverride?.call(device) ??
-            _requestPermission(device));
+            _requestPermission(device, isCurrent));
         if (!isCurrent() || _disposed) return _result(GroupControlStatus.expired);
         if (!permitted) {
           return _result(GroupControlStatus.failed, '未获得设备权限');
@@ -241,18 +246,21 @@ class SdkGroupControlMedia extends ChangeNotifier implements GroupControlMedia {
   }
 
   /// 普通成员和主持远程打开都必须得到本机授权，拒绝不结束整场通话。
-  Future<bool> _requestPermission(GroupControlDevice device) async {
+  Future<bool> _requestPermission(
+      GroupControlDevice device, bool Function() isCurrent) async {
     final permission = device == GroupControlDevice.microphone
         ? PermissionType.microphone
         : PermissionType.camera;
-    var status = await Permission.check(permission);
-    if (status != PermissionStatus.granted &&
-        status != PermissionStatus.limited) {
-      final requested = await Permission.request([permission]);
-      status = requested[permission] ?? PermissionStatus.denied;
+    final status = await Permission.authorize(
+      permission,
+      beforeRequest: () async => !_disposed && isCurrent(),
+    );
+    if (status == PermissionStatus.permanentlyDenied &&
+        !_disposed &&
+        isCurrent()) {
+      await _onPermissionBlocked?.call(permission);
     }
-    return status == PermissionStatus.granted ||
-        status == PermissionStatus.limited;
+    return status.isUsable;
   }
 
   /// 保留麦克风关闭的事件确认，等待期间入会失效不能报告成功。

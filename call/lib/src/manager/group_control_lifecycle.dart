@@ -123,6 +123,7 @@ class GroupControlLifecycle {
       confirm: confirmDeviceOpen,
       media: () => _media = SdkGroupControlMedia(
         isFrontCamera: () => CallManager.instance.isFrontCamera,
+        onPermissionBlocked: CallManager.instance.showMediaPermissionAlert,
         localVideoViewChanges: call.mediaType == CallMediaType.video
             ? localVideoView
             : null,

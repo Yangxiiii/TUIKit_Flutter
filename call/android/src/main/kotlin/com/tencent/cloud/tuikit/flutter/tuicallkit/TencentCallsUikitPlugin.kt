@@ -14,6 +14,7 @@ import com.tencent.qcloud.tuicore.TUICore
 import com.trtc.tuikit.common.foregroundservice.AudioForegroundService
 import com.trtc.tuikit.common.foregroundservice.VideoForegroundService
 import io.flutter.embedding.engine.plugins.FlutterPlugin
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
@@ -23,6 +24,13 @@ class TencentCallsUikitPlugin: FlutterPlugin, MethodCallHandler {
   private lateinit var channel : MethodChannel
   private lateinit var appContext: Context
   private lateinit var callingVibrator: CallingVibrator
+
+  /** 插件引擎与通话共用音频服务，解绑时归还本插件申请的设备路由。 */
+  private lateinit var callAudioOutput: CallAudioOutput
+  /** 引擎解绑时取消设备变更回调，避免向旧 Flutter 页面发送事件。 */
+  private lateinit var callAudioEvents: EventChannel
+  /** 主叫拨号音与通话设备共用通信路由，解绑时停止播放。 */
+  private val dialingTone = CallDialingTone()
 
   /** 在主线程读取系统音频模式并向 Flutter 上报。 */
   private val phoneAudioHandler = Handler(Looper.getMainLooper())
@@ -50,16 +58,29 @@ class TencentCallsUikitPlugin: FlutterPlugin, MethodCallHandler {
     channel.setMethodCallHandler(this)
     appContext = flutterPluginBinding.applicationContext
     callingVibrator = CallingVibrator(appContext)
+    callAudioOutput = CallAudioOutput(appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager)
+    callAudioEvents = EventChannel(flutterPluginBinding.binaryMessenger, "tencent_calls_uikit/audio_outputs")
+    callAudioEvents.setStreamHandler(callAudioOutput)
     Companion.channel = channel
   }
 
   override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
     observeSystemPhoneDuring(null)
+    dialingTone.stop()
+    callAudioOutput.onCancel(null)
+    callAudioEvents.setStreamHandler(null)
+    runCatching { callAudioOutput.release() }
     channel.setMethodCallHandler(null)
   }
 
   override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
     when (call.method) {
+      "getCallAudioOutputs", "selectCallAudioOutput", "releaseCallAudioOutput" -> handleAudioOutput(call, result)
+      "playCallDialingTone" -> playDialingTone(call, result)
+      "stopCallDialingTone" -> {
+        dialingTone.stop()
+        result.success(null)
+      }
       "getCameraCount" -> getCameraCount(result)
       "openNotificationView" -> openNotificationView(call, result)
       "closeNotificationView" -> closeNotificationView(call, result)
@@ -74,6 +95,39 @@ class TencentCallsUikitPlugin: FlutterPlugin, MethodCallHandler {
       "isScreenLocked" -> isScreenLocked(result)
       "imSDKInitSuccess" -> imSDKInitSuccess()
       else -> result.notImplemented()
+    }
+  }
+
+  /** 只接受有效的本地拨号音参数，播放失败时让 Flutter 沿用 SDK 提示音。 */
+  private fun playDialingTone(call: MethodCall, result: MethodChannel.Result) {
+    val path = call.argument<String>("path")
+    val loopCount = call.argument<Int>("loopCount")
+    try {
+      require(!path.isNullOrBlank() && loopCount != null && loopCount >= 0)
+      dialingTone.start(path, loopCount)
+      result.success(null)
+    } catch (error: Exception) {
+      result.error("CALL_DIALING_TONE_FAILED", "无法播放通话拨号音", null)
+    }
+  }
+
+  /** 原生设备缺失、系统拒绝及权限异常统一回报 Flutter，菜单继续显示系统现状。 */
+  private fun handleAudioOutput(call: MethodCall, result: MethodChannel.Result) {
+    try {
+      when (call.method) {
+        "getCallAudioOutputs" -> result.success(callAudioOutput.snapshot())
+        "selectCallAudioOutput" -> {
+          val id = call.arguments as? String ?: throw IllegalArgumentException()
+          callAudioOutput.select(id)
+          result.success(null)
+        }
+        "releaseCallAudioOutput" -> {
+          callAudioOutput.release()
+          result.success(null)
+        }
+      }
+    } catch (error: Exception) {
+      result.error("CALL_AUDIO_OUTPUT_FAILED", "无法操作通话音频设备", null)
     }
   }
 

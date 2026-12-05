@@ -56,7 +56,7 @@ class GroupCallSnapshot {
   /// 宿主或腾讯群资料提供的真实群名称；尚未获取时为空。
   final String groupName;
 
-  /// SDK 确认的发起人 ID。
+  /// SDK 确认的发起人 ID。主动加入未收到来电时可能为空。
   final String inviterId;
 
   /// 本场媒体类型，重呼使用相同选择发起新场次。
@@ -87,6 +87,10 @@ class GroupCallSession extends ValueNotifier<GroupCallSnapshot?> {
 
   /// 当前展示生命周期；不能用它替代腾讯场次 ID 或服务器入会资格。
   int get generation => _generation;
+
+  /// SDK 在主叫接通前可能没有通话 ID，本地展示代次可提前绑定录制预约。
+  String? get recordingReservationKey =>
+      value?.ended == false ? 'flutter:$_generation' : null;
 
   /// 当前快照对应的主叫请求标识，供发起气泡与本人结果匹配。
   String? get attemptId => _attemptId;
@@ -161,11 +165,13 @@ class GroupCallSession extends ValueNotifier<GroupCallSnapshot?> {
               ? GroupCallMemberStatus.joined
               : old?.status ?? GroupCallMemberStatus.waiting);
     }
+    // 主动加入可能先收到成员状态，群 ID 随同场接通状态补齐。
     value = GroupCallSnapshot(
         callId: call.callId,
-        groupId: previous.groupId,
+        groupId: previous.groupId.isEmpty ? call.chatGroupId : previous.groupId,
         groupName: previous.groupName,
-        inviterId: previous.inviterId,
+        inviterId:
+            previous.inviterId.isEmpty ? call.inviterId : previous.inviterId,
         mediaType: call.mediaType!,
         members: members.values.toList(),
         subtitleById: previous.subtitleById,

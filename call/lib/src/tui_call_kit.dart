@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:tencent_chat_uikit/tencent_chat_uikit.dart' show CallMessageDeviceState;
 import 'package:tuikit_atomic_x/atomicx.dart';
 import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
 import 'bridge/bootloader/bootloader.dart';
@@ -9,6 +10,7 @@ import 'control/group_control_transport.dart';
 import 'manager/group_call_result_tracker.dart' show GroupCallResultHandler;
 import 'manager/group_call_recording.dart' show GroupCallRecordingHandler;
 import 'state/group_call_metadata.dart' show GroupCallStartedHandler;
+import 'manager/group_call_attendance_tracker.dart' show GroupCallAttendanceHandler;
 
 export 'manager/group_call_recording.dart' show GroupCallRecordingHandler;
 
@@ -61,7 +63,7 @@ abstract class TUICallKit {
     String userSig,
   );
 
-  /// 释放通话引擎和监听，Flutter 聊天的退出由宿主负责。
+  /// 结束当前通话后释放引擎和监听，Flutter 聊天的退出由宿主负责。
   Future<void> logoutCallOnly();
 
   /// logout TUICallKit
@@ -191,6 +193,9 @@ abstract class TUICallKit {
   /// 注册本人通话结果发布器，发送失败传播为记录失败，不影响 SDK 媒体清理。
   void setGroupCallResultHandler(GroupCallResultHandler? handler);
 
+  /// 由原主叫上报中途参会变化，宿主使用同一条群通话消息维护结果。
+  void setGroupCallAttendanceHandler(GroupCallAttendanceHandler? handler);
+
   /// 注册群通话和临时多人发起通知发布器，随宿主登录装配和清除。
   void setGroupCallStartedHandler(GroupCallStartedHandler? handler);
 
@@ -199,6 +204,9 @@ abstract class TUICallKit {
 
   /// 当前已由 SDK 确认接通的 OA 群或多人呼叫，用于更新原发起气泡。
   ValueListenable<String?> get acceptedCallAttempt;
+
+  /// 当前登录会话中可用于聊天展示的本机参与和跨设备接听状态。
+  ValueListenable<CallMessageDeviceState> get callMessageDeviceState;
 
   /// 设置已由宿主读取的群名称，供群通话标题展示。
   void setGroupCallTitle(String groupId, String title);

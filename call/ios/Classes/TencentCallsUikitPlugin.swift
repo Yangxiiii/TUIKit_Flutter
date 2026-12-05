@@ -2,24 +2,27 @@ import Flutter
 import UIKit
 import RTCRoomEngine
 import AVFoundation
+import AVKit
 import ImSDK_Plus
 import TUICore
 
-/// 提供通话振动、系统来电同步及摄像头查询，并向 VoIP 扩展转发宿主的 IM 登录。
+/// 提供通话设备查询、音频路由、来电同步和振动，并向 VoIP 扩展转发宿主的 IM 登录。
 public class TencentCallsUikitPlugin: NSObject, FlutterPlugin, VoIPDataSyncHandlerDelegate {
     let voIPDataSyncHandler: VoIPDataSyncHandler
     let channel: FlutterMethodChannel
     /// 单独缓冲系统来电及按钮动作，避免冷启动时被音频路由回调覆盖。
     private let voipActionChannel: FlutterMethodChannel
+
+    /// 选中的音频路由属于通话，结束后归还给系统和 SDK。
+    private let audioOutput = CallAudioOutput()
     
     init(channel: FlutterMethodChannel, voipActionChannel: FlutterMethodChannel) {
-        voIPDataSyncHandler = VoIPDataSyncHandler()
+        voIPDataSyncHandler = VoIPDataSyncHandler.shared
         self.channel = channel
         self.voipActionChannel = voipActionChannel
         super.init()
-        voIPDataSyncHandler.voipDataSyncHandlerDelegate = self
-        // TUICore 弱引用服务对象，由插件持有处理器并接收系统来电操作。
-        TUICore.registerService(TUICore_TUICallingService, object: voIPDataSyncHandler)
+        // 锁屏冷启动时，系统动作可能先于 Flutter 插件注册。
+        voIPDataSyncHandler.attachDelegate(self)
     }
     
     public static func register(with registrar: FlutterPluginRegistrar) {
@@ -29,6 +32,11 @@ public class TencentCallsUikitPlugin: NSObject, FlutterPlugin, VoIPDataSyncHandl
         // Flutter 处理器就绪前可依次保留同一通来电提示、接听和结束操作。
         actionChannel.resizeBuffer(3)
         let instance = TencentCallsUikitPlugin(channel: channel, voipActionChannel: actionChannel)
+        // 路由观察与系统选择器共用同一个音频会话，设备插拔由系统通知驱动。
+        let routes = VideoAudioRoutePickerFactory(channel: channel, output: instance.audioOutput)
+        let routeType = "tencent_calls_uikit/video_audio_route"
+        registrar.register(routes, withId: routeType)
+        FlutterEventChannel(name: "tencent_calls_uikit/audio_outputs", binaryMessenger: messenger).setStreamHandler(routes)
                 
         registrar.addMethodCallDelegate(instance, channel: channel)
     }
@@ -40,6 +48,10 @@ public class TencentCallsUikitPlugin: NSObject, FlutterPlugin, VoIPDataSyncHandl
 
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         switch call.method {
+        case "getCallAudioOutputs":
+            result(audioOutput.snapshot())
+        case "selectCallAudioOutput", "releaseCallAudioOutput":
+            handleAudioOutput(call, result: result)
         case "imLoginSuccess":
             // 拒绝换号后迟到的事件，VoIP token 必须绑定 SDK 当前已登录的账号。
             if let userID = call.arguments as? String,
@@ -55,6 +67,36 @@ public class TencentCallsUikitPlugin: NSObject, FlutterPlugin, VoIPDataSyncHandl
                 voIPDataSyncHandler.finishVoIP(callID: callID)
             }
             result(nil)
+        case "dismissIncomingVoIP":
+            // 应用内接听已成功，只撤下对应的系统横幅，保留通话及系统电话观察。
+            if let callID = call.arguments as? String {
+                voIPDataSyncHandler.dismissIncomingVoIP(callID: callID)
+            }
+            result(nil)
+        case "joinIncomingVoIP":
+            // 只加入与 Flutter 邀请同场的系统来电，空值表示走普通接听。
+            guard let callID = call.arguments as? String, !callID.isEmpty else {
+                result(nil)
+                return
+            }
+            voIPDataSyncHandler.joinIncomingVoIP(callID: callID) { result($0) }
+        case "failVoIPAnswer":
+            // SDK 未接通时释放对应的系统动作，旧场次不能影响新的来电。
+            if let callID = call.arguments as? String, !callID.isEmpty {
+                voIPDataSyncHandler.failVoIPAnswer(callID: callID)
+            }
+            result(nil)
+        case "observeSystemPhoneDuring":
+            // Flutter 以实际接通场次注册，传空值表示已结束或登出。
+            voIPDataSyncHandler.observeSystemPhone(during: call.arguments as? String)
+            result(nil)
+        case "waitForVoIPAudio":
+            // 等待同一场 VoIP 的系统音频回执，通话已结束或 ID 无效时不准备设备。
+            guard let callID = call.arguments as? String, !callID.isEmpty else {
+                result(false)
+                return
+            }
+            voIPDataSyncHandler.waitForSystemAudio(callID: callID) { result($0) }
         case "getCameraCount":
             // 按前后朝向去重，多枚后置镜头不能表示支持前后翻转。
             let devices = AVCaptureDevice.DiscoverySession(
@@ -72,6 +114,23 @@ public class TencentCallsUikitPlugin: NSObject, FlutterPlugin, VoIPDataSyncHandl
             result(FlutterMethodNotImplemented)
         }
     }
+
+    /// 路由错误交给 Flutter 显示，界面从系统回读设备状态。
+    private func handleAudioOutput(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+        do {
+            if call.method == "selectCallAudioOutput", let id = call.arguments as? String {
+                try audioOutput.select(id)
+            } else if call.method == "releaseCallAudioOutput" {
+                try audioOutput.release()
+            } else {
+                result(FlutterError(code: "CALL_AUDIO_OUTPUT_FAILED", message: "无效的通话音频设备", details: nil))
+                return
+            }
+            result(nil)
+        } catch {
+            result(FlutterError(code: "CALL_AUDIO_OUTPUT_FAILED", message: "无法操作通话音频设备", details: nil))
+        }
+    }
     
     private func startVibration(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         CallingVibrator.startVibration()
@@ -82,6 +141,65 @@ public class TencentCallsUikitPlugin: NSObject, FlutterPlugin, VoIPDataSyncHandl
         CallingVibrator.stopVibration()
         result(nil)
     }
+}
+
+/// 观察系统通话路由并创建可直接点击的设备选择器，SDK 的两态枚举无法表示外设。
+private final class VideoAudioRoutePickerFactory: NSObject, FlutterPlatformViewFactory, FlutterStreamHandler, AVRoutePickerViewDelegate {
+    /// 复用通话命令通道通知 Flutter 保留已打开的系统路由选择。
+    private let channel: FlutterMethodChannel
+    /// 监听与路由命令共用设备标识，切换后可继续定位同一耳机。
+    private let output: CallAudioOutput
+    /// 仅在 Flutter 通话操作区有订阅者时接收路由变化。
+    private var routeObserver: NSObjectProtocol?
+
+    init(channel: FlutterMethodChannel, output: CallAudioOutput) {
+        self.channel = channel
+        self.output = output
+    }
+
+    func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol { FlutterStandardMessageCodec.sharedInstance() }
+
+    func create(withFrame frame: CGRect, viewIdentifier viewId: Int64, arguments args: Any?) -> FlutterPlatformView {
+        let picker = VideoAudioRoutePicker(frame: frame)
+        picker.delegate = self
+        picker.tintColor = .white
+        picker.accessibilityIdentifier = args as? String
+        return picker
+    }
+
+    /// 打开面板即交由系统管理输出，接听过程不得再强制恢复默认扬声器。
+    func routePickerViewWillBeginPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+        channel.invokeMethod("videoAudioRoutePickerOpened", arguments: nil)
+    }
+
+    /// 先监听再发送首个快照，覆盖通话前已连接以及通话期间插拔的设备。
+    func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+        stopObserving()
+        let session = AVAudioSession.sharedInstance()
+        let publish = { [output] in events(output.snapshot()) }
+        routeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: session, queue: .main
+        ) { _ in publish() }
+        publish()
+        return nil
+    }
+
+    func onCancel(withArguments arguments: Any?) -> FlutterError? {
+        stopObserving()
+        return nil
+    }
+
+    private func stopObserving() {
+        if let observer = routeObserver { NotificationCenter.default.removeObserver(observer) }
+        routeObserver = nil
+    }
+
+    deinit { stopObserving() }
+}
+
+/// 直接承载系统按钮，由 iOS 维护可选设备列表、选中项及实际路由。
+private final class VideoAudioRoutePicker: AVRoutePickerView, FlutterPlatformView {
+    func view() -> UIView { self }
 }
 
 
@@ -110,8 +228,10 @@ extension TencentCallsUikitPlugin {
         voipActionChannel.invokeMethod("voipAccept", arguments: callID)
     }
 
-    /// 已接听系统电话时交给 Flutter 复核并结束监听所绑定的语音场次。
-    func callMethodSystemPhoneConnected(callID: String) {
-        channel.invokeMethod("systemPhoneConnected", arguments: callID)
+    /// 已接听系统电话时交给 Flutter 复核并结束监听所绑定的应用场次。
+    func callMethodSystemPhoneConnected(callID: String, completion: @escaping () -> Void) {
+        channel.invokeMethod("systemPhoneConnected", arguments: callID) { _ in
+            completion()
+        }
     }
 }

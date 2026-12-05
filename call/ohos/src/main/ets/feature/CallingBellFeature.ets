@@ -11,6 +11,7 @@
 // 后台铃声延迟：当应用在后台时请求被叫铃声，AVPlayer 可能无法获取音频焦点。我们会标记 `pendingRing` 并在下次切到前台时重新触发（仅当通话仍处于 `waiting` 状态）。
 
 import { media } from '@kit.MediaKit';
+import { audio } from '@kit.AudioKit';
 import { common } from '@kit.AbilityKit';
 import {
   CallStore,
@@ -210,6 +211,14 @@ export class CallingBellFeature {
       player.on('stateChange', (state: media.AVPlayerState): void => {
         if (this.player !== player) return;
         if (state === 'initialized') {
+          // 拨号音与对端声音共用通话路由。AVPlayer 的普通媒体流不会随听筒选项切换。
+          if (kind === BellKind.dialing) {
+            player.audioRendererInfo = {
+              usage: isVideo ? audio.StreamUsage.STREAM_USAGE_VIDEO_COMMUNICATION :
+                audio.StreamUsage.STREAM_USAGE_VOICE_COMMUNICATION,
+              rendererFlags: 0,
+            };
+          }
           void player.prepare();
         } else if (state === 'prepared') {
           player.loop = loop;

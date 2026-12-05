@@ -50,6 +50,9 @@ class GroupCallMemberTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.appColors;
     final speaking = member.joined && member.microphoneOn && member.volume > 0;
+    // 超时结果中的主叫没有待处理的邀请，头像上无需未加入蒙层或等待动画。
+    final showInvitationStatus = !member.joined &&
+        member.status != GroupCallMemberStatus.unansweredCaller;
     return Semantics(
       identifier:
           '${thumbnail ? 'call.group.thumbnail' : 'call.group.member'}.${member.id}',
@@ -79,9 +82,9 @@ class GroupCallMemberTile extends StatelessWidget {
                         borderRadius: BorderRadius.zero,
                       ),
                     )),
-          if (!member.joined)
+          if (showInvitationStatus)
             ColoredBox(color: colors.scrim.withValues(alpha: .55)),
-          if (!member.joined)
+          if (showInvitationStatus)
             Positioned(
                 left: 4,
                 top: 4,
@@ -96,7 +99,7 @@ class GroupCallMemberTile extends StatelessWidget {
                 )),
           if (member.joined && !mainView)
             Positioned(right: 5, top: 5, child: _microphone(context)),
-          if (!member.joined)
+          if (showInvitationStatus)
             Center(
                 child: AnimatedSwitcher(
               duration: const Duration(milliseconds: 200),

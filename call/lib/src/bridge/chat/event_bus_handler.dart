@@ -47,8 +47,14 @@ class EventBusHandler extends TUIObserver {
     TUICallKitImpl.instance.calls(participantIds, mediaType, callParams);
   }
 
+  /// 把聊天横幅确认的同场参会账号交给通话层，与本机接通状态一起判断。
   void handleStartJoin(String? key, NotifyParams? params) {
-    String callId = params?.data?["callId"] ?? "";
-    TUICallKitImpl.instance.join(callId);
+    final callId = params?.data?['callId'];
+    final account = params?.data?['activeParticipantAccount'];
+    if (callId is! String || (account != null && account is! String)) return;
+    TUICallKitImpl.instance.join(
+      callId,
+      activeParticipantAccount: account as String?,
+    );
   }
 }

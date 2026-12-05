@@ -5,6 +5,7 @@ import {
 } from '@tencentcloud/atomicxcore';
 import { NativeToastOverlay } from 'tuikit_atomic_x';
 import { ControlsButton } from '../../../../common/widgets/ControlsButton';
+import { VideoAudioRoutePicker } from '../../../../components/plugin/VideoAudioRoutePicker';
 import { CallKitBundle } from '../../../../common/CallKitBundle';
 import { TUICallKitLocalize } from '../../../../common/Localized';
 import { CallConstants } from '../../../../common/CallConstants';
@@ -337,6 +338,16 @@ export struct MultiCallControlsView {
 
   @Builder
   audioRouteBtn() {
+    if (this.mediaType === CallMediaType.video) {
+      VideoAudioRoutePicker({ identifier: 'call.group.speaker', dimension: this.expanded ? BTN_LARGE : BTN_SMALL })
+    } else {
+      this.builtInAudioRouteBtn();
+    }
+  }
+
+  /** 语音通话继续通过 SDK 切换内置听筒与扬声器。 */
+  @Builder
+  builtInAudioRouteBtn() {
     ControlsButton({
       image: this.deviceState.currentAudioRoute === AudioRoute.speakerphone
         ? CallKitBundle.imageMap('icon_handsfree_on')

@@ -17,9 +17,28 @@ import ApplicationStateChangeCallback from '@ohos.app.ability.ApplicationStateCh
 import audio from '@ohos.multimedia.audio';
 import appManager from '@ohos.app.ability.appManager';
 
+/** 在通话生命周期内激活系统媒体会话，并维持后台采集。 */
 export class AVSessionManager {
-  public async start() {
-    await this.startAVSession();
+  /** 入会回调和主动加入可能同时启动会话，结束后才能为下一通创建同名会话。 */
+  private transition: Promise<void> = Promise.resolve();
+
+  /** 视频路由面板只枚举与视频通话会话匹配的设备。 */
+  public start(type: avSession.AVSessionType): Promise<void> {
+    this.transition = this.transition.then((): Promise<void> => this.startForCall(type));
+    return this.transition;
+  }
+
+  /** 通话结束时先等待可能尚未完成的会话创建，再卸载系统路由和后台任务。 */
+  public stop(): Promise<void> {
+    this.transition = this.transition.then((): Promise<void> => this.stopForCall());
+    return this.transition;
+  }
+
+  /** 同一通话同步收到多次开始通知时只激活一份系统会话。 */
+  private async startForCall(type: avSession.AVSessionType): Promise<void> {
+    if (this.isStarted) return;
+    // 先激活指定类型的会话，再登记后台采集任务。
+    await this.startAVSession(type);
     await this.startBackgroundTask();
     try {
       getContext().getApplicationContext().on('applicationStateChange', this.applicationStateChangeCallback);
@@ -33,7 +52,8 @@ export class AVSessionManager {
     this.isStarted = true;
   }
 
-  public async stop() {
+  /** 先取消前后台监听，再释放系统会话和后台任务。 */
+  private async stopForCall(): Promise<void> {
     this.isStarted = false;
     try {
       getContext().getApplicationContext().off('applicationStateChange', this.applicationStateChangeCallback);
@@ -43,7 +63,9 @@ export class AVSessionManager {
     await this.stopBackgroundTask();
   }
 
+  /** 登记监听后置真，用于忽略同场重复启动并限制后台任务的重启。 */
   private isStarted: boolean = false;
+  /** 正在服务当前通话的系统会话，通话结束后释放。 */
   private avSession: avSession.AVSession | null = null;
   private audioSessionManager: audio.AudioSessionManager = audio.getAudioManager().getSessionManager();
   private isOnBackground: boolean = false;
@@ -60,9 +82,10 @@ export class AVSessionManager {
     }
   };
 
-  private async startAVSession(): Promise<void> {
+  /** 创建与路由控件 sessionType 一致的会话，激活后系统才识别为正在通话。 */
+  private async startAVSession(type: avSession.AVSessionType): Promise<void> {
     try {
-      this.avSession = await avSession.createAVSession(getContext(), "liteavdemo", "video");
+      this.avSession = await avSession.createAVSession(getContext(), "liteavdemo", type);
       await this.avSession.activate();
 
       console.error('AVSessionManager create and activate AVSession');
@@ -71,11 +94,17 @@ export class AVSessionManager {
     }
   }
 
+  /** 停用失败也尝试销毁，防止遗留会话阻塞下一通的设备面板。 */
   private async stopAVSession(): Promise<void> {
+    const session = this.avSession;
+    this.avSession = null;
+    if (session === null) return;
     try {
-      await this.avSession?.deactivate();
-      await this.avSession?.destroy();
-      this.avSession = null;
+      try {
+        await session.deactivate();
+      } finally {
+        await session.destroy();
+      }
 
       console.error('AVSessionManager deactivate and destroy AVSession');
     } catch (err) {
