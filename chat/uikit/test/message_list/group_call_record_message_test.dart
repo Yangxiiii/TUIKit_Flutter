@@ -11,12 +11,15 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/calling_message_data_provider.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/group_call_record_message.dart';
+import 'package:tencent_chat_uikit/src/message_list/utils/message_utils.dart';
 
 /// 依据发起或终态的字段约束构造可由消息列表解析的测试记录。
 MessageInfo _message(String id, String reporter,
     {int revision = 1,
     int seconds = 12,
     String group = '',
+    String caller = 'caller',
+    String? attendee,
     String? sender,
     String? attemptId,
     List<String>? participantIds,
@@ -26,8 +29,8 @@ MessageInfo _message(String id, String reporter,
   final data = GroupCallRecordData(
       callId: started ? '' : 'call',
       groupId: group,
-      callerId: 'caller',
-      calleeId: group.isEmpty ? 'peer' : '',
+      callerId: caller,
+      calleeId: attendee ?? (group.isEmpty ? 'peer' : ''),
       reporterId: reporter,
       participantIds: participantIds ??
           (started && group.isEmpty
@@ -38,7 +41,7 @@ MessageInfo _message(String id, String reporter,
       attemptId: attemptId,
       outcomesByUserId: outcomes,
       durationSeconds: started ? 0 : seconds,
-      endedAtMs: started ? 0 : 1000 + revision,
+      endedAtMs: started || outcome == GroupCallRecordOutcome.joined ? 0 : 1000 + revision,
       revision: started ? 0 : revision);
   return MessageInfo(
       msgID: id,
@@ -53,6 +56,55 @@ MessageInfo _message(String id, String reporter,
 }
 
 void main() {
+  test('主叫定向的中途参会记录在同一气泡展示接通和累计时长', () {
+    final joined = _message('attendance', 'caller',
+        group: 'group',
+        attendee: 'peer',
+        participantIds: ['caller', 'peer'],
+        seconds: 0,
+        outcome: GroupCallRecordOutcome.joined);
+    final left = _message('attendance', 'caller',
+        group: 'group',
+        attendee: 'peer',
+        participantIds: ['caller', 'peer'],
+        revision: 2,
+        seconds: 27);
+    expect(
+        GroupCallRecordMessage.content(
+            GroupCallRecordMessage.fromMessage(joined, 'peer')!, 'peer'),
+        '已接听');
+    expect(
+        GroupCallRecordMessage.content(
+            GroupCallRecordMessage.fromMessage(left, 'peer')!, 'peer'),
+        '通话时长 00:27');
+    expect(GroupCallRecordMessage.fromMessage(left, 'third'), isNull);
+    expect(GroupCallRecordMessage.fromMessage(left, 'caller'), isNull);
+    expect(
+        GroupCallRecordMessage.visibleMessages([joined, left], 'peer'), [left]);
+  });
+  testWidgets('无主叫的本机记录只对本人可见，可由同场的较新个人记录替换', (tester) async {
+    final local = _message('local', 'peer',
+        group: 'group', caller: '', participantIds: ['peer'])
+      ..status = MessageStatus.localImported
+      ..isSentBySelf = true;
+    final saved = GroupCallRecordMessage.fromMessage(local, 'peer')!;
+    expect(GroupCallRecordMessage.content(saved, 'peer'), '通话时长 00:12');
+    expect(GroupCallRecordMessage.fromMessage(local, 'caller'), isNull);
+    final later = _message('later', 'peer', group: 'group', revision: 2);
+    expect(GroupCallRecordMessage.visibleMessages([later, local], 'peer'),
+        [later]);
+
+    late BuildContext context;
+    await tester.pumpWidget(MaterialApp(home: Builder(builder: (value) {
+      context = value;
+      return const SizedBox.shrink();
+    })));
+    final display = CallingMessageDataProvider(local, context, viewerId: 'peer');
+    expect(display.isOutgoingCall, isTrue);
+    expect(MessageUtil.avatarSender(local, context, call: display).userId,
+        'peer');
+  });
+
   test('多人未接通时主叫按超时、拒绝、忙线汇总，被叫仍看本人结果', () {
     const busy = GroupCallRecordOutcome.busy;
     const rejected = GroupCallRecordOutcome.rejected;
@@ -328,6 +380,66 @@ void main() {
             [result, next]);
       }
     }
+  });
+
+  testWidgets('另一端实时显示跨设备接听，实际参会和最终时长仍正确展示', (tester) async {
+    final device = ValueNotifier(const CallMessageDeviceState());
+    addTearDown(device.dispose);
+    final contextKey = GlobalKey();
+    Future<void> show(MessageInfo message) => tester.pumpWidget(MaterialApp(
+      theme: AppThemeFactory.create(
+          const AppNormalColorScheme(), Brightness.light),
+      home: Scaffold(body: KeyedSubtree(
+        key: contextKey,
+        child: CallMessageWidget(
+          message: message,
+          viewerId: 'peer',
+          isSelf: false,
+          maxWidth: 390,
+          config: ChatMessageListConfig(callMessageDeviceState: device),
+        ),
+      )),
+    ));
+
+    final started = _message('pending', 'caller',
+        group: 'group',
+        attemptId: 'attempt',
+        outcome: GroupCallRecordOutcome.started);
+    await show(started);
+    expect(find.text('发起通话'), findsOneWidget);
+    device.value = const CallMessageDeviceState(
+        connectedCallId: 'call', connectedAttempt: 'attempt');
+    await tester.pump();
+    expect(find.text('已接听'), findsOneWidget);
+    device.value = const CallMessageDeviceState(
+      acceptedElsewhereAttempts: {'attempt'},
+    );
+    await tester.pump();
+    expect(find.text('已在其它设备接听'), findsOneWidget);
+    expect(
+      CallingMessageDataProvider(started, contextKey.currentContext!, viewerId: 'peer')
+          .conversationPreview(null, device.value),
+      '已在其它设备接听',
+    );
+
+    final joined = _message('attendance', 'caller',
+        group: 'group',
+        attendee: 'peer',
+        participantIds: ['caller', 'peer'],
+        outcome: GroupCallRecordOutcome.joined,
+        seconds: 0);
+    await show(joined);
+    expect(find.text('已在其它设备接听'), findsOneWidget);
+    device.value = const CallMessageDeviceState(connectedCallId: 'call');
+    await tester.pump();
+    expect(find.text('已接听'), findsOneWidget);
+
+    await show(_message('attendance', 'caller',
+        group: 'group',
+        attendee: 'peer',
+        participantIds: ['caller', 'peer'],
+        revision: 2));
+    expect(find.text('通话时长 00:12'), findsOneWidget);
   });
 
   testWidgets('群个人结果复用左右气泡，不变成系统提示也不误拨单人', (tester) async {

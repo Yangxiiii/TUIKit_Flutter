@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:atomic_x_core/api/message/message_action_store.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_video_elem.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 
 import '../../image_viewer/image_element.dart';
@@ -10,6 +11,7 @@ import '../../image_viewer/image_viewer.dart';
 import '../../message_input/chat_media_sender.dart';
 import '../../video_player/video_player.dart';
 import '../message_history_config.dart';
+import '../message_list.dart';
 import '../utils/rich_content_media_viewer.dart';
 import '../utils/rich_content_message.dart';
 
@@ -27,6 +29,9 @@ class ImageViewerManager {
   /// 富文本视频使用宿主下载，SDK 视频继续下载原消息附件。
   final ChatFileDownloader? _downloadRichVideo;
 
+  /// 富文本文件由宿主保存，不能用 SDK 消息的视频路径查询其缓存。
+  final ChatCachedVideoLookup? _findCachedRichVideo;
+
   /// 宿主负责旧消息归档的账号、会话和网络校验。
   final ChatOlderMessagesLoader? _loadOlderMedia;
 
@@ -43,10 +48,12 @@ class ImageViewerManager {
     List<MessageInfo>? presetMediaMessages,
     Set<String> hiddenMessageIDs = const {},
     ChatFileDownloader? downloadRichVideo,
+    ChatCachedVideoLookup? findCachedRichVideo,
     ChatOlderMessagesLoader? loadOlderMedia,
   })  : _loadOlderMedia = loadOlderMedia,
         _hiddenMessageIDs = hiddenMessageIDs,
         _downloadRichVideo = downloadRichVideo,
+        _findCachedRichVideo = findCachedRichVideo,
         _conversationID = conversationID,
         _currentMessage = currentMessage,
         _presetMediaMessages = presetMediaMessages;
@@ -78,9 +85,34 @@ class ImageViewerManager {
   Stream<List<ImageElement>> loadImageWindow() =>
       _dataManager.loadImageWindow();
 
+  /// 浏览时只查询当前富文本视频的缓存，普通视频路径由媒体窗口直接提供。
+  Future<String?> Function(ImageElement)? get findCachedVideo {
+    final lookup = _findCachedRichVideo;
+    if (lookup == null) return null;
+    return (element) async {
+      final video = _dataManager.findRichVideo(element.mediaId);
+      return video == null ? null : lookup(richContentVideoFile(video));
+    };
+  }
+
+  /// 操作栏始终使用当前媒体的源消息，旧图的异步更新不改变动作目标。
+  Widget? Function(BuildContext, ImageElement)? imageActionBar(
+      BuildContext context, ChatImagePreviewToolbarBuilder? builder) {
+    if (builder == null) return null;
+    final locate = MessageList.mediaLocatorOf(context);
+    return (context, element) {
+      final source = _dataManager.findImageSource(element);
+      if (source == null) return null;
+      final (message, blockIndex) = source;
+      return builder(context, element, message, blockIndex,
+          locate == null ? null : () => locate(message));
+    };
+  }
+
   /// 先定位被点的块，再合并同一会话的历史，避免等待历史请求才打开预览。
   Future<void> showRichContent(
-      BuildContext context, RichContentMessage content, int blockIndex) async {
+      BuildContext context, RichContentMessage content, int blockIndex,
+      {ChatImagePreviewToolbarBuilder? imagePreviewToolbar}) async {
     final media =
         richContentMediaEntries(content, messageId: _currentMessage.msgID);
     final index = media.indexWhere((entry) => entry.index == blockIndex);
@@ -95,7 +127,9 @@ class ImageViewerManager {
           .asStream()
           .map((window) => window.mediaElements),
       onEventTriggered: handleImageViewerEvent,
+      findCachedVideo: findCachedVideo,
       loadMoreOnOverscroll: canPageAtEdge,
+      actionBarBuilder: imageActionBar(context, imagePreviewToolbar),
     );
   }
 
@@ -508,6 +542,32 @@ class ImageViewerDataManager {
                 payload.videoSnapshotURL == imagePath;
       }).firstOrNull;
 
+  /// 根据媒体身份定位原消息和富文本块；相同 URL 的两张图片保留各自身份。
+  (MessageInfo, int?)? findImageSource(ImageElement element) {
+    final id = element.mediaId;
+    if (!element.isImage || id == null) return null;
+    final rich = id.startsWith('rich:');
+    // 首次历史查询未完成前，仍能为点中的媒体构建工具栏。
+    for (final message in [currentMessage, ..._sourceMessages]) {
+      if (!rich) {
+        if (message.msgID == id && message.messageType == MessageType.image) {
+          return (message, null);
+        }
+        continue;
+      }
+      if (!id.startsWith('rich:${Uri.encodeComponent(message.msgID)}:')) {
+        continue;
+      }
+      final content = _richContent(message);
+      if (content == null) continue;
+      for (final entry
+          in richContentMediaEntries(content, messageId: message.msgID)) {
+        if (entry.element.mediaId == id) return (message, entry.index);
+      }
+    }
+    return null;
+  }
+
   /// 转换时保留消息顺序；单个资源异常仍在原位置保留占位，避免滑到错误消息。
   Future<List<ImageElement>> _buildMediaElements(
     List<MessageInfo> messages, {
@@ -649,6 +709,9 @@ class ImageViewerDataManager {
   /// 预览本地或远端视频封面，保留原消息与本地视频路径供播放器按需下载。
   Future<ImageElement> _processVideoMessagePayload(MessageInfo msg) async {
     final videoPayload2 = msg.messagePayload as VideoMessagePayload?;
+    final raw = msg.rawMessage;
+    final cachedVideo =
+        await _findLocalVideo(msg.msgID, videoPayload2, raw?.videoElem);
     String imagePath = '';
 
     if (videoPayload2?.videoSnapshotPath != null &&
@@ -659,11 +722,11 @@ class ImageViewerDataManager {
       }
     }
 
-    // 无原生对象时直接展示封面地址，原生视频继续使用既有SDK下载和播放流程。
-    if (imagePath.isEmpty && msg.rawMessage == null) {
+    // 已有本地视频时无需等待 SDK 下载封面，播放器可以直接加载画面。
+    if (imagePath.isEmpty && (cachedVideo != null || raw == null)) {
       imagePath = _remotePreviewUrl([videoPayload2?.videoSnapshotURL]);
     }
-    if (imagePath.isEmpty && msg.rawMessage != null) {
+    if (imagePath.isEmpty && cachedVideo == null && raw != null) {
       await MessageActionStore.create(msg)
           .downloadMedia(quality: MediaQuality.thumbnail);
 
@@ -680,15 +743,27 @@ class ImageViewerDataManager {
           '';
     }
 
-    final candidate = videoPayload2?.videoPath;
-    final playable = await canPlayLocalVideo(candidate,
-        expectedBytes: videoPayload2?.videoSize ?? 0);
     return ImageElement(
       type: 1,
       imagePath: imagePath,
-      videoPath: playable ? candidate : null,
+      videoPath: cachedVideo,
       mediaId: msg.msgID.isEmpty ? null : msg.msgID,
     );
+  }
+
+  /// 刷新消息可能丢失视频路径，按 SDK 下载使用的唯一标识重新查找本地缓存。
+  Future<String?> _findLocalVideo(String messageId,
+      VideoMessagePayload? payload, V2TimVideoElem? video) async {
+    final path = payload?.videoPath;
+    final size = payload?.videoSize ?? 0;
+    if (await canPlayLocalVideo(path, expectedBytes: size)) return path;
+    if (video == null) return null;
+    final id = video.UUID?.isNotEmpty == true ? video.UUID! : messageId;
+    if (id.isEmpty) return null;
+    final located = ChatUtil.getActualMediaPath(
+        MessageType.video, null, id, video.videoType);
+    final cached = located['filePath'] as String?;
+    return await canPlayLocalVideo(cached, expectedBytes: size) ? cached : null;
   }
 
   /// 远端展示地址仅接受带Host的HTTP(S)，不把其他协议作为本地文件传入查看器。

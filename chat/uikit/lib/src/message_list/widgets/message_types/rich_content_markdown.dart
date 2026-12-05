@@ -22,6 +22,9 @@ class RichContentMarkdown extends StatelessWidget {
   /// 气泡链接使用设计蓝且不自动加下划线，独立正文沿用原链接样式。
   final bool useChatLinkColor;
 
+  /// 离线图文仍绘制链接样式，只开放文字拖选。
+  final bool enableLinkTap;
+
   /// 已按当前块原文验证的提及定位。
   final List<MentionInfo> mentions;
 
@@ -39,6 +42,7 @@ class RichContentMarkdown extends StatelessWidget {
     required this.data,
     required this.textStyle,
     this.useChatLinkColor = false,
+    this.enableLinkTap = true,
     this.mentions = const [],
     this.highlightedMentionUserId,
     this.onMentionTap,
@@ -77,6 +81,7 @@ class RichContentMarkdown extends StatelessWidget {
     final inlineBuilder = _InlineFormatBuilder(
       textStyle,
       linkColor,
+      enableLinkTap,
       mentionsByToken,
       highlightedMentionUserId,
       onMentionTap,
@@ -89,9 +94,11 @@ class RichContentMarkdown extends StatelessWidget {
         textScaler: MediaQueryData.fromView(View.of(context)).textScaler,
       ),
       child: MarkdownBody(
-        // 正文相同时 Markdown 会复用行内节点。接收者变化时重新生成提及样式。
-        key:
-            mentionsByToken.isEmpty ? null : ValueKey(highlightedMentionUserId),
+        // Markdown 会缓存相同正文的行内节点，权限或接收者变化时重建识别器。
+        key: ValueKey((
+          mentionsByToken.isEmpty ? null : highlightedMentionUserId,
+          enableLinkTap,
+        )),
         data: display,
         styleSheet: style,
         softLineBreak: true,
@@ -147,6 +154,7 @@ class _InlineFormatBuilder extends MarkdownElementBuilder {
   _InlineFormatBuilder(
       this.baseStyle,
       this.linkColor,
+      this.enableLinkTap,
       this.mentions,
       this.highlightedMentionUserId,
       this.onMentionTap,
@@ -170,6 +178,9 @@ class _InlineFormatBuilder extends MarkdownElementBuilder {
   /// 气泡中的链接色，向下传给嵌套格式。
   final Color? linkColor;
 
+  /// 正文可选中时仍按宿主权限决定是否创建链接识别器。
+  final bool enableLinkTap;
+
   @override
   Widget? visitElementAfterWithContext(BuildContext context, md.Element element,
           TextStyle? preferredStyle, TextStyle? parentStyle) =>
@@ -177,6 +188,7 @@ class _InlineFormatBuilder extends MarkdownElementBuilder {
         element: element,
         style: parentStyle ?? baseStyle,
         linkColor: linkColor,
+        enableLinkTap: enableLinkTap,
         mentions: mentions,
         highlightedMentionUserId: highlightedMentionUserId,
         onMentionTap: onMentionTap,
@@ -190,6 +202,7 @@ class _InlineFormattedText extends StatefulWidget {
     required this.element,
     required this.style,
     required this.linkColor,
+    required this.enableLinkTap,
     required this.mentions,
     required this.highlightedMentionUserId,
     required this.onMentionTap,
@@ -217,6 +230,9 @@ class _InlineFormattedText extends StatefulWidget {
   /// 仅覆盖锚点和链接子节点的颜色。
   final Color? linkColor;
 
+  /// 链接颜色与导航权限独立，离线沿用相同的 Markdown 布局。
+  final bool enableLinkTap;
+
   @override
   State<_InlineFormattedText> createState() => _InlineFormattedTextState();
 }
@@ -231,11 +247,10 @@ class _InlineFormattedTextState extends State<_InlineFormattedText> {
     // 先释放上一棵样式树的识别器，再按当前消息子树重新建立链接。
     _clearLinkRecognizers();
     return Text.rich(richContentMarkdownSpan(
-      context,
       widget.element,
       widget.style,
       linkColor: widget.linkColor,
-      linkRecognizer: _newLinkRecognizer,
+      linkRecognizer: widget.enableLinkTap ? _newLinkRecognizer : null,
       mentionSpan: widget.mentions.isEmpty ? null : _mentionSpan,
     ));
   }
@@ -273,7 +288,7 @@ class _InlineFormattedTextState extends State<_InlineFormattedText> {
       if (receipt != null) {
         spans.add(WidgetSpan(
           alignment: PlaceholderAlignment.top,
-          child: receipt,
+          child: SelectionContainer.disabled(child: receipt),
         ));
       }
       offset = match.end;

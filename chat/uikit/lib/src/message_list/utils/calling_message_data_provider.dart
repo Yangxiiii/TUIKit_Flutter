@@ -29,6 +29,28 @@ enum CallParticipantRole { unknown, caller, callee }
 
 enum CallMessageDirection { incoming, outcoming }
 
+/// SDK 已在当前设备确认的接通事实，仅用于聊天气泡和会话摘要。
+final class CallMessageDeviceState {
+  const CallMessageDeviceState({
+    this.connectedCallId,
+    this.connectedAttempt,
+    this.invitedAccounts = const {},
+    this.acceptedElsewhereAttempts = const {},
+  });
+
+  /// 本机当前接通的 SDK 场次 ID，空值表示本机未参会。
+  final String? connectedCallId;
+
+  /// 本机已接通场次对应的原始邀请标识，供接听回调缺少透传时匹配发起气泡。
+  final String? connectedAttempt;
+
+  /// 收到 SDK 邀请的场次及当时的登录账号，旧版邀请也可用于判断群横幅。
+  final Map<String, String> invitedAccounts;
+
+  /// SDK 确认被同账号另一端接听的邀请标识，调用方应提供不可变集合。
+  final Set<String> acceptedElsewhereAttempts;
+}
+
 /// 解析腾讯通话信令与 OA 通话消息，为聊天气泡、会话摘要及历史过滤提供展示信息。
 class CallingMessageDataProvider {
   bool _isExcludedFromLastMessage = false;
@@ -82,9 +104,10 @@ class CallingMessageDataProvider {
           ? direction == CallMessageDirection.outcoming
           : null;
 
-  /// 群个人结果也使用普通气泡，方向跟随发起人而非报告消息的真实发送端。
+  /// 群个人结果通常跟随发起人，只有本机的个人记录沿用报告者的气泡方向。
   bool? get isOutgoingCall => _personalRecord != null
-      ? direction == CallMessageDirection.outcoming
+      ? _personalRecord!.isLocalOnly ||
+          direction == CallMessageDirection.outcoming
       : isOutgoingC2c;
 
   /// 经发送身份与会话校验的个人报告，展示资料不能作为权限依据。
@@ -105,13 +128,38 @@ class CallingMessageDataProvider {
   // 上屏内容
   String get content => _content;
 
-  /// 气泡与会话摘要共用同场接通文案，历史场次继续使用持久消息正文。
-  String contentForAcceptedAttempt(String? acceptedAttempt) =>
-      attemptId != null && attemptId == acceptedAttempt ? '已接听' : content;
+  /// 只有待接听气泡及仍在场的定向记录需要监听本机参与状态。
+  bool get usesDeviceState =>
+      attemptId != null ||
+      _personalRecord?.outcome == GroupCallRecordOutcome.joined;
+
+  /// 气泡和摘要共用本机接听状态，真实终态仍取 IM 正文。
+  String contentForAcceptedAttempt(String? acceptedAttempt,
+      {CallMessageDeviceState? deviceState}) {
+    final attempt = attemptId;
+    if (attempt != null &&
+        (attempt == acceptedAttempt ||
+            attempt == deviceState?.connectedAttempt)) {
+      return '已接听';
+    }
+    final record = _personalRecord;
+    // 定向参会消息证明该账号正在通话，本机同场接通才显示「已接听」。
+    if (deviceState != null &&
+        ((attempt != null &&
+                deviceState.acceptedElsewhereAttempts.contains(attempt)) ||
+            (record != null &&
+                record.outcome == GroupCallRecordOutcome.joined &&
+                record.callId != deviceState.connectedCallId))) {
+      return '已在其它设备接听';
+    }
+    return content;
+  }
 
   /// 单聊摘要保留媒体类型，并与气泡共用实时接通状态。
-  String conversationPreview([String? acceptedAttempt]) {
-    final text = contentForAcceptedAttempt(acceptedAttempt);
+  String conversationPreview(
+      [String? acceptedAttempt, CallMessageDeviceState? deviceState]) {
+    final text =
+        contentForAcceptedAttempt(acceptedAttempt, deviceState: deviceState);
     if (text.isEmpty || participantType != CallParticipantType.c2c) return text;
     final video = streamMediaType == CallStreamMediaType.video;
     final label = atomicLocale.resolve(
@@ -137,11 +185,79 @@ class CallingMessageDataProvider {
 
   CallingMessageDataProvider._(this.messageInfo);
 
+  /// 在线与离线摘要共用通话类型识别，无需登录状态或界面上下文。
+  static bool isCallMessage(MessageInfo message) {
+    final payload = message.messagePayload;
+    if (payload is! CustomMessagePayload) return false;
+    // OA 通话消息没有腾讯信令的外层结构，先检查业务标识。
+    if (GroupCallStartData.isStart(payload.customData) ||
+        GroupCallRecordMessage.isMessage(message)) {
+      return true;
+    }
+    final signal = CallingMessageDataProvider._(message);
+    return signal._readSignalEnvelope() && signal.isCallingSignal;
+  }
+
   /// 识别腾讯群通话信令，聊天气泡使用 OA 通话记录展示。
   static bool isSdkGroupCallSignal(MessageInfo message) {
     if (message.messagePayload is! CustomMessagePayload) return false;
     final signal = CallingMessageDataProvider._(message);
     return signal._readSignalEnvelope() && signal._isSdkGroupCallSignal;
+  }
+
+  /// 返回 SDK 不计数的可见来电气泡标识，群邀请及其终态共用一次未读。
+  /// 排除标记取自同一条 SDK 消息，用于区分隐形信令与需要补计的气泡。
+  static String? supplementalUnreadKey(
+    MessageInfo message,
+    String viewerId, {
+    required bool excludedFromUnread,
+    required bool excludedFromLastMessage,
+  }) {
+    if (viewerId.isEmpty ||
+        message.msgID.isEmpty ||
+        message.status != MessageStatus.sendSuccess ||
+        message.messagePayload is! CustomMessagePayload) {
+      return null;
+    }
+    if (message.conversationType == ConversationType.group) {
+      // 定向群消息由 SDK 排除未读，只补当前账号可见且来自对端的气泡。
+      final record = GroupCallRecordMessage.fromMessage(message, viewerId);
+      final start = GroupCallRecordMessage.startFromMessage(message, viewerId);
+      if (message.isSentBySelf ||
+          (record == null && start == null) ||
+          (record?.callerId ?? start?.callerId) == viewerId) {
+        return null;
+      }
+      final attempt = record?.attemptId ?? start?.attemptId;
+      return attempt != null
+          ? jsonEncode(
+              ['attempt', record?.callerId ?? start?.callerId, attempt])
+          : record?.conversationRecordKey ?? message.msgID;
+    }
+    if (message.conversationType != ConversationType.c2c ||
+        message.to.isEmpty) {
+      return null;
+    }
+    // 安卓 SDK 会在被叫端本地写入超时记录，原发起人仍是单聊对端。
+    // 其他单聊气泡仅在 SDK 明确排除未读时补计，取消等正常来信由 SDK 计数。
+    final signal = CallingMessageDataProvider._(message);
+    if (!signal._readSignalEnvelope() ||
+        !signal.isCallingSignal ||
+        signal._groupID.isNotEmpty ||
+        signal.protocolType == CallProtocolType.unknown) {
+      return null;
+    }
+    signal._isExcludedFromLastMessage = excludedFromLastMessage;
+    signal._isExcludedFromUnreadCount = excludedFromUnread;
+    signal._setParticipantType();
+    signal._setCallerId();
+    signal._setExcludeFromHistory();
+    if (signal.excludeFromHistory) return null;
+    final incoming = message.isSentBySelf
+        ? signal.protocolType == CallProtocolType.timeout &&
+            signal.callerId == message.to
+        : excludedFromUnread && message.from.userID == message.to;
+    return incoming ? message.msgID : null;
   }
 
   /// 仅在解析腾讯信令的分支中使用，OA 通话消息单独校验展示范围。
@@ -194,7 +310,9 @@ class CallingMessageDataProvider {
         GroupCallRecordOutcome.unanswered => CallProtocolType.timeout,
         GroupCallRecordOutcome.rejected => CallProtocolType.reject,
         GroupCallRecordOutcome.busy => CallProtocolType.lineBusy,
-        GroupCallRecordOutcome.otherDeviceAccepted => CallProtocolType.accept,
+        GroupCallRecordOutcome.joined ||
+        GroupCallRecordOutcome.otherDeviceAccepted =>
+          CallProtocolType.accept,
         GroupCallRecordOutcome.completed ||
         GroupCallRecordOutcome.interrupted =>
           CallProtocolType.hangup,

@@ -16,10 +16,17 @@ export 'src/contact_list/pages/start_c2c_chat.dart';
 export 'src/contact_list/pages/start_group_chat.dart';
 export 'src/conversation_list/conversation_list.dart';
 export 'src/conversation_list/conversation_preview.dart';
+export 'src/conversation_list/rich_content_preview.dart'
+    show
+        RichContentPreviewLabels,
+        richContentConversationPreview,
+        richContentConversationSummary,
+        richContentPreviewLabels;
 export 'src/emoji_picker/emoji_manager.dart';
 export 'src/emoji_picker/emoji_picker_model.dart' show EmojiPickerModelItem;
 export 'src/emoji_picker/emoji_picker.dart';
 export 'src/file_picker/file_picker.dart';
+export 'src/file_picker/file_open_cache.dart' show prepareFileForOpen;
 export 'src/image_picker/image_picker.dart';
 export 'src/image_viewer/image_element.dart';
 export 'src/image_viewer/image_viewer_widget.dart';
@@ -30,9 +37,11 @@ export 'src/message_input/message_text.dart'
     show messageTextByteCount, messageTextByteLimit;
 export 'src/message_input/chat_media_sender.dart';
 export 'src/message_input/mention/message_mentions.dart' show hasDirectCloudMention;
+export 'src/message_list/utils/announcement_html.dart' show parseAnnouncementHtml;
 export 'src/message_list/utils/big_file_message.dart';
+export 'src/message_list/utils/call_ui_extension.dart' show queryHasActiveGroupCall;
 export 'src/message_list/utils/calling_message_data_provider.dart'
-    show CallingMessageDataProvider;
+    show CallingMessageDataProvider, CallMessageDeviceState;
 export 'src/message_list/utils/group_announcement_message.dart';
 export 'src/message_list/utils/group_call_control_message.dart';
 export 'src/message_list/utils/group_call_record_message.dart'

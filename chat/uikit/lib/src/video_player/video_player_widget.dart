@@ -1,6 +1,9 @@
-import 'package:app_ui/app_ui.dart' show AppColorBuildContext, AppIcons;
+import 'package:app_ui/app_ui.dart'
+    show AppColorBuildContext, AppIcons, AppVideoLoadingIndicator;
+import 'package:cached_network_image/cached_network_image.dart';
 import 'dart:async';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'inline_video_player.dart';
 import 'video_player.dart';
@@ -24,6 +27,9 @@ class VideoPlayerWidget extends StatefulWidget {
   /// 媒体浏览器保留相邻页时，只允许当前页继续播放。
   final bool isActive;
 
+  /// 当前视频第一次成为可见页时自动播放，保持独立播放器供调用方手动开始的行为。
+  final bool autoPlay;
+
   const VideoPlayerWidget({
     super.key,
     required this.video,
@@ -31,6 +37,7 @@ class VideoPlayerWidget extends StatefulWidget {
     this.showCloseButton = true,
     this.compactControls = false,
     this.isActive = true,
+    this.autoPlay = false,
   });
 
   @override
@@ -41,8 +48,13 @@ class VideoPlayerWidget extends StatefulWidget {
 class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
   late InlineVideoPlayerController _controller;
   bool _showControls = true;
+
+  /// 首帧开始播放前保留封面，普通暂停时继续显示当前画面。
   bool _showThumbnail = true;
   Timer? _hideControlsTimer;
+
+  /// 只触发一次自动播放，暂停后重新滑到本页仍保留用户选择。
+  bool _didAutoPlay = false;
 
   @override
   void initState() {
@@ -61,6 +73,7 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
     if (oldWidget.isActive && !widget.isActive) {
       unawaited(_controller.pause());
     }
+    _maybeAutoPlay();
   }
 
   @override
@@ -71,27 +84,37 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
     super.dispose();
   }
 
+  /// 播放器状态变化时尝试自动播放，并在首帧开始后移除封面。
   void _onPlayerUpdate() {
     if (!mounted) return;
+    _maybeAutoPlay();
 
     setState(() {
-      // Hide thumbnail when playing, show when paused/completed
-      //
-      // 播放时隐藏缩略图，暂停/播放完成时显示
       if (_controller.isPlaying) {
         _showThumbnail = false;
       } else if (_controller.position == Duration.zero &&
           !_controller.isPlaying) {
-        // Show thumbnail when at start and not playing (completed or initial state)
-        //
-        // 在开始且未播放时显示缩略图（完成或初始状态）
+        // 播完回到起点时恢复封面，暂停在中途则保留当前帧。
         _showThumbnail = true;
       }
     });
   }
 
+  /// 播放器接通且该视频仍是当前页时才开始播放，防止滑走后迟到的初始化启动声音。
+  void _maybeAutoPlay() {
+    if (!widget.autoPlay ||
+        !widget.isActive ||
+        _didAutoPlay ||
+        !_controller.canStart ||
+        _controller.hasError) {
+      return;
+    }
+    _didAutoPlay = true;
+    unawaited(_controller.play());
+  }
+
   void _togglePlayPause() {
-    if (!widget.isActive) return;
+    if (!widget.isActive || _controller.hasError) return;
     _controller.togglePlayPause();
     if (!widget.compactControls) _showControlsTemporarily();
   }
@@ -209,6 +232,7 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
               top: MediaQuery.of(context).padding.top + 8,
               left: 8,
               child: GestureDetector(
+                // 退出时即刻停止当前播放器，不等待路由动画结束。
                 onTap: _onClose,
                 child: Container(
                   width: 36,
@@ -245,6 +269,8 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
                 children: [
                   InlineVideoPlayer(controller: _controller),
                   if (_showThumbnail) _buildThumbnail(),
+                  if (_startupStatus() case final status?)
+                    Center(child: status),
                 ],
               ),
             ),
@@ -315,10 +341,8 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
         ),
       );
 
+  /// 等待首帧期间优先展示本地封面，富文本视频也可使用远端封面。
   Widget _buildThumbnail() {
-    // Prefer snapshot file if available
-    //
-    // 优先使用快照文件（如果可用）
     if (widget.video.hasSnapshotFile) {
       return Image.file(
         File(widget.video.snapshotLocalPath!),
@@ -326,7 +350,32 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
         errorBuilder: (context, error, stackTrace) => _buildPlaceholder(),
       );
     }
+    if (widget.video.snapshotUrl case final url?) {
+      return Image(
+        image: CachedNetworkImageProvider(url),
+        fit: BoxFit.contain,
+        errorBuilder: (context, error, stackTrace) => _buildPlaceholder(),
+      );
+    }
     return _buildPlaceholder();
+  }
+
+  /// 自动播放启动期间显示等待或错误提示；常规播放时由控件提供状态。
+  Widget? _startupStatus() {
+    if (_controller.hasError) {
+      return Text(
+        '视频无法播放',
+        style: TextStyle(color: context.appColors.onScrim),
+      );
+    }
+    return widget.autoPlay &&
+            widget.isActive &&
+            !_controller.isReady &&
+            !_controller.isPlaying &&
+            [TargetPlatform.iOS, TargetPlatform.android, TargetPlatform.ohos]
+                .contains(defaultTargetPlatform)
+        ? const AppVideoLoadingIndicator()
+        : null;
   }
 
   Widget _buildPlaceholder() {
@@ -353,25 +402,30 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
           children: [
             const SizedBox(height: 50),
 
-            // Center play/pause button
-            //
-            // 播放/暂停按钮居中
-            GestureDetector(
-              onTap: _togglePlayPause,
-              child: Container(
-                width: 64,
-                height: 64,
-                decoration: BoxDecoration(
-                  color: Colors.black.withOpacity(0.5),
-                  shape: BoxShape.circle,
-                ),
-                child: Icon(
-                  _controller.isPlaying ? Icons.pause : Icons.play_arrow,
-                  color: Colors.white,
-                  size: 36,
+            // 初始化和播放按钮使用同一位置，首帧等待时只展示加载提示。
+            if (_startupStatus() case final status?)
+              status
+            else
+              Semantics(
+                identifier:
+                    widget.isActive ? 'tim.mediaViewer.playPause' : null,
+                child: GestureDetector(
+                  onTap: _togglePlayPause,
+                  child: Container(
+                    width: 64,
+                    height: 64,
+                    decoration: BoxDecoration(
+                      color: Colors.black.withOpacity(0.5),
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      _controller.isPlaying ? Icons.pause : Icons.play_arrow,
+                      color: Colors.white,
+                      size: 36,
+                    ),
+                  ),
                 ),
               ),
-            ),
 
             // Bottom controls
             //

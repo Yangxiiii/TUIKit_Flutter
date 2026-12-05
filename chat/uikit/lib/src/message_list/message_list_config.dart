@@ -5,9 +5,20 @@ import 'package:flutter/widgets.dart';
 import '../message_input/chat_media_sender.dart';
 import 'chat_link_preview.dart';
 import 'message_forward_config.dart';
+import 'utils/calling_message_data_provider.dart' show CallMessageDeviceState;
 import 'utils/group_announcement_message.dart';
 import 'utils/conversation_notice.dart';
+import '../image_viewer/image_element.dart';
 export 'message_forward_config.dart';
+
+/// 宿主为当前预览的图片提供操作栏，富文本使用原消息中的正文块序号。
+typedef ChatImagePreviewToolbarBuilder = Widget? Function(
+  BuildContext context,
+  ImageElement image,
+  MessageInfo message,
+  int? richBlockIndex,
+  VoidCallback? locate,
+);
 
 /// 宿主接管表情写入和条目渲染，UIKit 继续管理既有表情选择入口。
 final class ChatMessageReactionConfig {
@@ -107,11 +118,17 @@ abstract class MessageListConfigProtocol {
   /// 当前 SDK 接通的多人呼叫标识，供匹配的发起气泡刷新正文。
   ValueListenable<String?>? get acceptedCallAttempt;
 
+  /// 当前设备的通话接听事实，供跨设备状态和中途参会记录刷新正文。
+  ValueListenable<CallMessageDeviceState>? get callMessageDeviceState;
+
   /// 点击已校验的群通话气泡时打开原群的媒体选择。
   void Function(BuildContext)? get onGroupCallBubbleTap;
 
   /// 宿主提供的视频播放图标；缺省时使用 UIKit 字体图标。
   ImageProvider? get videoPlayIcon;
+
+  /// 会话图片可复用宿主的转发、保存及定位操作，缺省时只显示媒体。
+  ChatImagePreviewToolbarBuilder? get imagePreviewToolbar;
 
   /// 图片资源尚未取得或首帧尚未解码时使用的宿主占位图。
   ImageProvider? get imageLoadingPlaceholder;
@@ -130,6 +147,9 @@ abstract class MessageListConfigProtocol {
 
   /// 大文件下载由宿主提供账号隔离存储与资源失效判定。
   ChatFileDownloader? get fileDownloader;
+
+  /// 视频预览打开时按当前账号检查已下载文件。
+  ChatCachedVideoLookup? get findCachedVideo;
   double get textBubbleCornerRadius;
   String get alignment;
   bool get isShowTimeMessage;
@@ -175,6 +195,10 @@ abstract class MessageListConfigProtocol {
 
 /// 提供消息列表默认外观，并保留宿主显式传入的单项覆盖。
 class ChatMessageListConfig implements MessageListConfigProtocol {
+  /// 仅在宿主配置时为会话图片挂载底部工具栏。
+  @override
+  final ChatImagePreviewToolbarBuilder? imagePreviewToolbar;
+
   /// 自定义正文仍由原消息行承载头像、菜单、状态和高亮。
   @override
   final Widget? Function(BuildContext, MessageInfo, double)?
@@ -285,6 +309,10 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   @override
   final ValueListenable<String?>? acceptedCallAttempt;
 
+  /// 由宿主提供通话 SDK 状态，缺省时使用 IM 消息正文。
+  @override
+  final ValueListenable<CallMessageDeviceState>? callMessageDeviceState;
+
   /// 旧消息详情没有宿主入口时保持只读。
   @override
   final void Function(BuildContext)? onGroupCallBubbleTap;
@@ -302,6 +330,10 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   final ChatFileIconBuilder? fileIconBuilder;
   @override
   final ChatFileDownloader? fileDownloader;
+
+  /// 仅用于预览进入时查询本地视频，未提供时保留手动下载。
+  @override
+  final ChatCachedVideoLookup? findCachedVideo;
 
   /// 仅普通聊天由宿主提供链接解析，其他消息展示入口保持原行为。
   @override
@@ -443,6 +475,7 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   bool get isSupportQuote => _isSupportQuote;
 
   const ChatMessageListConfig({
+    this.imagePreviewToolbar,
     this.messageContentWrapper,
     this.customContentBuilder,
     this.useStandaloneCardLayout,
@@ -465,6 +498,7 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
     this.mentionReceiptBuilder,
     this.onGroupAnnouncementTap,
     this.acceptedCallAttempt,
+    this.callMessageDeviceState,
     this.onGroupCallBubbleTap,
     this.onOaAnnouncementTap,
     this.oaAnnouncementReadStatus,
@@ -477,6 +511,7 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
     this.fileTransfers = const {},
     this.fileIconBuilder,
     this.fileDownloader,
+    this.findCachedVideo,
     this.loadLinkPreview,
     this.onOpenTextLink,
     double? textBubbleCornerRadius,

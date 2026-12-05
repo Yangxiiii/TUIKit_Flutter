@@ -112,6 +112,8 @@ final class StickyMessageEvent {
       MessageType.file ||
       MessageType.face =>
         true,
+      // 置顶使用转发卡片自身的消息 ID，不需要下载包内消息。
+      MessageType.merged => message.messagePayload is MergedMessagePayload,
       MessageType.custom => message.messagePayload is CustomMessagePayload &&
           (BigFileMessage.tryParse(
                       (message.messagePayload as CustomMessagePayload)

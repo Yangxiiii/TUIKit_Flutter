@@ -158,6 +158,7 @@ class _VideoMessageWidgetState extends State<VideoMessageWidget>
       presetMediaMessages: widget.mergedMediaMessages,
       hiddenMessageIDs: widget.config.hiddenMessageIDs,
       downloadRichVideo: widget.config.fileDownloader,
+      findCachedRichVideo: widget.config.findCachedVideo,
       loadOlderMedia: widget.loadOlderMedia,
     );
   }
@@ -352,6 +353,7 @@ class _VideoMessageWidgetState extends State<VideoMessageWidget>
     );
   }
 
+  /// 视频沿用原播放控制，滑到同一窗口的图片时启用图片工具栏。
   Future<void> _showImageViewer() async {
     if (_imageViewerManager == null) return;
 
@@ -364,6 +366,9 @@ class _VideoMessageWidgetState extends State<VideoMessageWidget>
         initialIndex: _imageViewerManager!.initialImageIndex,
         loadMoreOnOverscroll: _imageViewerManager!.canPageAtEdge,
         onEventTriggered: _imageViewerManager!.handleImageViewerEvent,
+        findCachedVideo: _imageViewerManager!.findCachedVideo,
+        actionBarBuilder: _imageViewerManager!
+            .imageActionBar(context, widget.config.imagePreviewToolbar),
       );
     }
   }

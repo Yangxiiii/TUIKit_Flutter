@@ -1,3 +1,4 @@
+import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/conversation_list/rich_content_preview.dart';
@@ -9,6 +10,29 @@ import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 import '../fixtures/emoji_fixture.dart';
 
 void main() {
+  testWidgets('会话摘要的最新消息发送失败时使用叹号', (tester) async {
+    for (final status in [MessageStatus.sendFail, MessageStatus.sendSuccess]) {
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: ConversationItem(
+            conversation: ConversationInfo(
+              conversationID: 'c2c_status',
+              lastMessage: MessageInfo(
+                status: status,
+                isSentBySelf: true,
+                messageType: MessageType.text,
+                messagePayload: TextMessagePayload(text: '消息'),
+              ),
+            ),
+            config: const ChatConversationActionConfig(),
+          ),
+        ),
+      ));
+      expect(find.byIcon(AppIcons.noticeLine),
+          status == MessageStatus.sendFail ? findsOneWidget : findsNothing);
+    }
+  });
+
   testWidgets('会话摘要隐藏群描述提示，行仍可打开会话', (tester) async {
     var openedChats = 0;
     await tester.pumpWidget(MaterialApp(

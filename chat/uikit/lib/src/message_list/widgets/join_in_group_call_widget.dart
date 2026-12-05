@@ -2,7 +2,11 @@ import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import 'package:tuikit_atomic_x/base_component/utils/tui_event_bus.dart';
+
+import '../utils/calling_message_data_provider.dart'
+    show CallMessageDeviceState;
 
 /// 向群成员展示进行中的通话，并提供加入该场次或返回通话窗口的操作。
 class JoinInGroupCallWidget extends StatefulWidget {
@@ -14,6 +18,7 @@ class JoinInGroupCallWidget extends StatefulWidget {
     this.callStore,
     this.loginStore,
     this.memberNameLoader,
+    this.deviceState,
     super.key,
   });
 
@@ -39,23 +44,14 @@ class JoinInGroupCallWidget extends StatefulWidget {
   final Future<String?> Function(String groupId, String userId)?
       memberNameLoader;
 
-  @override
-  State<JoinInGroupCallWidget> createState() => _JoinInGroupCallWidgetState();
-}
-
-/// 订阅本端场次与成员状态；异步姓名只应用于仍匹配的群、场次和成员。
-class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
-  /// 姓名加载失败时仍使用真实用户 ID，不编造发起人身份。
-  String? _memberName;
-
-  /// 区分快速切换群或场次后的迟到资料结果。
-  int _nameGeneration = 0;
+  /// 由宿主提供的本机接通状态，鸿蒙原生通话通过此入口更新横幅。
+  final ValueListenable<CallMessageDeviceState>? deviceState;
 
   /// 鸿蒙由原生通话引擎维护本端状态，横幅通过群属性取得可加入的场次。
   CallStore? get _store =>
-      widget.callStore ??
+      callStore ??
       (defaultTargetPlatform == TargetPlatform.ohos ? null : CallStore.shared);
-  LoginStore get _loginStore => widget.loginStore ?? LoginStore.shared;
+  LoginStore get _loginStore => loginStore ?? LoginStore.shared;
 
   /// 只有 IM 已登录且身份明确时，才展示当前群的通话状态。
   String? get _loggedInAccount {
@@ -69,13 +65,58 @@ class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
 
   /// 仅当前账号已接通同一场次时才显示“已加入”。
   bool _hasJoined(String account) {
+    final device = deviceState?.value;
+    if (device?.connectedCallId == callId &&
+        (device?.invitedAccounts[callId] == account ||
+            userIDs.contains(account))) {
+      return true;
+    }
     final store = _store;
     if (store == null) return false;
     final self = store.state.selfInfo.value;
     return self.id == account &&
-        store.state.activeCall.value.callId == widget.callId &&
+        store.state.activeCall.value.callId == callId &&
         self.status == CallParticipantStatus.accept;
   }
+
+  /// 群属性里的本人已实际参会，其他账号必须收到过同一场次的 SDK 邀请。
+  bool _maySeeCall(String account) =>
+      userIDs.contains(account) ||
+      deviceState?.value.invitedAccounts[callId] == account ||
+      _hasJoined(account);
+
+  /// 账号、邀请及接通状态变化时，横幅和聊天视口同步重算可见性。
+  Listenable get visibilityChanges {
+    final store = _store;
+    return Listenable.merge([
+      if (store != null) ...[store.state.activeCall, store.state.selfInfo],
+      _loginStore,
+      deviceState,
+    ]);
+  }
+
+  /// 返回允许看到当前场次的登录账号，空值表示视口无需为横幅留白。
+  String? get visibleAccount {
+    final account = _loggedInAccount;
+    return account != null &&
+            callId.isNotEmpty &&
+            userIDs.length >= 2 &&
+            _maySeeCall(account)
+        ? account
+        : null;
+  }
+
+  @override
+  State<JoinInGroupCallWidget> createState() => _JoinInGroupCallWidgetState();
+}
+
+/// 订阅本端场次与成员状态；异步姓名只应用于仍匹配的群、场次和成员。
+class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
+  /// 姓名加载失败时仍使用真实用户 ID，不编造发起人身份。
+  String? _memberName;
+
+  /// 区分快速切换群或场次后的迟到资料结果。
+  int _nameGeneration = 0;
 
   @override
   void initState() {
@@ -117,13 +158,13 @@ class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
 
   /// 使用 SDK 的公开群成员查询，返回同一个目标用户的群名片或个人昵称。
   Future<String?> _queryMemberName(String groupId, String userId) async {
-    final result = await GroupMemberStore.create(groupID: groupId)
-        .getMemberInfo(userIDList: [userId]);
-    if (!result.isSuccess) return null;
-    final member = result.memberInfoList
-        .where((item) => item.userID == userId)
-        .firstOrNull;
-    return [member?.nameCard, member?.nickname]
+    final result = await TencentImSDKPlugin.v2TIMManager
+        .getGroupManager()
+        .getGroupMembersInfo(groupID: groupId, memberList: [userId]);
+    if (result.code != 0) return null;
+    final member =
+        result.data?.where((item) => item.userID == userId).firstOrNull;
+    return [member?.nameCard, member?.nickName]
         .whereType<String>()
         .where((name) => name.trim().isNotEmpty)
         .firstOrNull;
@@ -131,28 +172,28 @@ class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
 
   @override
   Widget build(BuildContext context) {
-    final store = _store;
     return ListenableBuilder(
-      listenable: Listenable.merge([
-        if (store != null) ...[store.state.activeCall, store.state.selfInfo],
-        _loginStore,
-      ]),
+      listenable: widget.visibilityChanges,
       builder: (context, _) {
-        // 群属性提供可加入的真实场次，未被邀请的群成员也能发起加入请求。
-        final account = _loggedInAccount;
+        final account = widget.visibleAccount;
+        if (account == null) return const SizedBox.shrink();
         final callId = widget.callId;
-        if (account == null || callId.isEmpty || widget.userIDs.length < 2) {
-          return const SizedBox.shrink();
-        }
-        return _banner(context,
-            joined: _hasJoined(account), onJoin: () => _join(account, callId));
+        final joined = widget._hasJoined(account);
+        return _banner(
+          context,
+          joined: joined,
+          acceptedElsewhere: !joined && widget.userIDs.contains(account),
+          onJoin: () => _join(account, callId),
+        );
       },
     );
   }
 
   /// 固定单行横幅只展示通话摘要与加入动作，超长姓名不挤压操作按钮。
   Widget _banner(BuildContext context,
-      {required bool joined, required VoidCallback onJoin}) {
+      {required bool joined,
+      required bool acceptedElsewhere,
+      required VoidCallback onJoin}) {
     final colors = context.appColors;
     final name = AppUserAvatarScope.personName(
       context,
@@ -188,44 +229,55 @@ class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
                 style: TextStyle(
                     fontSize: 14, height: 20 / 14, color: colors.textPrimary))),
         const SizedBox(width: 8),
-        // 两种按钮沿用同一场次入口，已加入时由通话层恢复窗口。
-        Semantics(
-          identifier: 'tim.groupCallBanner.action',
-          label: joined ? '已加入，返回通话' : '立即加入通话',
-          child: joined
-              ? TextButton(
-                  onPressed: onJoin,
-                  style: TextButton.styleFrom(
-                      foregroundColor: colors.textSecondary),
-                  child: const Text('已加入'))
-              : FilledButton(
-                  onPressed: onJoin,
-                  style: FilledButton.styleFrom(
-                      backgroundColor: colors.primary,
-                      foregroundColor: colors.onPrimary,
-                      minimumSize: const Size(64, 28),
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                      shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(6)),
-                      textStyle: const TextStyle(fontSize: 12)),
-                  child: const Text('立即加入')),
-        ),
+        // 已由另一端参会时给出状态，保留本机可加入和返回的操作入口。
+        if (acceptedElsewhere)
+          Semantics(
+            identifier: 'tim.groupCallBanner.status',
+            child: Text('已在其它设备接听',
+                style: TextStyle(fontSize: 12, color: colors.textSecondary)),
+          )
+        else
+          Semantics(
+            identifier: 'tim.groupCallBanner.action',
+            label: joined ? '已加入，返回通话' : '立即加入通话',
+            child: joined
+                ? TextButton(
+                    onPressed: onJoin,
+                    style: TextButton.styleFrom(
+                        foregroundColor: colors.textSecondary),
+                    child: const Text('已加入'))
+                : FilledButton(
+                    onPressed: onJoin,
+                    style: FilledButton.styleFrom(
+                        backgroundColor: colors.primary,
+                        foregroundColor: colors.onPrimary,
+                        minimumSize: const Size(64, 28),
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(6)),
+                        textStyle: const TextStyle(fontSize: 12)),
+                    child: const Text('立即加入')),
+          ),
       ]),
     );
   }
 
-  /// 提交当前横幅对应的加入请求，实际准入由通话 SDK 校验。
+  /// 提交当前横幅的场次，其他设备正在参会时不发起重复加入。
   void _join(String account, String callId) {
     // 拒绝账号切换、场次切换或组件卸载后残留的点击回调。
     if (!mounted ||
-        _loggedInAccount != account ||
+        widget.visibleAccount != account ||
         widget.callId != callId ||
-        widget.userIDs.length < 2) {
+        (widget.userIDs.contains(account) && !widget._hasJoined(account))) {
       return;
     }
     final params = PublishParams()..isSticky = false;
-    // 媒体沿用已验证的群属性枚举，原生入口据此申请麦克风或摄像头权限。
-    params.data = {'callId': callId, 'mediaType': widget.mediaType};
+    // 群属性记录同场正在通话的账号；保留具体账号，切换登录后不得复用这个状态。
+    params.data = {
+      'callId': callId,
+      'mediaType': widget.mediaType,
+      if (widget.userIDs.contains(account)) 'activeParticipantAccount': account,
+    };
     TUIEventBus.shared.publish('call.startJoin', null, params);
   }
 }

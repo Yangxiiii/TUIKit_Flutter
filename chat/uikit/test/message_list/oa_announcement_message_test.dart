@@ -103,6 +103,21 @@ void main() {
     );
   });
 
+  test('公告机器人卡片摘要兼容后台 HTML', () {
+    final notification = OaAnnouncementMessage.fromConversation(
+      _message(_wire(payload: {
+        ..._payload,
+        'summary': '<p><strong>会议安排</strong><br>时间 &amp; 地点</p>'
+            '<p><a href="javascript:void(0)">查看安排</a></p>'
+            '<script>不可见脚本</script>',
+      })),
+      'c2c_@RBT#notice',
+    );
+    expect(notification?.id, _id);
+    expect(notification?.preview, _title);
+    expect(notification?.summary, '会议安排\n时间 & 地点\n查看安排');
+  });
+
   test('坏 JSON、未知业务和版本以及错误字段不产生公告入口', () {
     for (final raw in [
       null,

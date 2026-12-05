@@ -823,6 +823,13 @@ class _RenderParagraph extends RenderBox
     return _textPainter.getWordBoundary(position);
   }
 
+  /// 返回实际换行后的显示行边界，沿用当前段落的宽度、字号与排版。
+  TextRange getLineBoundary(TextPosition position) {
+    assert(!debugNeedsLayout);
+    _layoutTextWithConstraints(constraints);
+    return _getLineAtOffset(position);
+  }
+
   TextRange _getLineAtOffset(TextPosition position) =>
       _textPainter.getLineBoundary(position);
 

@@ -3,6 +3,8 @@ import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
 import 'package:tuikit_atomic_x/base_component/base_component.dart';
 
+import '../../widgets/message_send_failure_icon.dart';
+
 /// 分别渲染发送进度、失败提示和阅读回执，成功发送本身不显示小勾。
 mixin MessageStatusMixin {
   /// 仅在回执开启、消息已发送且请求了回执时，允许展示己方消息的阅读状态。
@@ -34,11 +36,7 @@ mixin MessageStatusMixin {
           button: true,
           child: GestureDetector(
             onTap: onResendTap,
-            child: Icon(
-              AppIcons.error,
-              size: 18,
-              color: colorsTheme.textColorError,
-            ),
+            child: const MessageSendFailureIcon(),
           ),
         );
       case MessageStatus.sending:
@@ -192,8 +190,11 @@ mixin MessageStatusMixin {
 
     final isGroup = message.conversationType == ConversationType.group;
     if (!isGroup) {
-      // 发送成功只是展示回执的前提，小勾必须随对方阅读回执变化。
-      final isRead = message.readReceiptInfo?.isPeerRead == true;
+      // 本机首屏可沿用原消息状态；批量回执未返回时保留图标空间。
+      final isRead = message.readReceiptInfo?.isPeerRead ??
+          // ignore: invalid_use_of_internal_member
+          message.rawMessage?.isPeerRead;
+      if (isRead == null) return const SizedBox.square(dimension: 18);
       return Builder(
         builder: (context) => Icon(
           isRead ? AppIcons.read : AppIcons.unread,

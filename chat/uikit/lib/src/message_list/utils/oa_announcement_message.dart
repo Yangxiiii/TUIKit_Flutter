@@ -3,10 +3,13 @@ import 'dart:convert';
 import 'package:app_core/app_core.dart' show formatPersonName;
 import 'package:atomic_x_core/atomicxcore.dart';
 
+import 'announcement_html.dart';
+
 /// 腾讯 IM 机器人账号使用保留前缀，单聊身份不取决于末条消息内容。
 bool chatIsRobotConversation(String conversationId) {
   const prefix = 'c2c_@RBT#';
-  return conversationId.startsWith(prefix) && conversationId.length > prefix.length;
+  return conversationId.startsWith(prefix) &&
+      conversationId.length > prefix.length;
 }
 
 /// 识别单聊中的公告通知协议，卡片、会话摘要与搜索复用同一解析结果。
@@ -25,7 +28,7 @@ final class OaAnnouncementMessage {
   /// 公告标题独立于正文摘要，列表和搜索结果使用同一标题。
   final String title;
 
-  /// 消息携带的摘要文本，不把它当成尚未取得的完整详情。
+  /// 消息携带的摘要，后台 HTML 在卡片中提取为可读文字。
   final String summary;
 
   /// 发布人姓名快照；缺失时为空，不查询员工资料补全。
@@ -130,7 +133,10 @@ final class OaAnnouncementMessage {
           nickname is! String) {
         return null;
       }
-      return OaAnnouncementMessage._(id, title, summary, realName, nickname);
+      // 卡片保留摘要中的段落和媒体提示，完整正文仍由详情接口提供。
+      final preview =
+          parseAnnouncementHtml(summary)?.plainTextForForward ?? summary;
+      return OaAnnouncementMessage._(id, title, preview, realName, nickname);
     } on FormatException {
       return null;
     }

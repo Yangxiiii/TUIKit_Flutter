@@ -77,6 +77,9 @@ final class ChatStickyPreview {
       FileMessagePayload p =>
         ChatStickyPreview(text: '[文件]${p.fileName ?? ''}'),
       FaceMessagePayload p => ChatStickyPreview(text: p.faceData ?? '[表情]'),
+      // SDK 允许合并记录的标题为空，横幅仍需标明消息类型。
+      MergedMessagePayload p =>
+        ChatStickyPreview(text: p.title.trim().isEmpty ? '[会话记录]' : p.title),
       CustomMessagePayload p => _custom(p.customData),
       _ => const ChatStickyPreview(text: '消息不存在'),
     };

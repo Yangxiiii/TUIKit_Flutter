@@ -198,7 +198,8 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
     }
     final isOutgoingCall = provider.isOutgoingCall;
     final record = provider.personalRecord;
-    if (record != null) {
+    // 只有确认了原始来电身份的记录才覆盖实际发送者的头像和姓名。
+    if (record != null && !record.isLocalOnly) {
       // 报告由本人发送，但气泡代表原始来电；不能把被叫本人的头像当作发起人。
       avatarURL = record.callerAvatarURL;
       // 群聊宿主已按发起人套用名称策略时直接复用，避免通话结果改回混合姓名。

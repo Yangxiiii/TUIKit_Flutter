@@ -37,6 +37,7 @@ import 'message_types/call_message_widget.dart';
 import 'message_types/file_message_widget.dart';
 import 'message_types/image_message_widget.dart';
 import 'message_types/merged_message_widget.dart';
+import 'message_types/message_text_selection.dart';
 import 'message_types/sound_message_widget.dart';
 import 'message_types/text_message_widget.dart';
 import 'message_types/video_message_widget.dart';
@@ -389,6 +390,14 @@ class _MessageBubbleState extends State<MessageBubble> {
 
     final type = widget.message.messageType;
     final isFile = _isFileMessage;
+    final platform = Theme.of(context).platform;
+    // 可复制的图文正文由自定义气泡处理拖选，整条消息的长按入口独立保留。
+    final richTextMenu = type == MessageType.custom &&
+            !isFile &&
+            _showsCopyAction &&
+            supportsMessageTextSelection(platform)
+        ? _textSelectionMenu
+        : null;
     final isMedia =
         isFile || type == MessageType.image || type == MessageType.video;
     final reactionBar = widget.reactionBar == null
@@ -480,6 +489,9 @@ class _MessageBubbleState extends State<MessageBubble> {
           maxWidth: widget.maxWidth,
           config: widget.config,
           onLongPress: hasQuote ? null : _longPressCallback,
+          // 引用预览仍由外层处理长按，正文拖选沿用整条消息的复制权限。
+          onTextSelectionMenu:
+              !isFace && _showsCopyAction ? _textSelectionMenu : null,
           // 带引用的表情继续使用正文作为菜单锚点，背景由引用外层绘制。
           bubbleKey: !hasQuote || isFace ? _messageKey : null,
           backgroundBuilder: hasQuote ? (child) => child : bodyBackground,
@@ -631,6 +643,7 @@ class _MessageBubbleState extends State<MessageBubble> {
             maxWidth: widget.maxWidth,
             config: widget.config,
             onLongPress: _longPressCallback,
+            onTextSelectionMenu: richTextMenu,
             messageListStore: widget.messageListStore,
             replyDetail: widget.replyDetail,
             fileReactionBar: isFile ? bodyReactionBar : null,
@@ -675,6 +688,7 @@ class _MessageBubbleState extends State<MessageBubble> {
         announcement == null &&
         notification == null &&
         customContent == null &&
+        richTextMenu == null &&
         const {MessageType.file, MessageType.audio, MessageType.custom}
             .contains(widget.message.messageType) &&
         !(widget.config.onPhoneViewPersonTap != null &&
@@ -762,8 +776,12 @@ class _MessageBubbleState extends State<MessageBubble> {
   }
 
   void _handleLongPress() {
-    _onOpenToolTip();
+    unawaited(_onOpenToolTip());
   }
+
+  /// 使用消息原有长按权限，为面板提供正文选区的读取和清除操作。
+  MessageSelectionMenu? get _textSelectionMenu =>
+      _longPressCallback == null ? null : _onOpenToolTip;
 
   /// 合并详情、系统提示和公告通知只读，离线消息仅在可展示复制项时响应长按。
   VoidCallback? get _longPressCallback => widget.isInMergedDetailView ||
@@ -809,7 +827,10 @@ class _MessageBubbleState extends State<MessageBubble> {
           CopiedChatMessage.supports(widget.message.messagePayload));
 
   /// 宿主启用编辑后使用底部操作面板，其余场景继续使用既有菜单。
-  void _onOpenToolTip() {
+  Future<void> _onOpenToolTip([
+    String? Function()? selectedText,
+    VoidCallback? clearTextSelection,
+  ]) async {
     // 操作提示不可删除、撤回或再次置顶，不能进入普通消息菜单。
     if (StickyMessageEvent.fromMessage(widget.message) != null ||
         ConversationNotice.fromMessage(widget.message) != null) {
@@ -818,11 +839,33 @@ class _MessageBubbleState extends State<MessageBubble> {
     final canReact = widget.messageListStore != null &&
         widget.config.isSupportReaction &&
         widget.message.status != MessageStatus.violation;
+    // 复制读取点击时的选区，保留原复制动作处理空行、附件或空选区。
+    final menuItems = [
+      for (final item in _buildMenuItems())
+        if (item.id == 'copy' && selectedText != null)
+          _buildCopyMenuItem(() {
+            final text = selectedText();
+            if (text == null || text.isEmpty) {
+              item.onTap?.call();
+            } else {
+              unawaited(copySelectedMessageText(context, text));
+            }
+          })
+        else
+          item,
+    ];
     final scope = MessageActionsScope.maybeOf(context);
     if (scope != null) {
       // 气泡自身包含表情回应，外层消息行的回复计数和翻译不参与避让。
-      scope.showActions(widget.message, _messageKey, context, _buildMenuItems(),
-          canReact ? _handleReactionSelected : null);
+      final reaction = canReact ? _handleReactionSelected : null;
+      final showSelection = scope.showSelectionActions;
+      if (clearTextSelection != null && showSelection != null) {
+        await showSelection(widget.message, _messageKey, context, menuItems,
+            reaction, clearTextSelection);
+      } else {
+        await scope.showActions(
+            widget.message, _messageKey, context, menuItems, reaction);
+      }
       return;
     }
     if (tooltip != null && tooltip!.isOpen) {
@@ -944,9 +987,9 @@ class _MessageBubbleState extends State<MessageBubble> {
       }
     }
 
-    final menuItems = _buildMenuItems();
-
+    final closed = Completer<void>();
     tooltip = SuperTooltip(
+      onClose: closed.complete,
       popupDirection: popupDirection,
       minimumOutSidePadding: minHorizontalPadding,
       arrowTipDistance: arrowTipDistance,
@@ -974,6 +1017,7 @@ class _MessageBubbleState extends State<MessageBubble> {
     );
 
     tooltip?.show(context, targetCenter: customTargetCenter);
+    await closed.future;
   }
 
   /// 两个表情选择入口共用同一提交路径，宿主可接管消息云字段写入。

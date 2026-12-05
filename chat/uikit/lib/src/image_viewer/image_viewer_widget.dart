@@ -5,7 +5,6 @@ import 'package:cached_network_image/cached_network_image.dart';
 
 import 'package:tuikit_atomic_x/base_component/base_component.dart'
     hide IconButton;
-import 'package:tencent_chat_uikit/src/file_picker/file_picker_platform.dart';
 import 'package:tencent_chat_uikit/src/video_player/video_player.dart';
 import 'package:tencent_chat_uikit/src/video_player/video_player_widget.dart';
 import 'package:flutter/material.dart';
@@ -29,36 +28,32 @@ ImageProvider? _previewImageProvider(String path) {
 typedef EventHandler = void Function(
     Map<String, dynamic> eventData, Function(dynamic) callback);
 
-/// 为聊天预览提供视频下载和播放入口，下载期间展示共用加载提示。
-class _PlayButtonView extends StatelessWidget {
+/// 视频尚未落盘时提供下载入口，传输期间显示加载提示。
+class _VideoDownloadButton extends StatelessWidget {
   final ImageElement element;
 
   /// 记录当前视频是否正在下载，以避免重复启动同一次下载。
   final bool isDownloading;
 
-  final VoidCallback onPlayTap;
   final VoidCallback onDownloadTap;
 
-  const _PlayButtonView({
+  const _VideoDownloadButton({
     required this.element,
     required this.isDownloading,
-    required this.onPlayTap,
     required this.onDownloadTap,
   });
 
   @override
   Widget build(BuildContext context) {
-    final hasVideo = element.hasVideoFile;
-    final action = hasVideo ? 'play' : 'download';
     final id = element.mediaId;
     return Semantics(
-      identifier: 'tim.mediaViewer.$action${id == null ? '' : '.$id'}',
-      label: isDownloading ? '下载中' : (hasVideo ? '播放' : '下载'),
+      identifier: 'tim.mediaViewer.download${id == null ? '' : '.$id'}',
+      label: isDownloading ? '正在准备视频' : '下载',
       button: true,
       enabled: !isDownloading,
       child: GestureDetector(
-        // 文件正在下载或校验时，当前入口只提供进度，不再发起操作。
-        onTap: isDownloading ? null : (hasVideo ? onPlayTap : onDownloadTap),
+        // 下载期间只显示进度，禁止重复发起传输。
+        onTap: isDownloading ? null : onDownloadTap,
         child: isDownloading
             ? const AppVideoLoadingIndicator()
             : Container(
@@ -68,9 +63,9 @@ class _PlayButtonView extends StatelessWidget {
                   color: Colors.black.withValues(alpha: .6),
                   shape: BoxShape.circle,
                 ),
-                child: Center(
+                child: const Center(
                   child: Icon(
-                    hasVideo ? Icons.play_arrow : Icons.download,
+                    Icons.download,
                     color: Colors.white,
                     size: 40,
                   ),
@@ -635,12 +630,19 @@ class _ImageItemViewState extends State<_ImageItemView>
   }
 }
 
-/// 视频沿用单独消息的本地播放器；富文本封面可来自远端，下载由调用方处理。
-/// 根据本地文件与当前平台选择视频播放入口。
+/// 视频路径就绪后进入本地播放器，缺少文件时使用缩略图及下载入口。
 class _VideoItemView extends StatelessWidget {
   /// 搜索入口为右下快捷操作保留独立空间。
   final bool compactControls;
   final ImageElement element;
+
+  /// 来自消息缓存或当前预览的下载结果，非空即可加载播放器。
+  final String? videoPath;
+
+  /// 本地缓存查询期间仅保留封面，统一由播放器显示打开视频时的加载提示。
+  final bool isCheckingCache;
+
+  /// 已发起手动下载，视频传输完成前锁定下载入口。
   final bool isDownloading;
 
   /// 横滑保留相邻媒体时，用当前页控制视频是否继续播放。
@@ -650,6 +652,8 @@ class _VideoItemView extends StatelessWidget {
 
   const _VideoItemView({
     required this.element,
+    required this.videoPath,
+    required this.isCheckingCache,
     required this.isDownloading,
     required this.isCurrentPage,
     required this.onDownloadTap,
@@ -659,26 +663,17 @@ class _VideoItemView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // If video file doesn't exist, show thumbnail with download button
-    if (!element.hasVideoFile) {
+    if (videoPath == null) {
       return _buildThumbnailWithButton();
-    }
-
-    // HarmonyOS: Flutter-OH 的 PlatformView 还不成熟,VideoPlayerWidget 内部依赖的
-    // InlineVideoPlayer/PlatformView 在鸿蒙上不能工作(点播放按钮无反应)。
-    // 降级方案:展示缩略图 + 大号播放按钮,点按钮后走 FilePickerPlatform.openFile
-    // (底层是 startAbility viewData),把本地视频文件交给系统视频播放器打开。
-    // 与 video_player.dart 的 VideoPlayer.play(ohos 分支) 保持一致的降级路径。
-    if (Platform.operatingSystem == 'ohos') {
-      return _buildThumbnailWithSystemPlayerButton();
     }
 
     // 视频下载后沿用单独消息的本地播放器，封面仍可使用远端资源。
     final remoteThumbnail =
         _previewImageProvider(element.imagePath) is CachedNetworkImageProvider;
     return VideoPlayerWidget(
+      key: ValueKey((element.resourceKey, videoPath)),
       video: VideoData(
-        localPath: element.videoPath,
+        localPath: videoPath,
         snapshotLocalPath: remoteThumbnail ? null : element.imagePath,
         snapshotUrl: remoteThumbnail ? element.imagePath : null,
       ),
@@ -686,10 +681,18 @@ class _VideoItemView extends StatelessWidget {
       showCloseButton: !compactControls,
       compactControls: compactControls,
       isActive: isCurrentPage,
+      autoPlay: true,
     );
   }
 
   Widget _buildThumbnailWithButton() {
+    // 缓存查询很快且不传输视频，避免先显示一个加载环，再切换到播放器的加载环。
+    if (isCheckingCache) {
+      return ColoredBox(
+        color: Colors.black,
+        child: Center(child: _buildThumbnail()),
+      );
+    }
     return GestureDetector(
       onTap: () {
         if (!isDownloading) {
@@ -703,10 +706,9 @@ class _VideoItemView extends StatelessWidget {
           children: [
             Center(child: _buildThumbnail()),
             Center(
-              child: _PlayButtonView(
+              child: _VideoDownloadButton(
                 element: element,
                 isDownloading: isDownloading,
-                onPlayTap: () {},
                 onDownloadTap: onDownloadTap,
               ),
             ),
@@ -714,46 +716,6 @@ class _VideoItemView extends StatelessWidget {
         ),
       ),
     );
-  }
-
-  /// HarmonyOS 专用:缩略图 + 大播放按钮,点按钮唤起系统视频播放器。
-  /// 空白区域点击关闭 viewer(和图片浏览一致的手势约定)。
-  Widget _buildThumbnailWithSystemPlayerButton() {
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        // 底层背景 + 缩略图,点空白直接关闭
-        GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: onClose,
-          child: Container(
-            color: Colors.black,
-            child: Center(child: _buildThumbnail()),
-          ),
-        ),
-        // 上层播放按钮,不冒泡到底层
-        Center(
-          child: _PlayButtonView(
-            element: element,
-            isDownloading: false,
-            onPlayTap: _openWithSystemPlayer,
-            onDownloadTap: () {},
-          ),
-        ),
-      ],
-    );
-  }
-
-  Future<void> _openWithSystemPlayer() async {
-    final path = element.videoPath;
-    if (path == null || path.isEmpty) {
-      debugPrint('_VideoItemView: video path is empty');
-      return;
-    }
-    final opened = await FilePickerPlatform.openFile(path);
-    if (!opened) {
-      debugPrint('_VideoItemView: system player failed to open $path');
-    }
   }
 
   Widget _buildThumbnail() {
@@ -837,14 +799,20 @@ class ImageViewerWidget extends StatefulWidget {
   /// 由调用方处理历史分页和视频下载，完成后交还预览器更新当前媒体。
   final EventHandler onEventTriggered;
 
+  /// 当前页缺少视频路径时查询本机缓存；没有缓存才提供下载入口。
+  final Future<String?> Function(ImageElement)? findCachedVideo;
+
   /// 预览打开后逐次补全当前资源和相邻媒体，已有图片可先展示。
   final Stream<List<ImageElement>>? imageUpdates;
 
   /// 浮层预览由调用方关闭当前浮层；不传时保留原页面路由返回行为。
   final VoidCallback? onClose;
 
-  /// 为搜索预览的右下操作栏让出空间，并切换到搜索用视频控制条。
+  /// 搜索预览为图片操作栏留出空间，视频使用紧凑控制条。
   final bool reserveActionBar;
+
+  /// 由当前页的媒体生成操作栏，分页更新后取稳定身份对应的展示项。
+  final Widget? Function(BuildContext, ImageElement)? actionBarBuilder;
 
   /// 会话在边缘继续分页，即使当前窗口只有一张图。
   final bool loadMoreOnOverscroll;
@@ -855,9 +823,11 @@ class ImageViewerWidget extends StatefulWidget {
     this.initialIndex = 0,
     this.onIndexChanged,
     required this.onEventTriggered,
+    this.findCachedVideo,
     this.imageUpdates,
     this.onClose,
     this.reserveActionBar = false,
+    this.actionBarBuilder,
     this.loadMoreOnOverscroll = false,
   }) : super(key: key);
 
@@ -893,6 +863,9 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
   /// 当前正在下载的媒体标识，不同视频不能因封面相同而共享下载状态。
   final Set<String> _downloadingVideoElements = {};
 
+  /// 以媒体标识保存查询及下载结果，避免历史分页替换列表后丢失本地视频路径。
+  final _videoCache = <String, ({bool checking, String? path})>{};
+
   Timer? _overscrollToastTimer;
   DateTime? _lastOverscrollTime;
 
@@ -909,6 +882,9 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
     _currentIndex = widget.initialIndex.clamp(0, _imageElements.length - 1);
     _previousIndex = _currentIndex;
     _pageController = PageController(initialPage: _currentIndex);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_checkCurrentVideoCache());
+    });
     if (widget.imageUpdates case final updates?) {
       // 相邻媒体在后台补齐；当前图片已有资源时由图片组件自行处理解码状态。
       final initial = _imageElements[_currentIndex];
@@ -985,6 +961,25 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
   void _handleIndexChange(int newIndex) {
     _checkIfLoadMore(newIndex, _previousIndex);
     _previousIndex = newIndex;
+  }
+
+  /// 媒体窗口插入旧图会重定位页码，按实际滚动位置同步当前工具栏和播放器。
+  void _syncVisiblePage(PageMetrics metrics) {
+    final index = metrics.page?.round();
+    if (_isUpdatingData ||
+        index == null ||
+        index == _currentIndex ||
+        index < 0 ||
+        index >= _imageElements.length) {
+      return;
+    }
+    setState(() {
+      _currentIndex = index;
+      _isImageZoomed = false;
+    });
+    _handleIndexChange(index);
+    unawaited(_checkCurrentVideoCache());
+    widget.onIndexChanged?.call(index);
   }
 
   void _checkIfLoadMore(int newIndex, int previousIndex) {
@@ -1068,7 +1063,38 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
 
       _isUpdatingData = false;
     });
+    unawaited(_checkCurrentVideoCache());
   }
+
+  /// 进入或滑到视频时仅读取磁盘缓存，关闭后忽略查询结果。
+  Future<void> _checkCurrentVideoCache() async {
+    final element = _imageElements[_currentIndex];
+    final lookup = widget.findCachedVideo;
+    final key = element.resourceKey;
+    if (lookup == null ||
+        !_needsVideoCacheCheck(element) ||
+        _videoCache.containsKey(key)) {
+      return;
+    }
+    _videoCache[key] = (checking: true, path: null);
+    String? path;
+    try {
+      path = await lookup(element);
+    } on Object {
+      // 查询失败仍允许手动下载，无需在预览刚打开时弹出下载失败提示。
+    }
+    if (!mounted) return;
+    setState(() => _videoCache[key] = (
+          checking: false,
+          path: path?.isNotEmpty == true ? path : null,
+        ));
+  }
+
+  /// SDK 视频已在消息窗口解析本地路径，只有富文本视频需要宿主查询。
+  bool _needsVideoCacheCheck(ImageElement element) =>
+      element.isVideo &&
+      !element.hasVideoFile &&
+      (element.mediaId?.startsWith('rich:') ?? false);
 
   String _getElementSignature(ImageElement element) {
     return element.mediaId ??
@@ -1129,6 +1155,7 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
   void _downloadVideo(ImageElement element) {
     if (!element.isVideo ||
         element.hasVideoFile ||
+        _videoCache[element.resourceKey]?.path != null ||
         _downloadingVideoElements.contains(element.resourceKey)) {
       return;
     }
@@ -1142,23 +1169,12 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
       if (!mounted) return;
       setState(() {
         _downloadingVideoElements.remove(element.resourceKey);
+        if (playable) {
+          _videoCache[element.resourceKey] = (checking: false, path: videoPath);
+        }
       });
 
-      if (playable) {
-        final index = _imageElements
-            .indexWhere((e) => e.resourceKey == element.resourceKey);
-        if (index != -1) {
-          setState(() {
-            _imageElements[index] = ImageElement(
-              type: element.type,
-              imagePath: element.imagePath,
-              fallbackImagePaths: element.fallbackImagePaths,
-              videoPath: videoPath,
-              mediaId: element.mediaId,
-            );
-          });
-        }
-      } else {
+      if (!playable) {
         Toast.error(context, '视频下载失败，请重试');
       }
     });
@@ -1166,6 +1182,8 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
 
   @override
   Widget build(BuildContext context) {
+    final actionBar = widget.actionBarBuilder?.call(
+        context, _imageElements[_currentIndex]);
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
@@ -1176,6 +1194,12 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
           else
             NotificationListener<ScrollNotification>(
               onNotification: (ScrollNotification notification) {
+                // 插入历史后 PageView 的上次回调页码可能过期，读取视口已到达的页。
+                if (notification is ScrollUpdateNotification &&
+                    notification.depth == 0 &&
+                    notification.metrics is PageMetrics) {
+                  _syncVisiblePage(notification.metrics as PageMetrics);
+                }
                 if (notification is OverscrollNotification &&
                     notification.depth == 0) {
                   // 列表更新可能重定位页码，边界以当前滚动位置判断。
@@ -1198,6 +1222,14 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
               child: PageView.builder(
                 controller: _pageController,
                 itemCount: _imageElements.length,
+                // 历史补齐可能把当前视频移到新下标，沿用原页面状态和原生播放器。
+                findChildIndexCallback: (key) {
+                  if (key is! ValueKey<String>) return null;
+                  final index = _imageElements.indexWhere(
+                    (element) => element.mediaId == key.value,
+                  );
+                  return index < 0 ? null : index;
+                },
                 physics: _isImageZoomed
                     ? const NeverScrollableScrollPhysics()
                     : widget.loadMoreOnOverscroll
@@ -1207,17 +1239,13 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
                             ),
                           )
                         : const PageScrollPhysics(),
-                onPageChanged: (index) {
-                  setState(() {
-                    _currentIndex = index;
-                    _isImageZoomed = false;
-                  });
-                  _handleIndexChange(index);
-                  widget.onIndexChanged?.call(index);
-                },
                 itemBuilder: (context, index) {
                   final element = _imageElements[index];
-                  return _buildMediaItem(element, index);
+                  final item = _buildMediaItem(element, index);
+                  final id = element.mediaId;
+                  return id == null
+                      ? item
+                      : KeyedSubtree(key: ValueKey(id), child: item);
                 },
               ),
             ),
@@ -1228,6 +1256,9 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
           Center(
             child: _LoadingIndicatorView(isShowing: _showLoadingIndicator),
           ),
+          // 工具栏叠在页面底部，切换图片时重建动作，避免使用上一张图。
+          if (actionBar != null)
+            Positioned(right: 16, bottom: 64, child: actionBar),
         ],
       ),
     );
@@ -1254,7 +1285,9 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
           },
         ),
       );
-      if (!widget.reserveActionBar) return image;
+      if (!widget.reserveActionBar && widget.actionBarBuilder == null) {
+        return image;
+      }
       return Column(
         children: [
           Expanded(child: image),
@@ -1263,7 +1296,7 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
             onTap: _onImageTap,
             child: SizedBox(
               width: double.infinity,
-              // 搜索预览对齐设计保留区，系统栏隐藏后图片位置也保持稳定。
+              // 会话和搜索共用预览保留区，系统栏变化时继续避开底部安全区。
               height: MediaQuery.paddingOf(context)
                       .bottom
                       .clamp(34.0, double.infinity) +
@@ -1273,8 +1306,16 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
         ],
       );
     } else if (element.isVideo) {
+      final cached = _videoCache[element.resourceKey];
       return _VideoItemView(
         element: element,
+        videoPath: element.videoPath?.isNotEmpty == true
+            ? element.videoPath
+            : cached?.path,
+        isCheckingCache: isCurrentPage &&
+            widget.findCachedVideo != null &&
+            _needsVideoCacheCheck(element) &&
+            cached?.checking != false,
         isDownloading: _downloadingVideoElements.contains(element.resourceKey),
         isCurrentPage: isCurrentPage,
         onDownloadTap: () => _downloadVideo(element),

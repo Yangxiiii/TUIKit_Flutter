@@ -61,17 +61,23 @@ class VideoRecorderConfig {
   });
 }
 
+/// 检查拍摄所需的系统权限后再打开原生录制界面。
 class VideoRecorder {
   static final VideoRecorder instance = VideoRecorder._internal();
 
   VideoRecorder._internal();
 
+  /// 拍照只用摄像头，包含视频录制的入口还需使用麦克风。
   static Future<VideoRecorderResult> startRecord({
     required BuildContext context,
     VideoRecorderConfig? config,
   }) async {
-    if (!await Permission.checkAndRequest(context, [PermissionType.camera])) {
-      throw Exception('Camera permission denied');
+    final permissions = [
+      PermissionType.camera,
+      if (config?.recordMode != RecordMode.photoOnly) PermissionType.microphone,
+    ];
+    if (!await Permission.checkAndRequest(context, permissions)) {
+      throw Exception('无法获取拍摄所需的权限');
     }
 
     if (!context.mounted) {

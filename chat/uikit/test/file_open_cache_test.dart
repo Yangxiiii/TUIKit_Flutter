@@ -68,4 +68,13 @@ void main() {
     const uri = 'file://docs/document';
     expect(await prepareFileForOpen(uri, '原名.txt'), uri);
   });
+
+  test('为无后缀的视频缓存保留视频扩展名和原始字节', () async {
+    final source =
+        await File('${root.path}/video-uuid').writeAsBytes([1, 2, 3]);
+    final path = await prepareFileForOpen(source.path, '会议.MP4');
+    expect(File(path).uri.pathSegments.last, '会议.MP4');
+    expect(await File(path).readAsBytes(), [1, 2, 3]);
+    expect(await source.readAsBytes(), [1, 2, 3]);
+  });
 }

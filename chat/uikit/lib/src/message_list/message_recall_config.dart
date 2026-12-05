@@ -1,6 +1,5 @@
 import 'package:app_core/app_core.dart' show formatPersonName;
-import 'package:app_ui/app_ui.dart'
-    show AppChatLocalizedText, AppLocalization, AppUserAvatarScope;
+import 'package:app_ui/app_ui.dart' show AppChatLocalizedText, AppLocalization;
 import 'package:flutter/widgets.dart';
 import '../chat_display_name.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
@@ -48,7 +47,7 @@ String chatMessageRecallText(MessageInfo message,
   final name = context == null
       ? formatPersonName(null, nickname,
           groupNickname: groupNickname, fallback: fallback)
-      : AppUserAvatarScope.personName(
+      : ChatGroupNoticeNameScope.personName(
           context,
           operatorId,
           nickname: nickname,

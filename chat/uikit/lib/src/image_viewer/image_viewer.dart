@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
 import 'package:app_ui/app_ui.dart';
+import '../message_list/message_list.dart';
 import 'image_element.dart';
 import 'image_viewer_widget.dart';
 
@@ -13,22 +14,36 @@ class ImageViewer {
     BuildContext context,
     MessageInfo message, {
     List<MessageInfo>? mediaMessages,
+    ChatImagePreviewToolbarBuilder? imagePreviewToolbar,
   }) async {
     final elements = <ImageElement>[];
+    final sources = Map<ImageElement, MessageInfo>.identity();
     var initialIndex = -1;
     // 本机窗口不触发远端分页，并以消息标识定位用户点击的照片。
     for (final candidate in mediaMessages ?? [message]) {
       final media = _localMedia(candidate);
       if (media == null ||
-          (media.isImage ? media.imagePath.isEmpty : !media.hasVideoFile))
+          (media.isImage ? media.imagePath.isEmpty : !media.hasVideoFile)) {
         continue;
+      }
       if (candidate.msgID == message.msgID) initialIndex = elements.length;
       elements.add(media);
+      sources[media] = candidate;
     }
     if (!context.mounted || initialIndex < 0) return;
+    // 从当前路由取得定位入口，本机图片的操作仍绑定原始消息。
+    final locate = MessageList.mediaLocatorOf(context);
     await view(context,
         imageElements: elements,
         initialIndex: initialIndex,
+        actionBarBuilder: imagePreviewToolbar == null
+            ? null
+            : (context, element) {
+                final source = sources[element];
+                if (source == null || !element.isImage) return null;
+                return imagePreviewToolbar(context, element, source, null,
+                    locate == null ? null : () => locate(source));
+              },
         onEventTriggered: (_, complete) => complete(null));
   }
 
@@ -42,6 +57,7 @@ class ImageViewer {
         ) =>
           ImageElement(
             type: 0,
+            mediaId: message.msgID.isEmpty ? null : message.msgID,
             imagePath: _firstLocalFile(
                 [largeImagePath, originalImagePath, thumbImagePath]),
           ),
@@ -71,7 +87,9 @@ class ImageViewer {
     required int initialIndex,
     required EventHandler onEventTriggered,
     Stream<List<ImageElement>>? imageUpdates,
+    Future<String?> Function(ImageElement)? findCachedVideo,
     bool loadMoreOnOverscroll = false,
+    Widget? Function(BuildContext, ImageElement)? actionBarBuilder,
   }) async {
     if (imageElements.isEmpty) return;
     final navigator = Navigator.maybeOf(context);
@@ -90,7 +108,9 @@ class ImageViewer {
             initialIndex: initialIndex,
             onEventTriggered: onEventTriggered,
             imageUpdates: imageUpdates,
+            findCachedVideo: findCachedVideo,
             loadMoreOnOverscroll: loadMoreOnOverscroll,
+            actionBarBuilder: actionBarBuilder,
             onClose: AppDialog.dismiss,
           ),
         ),
@@ -107,7 +127,9 @@ class ImageViewer {
           initialIndex: initialIndex,
           onEventTriggered: onEventTriggered,
           imageUpdates: imageUpdates,
+          findCachedVideo: findCachedVideo,
           loadMoreOnOverscroll: loadMoreOnOverscroll,
+          actionBarBuilder: actionBarBuilder,
         ),
         transitionsBuilder: (context, animation, secondaryAnimation, child) {
           return FadeTransition(

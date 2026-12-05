@@ -28,15 +28,23 @@ dependencies:
   cached_network_image: ^3.3.1
   flutter_svg: ^2.0.10+1
   flutter_markdown_plus: ^1.0.12
+  html: 0.15.7
   markdown: ^7.3.0
   url_launcher: ^6.3.1
   shared_preferences: ^2.5.0
   http: ^1.2.0
+  # 鸿蒙使用 Flutter 纹理播放器在预览页内播放本地视频。
+  video_player:
+    git:
+      url: https://gitcode.com/openharmony-tpc/flutter_packages.git
+      ref: video_player-v2.11.1-ohos-1.0.1
+      path: packages/video_player/video_player
 
   tuikit_atomic_x:
     path: ../../atomic-x
 
 dev_dependencies:
+  rtc_room_engine: 4.2.0
   flutter_test:
     sdk: flutter
   flutter_lints: ^5.0.0

@@ -31,8 +31,12 @@ class FilePickerConfig {
   /// 为空时沿用SDK默认九项，独立文件发送由宿主显式指定十项。
   final int? maxCount;
 
+  /// 鸿蒙先返回授权 URI 与大小，调用方在确认发送时再获取沙盒副本。
+  final bool deferSandboxCopy;
+
   FilePickerConfig({
     this.maxCount,
+    this.deferSandboxCopy = false,
   });
 }
 
@@ -57,36 +61,33 @@ class FilePicker {
   }) async {
     try {
       // 系统文档选择器按所选资源授予访问权，不能用照片权限阻挡普通文件选择。
-      if (Platform.isAndroid || Platform.isIOS || _isOhos) {
-        int maxCount = config?.maxCount ?? maxFileCount;
-
-        final List<PickerResult> results = await FilePickerPlatform.pickFiles(
-          maxCount: maxCount,
-          allowedMimeTypes: [],
-        );
-
-        if (results.isEmpty) {
-          return [];
+      final maxCount = config?.maxCount ?? maxFileCount;
+      final results = await FilePickerPlatform.pickFiles(
+        maxCount: maxCount,
+        deferSandboxCopy: config?.deferSandboxCopy ?? false,
+      );
+      if (results.length > maxCount) {
+        if (context.mounted) {
+          _showErrorDialog(
+              context, AppLocalization.of(context).maxCountFile(maxCount));
         }
-
-        if (results.length > maxCount) {
-          if (context.mounted) {
-            AppLocalizedText atomicLocal = AppLocalization.of(context);
-            _showErrorDialog(context, atomicLocal.maxCountFile(maxCount));
-          }
-          return [];
-        }
-
-        return results;
-      } else {
-        throw UnsupportedError(
-            'FilePicker only supports Android, iOS and HarmonyOS');
+        return [];
       }
+      return results;
     } catch (e) {
       debugPrint('FilePicker.pickFiles error: $e');
+      // 原生读取失败需要反馈；系统取消仍以正常的空列表返回。
+      if (context.mounted) {
+        AppToast.show(AppLocalization.of(context).appFileChooseFailed,
+            context: context);
+      }
       return [];
     }
   }
+
+  /// 将鸿蒙选择器返回的授权文档复制到 SDK 可读的独立沙盒文件。
+  static Future<String> copyPickedDocument(String uri) =>
+      FilePickerPlatform.copyPickedDocument(uri);
 
   /// 用平台文档预览或外部应用打开文件；传入 [fileName] 时使用消息里的文件名。
   /// 文件准备结束后由 [canOpen] 复核页面和消息是否仍允许拉起系统应用。

@@ -4,10 +4,15 @@ import 'package:atomic_x_core/impl/message/message_action_store_impl.dart';
 import 'package:atomic_x_core/impl/message/message_input_store_impl.dart';
 import 'package:atomic_x_core/impl/message/message_list_store_impl.dart';
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:rtc_room_engine/rtc_room_engine.dart'
+    show TUICallEngine, TUICallObserver;
 import 'package:tencent_chat_uikit/src/image_viewer/image_viewer_widget.dart';
+import 'package:tencent_chat_uikit/src/message_list/widgets/join_in_group_call_widget.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_bubble.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/message_viewport_anchor.dart'
     show MessageViewportAnchor;
+import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart'
+    show RichTextBlock;
 import 'package:app_core/app_core.dart';
 import 'package:flutter/foundation.dart';
 
@@ -21,6 +26,7 @@ import 'package:flutter/rendering.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import 'package:tencent_cloud_chat_sdk/enum/V2TimAdvancedMsgListener.dart';
+import 'package:tencent_cloud_chat_sdk/enum/V2TimGroupListener.dart';
 import 'package:tencent_cloud_chat_sdk/enum/history_msg_get_type_enum.dart';
 import 'package:tencent_cloud_chat_sdk/enum/image_types.dart';
 import 'package:tencent_cloud_chat_sdk/manager/v2_tim_manager.dart';
@@ -30,9 +36,11 @@ import 'package:tencent_cloud_chat_sdk/manager/v2_tim_friendship_manager.dart';
 import 'package:tencent_cloud_chat_sdk/manager/v2_tim_group_manager.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_value_callback.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_callback.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_user_full_info.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_conversation.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_conversation_result.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_group_info_result.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_group_member_full_info.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_message_receipt.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_image.dart';
@@ -65,8 +73,7 @@ void main() {
     (label: '单聊富文本单图', conversationId: 'c2c_visual', rich: true),
     (label: '单聊普通图片', conversationId: 'c2c_visual', rich: false),
   ]) {
-    testWidgets('${scenario.label}可跨文字页左右浏览普通图片、富文本和归档图片',
-        (tester) async {
+    testWidgets('${scenario.label}可跨文字页左右浏览普通图片、富文本和归档图片', (tester) async {
       const archiveUrl = 'https://example.com/archive.png';
       const oldUrl = 'https://example.com/old.png';
       const currentUrl = 'https://example.com/current.png';
@@ -76,7 +83,8 @@ void main() {
       TencentImSDKPlugin.v2TIMManager = sdk;
       addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
       V2TimImageElem photo(String url) => V2TimImageElem(imageList: [
-            V2TimImage(type: V2TIM_IMAGE_TYPE.V2TIM_IMAGE_TYPE_ORIGIN, url: url),
+            V2TimImage(
+                type: V2TIM_IMAGE_TYPE.V2TIM_IMAGE_TYPE_ORIGIN, url: url),
           ]);
       final groupId =
           scenario.conversationId.startsWith('group_') ? 'visual' : null;
@@ -87,8 +95,8 @@ void main() {
         custom: scenario.rich
             ? V2TimCustomElem(
                 data: const RichContentMessage([
-                  RichImageBlock(currentUrl, 160, 90),
-                ]).toCustomData())
+                RichImageBlock(currentUrl, 160, 90),
+              ]).toCustomData())
             : null,
       );
       sdk.messages.limitHistoryPages = true;
@@ -134,6 +142,7 @@ void main() {
             Future.value(ImageInfo(image: decoded.clone()))),
       );
       final archiveRequests = <(int?, String?)>[];
+      final toolbarSelections = <(String, int?)>[];
       await tester.pumpWidget(MaterialApp(
         home: Scaffold(
           body: MessageBubble(
@@ -141,9 +150,17 @@ void main() {
             conversationID: scenario.conversationId,
             isSelf: false,
             maxWidth: 320,
-            config: const ChatMessageListConfig(),
+            config: ChatMessageListConfig(
+              imagePreviewToolbar: (context, image, message, richIndex, _) =>
+                  TextButton(
+                onPressed: () =>
+                    toolbarSelections.add((message.msgID, richIndex)),
+                child: const Text('图片操作'),
+              ),
+            ),
             messageListStore: _UnusedMenuListStore(),
-            loadOlderMedia: ({required beforeTimestamp, required cursor}) async {
+            loadOlderMedia: (
+                {required beforeTimestamp, required cursor}) async {
               archiveRequests.add((beforeTimestamp, cursor));
               if (cursor == null) {
                 return (
@@ -170,23 +187,31 @@ void main() {
         ),
       ));
       await tester.tap(scenario.rich
-          ? find.bySemanticsIdentifier('tim.rich.current.image.${currentUrl.hashCode}')
+          ? find.bySemanticsIdentifier(
+              'tim.rich.current.image.${currentUrl.hashCode}')
           : find.byType(ImageMessageWidget));
       await tester.pumpAndSettle();
 
       final viewer = find.byType(ImageViewerWidget);
-      final pages = find.descendant(of: viewer, matching: find.byType(PageView));
-      Finder picture(String url) => find.descendant(
+      final pages =
+          find.descendant(of: viewer, matching: find.byType(PageView));
+      Finder picture(String url) => find
+          .descendant(
             of: viewer,
             matching: find.byWidgetPredicate((widget) =>
-                widget is Image && widget.image == CachedNetworkImageProvider(url)),
-          ).hitTestable();
+                widget is Image &&
+                widget.image == CachedNetworkImageProvider(url)),
+          )
+          .hitTestable();
       Future<void> swipe(double dx) async {
         await tester.drag(pages, Offset(dx, 0));
         await tester.pumpAndSettle();
       }
 
       expect(picture(currentUrl), findsOneWidget);
+      final action = find.text('图片操作');
+      expect(tester.getCenter(action).dy, greaterThan(400));
+      await tester.tap(action);
       expect(sdk.messages.historyCursors, ['current', 'current']);
       expect(sdk.messages.historyTypes.take(2), [
         HistoryMsgGetTypeEnum.V2TIM_GET_CLOUD_OLDER_MSG,
@@ -197,6 +222,7 @@ void main() {
       expect(picture(currentUrl), findsOneWidget);
       await swipe(600);
       expect(picture(oldUrl), findsOneWidget);
+      await tester.tap(action);
 
       await swipe(-600);
       expect(picture(currentUrl), findsOneWidget);
@@ -204,6 +230,7 @@ void main() {
       expect(sdk.messages.historyCursors, contains('newer-19'));
       await swipe(-600);
       expect(picture(newUrl), findsOneWidget);
+      await tester.tap(action);
 
       await swipe(600);
       expect(picture(currentUrl), findsOneWidget);
@@ -213,6 +240,13 @@ void main() {
       expect(archiveRequests, [(100, null), (90, '90')]);
       await swipe(600);
       expect(picture(archiveUrl), findsOneWidget);
+      await tester.tap(action);
+      expect(toolbarSelections, [
+        ('current', scenario.rich ? 0 : null),
+        ('old', null),
+        ('new', 0),
+        ('archived-image', null),
+      ]);
       expect(tester.takeException(), isNull);
     });
   }
@@ -236,8 +270,10 @@ void main() {
       CachedNetworkImageProvider(oldUrl),
       CachedNetworkImageProvider(newUrl),
     ]) {
-      cache.putIfAbsent(provider, () => OneFrameImageStreamCompleter(
-          Future.value(ImageInfo(image: decoded.clone()))));
+      cache.putIfAbsent(
+          provider,
+          () => OneFrameImageStreamCompleter(
+              Future.value(ImageInfo(image: decoded.clone()))));
     }
 
     await tester.pumpWidget(MaterialApp(
@@ -245,6 +281,18 @@ void main() {
         body: Column(children: [
           MessageList(
             conversationID: 'c2c_visual',
+            config: ChatMessageListConfig(
+              imagePreviewToolbar: (context, image, message, _, locate) =>
+                  TextButton(
+                onPressed: locate == null
+                    ? null
+                    : () {
+                        Navigator.of(context).pop();
+                        locate();
+                      },
+                child: Text('定位 ${message.msgID}'),
+              ),
+            ),
             localMessagesLoader: () async => [
               MessageInfo(
                 msgID: 'cached-old',
@@ -276,12 +324,24 @@ void main() {
     // 首屏 SDK 查询仍未结束，预览使用列表里的两张本机消息。
     expect(sdk.messages.historyCalls, 1);
     expect(
-      find.descendant(
-        of: viewer,
-        matching: find.byWidgetPredicate((widget) =>
-            widget is Image &&
-            widget.image == const CachedNetworkImageProvider(oldUrl)),
-      ).hitTestable(),
+      find
+          .descendant(
+            of: viewer,
+            matching: find.byWidgetPredicate((widget) =>
+                widget is Image &&
+                widget.image == const CachedNetworkImageProvider(oldUrl)),
+          )
+          .hitTestable(),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('定位 cached-old'));
+    await tester.pumpAndSettle();
+    expect(viewer, findsNothing);
+    expect(
+      find.byWidgetPredicate((widget) =>
+          widget is MessageItem &&
+          widget.message.msgID == 'cached-old' &&
+          widget.isHighlighted),
       findsOneWidget,
     );
     history.complete(V2TimValueCallback(code: 0, desc: '', data: []));
@@ -1008,13 +1068,13 @@ void main() {
     await tester.pumpAndSettle();
     final bounds = tester.getRect(panel);
     expect(tester.widget<Semantics>(trigger).properties.expanded, isTrue);
-    final arrow = find.descendant(of: trigger, matching: find.byType(RotatedBox));
+    final arrow =
+        find.descendant(of: trigger, matching: find.byType(RotatedBox));
     expect(tester.widget<RotatedBox>(arrow).quarterTurns, 2);
     expect(bounds.size, const Size(263, 94));
     expect(bounds.center.dx, 195);
     expect(bounds.top, tester.getBottomLeft(trigger).dy + 6);
-    final bubble =
-        find.byKey(const ValueKey('tim.chat.organizations.bubble'));
+    final bubble = find.byKey(const ValueKey('tim.chat.organizations.bubble'));
     expect(tester.getSize(bubble), const Size(263, 100));
     final pointer = Offset(bounds.width / 2, 2);
     const body = Offset(16, 16);
@@ -1429,7 +1489,9 @@ void main() {
       listener.onRecvNewMessage(_Message('fourth'));
     }
     await tester.pumpAndSettle();
-    expect(windows, [unorderedEquals(['second', 'third', 'fourth'])]);
+    expect(windows, [
+      unorderedEquals(['second', 'third', 'fourth'])
+    ]);
     cloud.complete(
         V2TimValueCallback(code: 0, desc: '', data: [_Message('second')]));
     await tester.pumpAndSettle();
@@ -1991,7 +2053,14 @@ void main() {
           })),
     )));
     await tester.pumpAndSettle();
-    await tester.tap(control('tim.message.retry.failed'));
+    final retry = control('tim.message.retry.failed');
+    final indicator =
+        find.descendant(of: retry, matching: find.byIcon(AppIcons.noticeLine));
+    expect(indicator, findsOneWidget);
+    expect(tester.getSize(retry), const Size.square(18));
+    expect(find.descendant(of: retry, matching: find.byIcon(AppIcons.error)),
+        findsNothing);
+    await tester.tap(retry);
     await tester.pumpAndSettle();
     expect(find.text('发送失败，重发该消息？', findRichText: true), findsOneWidget);
     await tester.tap(control('tim.message.retry.confirm.cancel'));
@@ -2369,6 +2438,42 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('群聊首屏看见提及后自动清除提醒', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/layout');
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    sdk.messages.chronologicalHistory = [
+      _Message('mention-1', groupId: 'visual')
+    ];
+
+    await tester.pumpWidget(MaterialApp(
+      home: ProviderScope(
+        child: ChatPage(
+          conversation: ConversationInfo(
+            conversationID: 'group_visual',
+            type: ConversationType.group,
+            unreadCount: 1,
+            groupAtInfoList: [GroupAtInfo(msgSeq: 1, atType: GroupAtType.atMe)],
+          ),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    VisibilityDetectorController.instance.notifyNow();
+    await tester.pumpAndSettle();
+
+    expect(find.text('mention-1').hitTestable(), findsOneWidget);
+    expect(find.bySemanticsIdentifier('tim.groupMention.jump'), findsNothing);
+    expect(
+      find.byWidgetPredicate((widget) =>
+          widget is MessageTongueWidget &&
+          widget.tongueState.type == TongueType.unreadMessages),
+      findsNothing,
+    );
+  });
+
   testWidgets('群聊大量未读时同时显示普通未读和提及，点击可跳到首屏外的原消息', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final original = TencentImSDKPlugin.v2TIMManager;
@@ -2415,8 +2520,12 @@ void main() {
       mentions: [
         GroupAtInfo(msgSeq: 4, atType: GroupAtType.atMe),
         GroupAtInfo(msgSeq: 8, atType: GroupAtType.atAll),
+        GroupAtInfo(msgSeq: 38, atType: GroupAtType.atMe),
+        GroupAtInfo(msgSeq: 51, atType: GroupAtType.atMe),
       ],
     ));
+    await tester.pumpAndSettle();
+    VisibilityDetectorController.instance.notifyNow();
     await tester.pumpAndSettle();
     expect(sdk.messages.historyCursors.first, isNull);
     expect(find.text('group-message-51').hitTestable(), findsOneWidget);
@@ -2426,9 +2535,22 @@ void main() {
         widget.tongueState.type == TongueType.unreadMessages);
     final mention = find.bySemanticsIdentifier('tim.groupMention.jump');
     expect(unread, findsOneWidget);
-    expect(find.text('有2条@你'), findsOneWidget);
+    expect(find.text('有3条@你'), findsOneWidget);
     expect(tester.getBottomRight(mention),
         tester.getBottomRight(find.byType(MessageList)) - const Offset(16, 16));
+
+    // 滚动列表看到一条提及后，只减少该条，仍可点击跳转到更早的两条。
+    expect(find.text('group-message-38').hitTestable(), findsNothing);
+    tester
+        .widget<ScrollablePositionedList>(find.byType(ScrollablePositionedList))
+        .itemScrollController!
+        .jumpTo(index: 13, alignment: 0.3);
+    await tester.pumpAndSettle();
+    VisibilityDetectorController.instance.notifyNow();
+    await tester.pumpAndSettle();
+    expect(find.text('group-message-38').hitTestable(), findsOneWidget);
+    expect(find.text('有2条@你'), findsOneWidget);
+
     await tester.tap(mention);
     await tester.pumpAndSettle();
     expect(find.text('group-message-4').hitTestable(), findsOneWidget);
@@ -2485,38 +2607,112 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('群聊仅有权限时显示取消置顶并提交对应消息', (tester) async {
+  final stickyPlatforms = TargetPlatformVariant({
+    TargetPlatform.iOS,
+    ...TargetPlatform.values.where((platform) => platform.name == 'ohos'),
+  });
+  testWidgets('单聊长按合并记录可置顶，点击摘要定位后可取消', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final original = TencentImSDKPlugin.v2TIMManager;
     final sdk = _Sdk('/sticky-menu');
-    sdk.messages.chronologicalHistory = [_Message('older')];
+    sdk.messages.chronologicalHistory = [_Message('merged', isMerged: true)];
     TencentImSDKPlugin.v2TIMManager = sdk;
     addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
     MessageList.clearViewportSnapshots();
+    addTearDown(MessageList.clearViewportSnapshots);
+    MessageInfo? pinned;
+    Widget page() => ProviderScope(
+          child: MaterialApp(
+            home: ChatPage(
+              conversation: ConversationInfo(
+                  conversationID: 'c2c_visual', type: ConversationType.c2c),
+              messageStickyConfig: ChatMessageStickyConfig(
+                pin: (message) async {
+                  pinned = message;
+                  return null;
+                },
+                pinnedMessageIds: {if (pinned != null) pinned!.msgID},
+                unpinMessage: (message) async {
+                  expect(message.msgID, pinned!.msgID);
+                  pinned = null;
+                  return null;
+                },
+                bannerBuilder: (_, locate) {
+                  final target = pinned;
+                  if (target == null) return const SizedBox.shrink();
+                  return TextButton(
+                    onPressed: () => locate(target),
+                    child: Text(ChatStickyPreview.fromMessage(target).text),
+                  );
+                },
+                onMessagesChanged: (_) {},
+                onMessagesDeleted: (_) {},
+              ),
+            ),
+          ),
+        );
+    Future<void> selectAction(String action) async {
+      await tester.longPress(find.byType(MergedMessageWidget));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(action));
+      await tester.pumpAndSettle();
+    }
+
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    await selectAction('置顶消息');
+    expect(pinned?.msgID, 'merged');
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(TextButton, '测试合并记录'));
+    await tester.pumpAndSettle();
+    final row = tester.widget<MessageItem>(find.byType(MessageItem));
+    expect(row.message.msgID, 'merged');
+    expect(row.isHighlighted, isTrue);
+    await selectAction('取消置顶消息');
+    expect(pinned, isNull);
+  }, variant: stickyPlatforms);
+
+  testWidgets('群聊仅有权限时可置顶和取消合并记录', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/sticky-menu');
+    sdk.messages.chronologicalHistory = [
+      _Message('older', isMerged: true, groupId: 'visual'),
+    ];
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    MessageList.clearViewportSnapshots();
+    addTearDown(MessageList.clearViewportSnapshots);
+    final pinned = <String>{'older', 'latest'};
     final unpinned = <String>[];
     Widget host(bool canModify) => ProviderScope(
-      child: MaterialApp(
-        home: ChatPage(
-          conversation: ConversationInfo(
-              conversationID: 'group_visual', type: ConversationType.group),
-          messageStickyConfig: ChatMessageStickyConfig(
-            canModify: canModify,
-            pin: (_) async => throw StateError('已置顶消息不得重复提交置顶'),
-            pinnedMessageIds: const {'older', 'latest'},
-            unpinMessage: (message) async {
-              unpinned.add(message.msgID);
-              return null;
-            },
-            bannerBuilder: (_, __) => const SizedBox.shrink(),
-            onMessagesChanged: (_) {},
-            onMessagesDeleted: (_) {},
+          child: MaterialApp(
+            home: ChatPage(
+              conversation: ConversationInfo(
+                  conversationID: 'group_visual', type: ConversationType.group),
+              messageStickyConfig: ChatMessageStickyConfig(
+                canModify: canModify,
+                pin: (message) async {
+                  expect(pinned.add(message.msgID), isTrue);
+                  return null;
+                },
+                pinnedMessageIds: Set.unmodifiable(pinned),
+                unpinMessage: (message) async {
+                  unpinned.add(message.msgID);
+                  pinned.remove(message.msgID);
+                  return null;
+                },
+                bannerBuilder: (_, __) => const SizedBox.shrink(),
+                onMessagesChanged: (_) {},
+                onMessagesDeleted: (_) {},
+              ),
+            ),
           ),
-        ),
-      ),
-    );
+        );
     await tester.pumpWidget(host(false));
     await tester.pumpAndSettle();
-    await tester.longPress(find.byType(TextMessageWidget));
+    await tester.longPress(find.byType(MergedMessageWidget));
     await tester.pumpAndSettle();
     expect(find.text('置顶消息'), findsNothing);
     expect(find.text('取消置顶消息'), findsNothing);
@@ -2536,8 +2732,15 @@ void main() {
     await tester.tap(find.text('取消置顶消息'));
     await tester.pumpAndSettle();
     expect(unpinned, ['older']);
+    await tester.pumpWidget(host(true));
+    await tester.pumpAndSettle();
+    await tester.longPress(find.byType(MergedMessageWidget));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('置顶消息'));
+    await tester.pumpAndSettle();
+    expect(pinned, {'older', 'latest'});
     expect(tester.takeException(), isNull);
-  });
+  }, variant: stickyPlatforms);
 
   testWidgets('首屏消息先加载，置顶辅助请求挂起或失败不影响消息显示', (tester) async {
     SharedPreferences.setMockInitialValues({});
@@ -2689,6 +2892,96 @@ void main() {
     }
   }
 
+  testWidgets('进入群聊读取已有通话，结束推送后不会被迟到的查询恢复', (tester) async {
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _BannerSdk();
+    TUICallEngine.instance = _BannerEngine();
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    const attrs = {
+      'inner_attr_kit_info': '{"business_type":"callkit","call_id":"active-call",'
+          '"call_media_type":"audio","user_list":[{"userid":"host"},{"userid":"peer"}]}',
+    };
+    sdk.groups.attributes = attrs;
+    await LoginStore.shared
+        .login(sdkAppID: 1, userID: 'guest', userSig: 'test');
+    addTearDown(LoginStore.shared.logout);
+    final device = ValueNotifier(const CallMessageDeviceState());
+    addTearDown(device.dispose);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Column(children: [
+          MessageList(
+              conversationID: 'group_project',
+              config: ChatMessageListConfig(callMessageDeviceState: device))
+        ]),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    // 群资料未返回条目时，属性查询仍能把真实场次交给现有横幅。
+    expect(sdk.groups.attributeQueries, ['project']);
+    expect(sdk.groups.attributeKeys, [
+      const ['inner_attr_kit_info']
+    ]);
+    final banner = find.byType(JoinInGroupCallWidget);
+    double topPadding() => tester
+        .widget<ScrollablePositionedList>(find.byType(ScrollablePositionedList))
+        .padding!
+        .top;
+    expect(banner, findsNothing);
+    expect(topPadding(), 16);
+    device.value =
+        const CallMessageDeviceState(invitedAccounts: {'other-call': 'guest'});
+    await tester.pump();
+    expect(topPadding(), 16);
+    device.value =
+        const CallMessageDeviceState(invitedAccounts: {'active-call': 'guest'});
+    await tester.pumpAndSettle();
+    expect(find.text('立即加入'), findsOneWidget);
+    expect(topPadding(), 70);
+    final current = tester.widget<JoinInGroupCallWidget>(banner);
+    expect(current.callId, 'active-call');
+    expect(current.userIDs, ['host', 'peer']);
+    device.value = const CallMessageDeviceState();
+    await tester.pump();
+    expect(banner, findsNothing);
+    expect(topPadding(), 16);
+
+    void notify(String groupId) {
+      for (final listener in sdk.groupListeners.toList()) {
+        listener.onGroupAttributeChanged(groupId, const {});
+      }
+    }
+
+    // 恢复同场邀请，再核对结束事件与迟到查询均能释放横幅。
+    device.value =
+        const CallMessageDeviceState(invitedAccounts: {'active-call': 'guest'});
+    await tester.pump();
+    notify('another-group');
+    await tester.pump();
+    expect(sdk.groups.attributeQueries, ['project']);
+
+    // 较早的属性回包仍含旧通话，但结束触发的最新回包已经清空场次。
+    final earlier = Completer<V2TimValueCallback<Map<String, String>>>();
+    sdk.groups.nextAttributes = earlier.future;
+    notify('project');
+    await tester.pump();
+    sdk.groups.attributes = const {};
+    notify('project');
+    await tester.pumpAndSettle();
+    expect(banner, findsNothing);
+    earlier.complete(V2TimValueCallback(code: 0, desc: '', data: attrs));
+    await tester.pumpAndSettle();
+    expect(banner, findsNothing);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(sdk.groupListeners, isEmpty);
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.ohos, TargetPlatform.iOS, TargetPlatform.android}));
+
   testWidgets('群消息列表上下滚动只为新入屏的未确认消息发送回执', (tester) async {
     tester.view.physicalSize = const Size(390, 500);
     tester.view.devicePixelRatio = 1;
@@ -2732,6 +3025,88 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  for (final isGroup in [false, true]) {
+    testWidgets('${isGroup ? '群聊' : '单聊'}超长文本达到视口一半才上报回执', (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final original = TencentImSDKPlugin.v2TIMManager;
+      final sdk = _Sdk('/layout');
+      TencentImSDKPlugin.v2TIMManager = sdk;
+      addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+      const targetId = 'history-1';
+      final groupId = isGroup ? 'visual' : null;
+      sdk.messages.chronologicalHistory = [
+        _Message(targetId,
+            groupId: groupId,
+            timestampOverride: 1700000000,
+            needsReceipt: true,
+            text: List.filled(80, '超长文本的一行').join('\n')),
+        _Message('history-2', groupId: groupId, timestampOverride: 1700000001),
+      ];
+      final visibleMessages = <String>[];
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            height: 400,
+            child: Column(children: [
+              MessageList(
+                conversationID: isGroup ? 'group_visual' : 'c2c_history_visual',
+                startAtLatest: true,
+                onMessageVisible: (message) => visibleMessages.add(message.msgID),
+                config: ChatMessageListConfig(
+                  isShowTimeMessage: false,
+                  messageContentWrapper: (_, message, child) =>
+                      message.msgID == 'history-2'
+                          ? SizedBox(height: 300, child: child)
+                          : child,
+                ),
+              ),
+            ]),
+          ),
+        ),
+      ));
+
+      Future<void> flushReceipts() async {
+        await tester.pumpAndSettle();
+        VisibilityDetectorController.instance.notifyNow();
+        await tester.pump(const Duration(milliseconds: 800));
+      }
+
+      await flushReceipts();
+      final target = find.byKey(const Key('visibility_$targetId'));
+      final list = find.byType(ScrollablePositionedList);
+      final viewport = tester.getRect(list);
+      final position = Scrollable.of(tester.element(target)).position;
+      double visibleHeight() => viewport.intersect(tester.getRect(target)).height;
+      final half = viewport.height / 2;
+      expect(tester.getSize(target).height, greaterThan(viewport.height * 2));
+      expect(sdk.messages.receiptMessageIds, isEmpty);
+
+      position.jumpTo(position.pixels + half - 1 - visibleHeight());
+      await flushReceipts();
+      expect(visibleHeight(), closeTo(half - 1, .01));
+      expect(sdk.messages.receiptMessageIds, isEmpty);
+
+      position.jumpTo(position.pixels + 1);
+      await flushReceipts();
+      expect(visibleHeight(), closeTo(half, .01));
+      expect(sdk.messages.receiptMessageIds, [targetId]);
+      expect(visibleMessages, isNot(contains(targetId)));
+
+      position.jumpTo(position.pixels + 25);
+      await flushReceipts();
+      expect(sdk.messages.receiptMessageIds, [targetId]);
+      await tester.pumpWidget(const SizedBox.shrink());
+      VisibilityDetectorController.instance.notifyNow();
+    },
+        variant: const TargetPlatformVariant({
+          TargetPlatform.android,
+          TargetPlatform.iOS,
+          TargetPlatform.ohos,
+        }));
+  }
+
   testWidgets('首屏发出已读回执后第一次长按仍能避让遮挡', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
@@ -2754,7 +3129,8 @@ void main() {
           ModalRoute.isCurrentOf(context);
           return ChatPage(
             conversation: ConversationInfo(
-                conversationID: 'c2c_history_visual', type: ConversationType.c2c),
+                conversationID: 'c2c_history_visual',
+                type: ConversationType.c2c),
             messageListConfig: ChatMessageListConfig(
               isShowTimeMessage: false,
               forwardHandler: (_, __) async => false,
@@ -2828,8 +3204,8 @@ void main() {
         try {
           final pixels =
               (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!;
-          final index =
-              (image.width * (rect.bottom - 6).floor() + rect.center.dx.floor());
+          final index = (image.width * (rect.bottom - 6).floor() +
+              rect.center.dx.floor());
           return pixels.getUint32(index * 4);
         } finally {
           image.dispose();
@@ -2884,7 +3260,9 @@ void main() {
           messageReplyConfig: ChatMessageReplyConfig(
             project: (_, __) => (
               quotes: {},
-              replies: {'third': ['reply-id']},
+              replies: {
+                'third': ['reply-id']
+              },
             ),
             openDetails: (_, __, ___, ____) {},
             sendError: (_) => (message: '', reset: false),
@@ -2961,8 +3339,8 @@ void main() {
     final sdk = _Sdk('/layout');
     sdk.messages.chronologicalHistory = List.generate(
       25,
-      (index) => _Message('swipe-${index + 1}',
-          timestampOverride: 1700000000 + index),
+      (index) =>
+          _Message('swipe-${index + 1}', timestampOverride: 1700000000 + index),
     );
     TencentImSDKPlugin.v2TIMManager = sdk;
     addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
@@ -2986,8 +3364,8 @@ void main() {
     await tester.pumpAndSettle();
 
     final bubble = find.bySemanticsIdentifier('tim.chat.message.swipe-25');
-    final settings = tester.getCenter(
-        find.bySemanticsIdentifier('tim.chat.settings'));
+    final settings =
+        tester.getCenter(find.bySemanticsIdentifier('tim.chat.settings'));
     final list = find.byType(ScrollablePositionedList);
     final scroll = tester.state<ScrollableState>(
         find.descendant(of: list, matching: find.byType(Scrollable)).first);
@@ -3005,14 +3383,14 @@ void main() {
 
     await tester.longPress(bubble);
     await tester.pumpAndSettle();
-    final route = ModalRoute.of(tester.element(sheet));
     final before = scroll.position.pixels;
-    final gesture = await tester.startGesture(
-        tester.getRect(sheet).topCenter - const Offset(0, 40));
+    // 从气泡对侧的遮罩开始，避免将手柄拖动误当成列表滚动。
+    final gesture = await tester
+        .startGesture(tester.getRect(sheet).topRight - const Offset(20, 40));
     await gesture.moveBy(const Offset(0, 30));
     await tester.pumpAndSettle();
-    // 手指仍按住时收起面板；此时离开路由会取消列表正在处理的手势。
-    expect(route?.animation?.status, AnimationStatus.dismissed);
+    // 手指仍按住时收起面板，列表继续接收同一次手势。
+    expect(sheet, findsNothing);
     await gesture.moveBy(const Offset(0, 120));
     await tester.pump();
     expect(scroll.position.pixels, greaterThan(before + 80));
@@ -3022,7 +3400,115 @@ void main() {
     expect(find.byType(ChatPage), findsOneWidget);
   });
 
-  testWidgets('长按和松手只打开操作面板，点击多选才进入多选', (tester) async {
+  for (final (rich, reactions) in [
+    (false, false),
+    (false, true),
+    (true, false),
+    (true, true),
+  ]) {
+    testWidgets('${rich ? '图文' : '普通'}正文在上滑${reactions ? '表情面板' : '长按菜单'}时取消选中',
+        (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      SharedPreferences.setMockInitialValues({});
+      final original = TencentImSDKPlugin.v2TIMManager;
+      final sdk = _Sdk('/layout');
+      const text = '选中的正文';
+      sdk.messages.chronologicalHistory = [
+        _Message(text,
+            custom: rich
+                ? V2TimCustomElem(
+                    data: const RichContentMessage([RichTextBlock(text)])
+                        .toCustomData())
+                : null),
+      ];
+      TencentImSDKPlugin.v2TIMManager = sdk;
+      addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+      await tester.pumpWidget(ProviderScope(
+        child: MaterialApp(
+          home: ChatPage(
+            conversation: ConversationInfo(
+                conversationID: 'c2c_menu_swipe', type: ConversationType.c2c),
+            messageListConfig: ChatMessageListConfig(
+              isShowTimeMessage: false,
+              isSupportCopy: true,
+              forwardHandler: (_, __) async => false,
+            ),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+
+      // 从真实气泡文字长按，确认进入带选区手柄的浮层。
+      final textWidget = rich
+          ? find.byWidgetPredicate((widget) =>
+              widget is RichText && widget.text.toPlainText() == text)
+          : find.byType(ExtendedRichText);
+      final bubble = find.byType(MessageBubble);
+      final paragraph = find.descendant(of: bubble, matching: textWidget);
+      await tester.longPress(paragraph);
+      await tester.pumpAndSettle();
+      final handles = find.byWidgetPredicate((widget) =>
+          widget.runtimeType.toString() == '_SelectionHandleOverlay');
+      bool hasHighlight() => rich
+          ? tester
+              .renderObject<RenderParagraph>(paragraph)
+              .selections
+              .isNotEmpty
+          : find
+              .descendant(
+                  of: bubble,
+                  matching: find.byWidgetPredicate((widget) =>
+                      widget is CustomPaint &&
+                      widget.foregroundPainter?.runtimeType.toString() ==
+                          '_MessageSelectionHighlight'))
+              .evaluate()
+              .isNotEmpty;
+      expect(handles, findsNWidgets(2));
+      expect(hasHighlight(), isTrue);
+      final toolbarCopy =
+          find.bySemanticsIdentifier('tim.message.selectionToolbar.copy');
+      expect(toolbarCopy.hitTestable(), findsOneWidget);
+      if (reactions) {
+        await tester
+            .tap(find.bySemanticsIdentifier('tim.message.reactionsMore'));
+        await tester.pumpAndSettle();
+        expect(find.byType(ReactionEmojiPickerSheet), findsOneWidget);
+        expect(handles, findsNWidgets(2));
+        expect(hasHighlight(), isTrue);
+      }
+
+      // 每次移动后让面板和遮罩完成重绘，下一次移动仍沿用同一个触点。
+      final sheet = find.byType(MessageActionSheet);
+      final initialHeight = tester.getSize(sheet).height;
+      final gesture = await tester
+          .startGesture(tester.getRect(sheet).topCenter + const Offset(0, 65));
+      await gesture.moveBy(const Offset(0, -30));
+      for (var step = 0; step < 5; step++) {
+        final previousHeight = tester.getSize(sheet).height;
+        await gesture.moveBy(const Offset(0, -45));
+        await tester.pump(const Duration(milliseconds: 16));
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(tester.getSize(sheet).height, greaterThan(previousHeight));
+        expect(handles, findsNothing);
+        expect(hasHighlight(), isFalse);
+        expect(toolbarCopy, findsNothing);
+      }
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(tester.getSize(sheet).height, greaterThan(initialHeight));
+      expect(handles, findsNothing);
+      expect(hasHighlight(), isFalse);
+    },
+        variant: TargetPlatformVariant({
+          TargetPlatform.android,
+          TargetPlatform.iOS,
+          TargetPlatform.ohos,
+        }));
+  }
+
+  testWidgets('识别长按即打开操作面板，点击多选才进入多选', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final original = TencentImSDKPlugin.v2TIMManager;
     final sdk = _Sdk('/single');
@@ -3051,7 +3537,7 @@ void main() {
     await tester.pumpAndSettle();
     final bubble = find.byType(TextMessageWidget).first;
     final bubbleState = tester.state(find.byType(MessageBubble).first);
-    // 保持长按再松手，两阶段都只能展示操作面板，不能选中消息。
+    // 手指尚未离开时面板已显示，且不会直接进入多选。
     final gesture = await tester.startGesture(tester.getCenter(bubble));
     await tester.pump(const Duration(milliseconds: 600));
     await tester.pumpAndSettle();
@@ -3248,8 +3734,7 @@ void main() {
   }
 
   for (final scrollAway in [false, true]) {
-    testWidgets('星标定位底部消息时${scrollAway ? '回到自然底部' : '原地高亮'}',
-        (tester) async {
+    testWidgets('星标定位底部消息时${scrollAway ? '回到自然底部' : '原地高亮'}', (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(390, 600);
       addTearDown(tester.view.reset);
@@ -3283,8 +3768,8 @@ void main() {
         ),
       ));
       await tester.pumpAndSettle();
-      final targetRow = find.byWidgetPredicate(
-          (widget) => widget is MessageItem && widget.message.msgID == targetId);
+      final targetRow = find.byWidgetPredicate((widget) =>
+          widget is MessageItem && widget.message.msgID == targetId);
       final adjacent = find.byWidgetPredicate((widget) =>
           widget is MessageItem && widget.message.msgID == 'history-18');
       final targetPosition = tester.getTopLeft(targetRow);
@@ -3574,9 +4059,8 @@ void main() {
         find.byType(ScrollablePositionedList), const Offset(0, 400));
     await tester.pumpAndSettle();
 
-    sdk.messages.listener!.onRecvNewMessage(_Message('new-21',
-        groupId: 'visual',
-        custom: V2TimCustomElem(data: '''
+    sdk.messages.listener!.onRecvNewMessage(
+        _Message('new-21', groupId: 'visual', custom: V2TimCustomElem(data: '''
 {"businessID":"oa_system_notice","version":1,"eventId":"welcome",
 "type":"group.welcome","occurredAt":"2026-12-02T10:00:00Z",
 "data":{"member":{"userId":"member"},
@@ -3585,7 +4069,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('1 条新消息'), findsNothing);
 
-    sdk.messages.listener!.onRecvNewMessage(_Message('new-22', groupId: 'visual'));
+    sdk.messages.listener!
+        .onRecvNewMessage(_Message('new-22', groupId: 'visual'));
     await tester.pumpAndSettle();
     expect(find.text('1 条新消息'), findsOneWidget);
     await tester.tap(find.text('1 条新消息'));
@@ -3829,13 +4314,24 @@ final class _Sdk implements V2TIMManager {
   final _Messages messages;
   final friends = _Friends();
   final groups = _Groups();
+  final groupListeners = <V2TimGroupListener>{};
+
+  @override
+  Future<void> addGroupListener({required V2TimGroupListener listener}) async {
+    groupListeners.add(listener);
+  }
+
+  @override
+  Future<void> removeGroupListener({V2TimGroupListener? listener}) async {
+    groupListeners.remove(listener);
+  }
+
   @override
   dynamic noSuchMethod(Invocation call) => switch (call.memberName) {
         #getConversationManager => conversations,
         #getMessageManager => messages,
         #getFriendshipManager => friends,
         #getGroupManager => groups,
-        #addGroupListener => Future<void>.value(),
         #callExperimentalAPI => Future.value(
             V2TimValueCallback<String>(code: 0, desc: '', data: ''),
           ),
@@ -3843,7 +4339,56 @@ final class _Sdk implements V2TIMManager {
       };
 }
 
+/// 仅群横幅夹具提供本机登录身份，其余布局测试沿用原来的 SDK 边界。
+final class _BannerSdk extends _Sdk {
+  _BannerSdk() : super('/layout');
+  @override
+  dynamic noSuchMethod(Invocation call) => switch (call.memberName) {
+        #initSDK =>
+          Future.value(V2TimValueCallback<bool>(code: 0, desc: '', data: true)),
+        #login || #logout => Future.value(V2TimCallback(code: 0, desc: '')),
+        #getUsersInfo => Future.value(
+            V2TimValueCallback<List<V2TimUserFullInfo>>(
+                code: 0, desc: '', data: [V2TimUserFullInfo(userID: 'guest')])),
+        _ => super.noSuchMethod(call),
+      };
+}
+
+/// 在桌面测试中接收原生通话观察者，邀请和登录仍来自真实 Flutter Store。
+final class _BannerEngine extends Fake implements TUICallEngine {
+  @override
+  Future<void> addObserver(TUICallObserver observer) async {}
+}
+
 final class _Groups implements V2TIMGroupManager {
+  Map<String, String> attributes = const {};
+  final attributeQueries = <String>[];
+  final attributeKeys = <List<String>?>[];
+
+  /// 暂缓下一次属性响应，模拟后发查询先返回。
+  Future<V2TimValueCallback<Map<String, String>>>? nextAttributes;
+
+  @override
+  Future<V2TimValueCallback<Map<String, String>>> getGroupAttributes({
+    required String groupID,
+    List<String>? keys,
+  }) {
+    attributeQueries.add(groupID);
+    attributeKeys.add(keys);
+    final response = nextAttributes;
+    nextAttributes = null;
+    return response ??
+        Future.value(V2TimValueCallback(code: 0, desc: '', data: attributes));
+  }
+
+  @override
+  Future<V2TimValueCallback<List<V2TimGroupMemberFullInfo>>>
+      getGroupMembersInfo({
+    required String groupID,
+    required List<String> memberList,
+  }) async =>
+          V2TimValueCallback(code: 0, desc: '', data: []);
+
   @override
   Future<V2TimValueCallback<List<V2TimGroupInfoResult>>> getGroupsInfo({
     required List<String> groupIDList,
@@ -3962,8 +4507,10 @@ final class _Messages implements V2TIMMessageManager {
                   .toList()
                   .reversed
                   .toList();
-      return Future.value(
-          V2TimValueCallback(code: 0, desc: '', data: limitHistoryPages
+      return Future.value(V2TimValueCallback(
+          code: 0,
+          desc: '',
+          data: limitHistoryPages
               ? messages.take(call.namedArguments[#count] as int).toList()
               : messages));
     }
@@ -3994,9 +4541,9 @@ final class _Messages implements V2TIMMessageManager {
             return V2TimCallback(code: 0, desc: '');
           }),
         #getHistoryMessageList => _loadHistory(call),
-        #getMessageReadReceipts =>
-          Future.value(V2TimValueCallback<List<V2TimMessageReceipt>>(
-              code: 0, desc: '', data: [])),
+        #getMessageReadReceipts => Future.value(
+            V2TimValueCallback<List<V2TimMessageReceipt>>(
+                code: 0, desc: '', data: [])),
         #sendMessageReadReceipts => Future<V2TimCallback>.sync(() {
             receiptCalls++;
             final messages =
@@ -4053,17 +4600,21 @@ final class _Message implements V2TimMessage {
       this.isMerged = false,
       this.groupId,
       this.custom,
-      this.image});
+      this.image,
+      this.text});
   final int? timestampOverride;
   final int statusOverride;
   final bool isSelfOverride;
 
-  /// 标记对端消息需要在首屏过半可见时发送已读回执。
+  /// 标记对端消息在满足消息列表的可见条件后发送已读回执。
   final bool needsReceipt;
   final bool isMerged;
   final String? groupId;
   final V2TimCustomElem? custom;
   final V2TimImageElem? image;
+
+  /// 允许测试构造超长正文，未指定时沿用消息 ID 作为稳定正文。
+  final String? text;
   @override
   final String msgID;
   @override
@@ -4080,7 +4631,13 @@ final class _Message implements V2TimMessage {
                     )
                     .millisecondsSinceEpoch ~/
                 1000,
-        #elemType => isMerged ? 10 : custom != null ? 2 : image != null ? 3 : 1,
+        #elemType => isMerged
+            ? 10
+            : custom != null
+                ? 2
+                : image != null
+                    ? 3
+                    : 1,
         #groupID => groupId,
         #customElem => custom,
         #imageElem => image,
@@ -4090,11 +4647,8 @@ final class _Message implements V2TimMessage {
         #sender || #userID => msgID.contains('-') ? 'history_visual' : 'visual',
         #isSelf => isSelfOverride,
         #needReadReceipt => needsReceipt,
-        #isRead ||
-        #isPeerRead ||
-        #isSupportMessageExtension =>
-          false,
-        #textElem => V2TimTextElem(text: msgID),
+        #isRead || #isPeerRead || #isSupportMessageExtension => false,
+        #textElem => V2TimTextElem(text: text ?? msgID),
         #toJson => <String, dynamic>{'msgID': msgID},
         _ => null,
       };

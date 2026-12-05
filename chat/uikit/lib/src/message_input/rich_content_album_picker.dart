@@ -4,10 +4,13 @@ import 'dart:math' as math;
 import 'package:app_ui/app_ui.dart' show AppToast;
 import 'package:flutter/material.dart';
 import 'package:tuikit_atomic_x/album_picker/album_picker.dart';
+import 'package:tuikit_atomic_x/permission/permission.dart';
 
+import 'chat_media_sender.dart';
 import 'mention/mention_text_editing_controller.dart';
 import 'message_input_config.dart';
 import 'rich_content_draft.dart';
+import 'utils/album_video_snapshot.dart';
 import 'utils/image_size_reader.dart';
 
 /// 收起和展开的富文本输入共用相册限制；由调用方在确认时按最新草稿预留位置。
@@ -22,6 +25,10 @@ Future<void> pickRichContentAlbumMedia(
 }) async {
   if (remaining == 0) {
     AppToast.show('图片和视频合计最多 ${RichContentDraft.maxMedia} 项', context: context);
+    return;
+  }
+  if (!await Permission.checkAndRequest(context, [PermissionType.photos]) ||
+      !context.mounted) {
     return;
   }
 
@@ -51,8 +58,10 @@ Future<void> pickRichContentAlbumMedia(
       showsCameraItem: theme.platform == TargetPlatform.iOS ||
           theme.platform == TargetPlatform.android ||
           theme.platform == TargetPlatform.ohos,
+      cameraPermissionPrompt: Permission.albumCameraPrompt(context),
       // 富文本附件由宿主上传，相册只负责准备本地文件。
       maxOutputFileSizeInMB: AlbumPickerConfig.unrestrictedOutputFileSizeInMB,
+      originalPreflightLimitBytes: ChatMediaKind.video.nativeLimitBytes,
       iosInitialAlbum: AlbumPickerIosInitialAlbum.smartAlbumRecentlyAdded,
       style: AlbumPickerStyle.likeWeChat,
       language: locale.languageCode == 'zh'
@@ -135,17 +144,25 @@ RichContentLocalAttachment richContentAlbumAttachment(
   );
 }
 
-/// 导出后读取预览尺寸，结果沿用原占位 ID；失败仍保留原占位供删除。
+/// 导出后准备预览并沿用原占位 ID；视频封面不可读时尝试复用相册的兜底封面。
 Future<RichContentDraftAttachmentBlock> prepareRichContentAlbumMedia(
   RichContentDraftAttachmentBlock original,
   AlbumMedia media, {
   Future<ImageSize?> Function(String path)? readSize,
 }) async {
   final isImage = media.mediaType == AlbumMediaType.image;
-  final preview = isImage ? media.mediaPath : media.videoThumbnailPath;
-  if (media.mediaPath.isNotEmpty && preview != null && preview.isNotEmpty) {
+  var preview = isImage ? media.mediaPath : media.videoThumbnailPath;
+  if (media.mediaPath.isNotEmpty) {
     try {
-      final size = await (readSize ?? ImageSizeReader.read)(preview);
+      final read = readSize ?? ImageSizeReader.read;
+      var size = preview == null || preview.isEmpty ? null : await read(preview);
+      if (!isImage && (size == null || size.width <= 0 || size.height <= 0)) {
+        // 封面和视频由相册分别准备，只有视频文件已落盘才允许使用兜底封面。
+        if (File(media.mediaPath).lengthSync() > 0) {
+          preview = await loadAlbumVideoSnapshot();
+          size = await read(preview);
+        }
+      }
       if (size != null && size.width > 0 && size.height > 0) {
         return RichContentDraftAttachmentBlock(
           original.id,
@@ -157,7 +174,7 @@ Future<RichContentDraftAttachmentBlock> prepareRichContentAlbumMedia(
         );
       }
     } on Object {
-      // 本地预览不可用时不能进入上传队列。
+      // 视频不可读或预览最终准备失败时保留占位，由用户删除或重选。
     }
   }
   return original.copyWith(

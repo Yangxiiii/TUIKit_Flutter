@@ -12,6 +12,11 @@ class MessageResender {
     required String conversationID,
     ChatMediaSender? mediaSender,
   }) async {
+    // 排队媒体在 SDK 创建前失败时，重试原任务，无需删除尚未存在的 SDK 消息。
+    if (message is QueuedMediaMessage) {
+      await message.retry();
+      return;
+    }
     // 本地富文本尚未取得远端资源，只能重试原任务，不能把空 customData 发给 SDK。
     if (message.messagePayload case final PendingRichContentMessage pending) {
       await pending.send();
@@ -47,7 +52,7 @@ class MessageResender {
         option: option,
         conversationID: conversationID,
         sender: mediaSender,
-        beforeSend: () async {
+        beforeSubmit: () async {
           final result = await MessageActionStore.create(message).delete();
           if (!result.isSuccess) throw StateError('重发前删除失败消息失败');
         });

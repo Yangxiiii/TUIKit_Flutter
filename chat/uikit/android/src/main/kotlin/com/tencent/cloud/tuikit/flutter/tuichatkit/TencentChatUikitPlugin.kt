@@ -6,6 +6,7 @@ import android.content.Context
 import android.os.Build
 import android.os.PersistableBundle
 import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.common.StandardMethodCodec
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -13,6 +14,7 @@ import com.tencent.cloud.tuikit.flutter.tuichatkit.audioplayer.AtomicAudioPlayer
 import com.tencent.cloud.tuikit.flutter.tuichatkit.audiorecorder.AtomicAudioRecorderPlugin
 import com.tencent.cloud.tuikit.flutter.tuichatkit.filepicker.AtomicFilePickerPlugin
 import com.tencent.cloud.tuikit.flutter.tuichatkit.videoplayer.AtomicVideoPlayerPlugin
+import com.tencent.cloud.tuikit.flutter.tuichatkit.videoplayer.readRemoteVideoFrame
 import com.tencent.cloud.tuikit.flutter.tuichatkit.videorecorder.AtomicVideoRecorderPlugin
 
 /** TencentChatUikitPlugin
@@ -31,6 +33,9 @@ class TencentChatUikitPlugin : FlutterPlugin, ActivityAware {
 
   /** 剪贴板通道随引擎注册与解除，避免分离后保留旧的回调。 */
   private var clipboardChannel: MethodChannel? = null
+
+  /** 首帧通道随引擎注册和解除。 */
+  private var videoFrameChannel: MethodChannel? = null
 
   private var audioPlayerPlugin: AtomicAudioPlayerPlugin? = null
   private var audioRecorderPlugin: AtomicAudioRecorderPlugin? = null
@@ -76,6 +81,20 @@ class TencentChatUikitPlugin : FlutterPlugin, ActivityAware {
           }
         }
       }
+    // 视频寻址与解码在独立的串行后台队列中进行，避免阻塞主线程及剪贴板通道。
+    val messenger = flutterPluginBinding.binaryMessenger
+    videoFrameChannel = MethodChannel(
+      messenger, "tencent_chat_uikit/video_frame", StandardMethodCodec.INSTANCE,
+      messenger.makeBackgroundTaskQueue()
+    ).also { channel ->
+      channel.setMethodCallHandler { call, result ->
+        if (call.method == "readFirstFrame") {
+          result.success(readRemoteVideoFrame(call.arguments as? String))
+        } else {
+          result.notImplemented()
+        }
+      }
+    }
     videoRecorderPlugin = AtomicVideoRecorderPlugin(flutterPluginBinding)
     audioRecorderPlugin = AtomicAudioRecorderPlugin(flutterPluginBinding)
     audioPlayerPlugin = AtomicAudioPlayerPlugin().also {
@@ -92,6 +111,8 @@ class TencentChatUikitPlugin : FlutterPlugin, ActivityAware {
   override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
     clipboardChannel?.setMethodCallHandler(null)
     clipboardChannel = null
+    videoFrameChannel?.setMethodCallHandler(null)
+    videoFrameChannel = null
     videoRecorderPlugin?.dispose()
     videoRecorderPlugin = null
     audioRecorderPlugin?.dispose()

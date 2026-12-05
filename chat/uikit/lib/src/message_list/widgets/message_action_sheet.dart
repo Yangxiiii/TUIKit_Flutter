@@ -22,6 +22,7 @@ class MessageActionSheet extends StatefulWidget {
     this.editExpiresAt,
     this.recallExpiresAt,
     this.onExpansionChanged,
+    this.onUserDragUp,
   });
 
   /// 以稳定动作标识匹配已有复制、转发、回复等能力，不通过翻译后的文字推断。
@@ -42,14 +43,19 @@ class MessageActionSheet extends StatefulWidget {
   /// 展开进度从紧凑高度的零变化到最高位置的一，供路由更新遮罩。
   final ValueChanged<double>? onExpansionChanged;
 
+  /// 面板首次被手指向上拖动时通知宿主清除选区。
+  final VoidCallback? onUserDragUp;
+
   /// 原发送时间加五分钟；菜单已打开时到期只禁用编辑，不移除该行。
   final DateTime? editExpiresAt;
 
   /// 原发送时间加两分钟；到期立即移除撤回行，提交时仍须重查SDK。
   final DateTime? recallExpiresAt;
 
-  /// 打开唯一的底部路由，切换内容期间持续报告气泡避让边界。
-  /// 背景滑动开始收起面板时，通知聊天页释放气泡避让。
+  /// 展示底部操作面板并持续报告避让边界，关闭后结束。
+  /// 正文拖选期间使用同页浮层，因为 Navigator 压入路由会取消正在进行的触摸。
+  /// 同页浮层打开后通过 [onSelectionSheetOpened] 提供关闭句柄，供宿主销毁时清理。
+  /// [onUserDragUp] 在首次上滑时触发，点击更多表情导致的展开不会触发。
   static Future<void> show(
     BuildContext context, {
     required List<MessageMenuItem> items,
@@ -59,9 +65,41 @@ class MessageActionSheet extends StatefulWidget {
     ValueChanged<EmojiPickerModelItem>? onReaction,
     DateTime? editExpiresAt,
     DateTime? recallExpiresAt,
+    bool keepSelectionGesture = false,
+    ValueChanged<VoidCallback>? onSelectionSheetOpened,
+    VoidCallback? onUserDragUp,
   }) {
     final navigator = Navigator.of(context);
     final localizations = MaterialLocalizations.of(context);
+    // 两个展示入口共用面板、权限订阅和动作，只有承载面板的图层不同。
+    Widget buildSheet(VoidCallback close, ValueChanged<double> expand) {
+      MessageActionSheet sheet(bool showStickyAction) => MessageActionSheet(
+            items: items,
+            onClose: close,
+            onBounds: onBounds,
+            showStickyAction: showStickyAction,
+            onReaction: onReaction,
+            editExpiresAt: editExpiresAt,
+            recallExpiresAt: recallExpiresAt,
+            onExpansionChanged: expand,
+            onUserDragUp: onUserDragUp,
+          );
+      return stickyActionVisibility == null
+          ? sheet(true)
+          : ValueListenableBuilder(
+              valueListenable: stickyActionVisibility,
+              builder: (_, visible, __) => sheet(visible),
+            );
+    }
+
+    if (keepSelectionGesture) {
+      return _showForSelection(
+        context,
+        buildSheet,
+        onDismissByBackgroundDrag,
+        onSelectionSheetOpened,
+      );
+    }
     late final _MessageActionSheetRoute route;
     route = _MessageActionSheetRoute(
       scrim: context.appColors.scrim,
@@ -71,27 +109,118 @@ class MessageActionSheet extends StatefulWidget {
       barrierLabel: localizations.scrimLabel,
       barrierOnTapHint:
           localizations.scrimOnTapHint(localizations.bottomSheetLabel),
-      builder: (_) {
-        MessageActionSheet sheet(bool showStickyAction) => MessageActionSheet(
-              items: items,
-              onClose: route._dismiss,
-              onBounds: onBounds,
-              showStickyAction: showStickyAction,
-              onReaction: onReaction,
-              editExpiresAt: editExpiresAt,
-              recallExpiresAt: recallExpiresAt,
-              onExpansionChanged: route.updateExpansion,
-            );
-        // 路由独立于聊天页重建，订阅权限后可以及时隐藏已打开菜单中的置顶项。
-        return stickyActionVisibility == null
-            ? sheet(true)
-            : ValueListenableBuilder(
-                valueListenable: stickyActionVisibility,
-                builder: (_, visible, __) => sheet(visible),
-              );
-      },
+      builder: (_) => buildSheet(route._dismiss, route.updateExpansion),
     );
     return navigator.push(route);
+  }
+
+  /// 同页展示面板，同时将系统返回登记到当前聊天页。
+  static Future<void> _showForSelection(
+    BuildContext context,
+    Widget Function(VoidCallback close, ValueChanged<double> expand) buildSheet,
+    VoidCallback? onDismissByBackgroundDrag,
+    ValueChanged<VoidCallback>? onOpened,
+  ) {
+    final overlay = Overlay.of(context);
+    final themes = InheritedTheme.capture(from: context, to: overlay.context);
+    final route = ModalRoute.of(context);
+    final strings = MaterialLocalizations.of(context);
+    final gestureSettings = MediaQuery.maybeGestureSettingsOf(context);
+    final scrim = context.appColors.scrim;
+    final closed = Completer<void>();
+    var expansion = 0.0;
+    // 只跟踪遮罩上新开始的触点，原长按手势继续在正文的命中路径中。
+    ({int id, Offset origin})? backgroundPointer;
+    late final OverlayEntry entry;
+    late final LocalHistoryEntry history;
+
+    // 先移除遮罩和面板，动作回调可以立即打开下一页。
+    void remove() {
+      if (closed.isCompleted) return;
+      entry.remove();
+      entry.dispose();
+      closed.complete();
+    }
+
+    void close() => route == null ? remove() : history.remove();
+
+    history =
+        LocalHistoryEntry(onRemove: remove, impliesAppBarDismissal: false);
+    entry = OverlayEntry(builder: (_) {
+      return themes.wrap(Stack(
+        fit: StackFit.expand,
+        children: [
+          // 手柄由正文在此浮层插入后另行展示，优先接收自己的触摸。
+          BlockSemantics(
+            child: Semantics(
+              identifier: 'tim.message.action.dismiss',
+              label: strings.scrimLabel,
+              onTapHint: strings.scrimOnTapHint(strings.bottomSheetLabel),
+              onTap: close,
+              onDismiss: close,
+              child: Listener(
+                behavior: HitTestBehavior.translucent,
+                onPointerDown: (event) {
+                  if (event.buttons == kPrimaryButton) {
+                    backgroundPointer ??=
+                        (id: event.pointer, origin: event.position);
+                  }
+                },
+                onPointerUp: (event) {
+                  if (event.pointer == backgroundPointer?.id) {
+                    backgroundPointer = null;
+                  }
+                },
+                onPointerCancel: (event) {
+                  if (event.pointer == backgroundPointer?.id) {
+                    backgroundPointer = null;
+                  }
+                },
+                onPointerMove: (event) {
+                  final pointer = backgroundPointer;
+                  if (pointer == null || pointer.id != event.pointer) return;
+                  final delta = event.position - pointer.origin;
+                  final slop = computeHitSlop(event.kind, gestureSettings);
+                  if (delta.dy.abs() > delta.dx.abs() &&
+                      delta.dy.abs() > slop) {
+                    // 遮罩只监听原始触点，列表仍可从同一次拖动开始滚动。
+                    backgroundPointer = null;
+                    onDismissByBackgroundDrag?.call();
+                    close();
+                  }
+                },
+                child: GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  excludeFromSemantics: true,
+                  onTap: close,
+                  onLongPressUp: close,
+                  child: IgnorePointer(
+                    child: ColoredBox(
+                        color: scrim.withValues(alpha: scrim.a * expansion)),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          // 面板贴底，顶部和横向仍遵守原底部路由的安全区约束。
+          SafeArea(
+            bottom: false,
+            child: Align(
+              alignment: Alignment.bottomCenter,
+              child: buildSheet(close, (value) {
+                if (closed.isCompleted || value == expansion) return;
+                expansion = value;
+                entry.markNeedsBuild();
+              }),
+            ),
+          ),
+        ],
+      ));
+    });
+    route?.addLocalHistoryEntry(history);
+    overlay.insert(entry);
+    onOpened?.call(close);
+    return closed.future;
   }
 
   @override
@@ -220,8 +349,11 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
   final DraggableScrollableController _sheetController =
       DraggableScrollableController();
 
-  /// 记录本次手势能否从展开态下滑关闭，短暂上滑后回到原位仍保留菜单。
-  bool _dragStartedExpanded = false;
+  /// 手指开始拖动时的高度比例及展开状态，用于区分上滑和下滑关闭。
+  ({double extent, bool expanded})? _dragStart;
+
+  /// 同一次菜单打开期间只通知一次，正文选区清除后不会重新出现。
+  bool _reportedDragUp = false;
 
   /// 两种内容共用常用表情列表，快捷行取前六项。
   List<EmojiPickerModelItem> _emojis = [];
@@ -232,6 +364,9 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
 
   /// 当前安全区域下的紧凑与最高高度，单位为逻辑像素。
   ({double compact, double max}) _heights = (compact: 0, max: 0);
+
+  /// 相对可用高度的额外紧凑档位，紧凑高度已达上限时为 null。
+  List<double>? _compactSnapSizes;
 
   /// 只负责菜单资格到期后的重绘，实际保存资格仍由SDK服务复核。
   Timer? _expiryTimer;
@@ -348,17 +483,28 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
     });
   }
 
-  /// 等 Flutter 结束松手回弹，再判断展开中的菜单是否回到了初始高度。
+  /// 记录手指拖动的起点，面板到顶后也能从网格的上滑识别手势。
   bool _handleSheetScroll(ScrollNotification notification) {
     if (notification.depth != 0 || !_sheetController.isAttached) return false;
     // Flutter 可能在离吸附点不到一个逻辑像素时停止回弹。
     final isCompact = _sheetController.pixels <= _heights.compact + 1;
     if (notification is ScrollStartNotification &&
         notification.dragDetails != null) {
-      _dragStartedExpanded = !isCompact;
+      _dragStart = (extent: _sheetController.size, expanded: !isCompact);
+    } else if (notification is ScrollUpdateNotification &&
+        notification.dragDetails != null &&
+        (notification.scrollDelta ?? 0) > 0) {
+      // 面板已到最高档位时，由内容滚动报告上滑。
+      _reportUserDragUp();
+    } else if (notification is OverscrollNotification &&
+        notification.dragDetails != null &&
+        notification.overscroll > 0) {
+      // 内容已到底时仍允许上滑取消选区。
+      _reportUserDragUp();
     } else if (notification is ScrollEndNotification) {
-      final shouldClose = _dragStartedExpanded && isCompact;
-      _dragStartedExpanded = false;
+      // 等松手回弹结束再判断是否从展开态滑回紧凑档位。
+      final shouldClose = (_dragStart?.expanded ?? false) && isCompact;
+      _dragStart = null;
       if (shouldClose) {
         // 最低档位也可能已经触发路由关闭，避免延后一帧重复返回聊天页。
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -370,6 +516,27 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
       }
     }
     return false;
+  }
+
+  /// 面板拉高时先处理上滑，再根据实际高度更新遮罩。
+  bool _handleSheetExtent(DraggableScrollableNotification notification) {
+    final start = _dragStart;
+    // 只有已开始的手指拖动才会取消选区，切换表情时的程序展开不参与。
+    if (notification.depth == 0 &&
+        start != null &&
+        notification.extent > start.extent) {
+      _reportUserDragUp();
+    }
+    _scheduleBounds();
+    return false;
+  }
+
+  /// 仅在首次上滑时释放正文选区，后续手势仍交由面板的滚动控制器处理。
+  void _reportUserDragUp() {
+    final callback = widget.onUserDragUp;
+    if (_reportedDragUp || callback == null) return;
+    _reportedDragUp = true;
+    callback();
   }
 
   MessageMenuItem? _item(String id) {
@@ -608,6 +775,11 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
       if (availableHeight == 0) return const SizedBox.shrink();
       final compactFraction =
           math.min(contentHeight / availableHeight, maxFraction);
+      // Flutter 按列表引用检测档位变化，遮罩重绘时复用列表以免打断拖动。
+      final compactSnap = compactFraction < maxFraction ? compactFraction : null;
+      if (_compactSnapSizes?.single != compactSnap) {
+        _compactSnapSizes = compactSnap == null ? null : [compactSnap];
+      }
       _heights = (
         compact: availableHeight * compactFraction,
         max: availableHeight * maxFraction,
@@ -616,10 +788,7 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
 
       // 拖拽后的高度变化不一定重建内容，仍需在下一次布局后重测避让边界。
       return NotificationListener<DraggableScrollableNotification>(
-        onNotification: (_) {
-          _scheduleBounds();
-          return false;
-        },
+        onNotification: _handleSheetExtent,
         child: DraggableScrollableSheet(
           controller: _sheetController,
           expand: false,
@@ -628,7 +797,7 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
           maxChildSize: maxFraction,
           snap: true,
           // 完整表情仍沿用操作菜单的紧凑档位作为下滑关闭边界。
-          snapSizes: [if (compactFraction < maxFraction) compactFraction],
+          snapSizes: _compactSnapSizes,
           builder: (context, scrollController) =>
               NotificationListener<ScrollNotification>(
             onNotification: _handleSheetScroll,

@@ -355,6 +355,10 @@ void main() {
   });
 
   testWidgets('相册扣除已有图片和视频，满额时阻止打开，删除后释放名额', (tester) async {
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('atomic_x/permission'),
+      (_) async => 'granted',
+    );
     const picker = MethodChannel('atomic_x/album_picker');
     const events = MethodChannel('atomic_x/album_picker_events');
     final messenger =
@@ -510,6 +514,81 @@ void main() {
     expect(find.byType(RichContentVideoPreview), findsNothing);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('批量导出的视频缺少可读封面时仍可按选择顺序发送', (tester) async {
+    final key = GlobalKey<RichContentEditorSheetState>();
+    final cover = await _createVideoThumbnail(tester);
+    final directory = File(cover).parent;
+    final unreadableCover = File('${directory.path}/unreadable.png')
+      ..writeAsStringSync('无法解码的封面');
+    // 模拟原生成功交付的沙盒文件；此处只验证封面解码和编辑器提交。
+    final videos = [
+      for (var id = 1; id <= 3; id++)
+        File('${directory.path}/video_$id.mp4')..writeAsStringSync('已导出'),
+    ];
+    RichContentDraft? sent;
+    await tester.pumpWidget(_testApp(const RichContentDraft(),
+        editorKey: key, onSend: (draft) async {
+      sent = draft;
+      return false;
+    }));
+    final editor = key.currentState!;
+    final placeholders = [
+      for (var id = 1; id <= videos.length; id++)
+        editor.beginMediaPreparation(
+            AlbumMedia(id: id, mediaType: AlbumMediaType.video))!,
+    ];
+    final send = find.bySemanticsIdentifier('tim.rich_content_toolbar.send');
+    await tester.pump();
+    expect(editor.canSend, isFalse);
+
+    // 后两项分别缺少封面和带有无法解码的封面，处理终态还可能乱序返回。
+    final covers = [cover, null, unreadableCover.path];
+    final results = await tester.runAsync(() => Future.wait([
+          for (final index in [2, 1, 0])
+            editor.completeMediaPreparation(
+              placeholders[index],
+              AlbumMedia(
+                id: index + 1,
+                mediaType: AlbumMediaType.video,
+                mediaPath: videos[index].path,
+                videoThumbnailPath: covers[index],
+              ),
+            ),
+        ]));
+    await tester.pump();
+    expect(results, [true, true, true]);
+    expect(editor.canSend, isTrue);
+    await tester.tap(send);
+    await tester.pump();
+    final attachments = sent!.blocks
+        .whereType<RichContentDraftAttachmentBlock>()
+        .map((block) => block.attachment)
+        .toList();
+    expect(attachments.map((item) => item.localPath),
+        videos.map((item) => item.path));
+    expect(attachments.first.thumbnailPath, cover);
+    expect(attachments[1].thumbnailPath, attachments[2].thumbnailPath);
+    expect(attachments[1].thumbnailPath, isNotNull);
+
+    final missing = AlbumMedia(
+      id: 4,
+      mediaType: AlbumMediaType.video,
+      mediaPath: '${directory.path}/missing.mp4',
+    );
+    final failed = editor.beginMediaPreparation(missing)!;
+    expect(
+        await tester
+            .runAsync(() => editor.completeMediaPreparation(failed, missing)),
+        isFalse);
+    await tester.pump();
+    expect(editor.canSend, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+    // 鸿蒙视口动画结束后仍需让输入速度统计定时器走完。
+    await tester.pump(const Duration(milliseconds: 500));
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
 
   testWidgets('多媒体占位按确认顺序插入，乱序完成不改变正文、光标和元素顺序', (tester) async {
     final key = GlobalKey<RichContentEditorSheetState>();
@@ -1252,7 +1331,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('本地视频不上传即可继续编辑并整体删除', (tester) async {
+  testWidgets('纯视频准备后可直接发送，也可整体删除', (tester) async {
     final thumbnailPath = await _createVideoThumbnail(tester);
     final editorKey = GlobalKey<RichContentEditorSheetState>();
     RichContentDraft? current;
@@ -1280,7 +1359,7 @@ void main() {
             .single
             .status,
         RichContentAttachmentStatus.pending);
-    expect(editorKey.currentState!.canSend, isFalse);
+    expect(editorKey.currentState!.canSend, isTrue);
     final controller =
         tester.widget<ExtendedTextField>(_richBodyFields()).controller!;
     Future<void> backspaceVideo() async {

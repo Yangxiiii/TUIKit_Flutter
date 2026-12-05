@@ -15,6 +15,8 @@ final class RichContentBody extends StatelessWidget {
         isSelf = false,
         receipt = null,
         localPreview = false,
+        _onTextSelectionMenu = null,
+        _selectionOnly = false,
         _mediaRadius = 4,
         _standaloneSemantics = semanticsPrefix;
 
@@ -32,9 +34,13 @@ final class RichContentBody extends StatelessWidget {
     required this.isSelf,
     required this.receipt,
     required this.localPreview,
+    required MessageSelectionMenu? onTextSelectionMenu,
+    required bool selectionOnly,
     required double mediaRadius,
   })  : standalone = false,
         _conversationMedia = conversationMedia,
+        _onTextSelectionMenu = onTextSelectionMenu,
+        _selectionOnly = selectionOnly,
         _mediaRadius = mediaRadius,
         _standaloneSemantics = null;
 
@@ -75,6 +81,12 @@ final class RichContentBody extends StatelessWidget {
   /// 页面传入的稳定语义命名空间，不包含签名地址。
   final String? _standaloneSemantics;
 
+  /// 气泡已有复制能力时才启用正文选区；独立公告保留原交互。
+  final MessageSelectionMenu? _onTextSelectionMenu;
+
+  /// 离线气泡仅开放文字选区，附件、链接和成员名片沿用原点击限制。
+  final bool _selectionOnly;
+
   String get _semanticsPrefix =>
       _standaloneSemantics ?? 'tim.rich.${message?.msgID}';
 
@@ -87,7 +99,16 @@ final class RichContentBody extends StatelessWidget {
         ? -1
         : content.blocks.lastIndexWhere((block) => block is RichTextBlock);
     final fileOccurrences = <int, int>{};
-    return Column(
+    final menu = _onTextSelectionMenu;
+    final selectText = menu != null;
+    // 附件和回执继续响应原有点击，整条正文的选区略过这些节点。
+    Widget nonText(Widget child) =>
+        selectText ? SelectionContainer.disabled(child: child) : child;
+    Widget media(Widget child) => nonText(
+          _selectionOnly ? IgnorePointer(child: child) : child,
+        );
+
+    final body = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -98,9 +119,9 @@ final class RichContentBody extends StatelessWidget {
             RichTextBlock(:final text, :final title) => standalone && title
                 ? _buildTitleBlock(text)
                 : _buildRichText(text, textStyle, index,
-                    index == receiptIndex ? receipt : null),
+                    index == receiptIndex ? receipt : null, selectText),
             RichImageBlock(:final url, :final width, :final height) =>
-              _buildImage(
+              media(_buildImage(
                 context,
                 url,
                 width,
@@ -108,7 +129,7 @@ final class RichContentBody extends StatelessWidget {
                 colors,
                 localPreview ? null : () => _openMedia(context, index),
                 localPreview: localPreview,
-              ),
+              )),
             RichFileBlock(
               :final url,
               :final mimeType,
@@ -118,7 +139,7 @@ final class RichContentBody extends StatelessWidget {
               :final videoDuration,
             )
                 when mimeType.startsWith('video/') =>
-              _buildVideo(
+              media(_buildVideo(
                 context,
                 url,
                 thumbnailUrl,
@@ -127,23 +148,27 @@ final class RichContentBody extends StatelessWidget {
                 localPreview ? null : () => _openMedia(context, index),
                 localPreview: localPreview,
                 videoDuration: videoDuration,
-              ),
+              )),
             RichFileBlock file =>
-              _buildFile(file, foreground, colors, fileOccurrences),
+              media(_buildFile(file, foreground, colors, fileOccurrences)),
           },
         ],
-        if (receipt != null && receiptIndex < 0) receipt,
+        if (receipt != null && receiptIndex < 0) nonText(receipt),
       ],
     );
+    return selectText
+        ? RichMessageTextSelection(onOpenMenu: menu, child: body)
+        : body;
   }
 
-  /// 从点中的块打开会话媒体，独立正文保留自己的附件范围。
+  /// 从点中的块打开会话媒体并绑定工具栏，独立正文保留自己的附件范围。
   Future<void> _openMedia(BuildContext context, int index) async {
     final media = _conversationMedia;
     final source = message;
     if (media == null || source == null) {
       showRichContentMediaViewer(context, content, index,
-          downloadVideo: config.fileDownloader);
+          downloadVideo: config.fileDownloader,
+          findCachedVideo: config.findCachedVideo);
       return;
     }
     final manager = ImageViewerManager(
@@ -153,10 +178,12 @@ final class RichContentBody extends StatelessWidget {
       presetMediaMessages: media.presetMessages,
       hiddenMessageIDs: config.hiddenMessageIDs,
       downloadRichVideo: config.fileDownloader,
+      findCachedRichVideo: config.findCachedVideo,
       loadOlderMedia: media.loadOlderMedia,
     );
     try {
-      await manager.showRichContent(context, content, index);
+      await manager.showRichContent(context, content, index,
+          imagePreviewToolbar: config.imagePreviewToolbar);
     } finally {
       manager.dispose();
     }
@@ -167,8 +194,9 @@ final class RichContentBody extends StatelessWidget {
     final split = text.indexOf('\n\n');
     final titleStyle =
         textStyle.copyWith(fontSize: 16, fontWeight: FontWeight.w600);
-    if (split < 0)
+    if (split < 0) {
       return RichContentMarkdown(data: text, textStyle: titleStyle);
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -182,29 +210,36 @@ final class RichContentBody extends StatelessWidget {
   }
 
   /// 气泡中的链接使用设计蓝。回执附在正文末尾，后续图片继续独立占行。
-  Widget _buildRichText(
-      String text, TextStyle style, int index, Widget? receipt) {
+  Widget _buildRichText(String text, TextStyle style, int index,
+      Widget? receipt, bool selectText) {
     final source = message;
     final mentionReceiptBuilder = config.mentionReceiptBuilder;
-    final body = RichContentMarkdown(
+    final markdown = RichContentMarkdown(
       data: text,
       textStyle: style,
       useChatLinkColor: !standalone,
       mentions: message == null
           ? const []
           : MessageMentions.read(message!, text, index),
-      onMentionTap: config.onMentionTap,
+      onMentionTap: _selectionOnly ? null : config.onMentionTap,
+      enableLinkTap: !_selectionOnly,
       highlightedMentionUserId:
           isSelf ? null : incomingGroupMentionUserId(source),
       buildMentionReceipt: source == null || mentionReceiptBuilder == null
           ? null
           : (userId) => mentionReceiptBuilder(source, userId),
     );
+    final body =
+        selectText ? RichMessageSelectionBlock(child: markdown) : markdown;
     if (receipt == null) return body;
     return Row(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.end,
-      children: [Flexible(child: body), const SizedBox(width: 8), receipt],
+      children: [
+        Flexible(child: body),
+        const SizedBox(width: 8),
+        SelectionContainer.disabled(child: receipt),
+      ],
     );
   }
 
@@ -316,6 +351,10 @@ final class RichContentBody extends StatelessWidget {
               ? null
               : videoDuration * Duration.millisecondsPerSecond,
           loadingPlaceholder: config.videoLoadingPlaceholder,
+          // 待发送草稿使用相册封面；收到的消息可在封面缺失或加载失败时从视频取帧。
+          fallbackImage: localPreview || standalone || _selectionOnly
+              ? null
+              : _resizeMediaImage(context, RichVideoFrameImage(url), size),
           image: thumbnailUrl == null
               ? null
               : _resizeMediaImage(

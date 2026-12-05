@@ -126,11 +126,13 @@ class _ImageMessageWidgetState extends State<ImageMessageWidget>
     );
   }
 
+  /// 离线从本机窗口打开，在线由媒体窗口继续补齐前后消息。
   void _handleTap() {
     widget.onTap?.call();
     if (widget.localOnly) {
       ImageViewer.viewLocalMessage(context, widget.message,
-          mediaMessages: widget.mergedMediaMessages);
+          mediaMessages: widget.mergedMediaMessages,
+          imagePreviewToolbar: widget.config.imagePreviewToolbar);
       return;
     }
     _showImageViewer();
@@ -303,6 +305,7 @@ class _ImageMessageWidgetState extends State<ImageMessageWidget>
       presetMediaMessages: preset,
       hiddenMessageIDs: widget.config.hiddenMessageIDs,
       downloadRichVideo: widget.config.fileDownloader,
+      findCachedRichVideo: widget.config.findCachedVideo,
       loadOlderMedia: widget.loadOlderMedia,
     );
     _imageViewerManager = manager;
@@ -316,6 +319,9 @@ class _ImageMessageWidgetState extends State<ImageMessageWidget>
         imageUpdates: manager.loadImageWindow(),
         loadMoreOnOverscroll: manager.canPageAtEdge,
         onEventTriggered: manager.handleImageViewerEvent,
+        findCachedVideo: manager.findCachedVideo,
+        actionBarBuilder:
+            manager.imageActionBar(context, widget.config.imagePreviewToolbar),
       );
     } finally {
       if (_imageViewerManager == manager) {

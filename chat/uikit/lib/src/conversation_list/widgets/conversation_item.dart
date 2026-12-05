@@ -1,6 +1,7 @@
 import '../../chat_display_name.dart';
 import '../../message_list/utils/conversation_notice.dart';
 import '../../message_list/utils/group_announcement_message.dart';
+import '../../widgets/message_send_failure_icon.dart';
 import 'package:app_ui/app_ui.dart'
     show AppColorBuildContext, AppUserAvatarScope;
 import 'package:atomic_x_core/atomicxcore.dart';
@@ -31,6 +32,13 @@ class ConversationItem extends StatefulWidget {
   /// 宿主提供群通话摘要及发起人，仍由列表统一处理草稿、提及和省略。
   final ({String sender, String content})? Function(MessageInfo message)?
       groupCallPreview;
+
+  /// 宿主提供业务卡片的摘要及发送者，仍由列表决定草稿和提及的显示优先级。
+  final ({String sender, String content})? Function(
+      BuildContext context, MessageInfo message)? messagePreviewBuilder;
+
+  /// 宿主按群内规则解析摘要发送者，默认沿用 UIKit 的姓名显示。
+  final String Function(BuildContext, MessageInfo)? groupSenderNameBuilder;
 
   /// 业务传入的精确未读前缀，仅在接收但不通知时使用；空值保留SDK默认格式。
   final String? mutedUnreadPrefix;
@@ -63,6 +71,8 @@ class ConversationItem extends StatefulWidget {
     this.contentBuilder,
     this.mentionPreview,
     this.groupCallPreview,
+    this.messagePreviewBuilder,
+    this.groupSenderNameBuilder,
     this.mutedUnreadPrefix,
     this.draftIndicator,
     this.onTap,
@@ -152,7 +162,7 @@ class _ConversationItemState extends State<ConversationItem> {
                               child: _buildSubtitle(context, colorsTheme),
                             ),
                             const SizedBox(width: 8),
-                            _buildErrorStatusIcon(colorsTheme),
+                            _buildErrorStatusIcon(),
                             Text(
                               formatTime,
                               style: FontScheme.caption3Regular.copyWith(
@@ -266,17 +276,24 @@ class _ConversationItemState extends State<ConversationItem> {
     final mention = atPrefix.isNotEmpty ? widget.mentionPreview : null;
     // 提及详情加载中、失败或离线缺失时，仍保留可用的常规摘要。
     final lastMessage = mention?.message ?? widget.conversation.lastMessage;
-    final callPreview =
-        lastMessage == null ? null : widget.groupCallPreview?.call(lastMessage);
+    final customPreview = lastMessage == null
+        ? null
+        : widget.messagePreviewBuilder?.call(context, lastMessage);
+    final messagePreview = customPreview ??
+        (lastMessage == null
+            ? null
+            : widget.groupCallPreview?.call(lastMessage));
     final style = FontScheme.caption2Regular.copyWith(
       color: colorsTheme.textColorSecondary,
     );
-    final richPreview = richContentConversationPreview(
-      context,
-      lastMessage,
-      style,
-      cache: _richPreviewCache,
-    );
+    final richPreview = customPreview == null
+        ? richContentConversationPreview(
+            context,
+            lastMessage,
+            style,
+            cache: _richPreviewCache,
+          )
+        : null;
     // 以会话归属核对自定义公告，在线消息和离线缓存使用相同的摘要。
     final announcement = GroupAnnouncementMessage.fromConversation(
       lastMessage,
@@ -294,7 +311,7 @@ class _ConversationItemState extends State<ConversationItem> {
     // 欢迎语中的群名是纯文本快照，保留原样供会话摘要展示。
     final welcomeText =
         notice?.groupWelcomeParts == null ? null : notice!.textFor(null);
-    String replaceText = callPreview?.content ??
+    String replaceText = messagePreview?.content ??
         announcement?.preview ??
         welcomeText ??
         groupInfo?.text ??
@@ -318,31 +335,42 @@ class _ConversationItemState extends State<ConversationItem> {
     final unreadPrefix = _unreadPrefix();
     // 回退的摘要可能来自其他人，只有原消息能提供提及操作者。
     final senderMessage = mention == null ? lastMessage : mention.message;
-    // 欢迎语与管理员通知的摘要由事件正文生成，省略 IM 投递账号。
+    // 通知正文自带主体时省略 IM 投递账号，抖一抖只显示一次发送人的姓名。
     final omitSender = welcomeText != null ||
         groupInfo != null ||
-        notice?.isGroupAdminChange == true;
+        notice?.isGroupAdminChange == true ||
+        notice?.isWindowShake == true;
     final sender = omitSender || senderMessage?.status == MessageStatus.revoked
         ? null
         : senderMessage?.from;
-    // 群摘要沿用实际发送者，通知与撤回消息维持自己的署名。
+    // 群摘要和宿主卡片可以显示发送者，通知与撤回消息维持自己的署名。
     final isGroupMessage = widget.conversation.type == ConversationType.group &&
         lastMessage?.messageType != MessageType.tips;
-    final showSender =
-        atPrefix.isNotEmpty || announcement != null || isGroupMessage;
-    final senderName = callPreview?.sender ??
+    final showSender = atPrefix.isNotEmpty ||
+        announcement != null ||
+        isGroupMessage ||
+        customPreview != null;
+    // 缺少发送者标识的旧消息保留已有昵称；其余群摘要按实际消息交给宿主取名。
+    final groupSenderNameBuilder =
+        widget.conversation.type == ConversationType.group &&
+                sender?.userID.isNotEmpty == true
+            ? widget.groupSenderNameBuilder
+            : null;
+    final senderName = messagePreview?.sender ??
         (sender == null || senderMessage == null || !showSender
             ? ''
-            : chatSenderDisplayName(
-                context,
-                senderMessage,
-                showUserId: false,
-                groupId: widget.conversation.conversationID.startsWith('group_')
-                    ? widget.conversation.conversationID.substring(6)
-                    : null,
-              ));
+            : groupSenderNameBuilder?.call(context, senderMessage) ??
+                chatSenderDisplayName(
+                  context,
+                  senderMessage,
+                  showUserId: false,
+                  groupId:
+                      widget.conversation.conversationID.startsWith('group_')
+                          ? widget.conversation.conversationID.substring(6)
+                          : null,
+                ));
     final senderPrefix = senderName.isNotEmpty &&
-            (atPrefix.isNotEmpty || announcement != null || isGroupMessage) &&
+            showSender &&
             (richPreview != null || replaceText.isNotEmpty)
         ? '$senderName：'
         : '';
@@ -584,21 +612,15 @@ class _ConversationItemState extends State<ConversationItem> {
     );
   }
 
-  /// Build error status icon (sendFail or violation) - shown to the left of time
-  ///
-  /// 构建错误状态图标（发送失败或违规）- 显示在时间的左边
-  Widget _buildErrorStatusIcon(SemanticColorScheme colorsTheme) {
+  /// 最新消息发送失败或违规时，在时间左侧显示同款叹号。
+  Widget _buildErrorStatusIcon() {
     final lastMessage = widget.conversation.lastMessage;
     if (lastMessage != null &&
         (lastMessage.status == MessageStatus.sendFail ||
             lastMessage.status == MessageStatus.violation)) {
-      return Padding(
-        padding: const EdgeInsets.only(right: 4.0),
-        child: Icon(
-          Icons.error,
-          size: 16,
-          color: colorsTheme.textColorError,
-        ),
+      return const Padding(
+        padding: EdgeInsets.only(right: 4),
+        child: MessageSendFailureIcon(size: 16),
       );
     }
     return const SizedBox.shrink();

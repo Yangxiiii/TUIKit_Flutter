@@ -4,6 +4,9 @@ import 'dart:io';
 
 import 'package:app_core/app_core.dart';
 import 'package:app_ui/app_ui.dart';
+import 'package:atomic_x_core/impl/message/message_action_store_impl.dart';
+import 'package:atomic_x_core/impl/message/message_input_store_impl.dart';
+import 'package:atomic_x_core/impl/message/message_list_store_impl.dart';
 import 'package:flutter/cupertino.dart' show CupertinoPageRoute;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -18,6 +21,7 @@ import 'package:tencent_chat_uikit/src/message_input/widget/rich_content_editor_
 import 'package:tencent_chat_uikit/src/message_input/utils/image_size_reader.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/message_resender.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
+import 'package:tencent_chat_uikit/src/message_list/utils/upload_message_order.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/rich_content_video_preview.dart';
 import 'package:tuikit_atomic_x/album_picker/album_picker_platform.dart';
 import 'package:tencent_cloud_chat_sdk/manager/v2_tim_conversation_manager.dart';
@@ -34,6 +38,40 @@ import 'package:tencent_cloud_chat_sdk/models/v2_tim_value_callback.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 
 void main() {
+  test('原生文件发送等到共享名额才清理失败旧行，文字发送可先完成', () async {
+    final first = Completer<void>();
+    final second = Completer<void>();
+    final running = [
+      FileUploadQueue.shared.run(() => first.future),
+      FileUploadQueue.shared.run(() => second.future),
+    ];
+    final store = _UploadQueueInputStore();
+    final events = store.events;
+    final file = sendChatMedia(
+      message: MessageInfo(messageType: MessageType.file),
+      payload: const FileSendMessagePayload(
+          filePath: '/test/file.txt', fileName: 'file.txt'),
+      option: SendMessageOption(),
+      conversationID: 'c2c_queue',
+      store: store,
+      beforeSubmit: () async => events.add('remove failed row'),
+    );
+    await sendChatMedia(
+      message: MessageInfo(messageType: MessageType.text),
+      payload: const TextSendMessagePayload(text: 'hello'),
+      option: SendMessageOption(),
+      conversationID: 'c2c_queue',
+      store: store,
+    );
+    expect(events, ['text']);
+
+    first.complete();
+    await file;
+    expect(events, ['text', 'remove failed row', 'file']);
+    second.complete();
+    await Future.wait(running);
+  });
+
   final videoDurationIcon = find.descendant(
     of: find.byType(RichContentVideoPreview),
     matching: find.byIcon(AppIcons.cameraOn),
@@ -220,6 +258,92 @@ void main() {
     expect(tester.state(editor), same(editorState));
     expect(richField.controller!.text, '@小张 @小张 ');
   });
+
+  testWidgets('群聊富文本键入 @ 或提交全角 ＠ 后打开选人并替换触发符', (tester) async {
+    const member = 'member';
+    var pickerOpens = 0;
+    await mount(tester, conversationID: 'group_test', mentionPicker: (context) {
+      pickerOpens++;
+      return Navigator.of(context, rootNavigator: true)
+          .push<List<MentionInfo>>(MaterialPageRoute(
+        builder: (context) => Scaffold(
+          body: Center(
+            child: TextButton(
+              onPressed: () => Navigator.of(context).pop([
+                MentionInfo(userID: member, displayName: '小张', startIndex: 0),
+              ]),
+              child: const Text('选择小张'),
+            ),
+          ),
+        ),
+      ));
+    });
+    sdk.conversations.completeDraft('');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+    await tester.pumpAndSettle();
+    final field = find.byKey(const Key('rich_content_text_1'));
+    await tester.tap(field);
+    await tester.pumpAndSettle();
+    final editor = tester.widget<ExtendedTextField>(field);
+    final controller = editor.controller! as MentionTextEditingController;
+
+    // 取消选人后保留半角 @ 和光标，不登记成员身份。
+    tester.testTextInput.updateEditingValue(const TextEditingValue(
+        text: '@', selection: TextSelection.collapsed(offset: 1)));
+    await tester.pumpAndSettle();
+    final choose = find.text('选择小张');
+    expect(choose.hitTestable(), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(controller.text, '@');
+    expect(controller.mentionList, isEmpty);
+    expect(editor.focusNode!.hasFocus, isTrue);
+
+    // 草稿回填不触发选人，IME 组合态也要等到提交后才触发。
+    controller.value = const TextEditingValue(
+        text: '前中后', selection: TextSelection(baseOffset: 1, extentOffset: 2));
+    const edited = TextEditingValue(
+        text: '前＠后', selection: TextSelection.collapsed(offset: 2));
+    tester.testTextInput.updateEditingValue(
+        edited.copyWith(composing: const TextRange(start: 1, end: 2)));
+    await tester.pumpAndSettle();
+    expect(pickerOpens, 1);
+    tester.testTextInput.updateEditingValue(edited);
+    await tester.pumpAndSettle();
+    expect(choose.hitTestable(), findsOneWidget);
+    await tester.tap(choose);
+    await tester.pumpAndSettle();
+    expect(controller.text, '前@小张 后');
+    expect(controller.mentionList.single.userID, member);
+    expect(controller.mentionList.single.startIndex, 1);
+    expect(controller.selection.baseOffset, '前@小张 '.length);
+    expect(editor.focusNode!.hasFocus, isTrue);
+    expect(pickerOpens, 2);
+
+    // 收起后仍由原普通输入框继续处理键入 @。
+    await tester.tap(find.byTooltip('收起富文本编辑器'));
+    await tester.pumpAndSettle();
+    final normal = find.byKey(const Key('message_input_text_field'));
+    await tester.tap(normal);
+    await tester.pumpAndSettle();
+    const continued = '前@小张 后@';
+    tester.testTextInput.updateEditingValue(const TextEditingValue(
+        text: continued,
+        selection: TextSelection.collapsed(offset: continued.length)));
+    await tester.pumpAndSettle();
+    expect(choose.hitTestable(), findsOneWidget);
+    expect(pickerOpens, 3);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(
+        tester.widget<ExtendedTextField>(normal).controller!.text, continued);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 1));
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
 
   Future<void> enter(WidgetTester tester, String text) async {
     if (find.byType(ExtendedTextField).evaluate().isEmpty) {
@@ -539,6 +663,10 @@ void main() {
   }, variant: const TargetPlatformVariant({TargetPlatform.ohos}));
 
   testWidgets('收起富文本后相册按剩余名额追加到原草稿，拦截超额回调', (tester) async {
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('atomic_x/permission'),
+      (_) async => 'granted',
+    );
     const method = MethodChannel('atomic_x/album_picker');
     const events = MethodChannel('atomic_x/album_picker_events');
     const codec = StandardMethodCodec();
@@ -625,6 +753,8 @@ void main() {
     await tester.pump();
     expect(limits, [4, 1]);
     expect(tokens(), hasLength(8));
+    // 测试直接创建的五个占位没有原生任务，结束前从草稿移除。
+    controller.clear();
   });
 
   testWidgets('表情与系统键盘在同一区域切换，焦点选区和输入连接持续保留', (tester) async {
@@ -798,7 +928,7 @@ void main() {
           () => Future<void>.delayed(const Duration(milliseconds: 20)));
       await tester.pump();
       expect(loading, findsNothing);
-      expect(uploads, mode == 'delete' ? 0 : 2);
+      expect(uploads, 0);
       if (mode == 'delete') {
         expect(videoDurationIcon, findsNothing);
         expect(sendButton(tester).onPressed, isNull);
@@ -810,6 +940,99 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     }
   });
+
+  for (final mode in ['仍在加载', '离开时完成', '重开后删除', '处理失败']) {
+    testWidgets('返回会话列表再打开富文本时的视频草稿：$mode', (tester) async {
+      final conversation = 'c2c_return_$mode';
+      final path = await createPreview(tester);
+      await mount(tester, conversationID: conversation);
+      sdk.conversations.completeDraft('');
+      await tester.pump();
+      final open = find.byKey(const Key('open_rich_content_editor'));
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      final editor = tester.state<RichContentEditorSheetState>(
+          find.byType(RichContentEditorSheet));
+      final placeholder = editor.beginMediaPreparation(
+          AlbumMedia(id: 1, mediaType: AlbumMediaType.video))!;
+      final dimensions = Completer<ImageSize?>();
+      final preparing = editor.completeMediaPreparation(
+        placeholder,
+        AlbumMedia(
+            id: 1,
+            mediaType: AlbumMediaType.video,
+            mediaPath: '/tmp/video.mp4',
+            videoThumbnailPath: path),
+        readSize: (_) => dimensions.future,
+      );
+      await tester.pump();
+      await tester.tap(find.byTooltip('收起富文本编辑器'));
+      await tester.pump();
+      // 卸载聊天输入组件，模拟最小化后返回会话列表。
+      await tester.pumpWidget(const SizedBox.shrink());
+      final savedWhileLoading = sdk.conversations.saved.last!;
+
+      Future<void> finishPreparation() async {
+        dimensions.complete(mode == '处理失败' ? null : const ImageSize(120, 60));
+        await tester.pump();
+        await preparing;
+        await tester.pump();
+      }
+
+      if (mode == '离开时完成') await finishPreparation();
+      sdk.conversations._pending = null;
+      await mount(tester, conversationID: conversation);
+      if (mode == '离开时完成') {
+        sdk.conversations.completeDraft(sdk.conversations.saved.last!);
+      }
+      await tester.pump();
+      await tester.tap(open);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      final loading = find.bySemanticsIdentifier(
+          'tim.rich_content.media_loading.${placeholder.id}');
+      if (mode != '离开时完成') {
+        expect(loading, findsOneWidget);
+        expect(sendButton(tester).onPressed, isNull);
+        if (mode == '重开后删除') {
+          final field = tester.widget<ExtendedTextField>(find.descendant(
+            of: find.byType(RichContentEditorSheet),
+            matching: find.byWidgetPredicate((widget) =>
+                widget is ExtendedTextField &&
+                widget.controller?.text
+                        .contains(richContentAttachmentToken(placeholder.id)) ==
+                    true),
+          ));
+          field.controller!.text = '';
+          await tester.pump();
+        }
+        await finishPreparation();
+        // SDK 迟到的占位快照不能覆盖已完成的预览或刚执行的删除。
+        sdk.conversations.completeDraft(savedWhileLoading);
+        await tester.pump();
+      }
+
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+      expect(loading, findsNothing);
+      expect(
+          find.bySemanticsIdentifier(
+              'tim.rich_content.media_failed.${placeholder.id}'),
+          mode == '处理失败' ? findsOneWidget : findsNothing);
+      final ready = mode == '仍在加载' || mode == '离开时完成';
+      expect(videoDurationIcon, ready ? findsOneWidget : findsNothing);
+      expect(sendButton(tester).onPressed, ready ? isNotNull : isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(sdk.conversations.saved.last, isNot(savedWhileLoading));
+      expect(tester.takeException(), isNull);
+    },
+        variant: const TargetPlatformVariant({
+          TargetPlatform.android,
+          TargetPlatform.iOS,
+          TargetPlatform.ohos,
+        }));
+  }
 
   testWidgets('提前上传图和视频，返回的远端地址超限时保留草稿并禁发', (tester) async {
     final path = await createPreview(tester);
@@ -871,13 +1094,13 @@ void main() {
     final field = tester.widget<ExtendedTextField>(
         find.byKey(const Key('message_input_text_field')));
     expect(field.controller!.text, contains('a' * 9750));
-    await enter(tester, field.controller!.text.replaceFirst('a' * 9750, ''));
+    await enter(tester, field.controller!.text.replaceFirst('a' * 9750, '正文'));
     expect(sendButton(tester).onPressed, isNotNull);
     sendButton(tester).onPressed!();
     await tester.pump();
     expect(sdk.messages.created, 1);
     expect(uploads, hasLength(3));
-    expect(sdk.messages.customDescriptions.single, 'oarichimage oarichvideo');
+    expect(sdk.messages.customDescriptions.single, 'oarichimage oarichvideo 正文');
     expect(sdk.messages.pushDescriptions.single, isNotEmpty);
     expect(sdk.messages.pushDescriptions.single, isNot(contains('oarich')));
     final customData = sdk.messages.customData.single;
@@ -909,7 +1132,7 @@ void main() {
       if (++attempts == 1) throw StateError('模拟上传失败');
       return retry.future;
     });
-    sdk.conversations.completeDraft('');
+    sdk.conversations.completeDraft('正文');
     await tester.pump();
     await tester.tap(find.byKey(const Key('open_rich_content_editor')));
     await tester.pumpAndSettle();
@@ -937,6 +1160,68 @@ void main() {
     await tester.pump(const Duration(seconds: 4));
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  for (final expanded in [true, false]) {
+    testWidgets('${expanded ? '展开' : '收起'}编辑器同时显示纯媒体气泡，乱序回包也在原位交接',
+        (tester) async {
+      final path = await createPreview(tester);
+      final bubbles = _SendingBubbles();
+      await mount(tester, uploader: (_) => throw StateError('纯媒体不应预上传'));
+      sdk.conversations.completeDraft('  \n');
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+      await tester.pumpAndSettle();
+      final editor = tester.state<RichContentEditorSheetState>(
+          find.byType(RichContentEditorSheet));
+      await editor.insertProcessedMedia(
+          AlbumMedia(id: 1, mediaType: AlbumMediaType.image, mediaPath: path),
+          readSize: (_) async => const ImageSize(120, 60));
+      await editor.insertProcessedMedia(
+          AlbumMedia(
+              id: 2,
+              mediaType: AlbumMediaType.video,
+              mediaPath: '/tmp/video.mp4',
+              videoThumbnailPath: path,
+              duration: 1500),
+          readSize: (_) async => const ImageSize(120, 60));
+      await tester.pump();
+      if (!expanded) {
+        await tester.tap(find.byTooltip('收起富文本编辑器'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+      sendButton(tester).onPressed!();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      // 两条气泡在 SDK 回传首个 ID 前就同屏显示，列表内部按从新到旧排列。
+      expect(find.byType(RichContentEditorSheet), findsNothing);
+      final field = tester.widget<ExtendedTextField>(
+          find.byKey(const Key('message_input_text_field')));
+      expect(field.controller!.text, isEmpty);
+      expect(bubbles.shown.map((m) => m.messageType),
+          [MessageType.video, MessageType.image]);
+      expect(bubbles.shown.map((m) => m.status),
+          List.filled(2, MessageStatus.sending));
+      expect(sdk.messages.mediaPaths, [path, '/tmp/video.mp4']);
+      expect(sdk.messages.sentIds, ['test_1', 'test_2']);
+
+      final imagePlaceholderId = bubbles.shown.last.msgID;
+      sdk.messages.publishNextMessageId(index: 1);
+      await tester.pump();
+      expect(bubbles.shown.map((m) => m.msgID), ['test_2', imagePlaceholderId]);
+      sdk.messages.completeSend(index: 1);
+      await tester.pump();
+
+      sdk.messages.publishNextMessageId();
+      await tester.pump();
+      expect(bubbles.shown.map((m) => m.msgID), ['test_2', 'test_1']);
+      expect(sdk.messages.customData, isEmpty);
+      sdk.messages.completeSend(code: expanded ? 0 : -1);
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   testWidgets('撤回文本回填保留已有草稿，迟到加载不能覆盖回填内容', (tester) async {
     await mount(tester);
@@ -1122,7 +1407,59 @@ void main() {
     semantics.dispose();
   });
 
-  testWidgets('混选聊天与手机文件时逐条转发原消息，只有手机文件走上传', (tester) async {
+  testWidgets('三份手机文件立即显示，第二份失败即放行第三份并保留气泡次序', (tester) async {
+    final bubbles = _SendingBubbles();
+    final visibleAtStart = <int>[];
+    await mount(
+      tester,
+      fileSelector: (_) async => [
+        for (final name in ['A.pdf', 'B.pdf', 'C.pdf'])
+          MessageInfo(
+            messageType: MessageType.file,
+            messagePayload: FileMessagePayload(
+              filePath: '/same.pdf',
+              fileName: name,
+            ),
+          ),
+      ],
+      mediaSender: (request) {
+        visibleAtStart.add(bubbles.shown.length);
+        return request.send(request.payload);
+      },
+    );
+    sdk.conversations.completeDraft('');
+    await tester.pump();
+    await tester
+        .tap(find.bySemanticsIdentifier('tim.message_input_toolbar.file'));
+    await tester.pump();
+
+    Iterable<String?> names() => bubbles.shown
+        .map((m) => (m.messagePayload as FileMessagePayload).fileName);
+    expect(names(), ['C.pdf', 'B.pdf', 'A.pdf']);
+    expect(bubbles.shown.map((m) => m.status),
+        List.filled(3, MessageStatus.sending));
+    expect(sdk.messages.sentIds, isEmpty);
+    await tester.pump(Duration.zero);
+    expect(visibleAtStart, [3, 3]);
+    expect(sdk.messages.sentIds, ['test_1', 'test_2']);
+
+    sdk.messages.publishNextMessageId(index: 1);
+    sdk.messages.completeSend(code: -1, index: 1);
+    await tester.pump();
+    expect(sdk.messages.sentIds, ['test_1', 'test_2', 'test_3']);
+    expect(bubbles.shown[1].status, MessageStatus.sendFail);
+
+    sdk.messages.publishNextMessageId(index: 1);
+    sdk.messages.publishNextMessageId();
+    await tester.pump();
+    expect(bubbles.shown.map((m) => m.msgID), ['test_3', 'test_2', 'test_1']);
+    expect(names(), ['C.pdf', 'B.pdf', 'A.pdf']);
+    sdk.messages.completeSend();
+    sdk.messages.completeSend();
+    await tester.pump(const Duration(seconds: 4));
+  });
+
+  testWidgets('混选立即显示整批气泡，历史文件在名额内转发原消息', (tester) async {
     final original = _Message('remote-file');
     final originalBig = _Message('remote-big');
     final file = MessageInfo(
@@ -1154,6 +1491,7 @@ void main() {
         fileName: 'phone.pdf',
       ),
     );
+    final bubbles = _SendingBubbles();
     final uploads = <MessageInfo>[];
     await mount(
       tester,
@@ -1165,24 +1503,33 @@ void main() {
     );
     sdk.conversations.completeDraft('');
     await tester.pump();
-    await tester.tap(
-        find.bySemanticsIdentifier('tim.message_input_toolbar.file'));
+    await tester
+        .tap(find.bySemanticsIdentifier('tim.message_input_toolbar.file'));
     await tester.pump();
-    expect(sdk.messages.forwardSources, [original]);
-    expect(sdk.messages.sentIds, ['forward_remote-file']);
-
-    sdk.messages.completeSend();
-    await tester.pump();
+    expect(bubbles.shown.map((m) => m.messagePayload),
+        [phone.messagePayload, bigFile.messagePayload, file.messagePayload]);
+    expect(bubbles.shown.map((m) => m.status),
+        List.filled(3, MessageStatus.sending));
+    await tester.pump(Duration.zero);
     expect(sdk.messages.forwardSources, [original, originalBig]);
     expect(sdk.messages.sentIds, ['forward_remote-file', 'forward_remote-big']);
+    expect(uploads, isEmpty);
 
-    sdk.messages.completeSend();
+    sdk.messages.publishNextMessageId(index: 1);
+    sdk.messages.completeSend(index: 1);
     await tester.pump();
     expect(sdk.messages.sentIds,
         ['forward_remote-file', 'forward_remote-big', 'test_1']);
     expect(sdk.messages.receivers, ['test', 'test', 'test']);
     expect(uploads, [phone]);
     expect(sdk.messages.filePaths, ['/phone.pdf']);
+
+    sdk.messages.publishNextMessageId(index: 1);
+    sdk.messages.publishNextMessageId();
+    await tester.pump();
+    expect(bubbles.shown.map((m) => m.msgID),
+        ['test_1', 'forward_remote-big', 'forward_remote-file']);
+    sdk.messages.completeSend();
     sdk.messages.completeSend();
     await tester.pump();
     expect(tester.takeException(), isNull);
@@ -1274,6 +1621,134 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets('普通输入和展开编辑器退格时立即同步光标格式', (tester) async {
+    const source = '**甲**乙';
+    await mount(tester);
+    sdk.conversations.completeDraft('');
+    await tester.pump();
+    final input = tester.state<MessageInputState>(find.byType(MessageInput));
+    const inlineField = Key('message_input_text_field');
+    const richField = Key('rich_content_text_1');
+    for (final expanded in [false, true]) {
+      input.restoreRecalledDraft(ChatMessageRecallDraft(
+          richContent: const RichContentMessage([RichTextBlock(source)])
+              .toCustomData()));
+      await tester.pumpAndSettle();
+      if (expanded) {
+        await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+        await tester.pumpAndSettle();
+      } else {
+        await tester.tap(find.byTooltip('文字格式'));
+        await tester.pumpAndSettle();
+      }
+
+      final field = find.byKey(expanded ? richField : inlineField);
+      await tester.tap(field);
+      await tester.pump();
+      final controller = tester.widget<ExtendedTextField>(field).controller!;
+      final toolbar = expanded
+          ? 'tim.rich_content_overlay_toolbar'
+          : 'tim.message_input_toolbar';
+      final bold = find.descendant(
+          of: find.bySemanticsIdentifier('$toolbar.format.bold'),
+          matching: find.byType(IconButton));
+      bool boldSelected() => tester.widget<IconButton>(bold).isSelected!;
+
+      controller.selection =
+          const TextSelection.collapsed(offset: source.length);
+      await tester.pump();
+      expect(boldSelected(), isFalse);
+
+      // 一次更新同时删除普通文字并让光标落到粗体正文末尾。
+      tester.testTextInput.updateEditingValue(const TextEditingValue(
+          text: '**甲**', selection: TextSelection.collapsed(offset: 5)));
+      await tester.pump();
+      expect(boldSelected(), isTrue);
+
+      // 删除最后一个粗体字符后，格式器清理空标记，工具栏立即清除粗体选中态。
+      tester.testTextInput.updateEditingValue(const TextEditingValue(
+          text: '**甲*', selection: TextSelection.collapsed(offset: 4)));
+      await tester.pump();
+      expect(controller.text, isEmpty);
+      expect(boldSelected(), isFalse);
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 1));
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
+
+  testWidgets('iOS 中文组词跨越格式边界时输入框继续隐藏标签', (tester) async {
+    const source = '前 **~~粗体文字~~** 后';
+    const composingText = '前 **~~粗体wenzi~~** 后';
+    final start = composingText.indexOf('wenzi');
+    final composing = TextRange(start: start, end: start + 'wenzi'.length);
+    await mount(tester);
+    sdk.conversations.completeDraft('');
+    await tester.pump();
+    tester
+        .state<MessageInputState>(find.byType(MessageInput))
+        .restoreRecalledDraft(ChatMessageRecallDraft(
+            richContent: const RichContentMessage([RichTextBlock(source)])
+                .toCustomData()));
+    await tester.pumpAndSettle();
+
+    // 普通输入和展开编辑器都模拟系统键盘替换格式段内的文字。
+    for (final expanded in [false, true]) {
+      if (expanded) {
+        await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+        await tester.pumpAndSettle();
+      }
+      final field = find.byKey(
+          Key(expanded ? 'rich_content_text_1' : 'message_input_text_field'));
+      await tester.tap(field);
+      await tester.pump();
+      tester.testTextInput.updateEditingValue(TextEditingValue(
+        text: composingText,
+        selection: TextSelection.collapsed(offset: composing.end),
+        composing: composing,
+      ));
+      await tester.pump();
+
+      final editable = tester.state<ExtendedEditableTextState>(find.descendant(
+          of: field, matching: find.byType(ExtendedEditableText)));
+      final rendered = editable.buildTextSpan();
+      expect(rendered.toPlainText(), '前 粗体wenzi 后');
+      TextDecoration? composingDecoration;
+      rendered.visitChildren((span) {
+        if (span is TextSpan && span.text == 'wenzi') {
+          composingDecoration = span.style?.decoration;
+        }
+        return true;
+      });
+      expect(composingDecoration?.contains(TextDecoration.underline), isTrue);
+      expect(composingDecoration?.contains(TextDecoration.lineThrough), isTrue);
+      final controller = tester.widget<ExtendedTextField>(field).controller!;
+      expect(controller.value.composing, composing);
+      expect(controller.text, composingText);
+
+      // 输入法扩大组合区并覆盖闭合标签时，标签仍只占原文偏移。
+      final extendedComposing =
+          TextRange(start: composing.start, end: composingText.indexOf(' 后'));
+      tester.testTextInput.updateEditingValue(
+          controller.value.copyWith(composing: extendedComposing));
+      await tester.pump();
+      expect(controller.value.composing, extendedComposing);
+      expect(editable.buildTextSpan().toPlainText(), '前 粗体wenzi 后');
+
+      // 模拟确认候选词，核对原文及隐藏标签在提交后仍正确。
+      tester.testTextInput.updateEditingValue(TextEditingValue(
+        text: source,
+        selection: TextSelection.collapsed(offset: start + '文字'.length),
+      ));
+      await tester.pump();
+      expect(controller.text, source);
+      expect(controller.value.composing.isCollapsed, isTrue);
+      expect(editable.buildTextSpan().toPlainText(), '前 粗体文字 后');
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
 
   testWidgets('320宽输入与格式工具栏保持可切换且不溢出', (tester) async {
     tester.view.physicalSize = const Size(320, 800);
@@ -1640,6 +2115,49 @@ void main() {
   });
 }
 
+/// 以列表相同的通知与排序投影观察占位和正式气泡的交接。
+final class _SendingBubbles {
+  _SendingBubbles() {
+    final begin = notificationCenter.addListener<MessageSendEventData>(
+        MessageSendNotifyKey.messageSendBegin, (event) {
+      if (event.conversationID != 'c2c_test') return;
+      final message = event.message as MessageInfo;
+      _messages.removeWhere((item) => item.msgID == message.msgID);
+      _messages.insert(0, message);
+      shown = _order.apply(_messages);
+    });
+    final delete = notificationCenter.addListener<MessageDeleteEventData>(
+        MessageActionNotifyKey.messageDelete, (event) {
+      _messages.removeWhere(
+          (message) => event.messageIDList.contains(message.msgID));
+      shown = _order.apply(_messages);
+    });
+    addTearDown(begin.cancel);
+    addTearDown(delete.cancel);
+  }
+
+  final _messages = <MessageInfo>[];
+  final _order = UploadMessageOrder();
+
+  /// 当前对话从新到旧展示的气泡。
+  List<MessageInfo> shown = [];
+}
+
+class _UploadQueueInputStore extends MessageInputStoreImpl {
+  _UploadQueueInputStore() : super('c2c_queue');
+
+  final events = <String>[];
+
+  @override
+  Future<CompletionHandler> sendMessage({
+    required SendMessagePayload payload,
+    SendMessageOption? option,
+  }) async {
+    events.add(payload is FileSendMessagePayload ? 'file' : 'text');
+    return CompletionHandler();
+  }
+}
+
 final class _Sdk implements V2TIMManager {
   final conversations = _Conversations();
   final messages = _Messages();
@@ -1716,13 +2234,20 @@ final class _Messages implements V2TIMMessageManager {
   final faceMessages = <({int index, String data})>[];
   final forwardSources = <V2TimMessage>[];
   final filePaths = <String>[];
+  final mediaPaths = <String>[];
   final sentIds = <String?>[];
   final receivers = <String?>[];
   final pending = <Completer<V2TimValueCallback<V2TimMessage>>>[];
 
-  void completeSend({int code = 0}) => pending.removeAt(0).complete(
-        V2TimValueCallback<V2TimMessage>(code: code, desc: ''),
-      );
+  /// 测试可让排队气泡先渲染，再逐条触发 SDK 的正式消息 ID。
+  final _publishIds = <VoidCallback>[];
+
+  void publishNextMessageId({int index = 0}) => _publishIds.removeAt(index)();
+
+  void completeSend({int code = 0, int index = 0}) =>
+      pending.removeAt(index).complete(
+            V2TimValueCallback<V2TimMessage>(code: code, desc: ''),
+          );
 
   @override
   dynamic noSuchMethod(Invocation call) {
@@ -1742,6 +2267,8 @@ final class _Messages implements V2TIMMessageManager {
       case #createFaceMessage:
       case #createCustomMessage:
       case #createFileMessage:
+      case #createImageMessage:
+      case #createVideoMessage:
         if (call.memberName == #createTextMessage) {
           textMessages.add(call.namedArguments[#text] as String);
         } else if (call.memberName == #createFaceMessage) {
@@ -1757,6 +2284,11 @@ final class _Messages implements V2TIMMessageManager {
         if (call.memberName == #createFileMessage) {
           filePaths.add(call.namedArguments[#filePath] as String);
         }
+        if (call.memberName == #createImageMessage) {
+          mediaPaths.add(call.namedArguments[#imagePath] as String);
+        } else if (call.memberName == #createVideoMessage) {
+          mediaPaths.add(call.namedArguments[#videoFilePath] as String);
+        }
         created++;
         return Future.value(
           V2TimValueCallback<V2TimMsgCreateInfoResult>(
@@ -1768,7 +2300,11 @@ final class _Messages implements V2TIMMessageManager {
           ),
         );
       case #sendMessage:
-        sentIds.add((call.namedArguments[#message] as V2TimMessage?)?.msgID);
+        final id = (call.namedArguments[#message] as V2TimMessage?)?.msgID;
+        sentIds.add(id);
+        final onId =
+            call.namedArguments[#onSyncMsgID] as void Function(String)?;
+        if (id != null && onId != null) _publishIds.add(() => onId(id));
         receivers.add(call.namedArguments[#receiver] as String?);
         pushDescriptions.add((call.namedArguments[#offlinePushInfo]
                 as sdk_model.OfflinePushInfo?)

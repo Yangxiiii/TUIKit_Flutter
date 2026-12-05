@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../../../chat_display_name.dart';
 import '../../../message_input/mention/mention_info.dart';
+import '../../../third_party/extended_text_library/extended_text_library.dart';
 
 /// 蓝底强调只属于收到的群聊消息，按当前 IM 账号匹配已校验的个人提及。
 String? incomingGroupMentionUserId(MessageInfo? message) {
@@ -34,8 +35,10 @@ InlineSpan buildChatMentionSpan(
     );
   }
 
-  // WidgetSpan 已跟随正文缩放，胶囊内文字无需再次读取系统字号。
-  return WidgetSpan(
+  // 胶囊跟随正文缩放，并为拖选复制提供可读的提及名称。
+  return ExtendedWidgetSpan(
+    actualText: label,
+    start: mention.startIndex,
     alignment: PlaceholderAlignment.middle,
     style: const TextStyle(fontSize: 16),
     child: GestureDetector(

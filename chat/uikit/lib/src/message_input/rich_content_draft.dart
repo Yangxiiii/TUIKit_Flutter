@@ -154,7 +154,7 @@ final class RichContentDraftAttachmentBlock extends RichContentDraftBlock {
   /// 已上传视频首帧封面地址；收起、草稿恢复和再次发送均保留。
   final String? thumbnailUrl;
 
-  /// 当前上传状态；仅 uploaded 状态的附件可随草稿发送。
+  /// 富文本上传状态；独立媒体在本地准备完成后即可发送。
   final RichContentAttachmentStatus status;
 
   const RichContentDraftAttachmentBlock(
@@ -167,6 +167,14 @@ final class RichContentDraftAttachmentBlock extends RichContentDraftBlock {
 
   /// 远端资源及视频封面均已就绪，可以直接编码进消息而不再上传。
   bool get isReadyToSend => _isReadyAttachment(this);
+
+  /// 原生媒体消息需要已导出的文件及尺寸，视频还需要本地封面。
+  bool get hasPreparedLocalMedia =>
+      status != RichContentAttachmentStatus.preparing &&
+      status != RichContentAttachmentStatus.preparationFailed &&
+      attachment.localPath.isNotEmpty &&
+      attachment.hasRequiredDimensions &&
+      (!attachment.isVideo || attachment.thumbnailPath?.isNotEmpty == true);
 
   RichContentDraftAttachmentBlock copyWith({
     String? remoteUrl,
@@ -210,7 +218,7 @@ String richContentClipboardFragment(
   return text.toString();
 }
 
-/// 保存编辑器标题与有序正文块，并在发送前生成自定义消息协议。
+/// 保存编辑器标题与有序正文块，并为独立媒体发送和富文本编码提供校验。
 final class RichContentDraft {
   /// 一条富文本消息内的图片和视频共用的数量上限。
   static const maxMedia = 9;
@@ -322,6 +330,19 @@ final class RichContentDraft {
         },
       );
 
+  /// 只有图片和视频时可拆分发送；相册插入的换行及不可见格式不算正文。
+  bool get isMediaOnly =>
+      title.trim().isEmpty &&
+      mediaCount > 0 &&
+      blocks.every(
+        (block) => switch (block) {
+          RichContentDraftTextBlock block =>
+            richContentMarkdownToPlainText(block.text).trim().isEmpty,
+          RichContentDraftAttachmentBlock block =>
+            block.attachment.isInlineMedia,
+        },
+      );
+
   /// 返回会话列表使用的单行草稿摘要，避免展示内部持久化 JSON。
   String get plainTextPreview {
     final values = <String>[if (title.isNotEmpty) title];
@@ -401,6 +422,17 @@ final class RichContentDraft {
           (block.isReadyToSend ||
               (block.attachment.hasRequiredDimensions &&
                   block.attachment.localPath.isNotEmpty)));
+
+  /// 纯媒体在本地准备好或只有有效远端地址时可发；图文仍校验上传状态和字节上限。
+  bool canSendFromEditor({required bool canUploadAttachments}) {
+    if (!isMediaOnly) {
+      return canSend || (canUploadAttachments && canRetryUploads);
+    }
+    return mediaCount <= maxMedia &&
+        blocks.whereType<RichContentDraftAttachmentBlock>().every(
+              (block) => block.hasPreparedLocalMedia || block.isReadyToSend,
+            );
+  }
 
   /// 上传失败时允许用户重试；未完成的附件仍禁止实际发送。
   bool get canRetryUploads {
@@ -706,6 +738,21 @@ String escapeMarkdown(String value) {
     RegExp(r'([\\`*_{}\[\]()#+\-.!~>])'),
     (match) => '\\${match.group(1)}',
   );
+}
+
+/// 移动选区或删除正文后按新光标同步按钮，保留输入和候选词提交时主动选择的格式。
+bool shouldSyncRichContentSelectionFormats(
+    TextEditingValue previous, TextEditingValue current) {
+  if (!current.selection.isValid) return false;
+  if (current.text == previous.text) {
+    return previous.selection.isValid &&
+        current.selection != previous.selection;
+  }
+  // 退格可能一次更新正文和选区，清理隐藏标记后光标也可能仍处于同一偏移。
+  return current.selection.isCollapsed &&
+      previous.composing.isCollapsed &&
+      current.composing.isCollapsed &&
+      _deletedRange(previous.text, current.text) != null;
 }
 
 /// 创建按当前选中格式写入 Markdown 的输入格式器。

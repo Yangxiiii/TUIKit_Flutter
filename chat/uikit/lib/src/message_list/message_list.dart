@@ -3,6 +3,7 @@ import 'dart:async';
 import '../navigation/chat_entry_trace.dart';
 import 'utils/calling_message_data_provider.dart';
 import 'utils/conversation_notice.dart';
+import 'utils/group_call_attributes_observer.dart';
 import 'utils/group_call_control_message.dart';
 import 'utils/group_call_record_message.dart';
 import 'utils/group_message_window_repeat_filter.dart';
@@ -24,6 +25,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/foundation.dart' show mergeSort, setEquals;
 import 'widgets/message_actions_scope.dart';
+import 'widgets/join_in_group_call_widget.dart';
 import 'widgets/message_overlay_avoider.dart';
 import 'message_history_config.dart';
 import 'message_reply_config.dart';
@@ -161,6 +163,15 @@ class MessageCustomAction {
 
 /// 展示 SDK 与宿主归档的会话消息，并协调分页和列表内跳转。
 class MessageList extends StatefulWidget {
+  /// 预览打开时捕获原列表，关闭后可复用消息定位和高亮。
+  static ValueChanged<MessageInfo>? mediaLocatorOf(BuildContext context) {
+    final list = context.findAncestorStateOfType<_MessageListState>();
+    if (list == null) return null;
+    return (target) {
+      if (list.mounted) unawaited(list._updateStickyWindow(target));
+    };
+  }
+
   /// 普通聊天页传入自己的底色，例如深色主题的一级背景；嵌入列表默认沿用 UIKit 承载面。
   final Color? backgroundColor;
 
@@ -384,6 +395,7 @@ class _NavReloadingLatest extends _NavigationState {
 }
 
 /// 协调聊天首屏与路由转场，以及消息分页、可见性已读回执和列表内跳转。
+/// 协调聊天消息窗口、视口定位和当前页面的未读提醒。
 class _MessageListState extends State<MessageList>
     with TickerProviderStateMixin, AutomaticKeepAliveClientMixin {
   /// 每个锚点两侧各缓存 20 条，与 SDK 双向分页的单侧页大小保持一致。
@@ -428,6 +440,7 @@ class _MessageListState extends State<MessageList>
     }
     if (oldWidget.connectionUnavailable && !widget.connectionUnavailable) {
       _reconnectRefreshPending = true;
+      unawaited(_groupCallAttributes?.refresh());
     }
     if (!setEquals(oldWidget.config.fileTransfers.keys.toSet(),
         widget.config.fileTransfers.keys.toSet())) {
@@ -485,7 +498,12 @@ class _MessageListState extends State<MessageList>
     return ConversationNotice.visibleMessages(
         GroupCallRecordMessage.visibleMessages(
             _uploadMessageOrder.apply(visible),
-            LoginStore.shared.loginState.loginUserInfo?.userID ?? ''));
+            // 缓存首帧和来电恢复时，IM 资料可能尚未就绪，与气泡使用同一宿主账号。
+            context
+                    .getInheritedWidgetOfExactType<AppUserAvatarScope>()
+                    ?.accountId ??
+                LoginStore.shared.loginState.loginUserInfo?.userID ??
+                ''));
   }
 
   /// SDK异常不能成为未处理Future；定位或刷新失败保留列表并给出可重试反馈。
@@ -501,6 +519,8 @@ class _MessageListState extends State<MessageList>
           _scrollToMessageAndHighlight(_messages[index].msgID);
           return;
         }
+        // 本机预览只能定位到已缓存窗口中的图片，不建立实时历史请求。
+        if (widget.offlineMessages != null) return;
         await _loadAndNavigateToMessage(
           cursorMessage: target,
           targetMsgID: target.msgID,
@@ -594,7 +614,10 @@ class _MessageListState extends State<MessageList>
 
   /// 为 false 时暂不创建列表，避免初始索引尚未确定就先渲染 index 0。
   bool _isInitialViewportReady = false;
-  GroupInfo? _groupInfo;
+
+  /// 群聊在线时查询通话快照并监听属性变更，离开页面即释放。
+  GroupCallAttributesObserver? _groupCallAttributes;
+
   late AppLocalizedText _atomicLocale;
   final ItemScrollController _itemScrollController = ItemScrollController();
   final ItemPositionsListener _itemPositionsListener =
@@ -661,7 +684,8 @@ class _MessageListState extends State<MessageList>
   /// 重新加载且源消息从加载列表中被整体替换时，我们需要其 `sequence` / `timestamp` 来在回程（`_onBackToQuoteTongueTap`）时重新加载页面。往返完成后清空。
   MessageInfo? _quoteReturnSource;
 
-  Widget? _callStatusWidget;
+  /// 当前群的有效通话属性，是否占用顶部空间还需结合本人的邀请与登录状态。
+  ({String groupId, GroupCallBannerData data})? _callStatus;
 
   static const int _messageAggregationTime = 300;
 
@@ -701,9 +725,7 @@ class _MessageListState extends State<MessageList>
   bool _pendingUnreadCheck =
       false; // Defer tongue display until visibility check
 
-  // @mention tracking for sequential navigation
-  //
-  // @提及跟踪用于顺序导航
+  /// 尚未在当前窗口浏览的提及，按群消息序号提供定位。
   List<GroupAtInfo> _remainingAtInfoList = [];
 
   // ASR display manager for voice-to-text feature
@@ -721,7 +743,6 @@ class _MessageListState extends State<MessageList>
   // 监听器引用以便正确移除
   late final VoidCallback _messageListStateChangedListener;
   late final VoidCallback _scrollListenerCallback;
-  late final VoidCallback _joinedGroupListChangedListener;
 
   // AutomaticKeepAliveClientMixin requires this method to be implemented
   // Returning true indicates that the state is maintained even if the Widget is not in the view.
@@ -846,7 +867,6 @@ class _MessageListState extends State<MessageList>
     // 初始化监听器引用
     _messageListStateChangedListener =
         () => _onMessageListStateChanged(fromSdk: true);
-    _joinedGroupListChangedListener = _onJoinedGroupListChanged;
 
     _messageListStore =
         MessageListStore.create(conversationID: widget.conversationID);
@@ -884,13 +904,15 @@ class _MessageListState extends State<MessageList>
     _notifyEditWindow();
 
     if (widget.conversationID.startsWith(groupConversationIDPrefix)) {
-      // Initial pull for call banner; subsequent attribute pushes arrive via
-      // GroupStore.joinedGroupList (see _onJoinedGroupListChanged).
-      //
-      // 通话横幅的初始拉取；后续属性推送通过 GroupStore.joinedGroupList 到达（见 _onJoinedGroupListChanged）
-      GroupStore.shared.state.joinedGroupList
-          .addListener(_joinedGroupListChangedListener);
-      _loadGroupAttributes();
+      // 进群即查询已有场次，横幅不依赖本端收到通话邀请或加载群列表。
+      final groupId =
+          widget.conversationID.substring(groupConversationIDPrefix.length);
+      if (groupId.isNotEmpty) {
+        final observer = GroupCallAttributesObserver(groupId,
+            (attributes) => _updateCallStatusWidget(groupId, attributes));
+        _groupCallAttributes = observer;
+        unawaited(observer.refresh());
+      }
     }
 
     _initAtMentionTongue();
@@ -924,6 +946,7 @@ class _MessageListState extends State<MessageList>
         .removeListener(_scrollListenerCallback);
     _asrDisplayManager.dispose();
     _translationDisplayManager.dispose();
+    unawaited(_groupCallAttributes?.dispose());
     if (widget.offlineMessages != null) {
       super.dispose();
       return;
@@ -963,10 +986,6 @@ class _MessageListState extends State<MessageList>
     final localListener = _localMessageListener;
     if (localListener != null) {
       _localMessageManager?.removeAdvancedMsgListener(listener: localListener);
-    }
-    if (widget.conversationID.startsWith(groupConversationIDPrefix)) {
-      GroupStore.shared.state.joinedGroupList
-          .removeListener(_joinedGroupListChangedListener);
     }
     _receiptTimer?.cancel();
     super.dispose();
@@ -1247,9 +1266,13 @@ class _MessageListState extends State<MessageList>
         widget.config.isSupportTongue) {
       // 等列表完成布局再处理提及，普通聊天将跳转交给提醒入口。
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !_itemScrollController.isAttached) return;
+        if (!mounted ||
+            !_itemScrollController.isAttached ||
+            _remainingAtInfoList.isEmpty) {
+          return;
+        }
         if (widget.startAtLatest) {
-          // 普通未读按视口另行结算，提及入口在首屏就绪后即可显示。
+          // 普通未读独立结算，提及只在其对应气泡可见后逐条移除。
           _activateAtMentionTongueIfNeeded();
         } else {
           unawaited(_onAtMentionTongueTap());
@@ -1546,6 +1569,11 @@ class _MessageListState extends State<MessageList>
         final sticky = StickyMessageEvent.fromMessage(message);
         if (ConversationNotice.hidesMessage(message, inChatWindow: true) ||
             sticky?.isControl == true) {
+          return;
+        }
+        // 只有当前账号能看到的通话气泡才有资格触发聊天窗口的已读处理。
+        if (CallingMessageDataProvider.isCallMessage(message) &&
+            CallingMessageDataProvider(message, context).excludeFromHistory) {
           return;
         }
         debugPrint('messageList, onReceiveNewMessage: ${message.msgID}');
@@ -2140,25 +2168,56 @@ class _MessageListState extends State<MessageList>
 
     // 宿主消费的是本人的阅读事实，本机历史即使没有请求 SDK 回执也可上报。
     final onVisible = widget.onMessageVisible;
-    final reportVisibility = onVisible != null &&
-        _isInitialViewportReady &&
+    final canReportVisibility = _isInitialViewportReady &&
         widget.initialSelection == null &&
         message.status == MessageStatus.sendSuccess &&
         _isIncomingBubble(message);
+    final reportVisibility = onVisible != null && canReportVisibility;
     final trackReceipt = _shouldTrackVisibility(message);
+    final sequence = message.sequence;
+    final trackMention = canReportVisibility &&
+        _isGroupConversation &&
+        widget.config.isSupportTongue &&
+        sequence != null &&
+        _remainingAtInfoList.any((info) => info.msgSeq == sequence);
 
-    // 可见门槛只判一次；回执和宿主各自处理持久化，菜单仍可测量原气泡。
-    return VisibilityDetector(
-      key: Key('visibility_${message.msgID}'),
-      onVisibilityChanged: trackReceipt || reportVisibility
-          ? (info) {
-              if (!mounted || info.visibleFraction <= 0.5) return;
-              if (trackReceipt) _handleMessageAppear(message);
-              if (reportVisibility) onVisible(message);
-            }
-          : null,
-      child: messageWidget,
-    );
+    // 列表的构建回调来自滚动容器外，只有已挂载的条目能取得自己的滚动视口。
+    return Builder(builder: (itemContext) {
+      final position = trackReceipt
+          ? Scrollable.maybeOf(itemContext, axis: Axis.vertical)?.position
+          : null;
+      return VisibilityDetector(
+        key: Key('visibility_${message.msgID}'),
+        onVisibilityChanged: trackReceipt || reportVisibility || trackMention
+            ? (info) {
+                if (!mounted || !itemContext.mounted) return;
+                final visibleOverHalf = info.visibleFraction > 0.5;
+                // 提及和宿主仍使用消息项过半；超长气泡回执额外按视口判断。
+                if (trackMention && visibleOverHalf) {
+                  _consumeVisibleMention(sequence);
+                }
+                if (trackReceipt &&
+                    (visibleOverHalf ||
+                        _longMessageFillsHalfViewport(info, position))) {
+                  _handleMessageAppear(message);
+                }
+                if (reportVisibility && visibleOverHalf) onVisible(message);
+              }
+            : null,
+        child: messageWidget,
+      );
+    });
+  }
+
+  /// 超出列表视口的消息按实际可见高度判断，恰好达到视口一半也能上报回执。
+  bool _longMessageFillsHalfViewport(
+      VisibilityInfo info, ScrollPosition? position) {
+    if (position == null || !position.hasViewportDimension) return false;
+    final viewportHeight = position.viewportDimension;
+    return viewportHeight > 0 &&
+        info.size.height > viewportHeight &&
+        !info.visibleBounds.isEmpty &&
+        info.visibleBounds.height >= viewportHeight / 2;
   }
 
   /// 系统提示及撤回占位没有可消费的消息气泡。
@@ -2212,6 +2271,13 @@ class _MessageListState extends State<MessageList>
                 .toList(growable: false)
             : null;
 
+    final status = _callStatus;
+    final banner = status != null &&
+            widget.conversationID ==
+                '$groupConversationIDPrefix${status.groupId}'
+        ? status.data
+            .banner(status.groupId, widget.config.callMessageDeviceState)
+        : null;
     final viewport = NotificationListener<ScrollStartNotification>(
       onNotification: (notice) {
         // 仅聊天记录的手动拖动收起键盘，定位和自动滚动不打断输入。
@@ -2220,7 +2286,15 @@ class _MessageListState extends State<MessageList>
         }
         return false;
       },
-      child: _buildViewport(colorsTheme, replies, mediaWindow),
+      child: ListenableBuilder(
+        listenable:
+            banner?.visibilityChanges ?? const AlwaysStoppedAnimation(false),
+        builder: (context, _) {
+          // 消息和未读入口仅为当前账号真正可见的横幅让出空间。
+          return _buildViewport(colorsTheme, replies, mediaWindow,
+              banner?.visibleAccount == null ? null : banner);
+        },
+      ),
     );
     return Expanded(
       child: widget.pageInteractions == null
@@ -2237,6 +2311,7 @@ class _MessageListState extends State<MessageList>
     SemanticColorScheme colorsTheme,
     ChatMessageReplyView? replies,
     List<MessageInfo>? mediaWindow,
+    JoinInGroupCallWidget? banner,
   ) =>
       MessageOverlayAvoider(
         controller: widget.overlayController,
@@ -2253,7 +2328,7 @@ class _MessageListState extends State<MessageList>
                       : ScrollablePositionedList.builder(
                           // 上下留白随消息滚动，避免导航和输入区旁出现固定的空白边。
                           padding: EdgeInsets.only(
-                            top: _callStatusWidget != null ? 70 : 16,
+                            top: banner != null ? 70 : 16,
                             bottom: 8,
                           ),
                           reverse: true,
@@ -2285,12 +2360,12 @@ class _MessageListState extends State<MessageList>
                         ),
                 ),
               ),
-              if (_callStatusWidget != null)
+              if (banner != null)
                 Positioned(
                   top: 8,
                   left: 8,
                   right: 8,
-                  child: _callStatusWidget!,
+                  child: banner,
                 ),
               // Top-right unread messages tongue
               //
@@ -2298,7 +2373,7 @@ class _MessageListState extends State<MessageList>
               if (widget.config.isSupportTongue &&
                   _unreadTongueType == TongueType.unreadMessages)
                 Positioned(
-                  top: _callStatusWidget != null ? 78 : 16,
+                  top: banner != null ? 78 : 16,
                   right: 16,
                   child: MessageTongueWidget(
                     tongueState: TongueState(
@@ -2398,7 +2473,13 @@ class _MessageListState extends State<MessageList>
     }
   }
 
+  /// 保留盖在其他页面下或退到后台时收到的未读，等用户实际返回聊天。
   void _clearUnreadCount() {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (ModalRoute.of(context)?.isCurrent == false ||
+        (lifecycle != null && lifecycle != AppLifecycleState.resumed)) {
+      return;
+    }
     ConversationListStore conversationListStore =
         ConversationListStore.create();
     conversationListStore.clearConversationUnreadCount(
@@ -2406,6 +2487,18 @@ class _MessageListState extends State<MessageList>
   }
 
   // ==================== Tongue (小舌头) ====================
+
+  /// 消费当前前台聊天中实际看到的提及，屏外和后台消息继续保留。
+  void _consumeVisibleMention(int sequence) {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (ModalRoute.of(context)?.isCurrent == false ||
+        (lifecycle != null && lifecycle != AppLifecycleState.resumed)) {
+      return;
+    }
+    if (!_remainingAtInfoList.any((info) => info.msgSeq == sequence)) return;
+    _remainingAtInfoList.removeWhere((info) => info.msgSeq == sequence);
+    _activateAtMentionTongueIfNeeded();
+  }
 
   /// 撤回只移除仍未消费的提及，避免与 SDK 回调重复扣减。
   void _removeRevokedMention(String id) {
@@ -2820,18 +2913,23 @@ class _MessageListState extends State<MessageList>
 
   /// 将右下按钮对准剩余最早的提及，消费完后恢复普通的返回入口。
   void _activateAtMentionTongueIfNeeded() {
-    if (_remainingAtInfoList.isEmpty) {
-      setState(() {
-        _tongueType = _computeTongueType();
-      });
-      return;
-    }
-
-    final nextAt = _remainingAtInfoList.first;
+    final nextAt = _remainingAtInfoList.firstOrNull;
     setState(() {
-      _atMessageSeq = nextAt.msgSeq;
-      _atMentionText = _getAtMentionTextForType(nextAt.atType);
-      _tongueType = TongueType.atMention;
+      _atMessageSeq = nextAt?.msgSeq;
+      _atMentionText =
+          nextAt == null ? null : _getAtMentionTextForType(nextAt.atType);
+      // 浏览引用原文时仍保留返回引用的入口，最新位置无需返回底部提示。
+      if (_tongueType == TongueType.backToQuote) return;
+      if (nextAt == null &&
+          _newMessageCount == 0 &&
+          isAtConversationLatest(
+            isAtLoadedWindowBottom: _isUserAtBottom(),
+            hasNewerMessages: _messageListStore.state.hasNewerMessages.value,
+          )) {
+        _tongueType = TongueType.none;
+      } else {
+        _tongueType = _computeTongueType();
+      }
     });
   }
 
@@ -3579,68 +3677,16 @@ class _MessageListState extends State<MessageList>
   String _getTimeString(int timestamp) =>
       MessageUtil.formatMessageTime(timestamp, context);
 
-  Future<void> _loadGroupAttributes() async {
-    final groupId =
-        widget.conversationID.replaceFirst(groupConversationIDPrefix, '');
-    final result = await GroupStore.shared.getGroupInfo(groupID: groupId);
-    if (result.isSuccess && result.groupInfo != null && mounted) {
-      // Prefer the joinedGroupList entry (same instance attribute pushes mutate)
-      // so the call banner stays in sync with subsequent _onGroupAttributeChanged.
-      //
-      // 优先使用 joinedGroupList 条目（相同实例属性会推动变更），这样通话横幅会与后续 _onGroupAttributeChanged 保持同步。
-      final list = GroupStore.shared.state.joinedGroupList.value;
-      GroupInfo? fromList;
-      for (final g in list) {
-        if (g.groupID == groupId) {
-          fromList = g;
-          break;
-        }
-      }
-      setState(() {
-        _groupInfo = fromList ?? result.groupInfo;
-      });
-      _updateCallStatusWidget();
+  /// 更新本群横幅；通话属性清空后一起释放横幅占用的顶部空间。
+  void _updateCallStatusWidget(
+      String groupId, Map<String, String>? groupAttributes) {
+    if (!mounted ||
+        widget.conversationID != '$groupConversationIDPrefix$groupId') {
+      return;
     }
-  }
-
-  /// Sync call banner when GroupStore pushes group attribute / profile updates
-  /// (e.g. in-group call start / end while this chat page is already open).
-  ///
-  /// 当 GroupStore 推送群组属性/资料更新时同步通话横幅（例如在群内通话开始/结束时，此聊天页面已打开）。
-  void _onJoinedGroupListChanged() {
-    if (!mounted) return;
-    final groupId =
-        widget.conversationID.replaceFirst(groupConversationIDPrefix, '');
-    final list = GroupStore.shared.state.joinedGroupList.value;
-    GroupInfo? updated;
-    for (final g in list) {
-      if (g.groupID == groupId) {
-        updated = g;
-        break;
-      }
-    }
-    if (updated == null) return;
-    _groupInfo = updated;
-    _updateCallStatusWidget();
-  }
-
-  void _updateCallStatusWidget() {
-    if (_groupInfo == null) return;
-
-    final groupId =
-        widget.conversationID.replaceFirst(groupConversationIDPrefix, '');
-    final groupAttributes = _groupInfo!.groupAttributes;
-
-    debugPrint('_updateCallStatusWidget: $groupAttributes');
-
-    final callWidget =
-        CallUIExtension.getJoinInGroupCallWidget(groupId, groupAttributes);
-
-    if (mounted) {
-      setState(() {
-        _callStatusWidget = callWidget is SizedBox ? null : callWidget;
-      });
-    }
+    final data = CallUIExtension.parseGroupCallData(groupAttributes);
+    setState(() =>
+        _callStatus = data == null ? null : (groupId: groupId, data: data));
   }
 
   // ==================== readReceipt ====================

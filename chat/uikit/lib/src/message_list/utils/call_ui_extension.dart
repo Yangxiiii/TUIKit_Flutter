@@ -2,9 +2,30 @@ import 'dart:convert';
 
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:tencent_chat_uikit/src/message_list/widgets/join_in_group_call_widget.dart';
+import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
+import 'calling_message_data_provider.dart' show CallMessageDeviceState;
 
-/// 腾讯群属性中的有效通话快照，只用于展示和传递真实 callId。
+/// 按原始群 ID 查询发起时的占用状态。查询失败返回空值，调用方需提示重试。
+Future<bool?> queryHasActiveGroupCall(String groupId) async {
+  try {
+    // 横幅可能因账号未受邀而隐藏，发起前以腾讯群属性为准，最多等待五秒。
+    final result = await TencentImSDKPlugin.v2TIMManager
+        .getGroupManager()
+        .getGroupAttributes(
+          groupID: groupId,
+          keys: const [CallUIExtension.groupCallAttributeKey],
+        )
+        .timeout(const Duration(seconds: 5));
+    if (result.code != 0) return null;
+    return CallUIExtension.hasActiveGroupCall(groupId, result.data);
+  } on Object {
+    return null;
+  }
+}
+
+/// 腾讯群属性中的有效通话快照，供占用判断及加入横幅使用。
 final class GroupCallBannerData {
   const GroupCallBannerData(
       {required this.callId, required this.mediaType, required this.userIds});
@@ -17,29 +38,74 @@ final class GroupCallBannerData {
 
   /// 群属性中的参与者顺序；去重后至少两人才展示仍可加入的场次。
   final List<String> userIds;
+
+  /// 使用当前聊天配置的设备状态创建横幅，宿主替换监听源后按新的邀请记录判断。
+  JoinInGroupCallWidget banner(String groupId,
+          ValueListenable<CallMessageDeviceState>? deviceState) =>
+      JoinInGroupCallWidget(
+          userIDs: userIds,
+          mediaType: mediaType,
+          groupId: groupId,
+          callId: callId,
+          deviceState: deviceState);
 }
 
-/// 将腾讯维护的群属性转换为横幅，不写入群属性或生成新的邀请信令。
+/// 解析腾讯维护的群通话属性，并为有效场次构建加入横幅。
 abstract final class CallUIExtension {
+  /// 腾讯用于保存当前群通话快照的群属性键。
+  static const groupCallAttributeKey = 'inner_attr_kit_info';
+
   /// 属性缺失、过期为单人或结构非法时隐藏横幅，不留下可点击的无效入口。
   static Widget getJoinInGroupCallWidget(
-      String groupId, Map<String, String>? groupAttributes) {
+      String groupId, Map<String, String>? groupAttributes,
+      {ValueListenable<CallMessageDeviceState>? deviceState}) {
     final data = parseGroupCallData(groupAttributes);
     if (groupId.trim().isEmpty || data == null) return const SizedBox.shrink();
-    return JoinInGroupCallWidget(
-      userIDs: data.userIds,
-      mediaType: data.mediaType,
-      groupId: groupId,
-      callId: data.callId,
-    );
+    return data.banner(groupId, deviceState);
   }
 
-  /// 解析第三方动态群属性协议；字段不符合当前已知契约时不推断媒体或用户。
-  ///
-  /// 该载荷由腾讯维护且不属于项目 DTO，必须手工校验动态 JSON 边界。
+  /// 判断本群是否已有有效场次，兼容只提供房间号的旧版群属性。
+  static bool hasActiveGroupCall(
+      String groupId, Map<String, String>? attributes) {
+    final call = _readCallAttributes(attributes);
+    if (call == null) return false;
+    final reportedGroup = call.fields['group_id'];
+    if (reportedGroup != null &&
+        reportedGroup != '' &&
+        reportedGroup != groupId) {
+      return false;
+    }
+    // 占用只需确认场次和成员；缺少媒体类型的场次仍占用，但不能用来展示加入横幅。
+    return _readId(call.fields['call_id']) != null ||
+        switch (call.fields['room_id']) {
+          int id => id > 0,
+          String id => id != '0' && _readId(id) != null,
+          _ => false,
+        };
+  }
+
+  /// 加入横幅要求真实 callId 和已知媒体类型，沿用原有展示及跳转条件。
   static GroupCallBannerData? parseGroupCallData(
       Map<String, String>? attributes) {
-    final raw = attributes?['inner_attr_kit_info'];
+    final call = _readCallAttributes(attributes);
+    if (call == null) return null;
+    final callId = _readId(call.fields['call_id']);
+    final mediaType = switch (call.fields['call_media_type']) {
+      'audio' => CallMediaType.audio,
+      'video' => CallMediaType.video,
+      _ => null,
+    };
+    if (callId == null || mediaType == null) return null;
+    return GroupCallBannerData(
+        callId: callId, mediaType: mediaType, userIds: call.userIds);
+  }
+
+  /// 解析第三方动态群属性，校验业务类型及去重后的有效成员。
+  ///
+  /// 该载荷由腾讯维护且不属于项目 DTO，必须手工校验动态 JSON 边界。
+  static ({Map<String, dynamic> fields, List<String> userIds})?
+      _readCallAttributes(Map<String, String>? attributes) {
+    final raw = attributes?[groupCallAttributeKey];
     if (raw == null || raw.isEmpty) return null;
     try {
       final decoded = jsonDecode(raw);
@@ -47,35 +113,24 @@ abstract final class CallUIExtension {
           decoded['business_type'] != 'callkit') {
         return null;
       }
-      final callId = decoded['call_id'];
       final users = decoded['user_list'];
-      final mediaType = switch (decoded['call_media_type']) {
-        'audio' => CallMediaType.audio,
-        'video' => CallMediaType.video,
-        _ => null,
-      };
-      if (callId is! String ||
-          callId.trim().isEmpty ||
-          callId != callId.trim() ||
-          mediaType == null ||
-          users is! List) {
-        return null;
-      }
+      if (users is! List) return null;
       // 不把数字或对象转成用户 ID；重复条目不增加人数。
       final ids = <String>{};
       for (final entry in users) {
         if (entry is! Map<String, dynamic>) return null;
-        final id = entry['userid'];
-        if (id is! String || id.trim().isEmpty || id != id.trim()) return null;
+        final id = _readId(entry['userid']);
+        if (id == null) return null;
         ids.add(id);
       }
       if (ids.length < 2) return null;
-      return GroupCallBannerData(
-          callId: callId,
-          mediaType: mediaType,
-          userIds: List.unmodifiable(ids));
+      return (fields: decoded, userIds: List.unmodifiable(ids));
     } on FormatException {
       return null;
     }
   }
+
+  /// 第三方通话 ID 和用户 ID 都应是无首尾空格的非空字符串。
+  static String? _readId(Object? value) =>
+      value is String && value.isNotEmpty && value == value.trim() ? value : null;
 }

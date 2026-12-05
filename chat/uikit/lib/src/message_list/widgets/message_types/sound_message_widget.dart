@@ -14,7 +14,7 @@ import '../../utils/asr_display_manager.dart';
 import '../../utils/voice_message_media.dart';
 import '../message_actions_scope.dart';
 
-/// 群聊与单聊共用语音气泡和识别入口，播放状态由共享播放器协调。
+/// 聊天和合并记录共用语音气泡，播放状态由共享播放器协调。
 class SoundMessageWidget extends StatefulWidget {
   /// 腾讯消息模型，音频时长按秒读取，ASR沿用SDK缓存。
   final MessageInfo message;
@@ -52,7 +52,7 @@ class SoundMessageWidget extends StatefulWidget {
   /// 点击转换时交给气泡统一动作入口，不在展示组件另起识别请求。
   final VoidCallback? onConvertToText;
 
-  /// 合并转发详情沿用紧凑布局，语音识别入口只在聊天窗口展示。
+  /// 合并记录复用主气泡，未播放红点和识别入口属于实时聊天。
   final bool isInMergedDetailView;
 
   /// 可选的语音气泡底色；未提供时沿用收发方向的主题色。
@@ -98,12 +98,12 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
       widget.conversationID?.startsWith('c2c_') == true ||
       widget.message.conversationType == ConversationType.c2c;
 
-  /// 两种聊天窗口采用同一主气泡，合并转发详情继续用原布局。
+  /// 合并记录即使缺少原会话类型，也采用聊天窗口的主气泡。
   bool get _usesChatVoiceBubble =>
-      !widget.isInMergedDetailView &&
-      (_isC2C ||
-          widget.conversationID?.startsWith('group_') == true ||
-          widget.message.conversationType == ConversationType.group);
+      widget.isInMergedDetailView ||
+      _isC2C ||
+      widget.conversationID?.startsWith('group_') == true ||
+      widget.message.conversationType == ConversationType.group;
 
   bool get _isPlaying => _audioPlayer.isPlaying;
   Duration get _currentPosition =>
@@ -138,8 +138,9 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
         }
       },
     ));
-    // 确定性预览不触发SDK；在线会话从腾讯本地消息恢复播放标记。
-    if (_usesChatVoiceBubble &&
+    // 只从在线聊天的本地消息恢复未播放红点，记录页没有这项状态。
+    if (!widget.isInMergedDetailView &&
+        _usesChatVoiceBubble &&
         !widget.isSelf &&
         LoginStore.shared.loginState.loginStatus == LoginStatus.logined) {
       final id = widget.message.msgID;
@@ -280,7 +281,8 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
     final height = math.max(40.0, label.height + 16);
     final converting =
         widget.asrDisplayManager?.isConverting(widget.message.msgID) ?? false;
-    final showConvert = !widget.isSelf &&
+    final showConvert = !widget.isInMergedDetailView &&
+        !widget.isSelf &&
         !_expired &&
         !converting &&
         (payload?.asrText?.isEmpty ?? true) &&
@@ -289,7 +291,7 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
     final bubble = _voiceBubble(colors, duration, width, height, labelStyle);
     return Row(mainAxisSize: MainAxisSize.min, children: [
       bubble,
-      if (!widget.isSelf && !_played)
+      if (!widget.isInMergedDetailView && !widget.isSelf && !_played)
         Padding(
             padding: const EdgeInsets.only(left: 8),
             child: Semantics(
@@ -303,8 +305,9 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
         Padding(
             padding: const EdgeInsets.only(left: 8),
             child: Semantics(
-                identifier:
-                    'chat.voice.${_expired ? 'expired' : 'convert'}.${widget.message.msgID}',
+                identifier: widget.isInMergedDetailView
+                    ? null
+                    : 'chat.voice.${_expired ? 'expired' : 'convert'}.${widget.message.msgID}',
                 button: showConvert,
                 child: GestureDetector(
                   onTap: showConvert ? widget.onConvertToText : null,
@@ -327,7 +330,10 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
   Widget _voiceBubble(AppColorScheme colors, int duration, double width,
       double height, TextStyle labelStyle) {
     return Semantics(
-        identifier: 'chat.voice.bubble.${widget.message.msgID}',
+        // 记录页的播放动作随语义合并，沿用外层消息行的稳定标识。
+        identifier: widget.isInMergedDetailView
+            ? null
+            : 'chat.voice.bubble.${widget.message.msgID}',
         button: true,
         label: '$duration秒语音',
         child: GestureDetector(
@@ -356,9 +362,8 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 16),
                     child: Row(
-                      textDirection: widget.isSelf
-                          ? TextDirection.rtl
-                          : TextDirection.ltr,
+                      textDirection:
+                          widget.isSelf ? TextDirection.rtl : TextDirection.ltr,
                       children: [
                         if (_isDownloading)
                           SizedBox(
@@ -369,7 +374,8 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
                         else
                           AnimatedOpacity(
                               opacity: _isPlaying &&
-                                      (_audioPlayer.getCurrentPosition() ~/ 250).isOdd
+                                      (_audioPlayer.getCurrentPosition() ~/ 250)
+                                          .isOdd
                                   ? .45
                                   : 1,
                               duration: const Duration(milliseconds: 180),

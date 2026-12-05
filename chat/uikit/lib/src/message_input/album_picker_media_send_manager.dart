@@ -1,12 +1,12 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:atomic_x_core/atomicxcore.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:tencent_chat_uikit/src/message_input/utils/image_size_reader.dart';
 import 'package:tuikit_atomic_x/album_picker/album_picker.dart';
 import 'chat_media_sender.dart';
+import 'utils/album_video_snapshot.dart';
 
 /// 将相册预览占位、导出失败和可发送文件交给当前会话。
 abstract class AlbumPickerMediaSendListener {
@@ -137,7 +137,7 @@ class AlbumPickerMediaSendManager {
     final supplied = media.videoThumbnailPath;
     final thumbnail = supplied != null && supplied.isNotEmpty
         ? supplied
-        : await _generateBlackSnapshot();
+        : await loadAlbumVideoSnapshot();
     if (thumbnail.isEmpty) return;
     if (media.mediaType == AlbumMediaType.video) {
       placeholder.messagePayload =
@@ -240,7 +240,7 @@ class AlbumPickerMediaSendManager {
     } else {
       var thumbnail = media.videoThumbnailPath ?? '';
       if (!direct && thumbnail.isEmpty) {
-        thumbnail = await _generateBlackSnapshot();
+        thumbnail = await loadAlbumVideoSnapshot();
       }
       // SDK 创建发送中的气泡前就带上封面尺寸，避免先按默认横屏宽度绘制。
       final size = direct ? null : await ImageSizeReader.read(thumbnail);
@@ -295,31 +295,6 @@ class AlbumPickerMediaSendManager {
         nickname: user?.nickname,
       ),
     );
-  }
-
-  String? _cachedBlackSnapshotPath;
-
-  Future<String> _generateBlackSnapshot() async {
-    if (_cachedBlackSnapshotPath != null &&
-        File(_cachedBlackSnapshotPath!).existsSync()) {
-      return _cachedBlackSnapshotPath!;
-    }
-    final recorder = ui.PictureRecorder();
-    final canvas = Canvas(recorder);
-    canvas.drawRect(
-      const Rect.fromLTWH(0, 0, 320, 240),
-      Paint()..color = Colors.black,
-    );
-    final picture = recorder.endRecording();
-    final image = await picture.toImage(320, 240);
-    final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-    if (byteData == null) return '';
-    final bytes = byteData.buffer.asUint8List();
-    final dir = Directory.systemTemp;
-    final file = File('${dir.path}/album_picker_black_snapshot.png');
-    await file.writeAsBytes(bytes);
-    _cachedBlackSnapshotPath = file.path;
-    return file.path;
   }
 }
 

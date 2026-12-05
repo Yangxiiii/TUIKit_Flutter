@@ -1,4 +1,3 @@
-import 'package:app_ui/app_ui.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
 import 'package:markdown/markdown.dart' as md;
@@ -21,14 +20,13 @@ TextStyle richContentMarkdownStyle(TextStyle base, Iterable<String> markers) {
   );
 }
 
-/// 两处展示共用的行内样式转换；compact 仅压缩块布局、替换媒体和本地化摘要表情。
+/// 正文与摘要共用的行内样式转换；传入摘要图片标签时压缩块布局和表情。
 /// 链接识别器由聊天组件创建并释放，列表不传入以保留整行点击行为。
 /// 气泡传入链接色时只着色，外层显式格式继续继承。
 TextSpan richContentMarkdownSpan(
-  BuildContext context,
   md.Node node,
   TextStyle style, {
-  bool compact = false,
+  String? compactImageLabel,
   Color? linkColor,
   GestureRecognizer? Function(String? href)? linkRecognizer,
   GestureRecognizer? inheritedRecognizer,
@@ -36,13 +34,14 @@ TextSpan richContentMarkdownSpan(
           String text, TextStyle style, GestureRecognizer? inherited)?
       mentionSpan,
 }) {
+  final compact = compactImageLabel != null;
   if (node is! md.Element) {
     final mentioned =
         mentionSpan?.call(node.textContent, style, inheritedRecognizer);
     if (mentioned != null) return mentioned;
     final text = compact
-        ? EmojiManager.createLocalizedStringFromEmojiCodes(
-            context, singleLineConversationPreview(node.textContent))
+        ? EmojiManager.previewText(
+            singleLineConversationPreview(node.textContent))
         : node.textContent;
     final hasEmoji = !compact && EmojiManager.tokenPattern.hasMatch(text);
     return TextSpan(
@@ -56,10 +55,7 @@ TextSpan richContentMarkdownSpan(
   }
   if (node.tag == 'img') {
     return TextSpan(
-        text: compact
-            ? AppLocalization.of(context).messageTypeImage
-            : node.attributes['alt'] ?? '',
-        style: style);
+        text: compactImageLabel ?? node.attributes['alt'] ?? '', style: style);
   }
   if (node.tag == 'br') return TextSpan(text: compact ? ' ' : '\n');
 
@@ -106,8 +102,8 @@ TextSpan richContentMarkdownSpan(
       if (index > 0 && separator.isNotEmpty) TextSpan(text: separator),
       if (compact && isList)
         TextSpan(text: node.tag == 'ul' ? '• ' : '${start + index}. '),
-      richContentMarkdownSpan(context, child, nodeStyle,
-          compact: compact,
+      richContentMarkdownSpan(child, nodeStyle,
+          compactImageLabel: compactImageLabel,
           linkColor: linkColor,
           linkRecognizer: linkRecognizer,
           inheritedRecognizer: recognizer,

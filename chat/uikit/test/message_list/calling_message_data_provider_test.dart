@@ -207,6 +207,7 @@ void main() {
         AppLocalization.of(page).callEndedTheCall);
     expect(parse(2, {}).protocolType, CallProtocolType.cancel);
     expect(parse(5, {}).protocolType, CallProtocolType.timeout);
-    expect(parse(2, {}).content, isNot(parse(5, {}).content));
+    expect(parse(2, {}).conversationPreview(), '[语音通话] 对方已取消');
+    expect(parse(5, {}).conversationPreview(), '[语音通话] 未接听');
   });
 }

@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:atomic_x_core/atomicxcore.dart';
 
+import 'announcement_html.dart';
 import 'rich_content_message.dart';
 
 /// 从当前群会话的自定义消息读取公告卡片，供消息行和会话摘要共用。
@@ -74,20 +75,22 @@ final class GroupAnnouncementMessage {
     }
   }
 
-  /// 将公告内容块整理为带媒体标记的纯文本，首选内容不可用时解析备用字段。
+  /// 将公告图文块或 HTML 整理为带媒体标记的纯文本，首选内容不可用时解析备用字段。
   static String formatSummary(String? value, {String? fallback}) =>
       _readSummary(value) ?? _readSummary(fallback) ?? '公告内容暂无法显示';
 
+  /// 保留历史纯文本摘要；结构化内容和后台 HTML 提取可见文字。
   static String? _readSummary(String? value) {
     if (value == null) return null;
     final text = value.trim();
     // 识别内容块数组，同时保留旧摘要中单独出现的「[图片]」等文本。
     final isStructured =
         text.startsWith('{') || RegExp(r'^\[\s*(?:\{|\[|\]|")').hasMatch(text);
-    if (!isStructured) return text.isEmpty ? null : value;
-
-    // 降级时不把 JSON 显示给用户，优先回到消息自带的摘要。
-    final parsed = RichContentMessage.tryParse(text, allowBareBlocks: true);
+    // 异常 JSON 或空 HTML 回到备用摘要，避免显示协议内容和编辑器空段。
+    final parsed = isStructured
+        ? RichContentMessage.tryParse(text, allowBareBlocks: true)
+        : parseAnnouncementHtml(text);
+    if (parsed == null && !isStructured) return text.isEmpty ? null : value;
     final preview =
         parsed?.plainTextForForward.replaceAll(RegExp(r'\s+'), ' ').trim();
     return preview == null || preview.isEmpty ? null : preview;

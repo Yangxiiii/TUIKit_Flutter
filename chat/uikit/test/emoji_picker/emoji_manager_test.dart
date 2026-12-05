@@ -147,12 +147,11 @@ void main() {
     expect(RecentEmojiManager.getEmojiPath('[TUIEmoji_Smile]'), isNull);
     // 富文本叶子节点与普通正文读取相同目录，摘要仅显示名称。
     final nodes = parseRichContentMarkdown('**$source**');
-    final rich =
-        richContentMarkdownSpan(context, nodes.first, const TextStyle());
+    final rich = richContentMarkdownSpan(nodes.first, const TextStyle());
     expect(_images(rich), hasLength(1));
     final compact = richContentMarkdownSpan(
-        context, nodes.first, const TextStyle(),
-        compact: true);
+        nodes.first, const TextStyle(),
+        compactImageLabel: '[图片]');
     expect(compact.toPlainText(), contains('[微笑]乙[TUIEmoji_Smile]'));
   });
 

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:app_core/app_core.dart';
 import 'package:flutter/widgets.dart';
@@ -5,13 +7,27 @@ import '../../emoji_picker/emoji_picker_model.dart';
 import '../message_edit_config.dart';
 import 'message_tooltip.dart';
 
-/// 把聊天页的编辑、置顶面板编排及删除结果回调交给气泡，展示组件不直接调用业务服务。
+/// 接收消息、气泡避让锚点及允许的动作，面板关闭时结束。
+typedef ShowMessageActions = FutureOr<void> Function(MessageInfo, GlobalKey,
+    BuildContext?, List<MessageMenuItem>, void Function(EmojiPickerModelItem)?);
+
+/// 展示正文选区菜单，面板上滑时通过回调清除当前气泡的选区。
+typedef ShowMessageSelectionActions = FutureOr<void> Function(
+    MessageInfo message,
+    GlobalKey anchor,
+    BuildContext? bubbleContent,
+    List<MessageMenuItem> items,
+    void Function(EmojiPickerModelItem)? reaction,
+    VoidCallback clearSelection);
+
+/// 向气泡提供聊天页的普通操作面板、正文选区面板及消息变更回调。
 class MessageActionsScope extends InheritedWidget {
   const MessageActionsScope({
     super.key,
     required this.config,
     required this.showActions,
     required this.onMessagesChanged,
+    this.showSelectionActions,
     this.onMessagesDeleted,
     this.enableSuccessfulDelete = false,
     this.actionGuard,
@@ -21,9 +37,11 @@ class MessageActionsScope extends InheritedWidget {
   /// 当前宿主允许的编辑能力及SDK派生标识。
   final ChatMessageEditConfig? config;
 
-  /// 由聊天页展示底部面板，使用气泡自身的布局上下文判断遮挡；回应沿用原有 SDK 回调。
-  final void Function(MessageInfo, GlobalKey, BuildContext?,
-      List<MessageMenuItem>, void Function(EmojiPickerModelItem)?) showActions;
+  /// 展示底部面板并在关闭后结束。气泡布局上下文供面板避让使用。
+  final ShowMessageActions showActions;
+
+  /// 手指仍按在正文时展示面板，已开始的拖选手势需要继续接收事件。
+  final ShowMessageSelectionActions? showSelectionActions;
 
   /// SDK列表完成更新后检查当前编辑目标并批量派生附加数据。
   final ValueChanged<List<MessageInfo>> onMessagesChanged;

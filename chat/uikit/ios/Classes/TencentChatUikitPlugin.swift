@@ -24,6 +24,11 @@ public class TencentChatUikitPlugin: NSObject, FlutterPlugin {
     )
     let instance = TencentChatUikitPlugin()
     registrar.addMethodCallDelegate(instance, channel: channel)
+    let videoFrameChannel = FlutterMethodChannel(
+      name: "tencent_chat_uikit/video_frame",
+      binaryMessenger: registrar.messenger()
+    )
+    registrar.addMethodCallDelegate(instance, channel: videoFrameChannel)
 
     instance.videoRecorder = AtomicVideoRecorderPlugin(registrar: registrar)
     instance.audioRecorder = AtomicAudioRecorderPlugin(registrar: registrar)
@@ -36,6 +41,8 @@ public class TencentChatUikitPlugin: NSObject, FlutterPlugin {
     switch call.method {
     case "getPlatformVersion":
       result("iOS " + UIDevice.current.systemVersion)
+    case "readFirstFrame":
+      readRemoteVideoFrame(call.arguments as? String, result: result)
     case "canPlayLocalVideo":
       guard let path = call.arguments as? String, !path.isEmpty else {
         result(false)
@@ -59,6 +66,30 @@ public class TencentChatUikitPlugin: NSObject, FlutterPlugin {
       result(data.flatMap { String(data: $0, encoding: .utf8) })
     default:
       result(FlutterMethodNotImplemented)
+    }
+  }
+
+  /// 原生异步读取 HTTP(S) 视频首帧，并在主线程向 Flutter 返回缩小后的 JPEG。
+  private func readRemoteVideoFrame(_ source: String?, result: @escaping FlutterResult) {
+    guard let source = source, let url = URL(string: source),
+          let scheme = url.scheme, ["http", "https"].contains(scheme),
+          let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else {
+      result(nil)
+      return
+    }
+    let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+    generator.appliesPreferredTrackTransform = true
+    generator.maximumSize = CGSize(width: 512, height: 512)
+    generator.requestedTimeToleranceBefore = .zero
+    generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: .zero)]) {
+      [generator] _, frame, _, status, _ in
+      // 持有生成器直到回调完成，避免异步取帧提前取消。
+      let data = withExtendedLifetime(generator) {
+        status == .succeeded ? frame.flatMap { UIImage(cgImage: $0).jpegData(compressionQuality: 0.85) } : nil
+      }
+      DispatchQueue.main.async {
+        result(data.map { FlutterStandardTypedData(bytes: $0) })
+      }
     }
   }
 

@@ -54,7 +54,7 @@ abstract final class GroupCallRecordMessage {
     if (record == null || !record.participantIds.contains(viewerId)) {
       return null;
     }
-    if (record.reporterId != viewerId) {
+    if (record.reporterId != viewerId && !record.isAttendance) {
       final outcome = _outcomeForViewer(record, viewerId);
       // 正常结束和中断都等本人上报，保留原气泡直至收到可展示的终态。
       if (outcome == GroupCallRecordOutcome.completed ||
@@ -78,6 +78,26 @@ abstract final class GroupCallRecordMessage {
             pair.contains(message.to)
         ? record
         : null;
+  }
+
+  /// 仅真实主叫发给本人的临时多人响铃推动单聊，旧协议缺少请求标识时按消息去重。
+  static String? incomingDirectStartKey(MessageInfo message, String viewerId) {
+    if (message.conversationType != ConversationType.c2c ||
+        message.status != MessageStatus.sendSuccess ||
+        message.msgID.isEmpty ||
+        message.isSentBySelf ||
+        viewerId.isEmpty ||
+        viewerId == message.to ||
+        message.from.userID != message.to) {
+      return null;
+    }
+    final record = fromMessage(message, viewerId);
+    final legacy = record == null ? startFromMessage(message, viewerId) : null;
+    if (record?.isStarted != true && legacy == null) return null;
+    final attempt = record?.attemptId ?? legacy?.attemptId;
+    return attempt == null
+        ? message.msgID
+        : jsonEncode(['attempt', message.to, attempt]);
   }
 
   /// 判断终态是否应覆盖当前会话摘要里的发起气泡，兼容升级前的发起协议。
@@ -176,6 +196,8 @@ abstract final class GroupCallRecordMessage {
   /// 同场以查看者自己的真实结果优先，再比较同一报告人的版本和时间。
   static bool _prefer(
       GroupCallRecordData next, GroupCallRecordData old, String viewerId) {
+    // 新协议由主叫维护同一条参会记录，覆盖旧版本可能已经写入的本人结果。
+    if (next.isAttendance != old.isAttendance) return next.isAttendance;
     final own = next.reporterId == viewerId;
     final previousOwn = old.reporterId == viewerId;
     if (own != previousOwn) return own;
@@ -191,10 +213,11 @@ abstract final class GroupCallRecordMessage {
     return next.endedAtMs > old.endedAtMs;
   }
 
-  /// 为经过展示校验的聊天气泡和会话摘要生成文案，时长只使用本人报告。
+  /// 参会消息仅向对应成员展示其累计时长，其他消息沿用本人报告。
   static String content(GroupCallRecordData record, String viewerId) {
     final caller = record.callerId == viewerId;
-    final own = record.reporterId == viewerId;
+    final own = record.reporterId == viewerId ||
+        (record.isAttendance && record.calleeId == viewerId);
     final outcome = _outcomeForViewer(record, viewerId);
     // 历史记录保留累计时长，并按文档补足小时位。
     final duration = Duration(seconds: record.durationSeconds);
@@ -206,6 +229,7 @@ abstract final class GroupCallRecordMessage {
     return switch (outcome) {
       GroupCallRecordOutcome.cancelled => caller ? '已取消' : '对方已取消',
       GroupCallRecordOutcome.started => '发起通话',
+      GroupCallRecordOutcome.joined => '已接听',
       GroupCallRecordOutcome.unanswered => caller ? '无人接听' : '未接听',
       GroupCallRecordOutcome.rejected => caller ? '对方已拒绝' : '已拒绝',
       GroupCallRecordOutcome.otherDeviceAccepted => caller ? '已接听' : '已在其它设备接听',

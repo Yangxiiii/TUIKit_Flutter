@@ -15,6 +15,7 @@ import '../../../common/utils/chat_http_links.dart';
 import '../message_actions_scope.dart';
 import 'chat_link_preview_list.dart';
 import 'chat_mention_span.dart';
+import 'message_text_selection.dart';
 
 typedef BackgroundBuilder = Widget Function(Widget child);
 
@@ -34,6 +35,9 @@ class TextMessageWidget extends StatefulWidget {
 
   /// 长按操作由外层消息菜单处理。
   final VoidCallback? onLongPress;
+
+  /// 可复制正文的长按入口，带引用的正文也使用完整消息的菜单。
+  final MessageSelectionMenu? onTextSelectionMenu;
 
   /// 供菜单定位与高亮复用的正文气泡锚点。
   final GlobalKey? bubbleKey;
@@ -61,6 +65,7 @@ class TextMessageWidget extends StatefulWidget {
     required this.config,
     this.onTap,
     this.onLongPress,
+    this.onTextSelectionMenu,
     this.bubbleKey,
     this.backgroundBuilder,
     this.contentBuilder,
@@ -222,22 +227,27 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
       enableReadReceipt: widget.config.enableReadReceipt,
       isInMergedDetailView: widget.isInMergedDetailView,
     );
+    Widget body = widget.contentBuilder?.call(style) ??
+        _buildTextContent(
+            colors, style, text, mentions, highlightedUserId, hasPreview);
+    // 只让正文参与选区，气泡内的时间、回执和链接预览继续处理各自的手势。
+    final menu = widget.onTextSelectionMenu;
+    final platform = Theme.of(context).platform;
+    if (body is ExtendedText &&
+        menu != null &&
+        text.isNotEmpty &&
+        supportsMessageTextSelection(platform)) {
+      body = MessageTextSelection(
+        key: ValueKey((widget.message.msgID, text)),
+        onOpenMenu: menu,
+        child: body,
+      );
+    }
     return Row(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.end,
       children: [
-        Flexible(
-          // 通话记录复用外框和状态栏，正文沿用自己的图标与文案。
-          child: widget.contentBuilder?.call(style) ??
-              _buildTextContent(
-                colors,
-                style,
-                text,
-                mentions,
-                highlightedUserId,
-                hasPreview,
-              ),
-        ),
+        Flexible(child: body),
         if (indicators.isNotEmpty) ...[
           const SizedBox(width: 8),
           ...indicators,
@@ -320,7 +330,7 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
             textStyle: style));
       }
       if (edited) {
-        children.add(TextSpan(text: ' (已编辑)', style: editedStyle));
+        children.add(ChatDisplayOnlySpan(text: ' (已编辑)', style: editedStyle));
       }
       return ExtendedText.rich(TextSpan(children: children), style: style);
     }
@@ -333,7 +343,7 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
     return ExtendedText.rich(
         TextSpan(children: [
           builder.build(content, textStyle: style),
-          TextSpan(text: ' (已编辑)', style: editedStyle),
+          ChatDisplayOnlySpan(text: ' (已编辑)', style: editedStyle),
         ]),
         style: style);
   }

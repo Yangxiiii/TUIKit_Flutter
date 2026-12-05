@@ -618,52 +618,29 @@ class ExtendedEditableTextState extends _EditableTextState {
       return TextSpan(style: _style, text: text);
     }
 
-    // zmtzawqlp
-    if (_value.composing.isValid && !widget.readOnly) {
+    final composing = _value.composing;
+    final showComposing = !widget.readOnly &&
+        _value.isComposingRangeValid &&
+        !composing.isCollapsed;
+    if (supportSpecialText) {
+      // 先解析整份原文，避免组合区把同一对 Markdown 标签切到不同片段。
+      final span = extendedEditableText.specialTextSpanBuilder!
+          .build(_value.text, textStyle: widget.style);
+      return showComposing ? _withComposingUnderline(span, composing) : span;
+    }
+
+    if (showComposing) {
       final TextStyle composingStyle = widget.style.merge(
         const TextStyle(decoration: TextDecoration.underline),
       );
-      final String beforeText = _value.composing.textBefore(_value.text);
-      final String insideText = _value.composing.textInside(_value.text);
-      final String afterText = _value.composing.textAfter(_value.text);
-
-      if (supportSpecialText) {
-        final TextSpan before = extendedEditableText.specialTextSpanBuilder!
-            .build(beforeText, textStyle: widget.style);
-        final TextSpan after = extendedEditableText.specialTextSpanBuilder!
-            .build(afterText, textStyle: widget.style);
-
-        final List<InlineSpan> children = <InlineSpan>[];
-
-        children.add(before);
-
-        children.add(TextSpan(
-          style: composingStyle,
-          text: insideText,
-        ));
-
-        children.add(after);
-
-        return TextSpan(style: widget.style, children: children);
-      }
-
       return TextSpan(style: widget.style, children: <TextSpan>[
-        TextSpan(text: beforeText),
+        TextSpan(text: composing.textBefore(_value.text)),
         TextSpan(
           style: composingStyle,
-          text: insideText,
+          text: composing.textInside(_value.text),
         ),
-        TextSpan(text: afterText),
+        TextSpan(text: composing.textAfter(_value.text)),
       ]);
-    }
-
-    if (supportSpecialText) {
-      final TextSpan? specialTextSpan = extendedEditableText
-          .specialTextSpanBuilder
-          ?.build(_value.text, textStyle: widget.style);
-      if (specialTextSpan != null) {
-        return specialTextSpan;
-      }
     }
 
     if (_placeholderLocation >= 0 &&
@@ -717,6 +694,74 @@ class ExtendedEditableTextState extends _EditableTextState {
       style: _style,
       withComposing: withComposing,
     );
+  }
+
+  /// 按输入法提供的原文偏移标记组合文字，保留富文本格式和特殊占位。
+  TextSpan _withComposingUnderline(TextSpan source, TextRange range) {
+    var offset = 0;
+    InlineSpan visit(InlineSpan span, TextDecoration? inheritedDecoration) {
+      // 隐藏标签的显示长度可以为零，图片也只占一个字形，均须按原文长度推进。
+      if (span is SpecialInlineSpanBase) {
+        offset += (span as SpecialInlineSpanBase).actualText.length;
+        return span;
+      }
+      if (span is! TextSpan || span.runtimeType != TextSpan) {
+        offset += span.toPlainText(includeSemanticsLabels: false).length;
+        return span;
+      }
+
+      final decoration = span.style?.decoration ?? inheritedDecoration;
+      final text = span.text ?? '';
+      final start = math.max(0, range.start - offset);
+      final end = math.min(text.length, range.end - offset);
+      offset += text.length;
+      final children = <InlineSpan>[];
+      // 只拆普通文字。带独立标签或标识的语义节点保持完整，避免读屏内容重复。
+      final split = start < end &&
+          span.semanticsLabel == null &&
+          span.semanticsIdentifier == null;
+      if (split) {
+        TextSpan part(int from, int to, {TextStyle? style}) => TextSpan(
+              text: text.substring(from, to),
+              style: style,
+              recognizer: span.recognizer,
+              mouseCursor: span.mouseCursor,
+              onEnter: span.onEnter,
+              onExit: span.onExit,
+            );
+        children.addAll([
+          if (start > 0) part(0, start),
+          part(start, end,
+              style: TextStyle(
+                  decoration: TextDecoration.combine([
+                TextDecoration.underline,
+                if (decoration != null) decoration,
+              ]))),
+          if (end < text.length) part(end, text.length),
+        ]);
+      }
+
+      // 父节点继续提供原有样式，拼音下划线只叠加到命中的文字。
+      for (final child in span.children ?? const <InlineSpan>[]) {
+        children.add(visit(child, decoration));
+      }
+      if (!split && children.isEmpty) return span;
+      return TextSpan(
+        text: split ? null : span.text,
+        children: children,
+        style: span.style,
+        recognizer: span.recognizer,
+        mouseCursor: span.mouseCursor,
+        onEnter: span.onEnter,
+        onExit: span.onExit,
+        semanticsLabel: span.semanticsLabel,
+        semanticsIdentifier: span.semanticsIdentifier,
+        locale: span.locale,
+        spellOut: span.spellOut,
+      );
+    }
+
+    return visit(source, null) as TextSpan;
   }
 
   @override

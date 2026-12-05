@@ -398,7 +398,7 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
     TextStyle hiddenStyle,
   ) {
     if (!mapMarkdownMarkers) {
-      return TextSpan(text: marker, style: hiddenStyle);
+      return ChatDisplayOnlySpan(text: marker, style: hiddenStyle);
     }
     return SpecialTextSpan(
       text: '',
@@ -438,6 +438,12 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
     }
     return null;
   }
+}
+
+/// 保留富文本排版占位，复制消息选区时跳过这类标记和展示标签。
+class ChatDisplayOnlySpan extends TextSpan {
+  const ChatDisplayOnlySpan({required String text, super.style})
+      : super(text: text);
 }
 
 final class _CombinedFormatMatch {

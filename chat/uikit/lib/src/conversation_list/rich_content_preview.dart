@@ -31,11 +31,42 @@ class RichContentConversationPreviewCache {
       _markdown.putIfAbsent(text, () => parseRichContentMarkdown(text));
 }
 
-/// 将有效富文本转为单行样式摘要；撤回及其他消息继续使用原有展示入口。
+/// 会话摘要使用的媒体文案，转发时可在进入异步发送前取出当前语言的快照。
+typedef RichContentPreviewLabels = ({String image, String video, String file});
+
+/// 读取当前页面使用的图片、视频和文件标签。
+RichContentPreviewLabels richContentPreviewLabels(BuildContext context) {
+  final locale = AppLocalization.of(context);
+  return (
+    image: locale.messageTypeImage,
+    video: locale.messageTypeVideo,
+    file: locale.messageTypeFile,
+  );
+}
+
+/// 将有效富文本转为单行样式摘要，发送者由外层按场景决定是否展示。
 TextSpan? richContentConversationPreview(
   BuildContext context,
   MessageInfo? message,
   TextStyle style, {
+  RichContentConversationPreviewCache? cache,
+}) =>
+    _richContentPreview(message, style, context: context, cache: cache);
+
+/// 合并卡片只保存文字，沿用会话摘要的完整内容及顺序。
+String? richContentConversationSummary(
+  MessageInfo? message, {
+  RichContentPreviewLabels? labels,
+}) =>
+    _richContentPreview(message, const TextStyle(), labels: labels)
+        ?.toPlainText();
+
+/// 统一按原顺序生成摘要，其他协议和撤回消息交给调用方处理。
+TextSpan? _richContentPreview(
+  MessageInfo? message,
+  TextStyle style, {
+  BuildContext? context,
+  RichContentPreviewLabels? labels,
   RichContentConversationPreviewCache? cache,
 }) {
   final payload = message?.messagePayload;
@@ -50,7 +81,10 @@ TextSpan? richContentConversationPreview(
       : (source == null ? null : RichContentMessage.tryParse(source));
   if (content == null) return null;
 
-  final locale = AppLocalization.of(context);
+  final mediaLabels = labels ??
+      (context == null
+          ? (image: '[图片]', video: '[视频]', file: '[文件]')
+          : richContentPreviewLabels(context));
   // 保留全部块的发送顺序，媒体仅占文字宽度，不在会话行中加载或播放资源。
   return TextSpan(style: style, children: [
     for (final (index, block) in content.blocks.indexed) ...[
@@ -61,14 +95,15 @@ TextSpan? richContentConversationPreview(
                     parseRichContentMarkdown(text))
                 .indexed) ...[
               if (index > 0) const TextSpan(text: ' '),
-              richContentMarkdownSpan(context, node, style, compact: true),
+              richContentMarkdownSpan(node, style,
+                  compactImageLabel: mediaLabels.image),
             ],
           ]),
-        RichImageBlock() => TextSpan(text: locale.messageTypeImage),
+        RichImageBlock() => TextSpan(text: mediaLabels.image),
         RichFileBlock(:final mimeType) => TextSpan(
             text: mimeType.startsWith('video/')
-                ? locale.messageTypeVideo
-                : locale.messageTypeFile,
+                ? mediaLabels.video
+                : mediaLabels.file,
           ),
       },
     ],

@@ -1,11 +1,12 @@
 import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart' show SemanticsAction;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:tencent_chat_uikit/src/message_input/widget/voice_microphone_notice.dart';
 import 'package:tencent_chat_uikit/src/message_list/message_list_config.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/asr_display_manager.dart';
+import 'package:tencent_chat_uikit/src/message_list/widgets/merged_message_detail_page.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_action_sheet.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_actions_scope.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_attachments.dart';
@@ -13,6 +14,7 @@ import 'package:tencent_chat_uikit/src/message_list/widgets/message_bubble.dart'
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_item.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_tooltip.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/sound_message_widget.dart';
+import 'package:tuikit_atomic_x/permission/permission.dart';
 
 Widget _host(Widget child) => MaterialApp(
       theme: AppThemeFactory.create(
@@ -110,8 +112,10 @@ void main() {
         final voice = find.byIcon(AppIcons.voice);
         final duration = find.text('60″');
         expect(voice, findsOneWidget);
-        expect(tester.getCenter(voice).dx,
-            isSelf ? greaterThan(tester.getCenter(duration).dx)
+        expect(
+            tester.getCenter(voice).dx,
+            isSelf
+                ? greaterThan(tester.getCenter(duration).dx)
                 : lessThan(tester.getCenter(duration).dx));
         expect(find.bySemanticsIdentifier('chat.voice.unheard.voice'),
             isSelf ? findsNothing : findsOneWidget);
@@ -120,6 +124,79 @@ void main() {
     }
     await tester.pumpWidget(const SizedBox());
   });
+
+  for (final (type, isSelf, seconds) in [
+    (ConversationType.c2c, false, 2),
+    (ConversationType.group, true, 60),
+    (ConversationType.unknown, false, 15),
+  ]) {
+    testWidgets('合并记录的 ${type.name} 语音气泡和聊天窗口一致', (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final isGroup = type == ConversationType.group;
+      final conversationId = isGroup ? 'group_g' : 'c2c_peer';
+      final source = MessageListStore.create(conversationID: conversationId);
+      final voice = _voice(seconds, conversation: type)..isSentBySelf = isSelf;
+      final icon = find.byIcon(AppIcons.voice);
+      final duration = find.text('$seconds″');
+      Finder bubble(Finder button) => find
+          .descendant(
+            of: button,
+            matching: find.byType(Container),
+          )
+          .first;
+
+      await tester.pumpWidget(_host(MessageItem(
+        message: voice,
+        conversationID: conversationId,
+        isGroup: isGroup,
+        maxWidth: 358,
+        messageListStore: source,
+        isHighlighted: false,
+        config: const ChatMessageListConfig(),
+      )));
+      final chatBubble =
+          bubble(find.bySemanticsIdentifier('chat.voice.bubble.voice'));
+      final size = tester.getSize(chatBubble);
+      final decoration = tester.widget<Container>(chatBubble).decoration;
+      final iconOffset = tester.getCenter(icon) - tester.getTopLeft(chatBubble);
+      final labelOffset =
+          tester.getCenter(duration) - tester.getTopLeft(chatBubble);
+
+      await tester.pumpWidget(_host(MergedMessageDetailPage.preview(
+        messages: [voice],
+        title: '合并会话记录',
+        messageListStore: source,
+      )));
+      await tester.pumpAndSettle();
+
+      expect(duration, findsOneWidget);
+      final recordButton =
+          find.bySemanticsIdentifier('tim.record.message.voice');
+      expect(recordButton, findsOneWidget);
+      expect(
+          tester
+              .getSemantics(recordButton)
+              .getSemanticsData()
+              .hasAction(SemanticsAction.tap),
+          isTrue);
+      final recordBubble = bubble(recordButton);
+      expect(tester.getSize(recordBubble), size);
+      expect(tester.widget<Container>(recordBubble).decoration, decoration);
+      final origin = tester.getTopLeft(recordBubble);
+      expect(tester.getCenter(icon) - origin, iconOffset);
+      expect(tester.getCenter(duration) - origin, labelOffset);
+      expect(
+          find.bySemanticsIdentifier('chat.voice.unheard.voice'), findsNothing);
+      expect(find.text('转文字'), findsNothing);
+      expect(
+          tester
+              .widget<SoundMessageWidget>(find.byType(SoundMessageWidget))
+              .onLongPress,
+          isNull);
+    });
+  }
 
   testWidgets('单聊己方语音回执位于气泡右侧', (tester) async {
     await tester.pumpWidget(_host(MessageItem(
@@ -254,16 +331,20 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('权限提示为300宽单确认，不添加标题或设置跳转', (tester) async {
-    await tester
-        .pumpWidget(_host(const Center(child: VoiceMicrophoneNotice())));
-    expect(tester.getSize(find.byType(VoiceMicrophoneNotice)),
-        const Size(300, 148));
-    expect(find.text('我知道了'), findsOneWidget);
-    expect(find.text('取消'), findsNothing);
-    expect(find.text('去设置'), findsNothing);
-    expect(find.bySemanticsIdentifier('chat.voice.microphone_acknowledge'),
-        findsOneWidget);
+  testWidgets('麦克风权限提示复用公共弹窗，有取消与设置操作', (tester) async {
+    var confirmed = false;
+    await tester.pumpWidget(_host(Builder(
+      builder: (context) => Permission.buildSettingsPrompt(
+        context,
+        PermissionType.microphone,
+        onCancel: () => fail('不能在确认时触发取消'),
+        onConfirm: () => confirmed = true,
+      ),
+    )));
+    expect(find.text('麦克风权限未开启'), findsOneWidget);
+    expect(find.bySemanticsIdentifier('app.permission.cancel'), findsOneWidget);
+    await tester.tap(find.bySemanticsIdentifier('app.permission.confirm'));
+    expect(confirmed, isTrue);
   });
 
   test('显示状态按当前列表隔离，重试清除失败并重新显示，清理不删SDK正文', () {

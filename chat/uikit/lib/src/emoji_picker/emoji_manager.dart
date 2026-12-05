@@ -93,10 +93,12 @@ class EmojiManager {
 
   /// 为纯文字摘要把已知令牌转换为带方括号的展示名称，未知编码保留原文。
   static String createLocalizedStringFromEmojiCodes(
-      BuildContext context, String text) {
-    return text.replaceAllMapped(
-        tokenPattern, (match) => '[${getEmoji(match.group(0)!)!.label}]');
-  }
+          BuildContext context, String text) =>
+      previewText(text);
+
+  /// 摘要生成可脱离页面，表情名称直接取自当前业务目录。
+  static String previewText(String text) => text.replaceAllMapped(
+      tokenPattern, (match) => '[${getEmoji(match.group(0)!)!.label}]');
 
   /// 提取已注册业务令牌及系统Unicode表情，供翻译分段保留原始表情内容。
   static List<String> findEmojiKeyListFromText(String text) => [

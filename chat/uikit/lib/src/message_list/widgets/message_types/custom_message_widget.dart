@@ -1,4 +1,5 @@
 import '../../../message_input/mention/message_mentions.dart';
+import '../../../chat_display_name.dart';
 import '../../utils/sticky_message_event.dart';
 import '../../utils/conversation_notice.dart';
 import '../../utils/message_utils.dart';
@@ -18,6 +19,9 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../utils/big_file_message.dart';
 import 'chat_mention_span.dart';
 import 'file_message_widget.dart';
+import 'message_text_selection.dart';
+import 'rich_message_text_selection.dart';
+import 'rich_video_frame_image.dart';
 import 'rich_content_video_preview.dart';
 import '../../utils/rich_content_media_viewer.dart';
 import '../../message_history_config.dart';
@@ -27,7 +31,7 @@ import 'system_message_widget.dart';
 
 part 'rich_content_body.dart';
 
-/// 按业务标识展示自定义消息，并在通用气泡中显示纯文本自定义数据。
+/// 按业务标识展示自定义消息，群系统提示的姓名由当前群规则解析。
 class CustomMessageWidget extends StatelessWidget {
   /// 待展示的消息，图文协议从其自定义数据字段中解析。
   final MessageInfo message;
@@ -40,6 +44,10 @@ class CustomMessageWidget extends StatelessWidget {
   final MessageListConfigProtocol config;
   final VoidCallback? onTap;
   final VoidCallback? onLongPress;
+
+  /// 图文正文的拖选权限由气泡提供，长按时同步展示同一条消息的菜单。
+  final MessageSelectionMenu? onTextSelectionMenu;
+
   final MessageListStore? messageListStore;
 
   /// 普通聊天可浏览同一会话的媒体，静态窗口传入已展示的快照。
@@ -63,6 +71,7 @@ class CustomMessageWidget extends StatelessWidget {
     this.config = const ChatMessageListConfig(),
     this.onTap,
     this.onLongPress,
+    this.onTextSelectionMenu,
     this.messageListStore,
     this.replyDetail,
     this.conversationMedia,
@@ -73,10 +82,37 @@ class CustomMessageWidget extends StatelessWidget {
   Widget build(BuildContext context) {
     final notice = ConversationNotice.fromMessage(message);
     if (notice != null) {
+      final groupId = message.conversationType == ConversationType.group
+          ? message.to
+          : null;
+      final names = groupId == null
+          ? null
+          : ChatGroupNoticeNameScope.maybeOf(context, groupId: groupId);
+      // 结构化事件按用户身份改写显示名，个人名片仍使用原始 ID。
+      String resolveName(String id, String snapshot) =>
+          names?.resolveName(context, id, fallback: snapshot) ?? snapshot;
+
+      if (notice.stickyNotice case final sticky?) {
+        return _buildStickyNotice(
+            context, sticky.userId, sticky.name, sticky.actionText);
+      }
+      // 整句抖一抖提示共用无底色的居中排版，姓名随正文使用辅助文字色。
+      if (notice.isWindowShake) {
+        return ConversationPeopleNotice(
+          parts: [
+            (
+              text: MessageUtil.conversationNoticeText(
+                notice,
+                displayName: resolveName,
+              ),
+              userId: null,
+            ),
+          ],
+          semanticsPrefix: 'tim.windowShake.${message.msgID}',
+          onPersonTap: null,
+        );
+      }
       if (notice.type == 'group.created') {
-        final groupId = message.conversationType == ConversationType.group
-            ? message.to
-            : null;
         return ConversationPeopleNotice(
           key: ValueKey(notice.eventId),
           parts: [
@@ -84,7 +120,7 @@ class CustomMessageWidget extends StatelessWidget {
               (
                 text: id == null
                     ? text
-                    : app.AppUserAvatarScope.personName(context, id,
+                    : ChatGroupNoticeNameScope.personName(context, id,
                         groupId: groupId, fallback: text),
                 userId: id,
               ),
@@ -93,10 +129,13 @@ class CustomMessageWidget extends StatelessWidget {
           onPersonTap: config.onGroupInfoOperatorTap,
         );
       }
-      // 手机号查看沿用建群通知的姓名样式，显示服务端提供的姓名快照。
+      // 手机号查看沿用建群通知的姓名样式，旧事件缺少身份时保留姓名快照。
       if (notice.isPhoneView) {
         return ConversationPeopleNotice(
-          parts: notice.phoneViewParts(),
+          parts: [
+            for (final (text: text, userId: id) in notice.phoneViewParts())
+              (text: id == null ? text : resolveName(id, text), userId: id),
+          ],
           semanticsPrefix: 'tim.phoneView.${message.msgID}',
           onPersonTap: config.onPhoneViewPersonTap,
         );
@@ -133,8 +172,8 @@ class CustomMessageWidget extends StatelessWidget {
         if (builder != null) return builder(context, notice);
       }
       final groupInfo = MessageUtil.groupInfoNotice(message, context);
-      final text =
-          groupInfo?.text ?? MessageUtil.conversationNoticeText(notice);
+      final text = groupInfo?.text ??
+          MessageUtil.conversationNoticeText(notice, displayName: resolveName);
       if (text.isEmpty) return const SizedBox.shrink();
       return SystemMessageWidget(
         message: message,
@@ -147,6 +186,11 @@ class CustomMessageWidget extends StatelessWidget {
     final event = StickyMessageEvent.fromMessage(message);
     if (event != null) {
       if (event.isControl) return const SizedBox.shrink();
+      // 群内旧协议只认 SDK 发送人；单聊旧协议只有姓名快照。
+      if (message.conversationType == ConversationType.group) {
+        return _buildStickyNotice(
+            context, message.from.userID, event.operatorName, event.actionText);
+      }
       final colors = app.AppColorBuildContext(context).appColors;
       // 系统提示只展示姓名和动作，不增加头像、普通气泡或编辑入口。
       return Center(
@@ -214,6 +258,29 @@ class CustomMessageWidget extends StatelessWidget {
     );
   }
 
+  /// 与成员系统通知共用姓名排版和资料来源，未查到资料时使用消息快照。
+  Widget _buildStickyNotice(
+      BuildContext context, String userId, String name, String actionText) {
+    return ConversationPeopleNotice(
+      parts: [
+        (
+          text: ChatGroupNoticeNameScope.personName(
+            context,
+            userId,
+            groupId: message.conversationType == ConversationType.group
+                ? message.to
+                : null,
+            fallback: name,
+          ),
+          userId: userId,
+        ),
+        (text: ' $actionText', userId: null),
+      ],
+      semanticsPrefix: 'tim.sticky.notice.${message.msgID}',
+      onPersonTap: null,
+    );
+  }
+
   /// 按正文顺序展示文字、图片、视频及普通文件，媒体点击定位到共用预览器。
   Widget _buildRichContentMessage(
     BuildContext context,
@@ -237,7 +304,14 @@ class CustomMessageWidget extends StatelessWidget {
       _ => false,
     };
     final wrapInBubble = detail == null && !onlyFile;
+    final selectionOnly =
+        messageListStore == null && onTextSelectionMenu != null;
+    final hasText = content.blocks.any((block) => block is RichTextBlock);
     return GestureDetector(
+      // 离线附件不响应点击，但气泡仍需接住长按以打开整条消息的菜单。
+      behavior: onLongPress == null
+          ? HitTestBehavior.deferToChild
+          : HitTestBehavior.opaque,
       onLongPress: onLongPress,
       child: Container(
         constraints: BoxConstraints(
@@ -270,6 +344,8 @@ class CustomMessageWidget extends StatelessWidget {
           isSelf: isSelf,
           receipt: receipt,
           localPreview: localPreview,
+          onTextSelectionMenu: hasText ? onTextSelectionMenu : null,
+          selectionOnly: selectionOnly,
           mediaRadius: detail == null ? 8 : 0,
         ),
       ),

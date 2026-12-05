@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_status_mixin.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
 
 void main() {
   MessageInfo message({
@@ -59,6 +60,26 @@ void main() {
     final read = tester.widget<Icon>(find.byIcon(AppIcons.read));
     expect(read.semanticLabel, '已读');
     expect(read.color, const Color(0xFF1C9B3C));
+  });
+
+  testWidgets('单聊首屏沿用本机已读，未知回执保留位置且不显示未读', (tester) async {
+    final cached = message()..readReceiptInfo = null;
+    await mount(tester, cached);
+    expect(find.byIcon(AppIcons.unread), findsNothing);
+    final placeholder = find.descendant(
+      of: find.byType(_Receipt),
+      matching: find.byType(SizedBox),
+    );
+    final size = tester.getSize(placeholder);
+
+    // ignore: invalid_use_of_internal_member
+    cached.rawMessage = V2TimMessage.fromJson({
+      'message_is_peer_read': true,
+      'message_risk_type_identified': 0,
+    });
+    await mount(tester, cached);
+    expect(find.byIcon(AppIcons.read), findsOneWidget);
+    expect(tester.getSize(find.byIcon(AppIcons.read)), size);
   });
 
   testWidgets('未请求回执、开关关闭、对方消息及合并详情不显示阅读小勾', (tester) async {

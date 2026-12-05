@@ -66,6 +66,18 @@ export default class FilePicker implements MethodCallHandler {
         this.handlePickFiles(call, result);
         return;
       }
+      case 'copyPickedDocument': {
+        // 仅接收文档选择器的 URI；缓存目录和目标文件名由原生侧决定。
+        const uri = call.argument('uri') as string;
+        if (!uri || !uri.startsWith('file://')) {
+          result.error('INVALID_URI', '文档地址无效', null);
+          return;
+        }
+        FilePickerHelper.copyPickedDocument(uri, this.cacheDir)
+          .then((path: string) => result.success(path))
+          .catch((e: Error) => result.error('COPY_FAILED', e.message, null));
+        return;
+      }
       case 'openFile': {
         this.handleOpenFile(call, result);
         return;
@@ -75,10 +87,12 @@ export default class FilePicker implements MethodCallHandler {
     }
   }
 
+  /** 返回本次选择的完整结果；元数据读取失败与用户主动取消分别回传。 */
   private handlePickFiles(call: MethodCall, result: MethodResult): void {
     const maxCountRaw = call.argument('maxCount') as number | null;
     const maxCount = (maxCountRaw === null || maxCountRaw === undefined) ? 1 : maxCountRaw;
-    FilePickerHelper.pickFiles(maxCount, this.cacheDir).then((items: PickerResult[]) => {
+    const deferCopy = call.argument('deferSandboxCopy') === true;
+    FilePickerHelper.pickFiles(maxCount, this.cacheDir, deferCopy).then((items: PickerResult[]) => {
       const payload: Record<string, ESObject>[] = items.map((it: PickerResult) => {
         const r: Record<string, ESObject> = {
           'filePath': it.filePath,
@@ -91,7 +105,7 @@ export default class FilePicker implements MethodCallHandler {
       result.success(payload);
     }).catch((e: Error) => {
       console.error(`${FilePicker.TAG} pickFiles failed`, e.message);
-      result.success([] as Record<string, ESObject>[]);
+      result.error('PICK_FAILED', e.message, null);
     });
   }
 

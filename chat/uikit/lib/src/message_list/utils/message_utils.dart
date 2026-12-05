@@ -7,6 +7,7 @@ import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:tencent_chat_uikit/src/common/utils/uikit_util.dart';
 import 'package:flutter/cupertino.dart';
 
+import '../../chat_display_name.dart';
 import '../message_recall_config.dart';
 import 'calling_message_data_provider.dart';
 import 'rich_content_message.dart';
@@ -53,7 +54,7 @@ class MessageUtil {
         olderSender == avatarSender(current, context);
   }
 
-  /// 头像、资料入口和气泡分组共用展示身份，通话气泡沿用发起人身份。
+  /// 头像、资料入口和气泡分组共用展示身份，本机个人记录沿用报告者身份。
   static ({bool isSelf, String userId}) avatarSender(
       MessageInfo message, BuildContext context,
       {CallingMessageDataProvider? call}) {
@@ -61,6 +62,7 @@ class MessageUtil {
       final provider = call ?? CallingMessageDataProvider(message, context);
       final isOutgoing = provider.isOutgoingCall;
       if (isOutgoing != null &&
+          provider.personalRecord?.isLocalOnly != true &&
           (provider.personalRecord != null ||
               isOutgoing != message.isSentBySelf)) {
         // 拒绝或挂断方可以发送 SDK 信令，来电头像仍应指向单聊对端。
@@ -239,7 +241,7 @@ class MessageUtil {
         userId: null
       ),
       (
-        text: AppUserAvatarScope.personName(
+        text: ChatGroupNoticeNameScope.personName(
           context,
           targetId,
           groupId: groupId,
@@ -512,9 +514,15 @@ class MessageUtil {
     return false;
   }
 
-  /// 撤回由原消息状态展示，群描述变更仅保留事件数据。
-  static String conversationNoticeText(ConversationNotice notice) =>
+  /// 撤回由原消息状态展示。消息正文可传入群名称规则，摘要保留事件快照。
+  static String conversationNoticeText(
+    ConversationNotice notice, {
+    String Function(String userId, String snapshot)? displayName,
+  }) =>
       notice.usesOriginalMessage || notice.isGroupDescriptionChange
           ? ''
-          : notice.textFor(LoginStore.shared.loginState.loginUserInfo?.userID);
+          : notice.textFor(
+              LoginStore.shared.loginState.loginUserInfo?.userID,
+              displayName: displayName,
+            );
 }

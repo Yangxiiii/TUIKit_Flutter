@@ -3,9 +3,11 @@ import UIKit
 import QuickLook
 import os.log
 
+/// 将系统文档选择、取消及导入失败分别返回给发起请求的 Flutter 页面。
 class FilePickerHandler: NSObject, QLPreviewControllerDataSource {
     private let logger = Logger(subsystem: "FilePicker", category: "Handler")
     private var methodChannel: FlutterMethodChannel
+    /// 当前系统选择器的唯一回执，由成功、取消或导入失败回调释放。
     private var pendingResult: FlutterResult?
     private var previewController: QLPreviewController?
     private var previewFileURL: URL?
@@ -17,7 +19,13 @@ class FilePickerHandler: NSObject, QLPreviewControllerDataSource {
         setupFilePickerCallbacks()
     }
     
+    /// 将导入失败与主动取消分别回传，保留 Flutter 页上一次有效选择。
     private func setupFilePickerCallbacks() {
+        FilePicker.shared.onImportFailed = { [weak self] in
+            guard let self = self, let result = self.pendingResult else { return }
+            self.pendingResult = nil
+            result(FlutterError(code: "IMPORT_FAILED", message: "无法保留导入文件", details: nil))
+        }
         FilePicker.shared.onFilePicked = { [weak self] filePaths in
             guard let self = self, let result = self.pendingResult else { return }
             
@@ -82,6 +90,11 @@ class FilePickerHandler: NSObject, QLPreviewControllerDataSource {
         
         logger.info("maxCount: \(maxCount), allowedTypes: \(allowedTypes)")
         
+        // 旧页面的系统回执可能迟到，不能覆盖尚在等待的 Flutter 请求。
+        guard pendingResult == nil else {
+            result(FlutterError(code: "PICKER_BUSY", message: "文件选择尚未结束", details: nil))
+            return
+        }
         self.pendingResult = result
         
         // Ensure UI operations happen on main thread
@@ -215,6 +228,7 @@ class FilePickerHandler: NSObject, QLPreviewControllerDataSource {
         previewFileURL = nil
         FilePicker.shared.onFilePicked = nil
         FilePicker.shared.onCanceled = nil
+        FilePicker.shared.onImportFailed = nil
     }
     
     // MARK: - QLPreviewControllerDataSource

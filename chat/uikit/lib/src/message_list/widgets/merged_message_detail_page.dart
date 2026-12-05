@@ -90,6 +90,7 @@ class _MergedMessageDetailPageState extends State<MergedMessageDetailPage> {
         videoLoadingPlaceholder: widget.config?.videoLoadingPlaceholder,
         videoPlayIcon: widget.config?.videoPlayIcon,
         fileDownloader: widget.config?.fileDownloader,
+        findCachedVideo: widget.config?.findCachedVideo,
         fileIconBuilder: widget.config?.fileIconBuilder,
         customContentBuilder: widget.config?.customContentBuilder,
         useStandaloneCardLayout: widget.config?.useStandaloneCardLayout,

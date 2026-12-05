@@ -63,6 +63,25 @@ final class ConversationNotice {
   /// 手机号查看通知使用独立载荷，名片目标来自载荷中的用户 ID。
   bool get isPhoneView => type == _viewPhoneBusinessId;
 
+  /// PC 抖一抖提示自带两人的姓名，不需要额外添加摘要发送人。
+  bool get isWindowShake => type == _windowShakeBusinessId;
+
+  /// 从后端置顶通知读取已校验的操作人身份和姓名快照。
+  ({String userId, String name, String actionText})? get stickyNotice {
+    final actionText = switch (type) {
+      'message.pinned' => '置顶了内容',
+      'message.unpinned' => '移除了置顶内容',
+      _ => null,
+    };
+    if (actionText == null) return null;
+    final operator = _data['operator'] as Map;
+    return (
+      userId: operator['userId'] as String,
+      name: operator['nameSnapshot'] as String,
+      actionText: actionText,
+    );
+  }
+
   /// 返回姓名和正文片段，历史通知缺少人员 ID 时仍展示原有姓名。
   List<({String text, String? userId})> phoneViewParts() {
     if (!isPhoneView) return const [];
@@ -146,7 +165,7 @@ final class ConversationNotice {
     );
   }
 
-  /// 后端事件时间或 SDK 消息时间，仅解析手机号查看载荷时可为空。
+  /// 后端事件时间或 SDK 消息时间；独立自定义协议缺少 SDK 消息时间时为空。
   final DateTime? occurredAt;
 
   /// 撤回由原消息状态展示，独立的协议记录不进入会话正文或摘要。
@@ -166,6 +185,9 @@ final class ConversationNotice {
 
   /// 手机号查看使用独立业务标识，载荷提供两人的用户 ID 和展示名。
   static const _viewPhoneBusinessId = 'oa_view_phone';
+
+  /// PC 自定义元素使用此业务标识投递抖一抖提示。
+  static const _windowShakeBusinessId = 'oa_window_shake';
 
   /// 已由 OA 建群通知替代的旧格式，聊天正文和会话摘要均不再展示。
   static const legacyGroupCreationBusinessId = 'group_create';
@@ -245,7 +267,7 @@ final class ConversationNotice {
     return visible.reversed.toList();
   }
 
-  /// 聊天历史和实时消息均从自定义元素正文解析，手机号查看提示补充 SDK 元数据。
+  /// 聊天历史和实时消息均从自定义元素正文解析，独立业务协议补充 SDK 元数据。
   static ConversationNotice? fromMessage(MessageInfo message) {
     if (message.status == MessageStatus.revoked ||
         message.status == MessageStatus.deleted) {
@@ -260,7 +282,7 @@ final class ConversationNotice {
   /// 只识别当前版本和字段完整的已知类型，其他数据交还通用消息渲染。
   static ConversationNotice? tryParse(String? raw) => _tryParse(raw, null);
 
-  /// 两种通知协议各自校验载荷，仅 SDK 消息可为手机号查看通知提供投递信息。
+  /// 各通知协议独立校验载荷，独立业务协议从 SDK 补充投递信息。
   static ConversationNotice? _tryParse(String? raw, MessageInfo? message) {
     if (raw == null || !raw.trimLeft().startsWith('{')) return null;
     final Object? decoded;
@@ -277,6 +299,21 @@ final class ConversationNotice {
     final protocol = decoded['businessID'];
     if (protocol == _viewPhoneBusinessId) {
       return _parseViewPhone(decoded['payload'], message);
+    }
+    if (protocol == _windowShakeBusinessId) {
+      final payload = decoded['payload'];
+      if (payload is! Map<String, dynamic>) return null;
+      final sender = payload['senderName'];
+      final target = payload['targetName'];
+      if (sender is! String || target is! String) return null;
+      if (sender.trim().isEmpty || target.trim().isEmpty) return null;
+      // PC 旧消息可能没有用户标识，仍保留两边的姓名快照。
+      return _fromSdkMessage(_windowShakeBusinessId, message, {
+        'senderName': sender.trim(),
+        'targetName': target.trim(),
+        'senderId': _readOptionalUserId(payload['senderId']),
+        'targetId': _readOptionalUserId(payload['targetId']),
+      });
     }
     if (protocol != businessId) return null;
 
@@ -332,28 +369,34 @@ final class ConversationNotice {
     final operatorName = payload['operatorName'];
     final targetName = payload['targetName'];
     if (!_nonEmpty(operatorName) || !_nonEmpty(targetName)) return null;
-    final operatorUserId = _readPhoneViewUserId(payload['operatorUserId']);
-    final targetUserId = _readPhoneViewUserId(payload['targetUserId']);
+    final operatorUserId = _readOptionalUserId(payload['operatorUserId']);
+    final targetUserId = _readOptionalUserId(payload['targetUserId']);
+    return _fromSdkMessage(_viewPhoneBusinessId, message, {
+      'operatorName': operatorName,
+      'targetName': targetName,
+      // 旧通知没有人员 ID，无法定位的姓名仍保留为普通文本。
+      if (_nonEmpty(operatorUserId)) 'operatorUserId': operatorUserId,
+      if (_nonEmpty(targetUserId)) 'targetUserId': targetUserId,
+    });
+  }
+
+  /// 使用已验证的独立业务载荷，消息去重和排序仍沿用 SDK 元数据。
+  static ConversationNotice _fromSdkMessage(
+      String type, MessageInfo? message, Map<String, dynamic> data) {
     final messageId = message?.msgID ?? '';
     final timestamp = message?.timestamp;
     return ConversationNotice._(
-      messageId.isEmpty ? '' : '$_viewPhoneBusinessId:$messageId',
-      _viewPhoneBusinessId,
+      messageId.isEmpty ? '' : '$type:$messageId',
+      type,
       timestamp == null || timestamp <= 0
           ? null
           : DateTime.fromMillisecondsSinceEpoch(timestamp * 1000, isUtc: true),
-      {
-        'operatorName': operatorName,
-        'targetName': targetName,
-        // 旧通知没有人员 ID，无法定位的姓名仍保留为普通文本。
-        if (_nonEmpty(operatorUserId)) 'operatorUserId': operatorUserId,
-        if (_nonEmpty(targetUserId)) 'targetUserId': targetUserId,
-      },
+      data,
     );
   }
 
   /// 兼容服务端的 JSON 整数和字符串 ID，超出这两种类型的值只展示姓名。
-  static String? _readPhoneViewUserId(Object? value) =>
+  static String? _readOptionalUserId(Object? value) =>
       value is int || value is String ? readNullableStringValue(value) : null;
 
   static bool _nonEmpty(Object? value) =>
@@ -375,19 +418,32 @@ final class ConversationNotice {
           ? '$operator 清空了群描述'
           : '$operator 更新了群描述：$description';
 
-  /// 群通知保留姓名快照，撤回和旧手机号查看协议仍沿用原有称呼。
-  String textFor(String? viewerId) {
+  /// 按身份替换可识别的人名。旧消息缺少身份时沿用发送时的快照。
+  String textFor(
+    String? viewerId, {
+    String Function(String userId, String snapshot)? displayName,
+  }) {
+    if (stickyNotice case final sticky?) {
+      return '${sticky.name} ${sticky.actionText}';
+    }
     final welcome = groupWelcomeParts;
     if (welcome != null) {
       return '${welcome.prefix}${welcome.groupName}${welcome.suffix}';
     }
 
+    // 原有本人称呼优先于成员名称规则，后者只解析需要显示姓名的人物。
     final useViewerAlias =
         type == 'message.recalled' || type == 'member.phone_viewed';
+    String resolve(String? userId, String snapshot) =>
+        userId != null && userId.isNotEmpty
+            ? displayName?.call(userId, snapshot) ?? snapshot
+            : snapshot;
     String name(Map user) => useViewerAlias && user['userId'] == viewerId
         ? '你'
-        : user['nameSnapshot'] as String;
+        : resolve(user['userId'] as String, user['nameSnapshot'] as String);
     String person(String key) => name(_data[key] as Map);
+    String joinParts(List<({String text, String? userId})> parts) =>
+        parts.map((part) => resolve(part.userId, part.text)).join();
     String people(String key) {
       final seen = <Object?>{};
       return (_data[key] as List)
@@ -397,13 +453,15 @@ final class ConversationNotice {
           .join('、');
     }
 
+    // 保留各协议的正文和标点，只对能定位用户的姓名片段应用规则。
     return switch (type) {
       'message.recalled' => '${person('operator')}撤回了一条消息',
-      'message.pinned' => '${person('operator')} 置顶了内容',
-      'message.unpinned' => '${person('operator')} 移除了置顶内容',
-      _viewPhoneBusinessId => phoneViewParts().map((part) => part.text).join(),
+      _viewPhoneBusinessId => joinParts(phoneViewParts()),
+      _windowShakeBusinessId =>
+        '${resolve(_data['senderId'] as String?, _data['senderName'] as String)} 抖了 '
+        '${resolve(_data['targetId'] as String?, _data['targetName'] as String)} 一下',
       'member.phone_viewed' => '${person('viewer')}查看了${person('target')}的手机号',
-      'group.created' => groupCreationParts().map((part) => part.text).join(),
+      'group.created' => joinParts(groupCreationParts()),
       'group.members_invited' =>
         '${person('operator')} 邀请 ${people('members')} 加入了群组',
       'group.members_joined' => '${people('members')} 加入了群组',
@@ -412,7 +470,7 @@ final class ConversationNotice {
         '${person('operator')} 将 ${people('members')} 移出了群组',
       _adminAdded ||
       _adminRemoved =>
-        groupMemberParts().map((part) => part.text).join(),
+        joinParts(groupMemberParts()),
       _descriptionChanged => groupDescriptionText(
           descriptionOperator()!.name,
           _data['newDescription'] as String,

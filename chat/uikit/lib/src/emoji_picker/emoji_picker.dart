@@ -3,7 +3,6 @@ import 'package:tencent_chat_uikit/src/emoji_picker/emoji_manager.dart';
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
 
-import 'package:tuikit_atomic_x/base_component/theme/color_scheme.dart';
 import 'emoji_picker_config.dart';
 import 'emoji_picker_model.dart';
 
@@ -29,10 +28,17 @@ class EmojiPicker extends StatefulWidget {
   State<StatefulWidget> createState() => EmojiPickerState();
 }
 
-/// 显示常用表情和完整目录，近期记录只影响顶部排序，不改变原始目录顺序。
+/// 加载常用表情并保持默认目录顺序，语音预览继续读取近期记录。
 class EmojiPickerState extends State<EmojiPicker> {
-  /// 缓存本次面板的近期读取结果，父级重建时不重新异步加载或清空面板。
+  /// 保留本次面板的排序结果，父级重建时不重新异步加载或清空面板。
   late Future<List<EmojiPickerModelItem>> _quickEmojis;
+
+  /// 首帧使用本机已加载的排名，后台读取完成后更新。
+  late final _initialQuickEmojis =
+      RecentEmojiManager.cachedMostUsedEmojis(_quickEmojiCount);
+
+  /// 聊天输入面板显示两行常用项，语音预览仍显示一行。
+  int get _quickEmojiCount => widget.voicePreview ? 7 : 14;
 
   @override
   void initState() {
@@ -46,38 +52,46 @@ class EmojiPickerState extends State<EmojiPicker> {
     EmojiPickerConfig.loadData(context);
   }
 
-  /// 选择后更新共用近期记录；存储失败时仍按目录顺序提供可点击表情。
+  /// 先记录已选表情再读取排名，存储不可用时按目录顺序展示。
   Future<List<EmojiPickerModelItem>> _loadQuickEmojis(
       [String? selected]) async {
+    final count = _quickEmojiCount;
     try {
-      if (selected != null) await RecentEmojiManager.addRecentEmoji(selected);
-      if (!mounted) return const [];
-      if (widget.voicePreview) {
-        final recent = await RecentEmojiManager.getRecentEmojiIds();
-        return {...recent, ...EmojiManager.emojis.map((item) => item.name)}
-            .take(7)
-            .map((id) => EmojiManager.getEmoji(id)!)
-            .toList();
+      if (selected != null) {
+        await RecentEmojiManager.addRecentEmoji(selected).onError<Object>(
+          (_, __) => debugPrint('表情已插入，更新使用记录失败'),
+        );
       }
-      return await RecentEmojiManager.getQuickEmojis(context);
+      if (!mounted) return const [];
+      if (!widget.voicePreview) {
+        return await RecentEmojiManager.getMostUsedEmojis(count);
+      }
+      // 语音预览仍按近期顺序展示，不足一行时按目录补足。
+      final recent = await RecentEmojiManager.getRecentEmojiIds();
+      return {...recent, ...EmojiManager.emojis.map((item) => item.name)}
+          .take(count)
+          .map((id) => EmojiManager.getEmoji(id)!)
+          .toList();
     } on Object {
-      // 近期缓存只决定排序，不能阻断面板展示或已经触发的文字插入。
-      return EmojiManager.emojis.take(widget.voicePreview ? 7 : 6).toList();
+      // 本地统计失效时，目录仍然可选，已触发的文字插入也不受影响。
+      return EmojiManager.emojis.take(count).toList();
     }
   }
 
   /// 顶部常用项与网格共用完整令牌回调，点击后保持表情面板展开。
   void _onEmojiClick(EmojiPickerModelItem emoji) {
-    widget.onEmojiClick?.call({
+    final onEmojiClick = widget.onEmojiClick;
+    if (onEmojiClick == null) return;
+    onEmojiClick({
       'type': 0,
       'name': emoji.name,
       'stickerIndex': 0,
       'eventType': 'stickClick',
     });
     if (mounted) {
-      final recent = _loadQuickEmojis(emoji.name);
+      final quickEmojis = _loadQuickEmojis(emoji.name);
       setState(() {
-        _quickEmojis = recent;
+        _quickEmojis = quickEmojis;
       });
     }
   }
@@ -96,15 +110,12 @@ class EmojiPickerState extends State<EmojiPicker> {
               : Column(children: [
                   FutureBuilder<List<EmojiPickerModelItem>>(
                     future: _quickEmojis,
-                    initialData: EmojiManager.emojis.take(6).toList(),
-                    builder: (context, snapshot) => _QuickEmojiRow(
-                      emojis: snapshot.data!,
+                    initialData: _initialQuickEmojis,
+                    builder: (context, snapshot) => EmojiPickerContent(
+                      activeTabIndex: 0,
+                      quickEmojis: snapshot.data!,
                       onEmojiClick: _onEmojiClick,
                     ),
-                  ),
-                  EmojiPickerContent(
-                    activeTabIndex: 0,
-                    onEmojiClick: _onEmojiClick,
                   ),
                 ]),
     );
@@ -215,51 +226,7 @@ class EmojiPickerError extends StatelessWidget {
   }
 }
 
-/// 顶部六项常用表情直接插入文字，与下方网格使用同一点击回调。
-class _QuickEmojiRow extends StatelessWidget {
-  const _QuickEmojiRow({required this.emojis, required this.onEmojiClick});
-
-  /// 近期项优先，不足六项时由原始目录顺序补足。
-  final List<EmojiPickerModelItem> emojis;
-
-  /// 点击后插入完整令牌，不执行分类切换或关闭面板。
-  final ValueChanged<EmojiPickerModelItem> onEmojiClick;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = SemanticColorScheme.of(context);
-    return Container(
-      decoration: BoxDecoration(
-        border: Border(bottom: BorderSide(color: colors.strokeColorPrimary)),
-      ),
-      padding: const EdgeInsets.all(10),
-      child: Row(children: [
-        for (final emoji in emojis)
-          Expanded(
-            child: Semantics(
-              identifier: 'tim.emoji.quick.${emoji.name}',
-              label: emoji.label,
-              button: true,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () => onEmojiClick(emoji),
-                child: SizedBox(
-                  height: 40,
-                  child: Center(
-                      child: Image.asset(emoji.path,
-                          package: EmojiManager.assetPackage,
-                          width: 32,
-                          height: 32)),
-                ),
-              ),
-            ),
-          ),
-      ]),
-    );
-  }
-}
-
-/// 按业务顺序显示可滚动表情网格，常用行由面板单独承载。
+/// 在同一滚动区域展示常用表情与默认目录，由外层面板处理点击后的输入。
 class EmojiPickerContent extends StatelessWidget {
   /// 当前显示的分组编号，不作为表情的业务编号。
   final int activeTabIndex;
@@ -267,10 +234,14 @@ class EmojiPickerContent extends StatelessWidget {
   /// 选择当前目录项，令牌事件由外层面板统一构造。
   final ValueChanged<EmojiPickerModelItem>? onEmojiClick;
 
+  /// 已按频次排序的常用项；为空时省略常用分组。
+  final List<EmojiPickerModelItem> quickEmojis;
+
   const EmojiPickerContent({
     super.key,
     required this.activeTabIndex,
     this.onEmojiClick,
+    this.quickEmojis = const [],
   });
 
   @override
@@ -279,32 +250,76 @@ class EmojiPickerContent extends StatelessWidget {
         EmojiPickerConfig.customStickerLists.elementAtOrNull(activeTabIndex);
     return Expanded(
       child: SafeArea(
-        // 输入工具栏承担操作入口，表情网格填满面板可用高度。
-        child: GridView(
-          padding: const EdgeInsets.all(10),
-          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: group?.rowNum ?? 7,
-            childAspectRatio: 1,
-            mainAxisSpacing: 10,
-            crossAxisSpacing: 10,
-          ),
-          children: [
-            for (final emoji
-                in group?.stickers ?? const <EmojiPickerModelItem>[])
-              GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () => onEmojiClick?.call(emoji),
-                child: Semantics(
-                  identifier: 'tim.emoji.insert.${emoji.name}',
-                  label: emoji.label,
-                  button: true,
-                  child: Image.asset(emoji.path,
-                      package: EmojiManager.assetPackage),
-                ),
-              ),
+        top: false,
+        // 标题和两组网格一起滚动，短面板也能滑到完整目录。
+        child: CustomScrollView(
+          primary: false,
+          slivers: [
+            const SliverToBoxAdapter(child: SizedBox(height: 20)),
+            if (quickEmojis.isNotEmpty) ...[
+              _heading(context, '最常使用'),
+              _grid(quickEmojis, 'quick', 7),
+              const SliverToBoxAdapter(child: SizedBox(height: 14)),
+            ],
+            if (group != null) ...[
+              _heading(context, '默认表情'),
+              _grid(group.stickers, 'insert', group.rowNum),
+            ],
+            const SliverToBoxAdapter(child: SizedBox(height: 20)),
           ],
         ),
       ),
     );
   }
+
+  /// 单元格上下各保留 6 逻辑像素点击区，与标题间距共同对齐可见图案。
+  SliverToBoxAdapter _heading(BuildContext context, String title) =>
+      SliverToBoxAdapter(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+          child: Semantics(
+            header: true,
+            child: Text(title,
+                style: TextStyle(
+                  fontSize: 14,
+                  height: 17 / 14,
+                  color: context.appColors.textSecondary,
+                )),
+          ),
+        ),
+      );
+
+  /// 两组可以复用同一表情，独立的语义前缀让两个点击入口都能唯一定位。
+  SliverPadding _grid(
+          List<EmojiPickerModelItem> emojis, String section, int columns) =>
+      SliverPadding(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        sliver: SliverGrid.builder(
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: columns,
+            mainAxisExtent: 44,
+            mainAxisSpacing: 8,
+            crossAxisSpacing: 8,
+          ),
+          itemCount: emojis.length,
+          itemBuilder: (_, index) {
+            final emoji = emojis[index];
+            return Semantics(
+              identifier: 'tim.emoji.$section.${emoji.name}',
+              label: emoji.label,
+              button: true,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: onEmojiClick == null ? null : () => onEmojiClick!(emoji),
+                child: Center(
+                  child: Image.asset(emoji.path,
+                      package: EmojiManager.assetPackage,
+                      width: 32,
+                      height: 32),
+                ),
+              ),
+            );
+          },
+        ),
+      );
 }

@@ -37,6 +37,160 @@ MessageInfo _custom(String id, String data, {MessageSenderInfo? from}) =>
     );
 
 void main() {
+  testWidgets('群系统提示解析双方身份，缺少用户标识的旧通知保留快照', (tester) async {
+    MessageInfo notice(String id, String data) => MessageInfo(
+          msgID: id,
+          to: 'group',
+          conversationType: ConversationType.group,
+          messageType: MessageType.custom,
+          status: MessageStatus.sendSuccess,
+          messagePayload: CustomMessagePayload(customData: data),
+        );
+    final cases = [
+      (
+        notice('creation', _encode('group.created', {
+          'operator': _operator,
+          'group': {'groupId': 'group', 'nameSnapshot': '群名'},
+          'initialMembers': [_member],
+        })),
+        '管理员昵称 发起群聊，并邀请 无昵称 加入此群',
+      ),
+      (
+        notice('join', _encode('group.members_joined', {
+          'members': [_operator, _member],
+        })),
+        '管理员昵称、无昵称 加入了群组',
+      ),
+      (
+        notice('pin', _encode('message.pinned', {
+          'operator': _operator,
+          'messageId': 'pinned',
+        })),
+        '管理员昵称 置顶了内容',
+      ),
+      (
+        notice('shake', jsonEncode({
+          'businessID': 'oa_window_shake',
+          'version': 1,
+          'payload': {
+            'senderId': 'u001',
+            'senderName': '旧发起人姓名',
+            'targetName': '旧对端姓名',
+          },
+        })),
+        '管理员昵称 抖了 旧对端姓名 一下',
+      ),
+      (
+        MessageInfo(
+          msgID: 'recalled',
+          to: 'group',
+          conversationType: ConversationType.group,
+          messageType: MessageType.text,
+          status: MessageStatus.revoked,
+          from: MessageSenderInfo(userID: 'u002', nickname: '旧作者姓名'),
+          revokerInfo: UserProfile(userID: 'u001', nickname: '旧撤回人姓名'),
+        ),
+        '管理员昵称 撤回了一条消息',
+      ),
+    ];
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: ChatGroupNoticeNameScope(
+          groupId: 'group',
+          resolveName: (_, userId,
+                  {realName, nickname, groupNickname, fallback}) =>
+              userId == 'u001' ? '管理员昵称' : '无昵称',
+          child: Column(children: [
+            for (final (message, _) in cases)
+              MessageItem(
+                message: message,
+                conversationID: 'group_group',
+                maxWidth: 360,
+                config: const ChatMessageListConfig(),
+                messageListStore: null,
+                isHighlighted: false,
+              ),
+          ]),
+        ),
+      ),
+    ));
+
+    for (final (_, text) in cases) {
+      expect(find.text(text, findRichText: true), findsOneWidget);
+    }
+  });
+
+  testWidgets('PC 抖一抖使用无底色的灰色居中文字，姓名没有名片入口', (tester) async {
+    const text = '张三 抖了 李四 一下';
+    final message = _custom(
+      'window-shake',
+      jsonEncode({
+        'businessID': 'oa_window_shake',
+        'version': 1,
+        'payload': {
+          'senderId': 'u001',
+          'senderName': '张三',
+          'targetId': 200,
+          'targetName': '李四',
+          'description': '旧客户端描述',
+        },
+      }),
+      from: MessageSenderInfo(userID: 'u001', nickname: '张三'),
+    );
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Column(
+          children: [
+            MessageItem(
+              message: message,
+              conversationID: 'c2c_u001',
+              maxWidth: 360,
+              config: const ChatMessageListConfig(),
+              messageListStore: null,
+              isHighlighted: false,
+            ),
+            ConversationItem(
+              conversation: ConversationInfo(
+                conversationID: 'group_test',
+                type: ConversationType.group,
+                lastMessage: message,
+              ),
+              contentBuilder: (_, subtitle) => subtitle,
+              config: const ChatConversationActionConfig(),
+            ),
+          ],
+        ),
+      ),
+    ));
+
+    final row = find.byType(MessageItem);
+    final systemText = find.descendant(
+      of: find.byType(ConversationPeopleNotice),
+      matching: find.byWidgetPredicate(
+        (widget) => widget is Text && widget.textSpan?.toPlainText() == text,
+      ),
+    );
+    final paragraph = tester.widget<Text>(systemText);
+    final colors = tester.element(systemText).appColors;
+    final span = (paragraph.textSpan! as TextSpan).children!.single as TextSpan;
+    expect(find.byType(SystemMessageWidget), findsNothing);
+    expect(paragraph.textAlign, TextAlign.center);
+    expect(tester.getCenter(systemText).dx, tester.getCenter(row).dx);
+    expect(paragraph.style!.color, colors.textSecondary);
+    expect(paragraph.style!.height, 16 / 12);
+    expect(span.text, text);
+    expect(span.style, isNull);
+    expect(span.semanticsIdentifier, isNull);
+    expect(span.recognizer, isNull);
+    expect(
+      find.descendant(
+        of: find.byType(ConversationItem),
+        matching: find.text(text),
+      ),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('腾讯群主转让提示使用成员快照，两个姓名分别打开名片', (tester) async {
     final message = MessageInfo(
       msgID: 'transfer',
@@ -96,6 +250,21 @@ void main() {
       await tester.tapAt(paragraph.localToGlobal(boxes.first.toRect().center));
     }
     expect(tapped, ['u001', 'u002']);
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: ChatGroupNoticeNameScope(
+          groupId: 'group',
+          resolveName: (_, id, {realName, nickname, groupNickname, fallback}) =>
+              id == 'u001' ? '原群主昵称' : '新群主昵称',
+          child: SystemMessageWidget(message: message),
+        ),
+      ),
+    ));
+    expect(
+      find.text('原群主昵称 将群主转让给 新群主昵称', findRichText: true),
+      findsOneWidget,
+    );
   });
 
   testWidgets('手机号查看提示的两个同名用户打开各自的名片', (tester) async {

@@ -77,7 +77,7 @@ class CallMessageWidget extends StatelessWidget {
     final openGroupCall = config.onGroupCallBubbleTap;
     final redial = onCallMessageClick;
     final accepted = config.acceptedCallAttempt;
-    final attempt = provider.attemptId;
+    final device = config.callMessageDeviceState;
     return Semantics(
       identifier: 'tim.message.call.${message.msgID}',
       child: TextMessageWidget(
@@ -112,12 +112,17 @@ class CallMessageWidget extends StatelessWidget {
                 color: style.color),
             const SizedBox(width: 8),
             Flexible(
-              child: attempt == null || accepted == null
+              // 待接听和正在参会的气泡使用本机状态，已结束的记录直接显示正文。
+              child: !provider.usesDeviceState ||
+                      (accepted == null && device == null)
                   ? Text(provider.content, style: style)
-                  : ValueListenableBuilder<String?>(
-                      valueListenable: accepted,
-                      builder: (_, confirmed, __) => Text(
-                        provider.contentForAcceptedAttempt(confirmed),
+                  : AnimatedBuilder(
+                      animation: Listenable.merge([accepted, device]),
+                      builder: (_, __) => Text(
+                        provider.contentForAcceptedAttempt(
+                          accepted?.value,
+                          deviceState: device?.value,
+                        ),
                         style: style,
                       ),
                     ),

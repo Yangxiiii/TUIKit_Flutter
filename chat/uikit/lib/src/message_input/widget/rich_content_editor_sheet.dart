@@ -554,7 +554,7 @@ final class RichContentEditorSheet extends StatefulWidget {
   State<RichContentEditorSheet> createState() => RichContentEditorSheetState();
 }
 
-/// 管理编辑器的正文、焦点、表情键盘与本地媒体占位；上传在发送时由宿主接管。
+/// 管理编辑器的正文、焦点、表情键盘与本地媒体占位，由宿主处理上传和发送。
 final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
   /// 键盘收起时的面板入场时长，动画结束后才请求显示系统键盘。
   static const _entranceBeforeKeyboard = Duration(milliseconds: 200);
@@ -606,6 +606,9 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
   /// 仅限制本编辑器的提交交互；跨入口业务防重仍由宿主发送入口处理。
   bool _isSending = false;
 
+  /// 键入和工具栏共用一次选人过程，返回前不再打开新页面。
+  bool _isMentionPickerShowing = false;
+
   /// 当前格式栏中处于选中状态的 Markdown 标记。
   final Set<String> _activeFormats = {};
   late final _formatInputFormatter = activeMarkdownFormatInputFormatter(
@@ -649,13 +652,11 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
   /// 外部共享工具条当前的格式选中集合。
   Set<String> get activeFormats => Set.unmodifiable(_activeFormats);
 
-  /// 当前发送按钮是否可用；上传失败且内容未超限时，点击只重试上传。
-  bool get canSend {
-    final draft = _buildDraft();
-    return !_isSending &&
-        (draft.canSend ||
-            (widget.canUploadAttachments && draft.canRetryUploads));
-  }
+  /// 纯媒体在本地准备后可发送，图文消息的失败附件可点击发送重试上传。
+  bool get canSend =>
+      !_isSending &&
+      _buildDraft()
+          .canSendFromEditor(canUploadAttachments: widget.canUploadAttachments);
 
   /// 应用编辑状态后同步最新草稿和共享工具条，保证持久化读取更新后的内容。
   void _setEditorState(VoidCallback change) {
@@ -763,28 +764,26 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
   /// 同步当前正文块的选区样式并清理已删除附件，再刷新编辑器及外部工具栏。
   void _refresh() {
     if (!mounted) return;
-    // 只在选区变化或切换正文块时派生格式；文字提交不能覆盖用户刚选择的输入样式。
+    // 退格和移动选区都按新光标派生格式，切到另一正文块也重新读取其选区。
     for (final block in _blocks.whereType<_TextEditorBlock>()) {
       final value = block.controller.value;
       final previous = block.lastValue;
       block.lastValue = value;
-      final moved = value.text == previous.text &&
-          previous.selection.isValid &&
-          value.selection != previous.selection;
       final activated =
           block.focusNode.hasFocus && block.id != _activeTextBlockId;
-      if ((moved || activated) && value.selection.isValid) {
+      if ((activated && value.selection.isValid) ||
+          shouldSyncRichContentSelectionFormats(previous, value)) {
         _activeTextBlockId = block.id;
         _activeFormats
           ..clear()
           ..addAll(richContentSelectionFormats(value));
       }
     }
+    // ExtendedTextField 会整体删除图片令牌，此处以控制器原文为准回收图片状态。
     final source = _blocks
         .whereType<_TextEditorBlock>()
         .map((block) => block.controller.text)
         .join();
-    // ExtendedTextField 会整体删除图片令牌，此处以控制器原文为准回收图片状态。
     _inlineMedia.removeWhere(
       (id, _) => !source.contains(richContentAttachmentToken(id)),
     );
@@ -1037,7 +1036,7 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
     editor?.hideToolbar();
   }
 
-  /// 富文本与普通输入共用群选人页，按打开时的选区回填。
+  /// 工具栏提及使用当前正文选区，没有群选人能力时沿用普通字符插入。
   Future<void> insertMention() async {
     final picker = widget.mentionPicker;
     if (picker == null) {
@@ -1046,21 +1045,79 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
     }
     final block =
         _activeTextBlock ?? _blocks.whereType<_TextEditorBlock>().last;
+    await _pickMentions(block, picker);
+  }
+
+  /// 群选人返回后原位回填；从键入入口打开时只替换触发字符。
+  Future<void> _pickMentions(_TextEditorBlock block, ChatMentionPicker picker,
+      {TextSelection? trigger}) async {
+    if (_isClosing || _isMentionPickerShowing) return;
     final before = block.controller.value;
     if (before.composing.isValid && !before.composing.isCollapsed) return;
-    final members = await picker(context);
-    // 选择期间用户可能关闭面板或更换文字块，失效结果不得写入草稿。
-    if (!mounted ||
-        !_blocks.contains(block) ||
-        _isClosing ||
-        block.controller.text != before.text) return;
-    if (members != null && members.isNotEmpty) {
-      final selection = before.selection.isValid
-          ? before.selection
-          : TextSelection.collapsed(offset: before.text.length);
-      block.controller.insertMentions(selection, members);
+    _isMentionPickerShowing = true;
+    try {
+      final members = await picker(context);
+      // 选人返回时正文块或内容可能已失效；取消则保留正文和触发字符。
+      if (!mounted ||
+          !_blocks.contains(block) ||
+          _isClosing ||
+          block.controller.text != before.text) return;
+      if (members != null && members.isNotEmpty) {
+        final selection = trigger ??
+            (before.selection.isValid
+                ? before.selection
+                : TextSelection.collapsed(offset: before.text.length));
+        block.controller.insertMentions(selection, members);
+      }
+      block.focusNode.requestFocus();
+    } finally {
+      _isMentionPickerShowing = false;
     }
-    block.focusNode.requestFocus();
+  }
+
+  /// 保留正文原有格式及字节限制，只对实际写入的单个 @ 调用选人。
+  TextEditingValue _formatBodyInput(_TextEditorBlock block,
+      TextEditingValue before, TextEditingValue submitted) {
+    // 格式器可能插入 Markdown 标记，先确定提交值，再使用实际光标计算回填位置。
+    final formatted = _formatInputFormatter.formatEditUpdate(before, submitted);
+    final applied = _limitInput(before, formatted,
+        (body) => _buildDraft(editedId: block.id, body: body).byteCount);
+    final picker = widget.mentionPicker;
+    if (picker == null ||
+        applied != formatted ||
+        !submitted.selection.isCollapsed ||
+        !submitted.composing.isCollapsed) {
+      return applied;
+    }
+
+    // 组合态提交与选区替换都可能不增加总长度，按本次实际替换的范围判定。
+    final replaced =
+        before.composing.isCollapsed ? before.selection : before.composing;
+    if (!replaced.isValid || replaced.end > before.text.length) return applied;
+    final typed = MentionTextEditingController.triggerSelection(
+        submitted, before.text.length - (replaced.end - replaced.start));
+    if (typed == null || typed.start != replaced.start) return applied;
+    final symbol = submitted.text[typed.start];
+    if (before.text.replaceRange(replaced.start, replaced.end, symbol) !=
+        submitted.text) return applied;
+    final cursor = applied.selection.extentOffset;
+    if (cursor <= 0 ||
+        cursor > applied.text.length ||
+        applied.text[cursor - 1] != symbol) {
+      return applied;
+    }
+    final trigger = TextSelection(baseOffset: cursor - 1, extentOffset: cursor);
+
+    // 等编辑器接收格式化后的值再导航，焦点或输入已变化时丢弃本次触发。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted &&
+          _blocks.contains(block) &&
+          block.focusNode.hasFocus &&
+          block.controller.value == applied) {
+        unawaited(_pickMentions(block, picker, trigger: trigger));
+      }
+    });
+    return applied;
   }
 
   /// 按原文选区替换正文；面板选择只更新内容和光标，其他插入入口保持焦点行为。
@@ -1165,11 +1222,11 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
         context,
         remaining: _buildDraft().remainingMediaCount,
         reserve: beginMediaPreparation,
-        publish: _publishPreparedMedia,
+        // 收起编辑页会销毁 State，选图时就固定仍可接收该草稿的宿主回调。
+        publish: widget.onMediaPrepared ?? applyPreparedMedia,
       );
 
   /// 在任何本地耗时处理之前插入可整体删除的占位，尚无沙盒路径时也可预留位置。
-  @visibleForTesting
   RichContentDraftAttachmentBlock? beginMediaPreparation(AlbumMedia media) {
     if (!mounted || _isClosing || _buildDraft().remainingMediaCount == 0) {
       return null;
@@ -1203,21 +1260,11 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
   Future<bool> completeMediaPreparation(
       RichContentDraftAttachmentBlock original, AlbumMedia media,
       {Future<ImageSize?> Function(String path)? readSize}) async {
+    final publish = widget.onMediaPrepared ?? applyPreparedMedia;
     final prepared =
         await prepareRichContentAlbumMedia(original, media, readSize: readSize);
-    _publishPreparedMedia(original, prepared);
+    publish(original, prepared);
     return prepared.status != RichContentAttachmentStatus.preparationFailed;
-  }
-
-  /// 编辑器不再存活时把迟到结果交给宿主，宿主按相同附件实例检查是否仍在当前草稿中。
-  void _publishPreparedMedia(RichContentDraftAttachmentBlock original,
-      RichContentDraftAttachmentBlock result) {
-    final publish = widget.onMediaPrepared;
-    if (publish != null) {
-      publish(original, result);
-    } else {
-      applyPreparedMedia(original, result);
-    }
   }
 
   /// 只更新仍在正文中的同一附件，避免处理或上传结果复活已删除的块。
@@ -1535,14 +1582,8 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
                     groupId: _keyboardFocusGroup,
                     keyboardMode: _keyboardMode,
                     inputFormatters: [
-                      _formatInputFormatter,
                       TextInputFormatter.withFunction((before, next) =>
-                          _limitInput(
-                              before,
-                              next,
-                              (body) =>
-                                  _buildDraft(editedId: block.id, body: body)
-                                      .byteCount)),
+                          _formatBodyInput(block, before, next)),
                     ],
                     onTap: () => _activateTextBlock(block),
                     keyboardType: TextInputType.multiline,
@@ -1667,7 +1708,7 @@ final class _TextEditorBlock extends _EditorBlock {
   /// 当前块的输入焦点，用于切换共享工具条所对应的正文。
   final FocusNode focusNode;
 
-  /// 上次原文与选区，用于区分光标移动和文字提交，并保护工具条的主动格式切换。
+  /// 上次输入快照，用于识别退格和光标移动，并保护工具条的主动格式切换。
   TextEditingValue lastValue;
   _TextEditorBlock(super.id, this.controller, this.focusNode)
       : lastValue = controller.value;

@@ -97,6 +97,26 @@ void main() {
     );
   });
 
+  test('后台 HTML 群公告生成可读摘要，空段优先回退到备用摘要', () {
+    final card = GroupAnnouncementMessage.fromConversation(
+      _message(_wireWithContent({
+        'content': '<h2>会议通知</h2><ol><li>签到</li><li>\n<p>入场</p></li></ol>'
+            '<p><a href="https://example.com/room?x=1&amp;y=2">A &amp; B</a>'
+            '<img src="https://example.com/notice.png"></p>'
+            '<style>.hidden {color: red}</style>',
+      })),
+      _group,
+    );
+    expect(card?.preview, '[群公告]会议通知 签到 入场 A & B [图片]');
+    expect(
+      GroupAnnouncementMessage.formatSummary('<p>&nbsp;<br></p>',
+          fallback: _summary),
+      _summary,
+    );
+    expect(
+        GroupAnnouncementMessage.formatSummary('A < B，B > C'), 'A < B，B > C');
+  });
+
   testWidgets('富文本公告卡显示两行摘要，整卡把长 ID 交给宿主', (tester) async {
     GroupAnnouncementMessage? opened;
     await tester.pumpWidget(

@@ -9,10 +9,13 @@ import 'package:tencent_chat_uikit/src/message_list/utils/big_file_message.dart'
 
 /// 模拟 SDK 发布消息及异步完成发送，不依赖网络。
 class _Input implements MessageInputStore {
-  _Input({this.pending});
+  _Input({this.pending, this.publishOtherRequest = false});
 
   /// 可挂起发送结果，用于观察消息先进入聊天列表的情况。
   final Completer<CompletionHandler>? pending;
+
+  /// 在本次正式消息前发布同会话、同负载的另一条消息。
+  final bool publishOtherRequest;
   int calls = 0;
   final payload = CustomMessagePayload(
       customData: const BigFileMessage(
@@ -29,11 +32,26 @@ class _Input implements MessageInputStore {
             conversationID: 'c2c_other',
             message:
                 MessageInfo(msgID: 'other', messagePayload: this.payload)));
+    if (publishOtherRequest) {
+      notificationCenter.post(
+        MessageSendNotifyKey.messageSendBegin,
+        MessageSendEventData(
+          conversationID: 'c2c_peer',
+          message: MessageInfo(
+            msgID: 'other-request',
+            messagePayload: this.payload,
+          ),
+        ),
+      );
+    }
     notificationCenter.post(
         MessageSendNotifyKey.messageSendBegin,
         MessageSendEventData(
             conversationID: 'c2c_peer',
-            message: MessageInfo(msgID: 'real', messagePayload: this.payload)));
+            message: MessageInfo(
+                msgID: 'real',
+                messagePayload: this.payload,
+                offlinePushInfo: option?.offlinePushInfo)));
     await Future<void>.delayed(Duration.zero);
     return pending?.future ?? CompletionHandler();
   }
@@ -110,5 +128,37 @@ void main() {
     expect(created, ['queued']);
     pending.complete(CompletionHandler());
     await sending;
+  });
+
+  test('SDK 创建前失败保留排队气泡，重试后由同一请求的正式消息接管', () async {
+    final input = _Input(publishOtherRequest: true);
+    final option = SendMessageOption(offlinePushInfo: OfflinePushInfo());
+    final message = MessageInfo(
+      messageType: MessageType.custom,
+      messagePayload: input.payload,
+    );
+    final queued = QueuedMediaMessage(message, option: option);
+    var attempts = 0;
+    final result = await sendChatMedia(
+      message: message,
+      payload: CustomSendMessagePayload(
+        customData: input.payload.customData,
+        extensionInfo: input.payload.extensionInfo,
+      ),
+      option: option,
+      conversationID: 'c2c_peer',
+      store: input,
+      queuedMediaPlaceholder: queued,
+      sender: (request) async {
+        if (++attempts == 1) return CompletionHandler()..errorCode = -1;
+        return request.send(request.payload);
+      },
+    );
+    expect(result.isSuccess, isFalse);
+    expect(queued.status, MessageStatus.sendFail);
+    expect(queued.sdkMessageId, isNull);
+    await Future.wait([queued.retry(), queued.retry()]);
+    expect(queued.sdkMessageId, 'real');
+    expect(attempts, 2);
   });
 }

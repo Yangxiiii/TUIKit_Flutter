@@ -1,9 +1,11 @@
 import 'dart:convert';
 import 'dart:async';
+import 'dart:ui' as ui;
 import 'package:app_ui/app_ui.dart' show AppIcons;
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tencent_chat_uikit/src/conversation_list/rich_content_preview.dart';
@@ -13,6 +15,7 @@ import 'package:tencent_chat_uikit/src/message_list/widgets/chat_media_placehold
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 
 const _url = 'https://example.com/rich-content.png';
+const _videoFrameChannel = MethodChannel('tencent_chat_uikit/video_frame');
 
 /// 复现接收到的文字、换行、无尺寸图片和后续文字结构，资源地址使用测试值。
 String _customData({Map<String, Object?> dimensions = const {}}) => jsonEncode({
@@ -32,8 +35,15 @@ String _customData({Map<String, Object?> dimensions = const {}}) => jsonEncode({
 
 void main() {
   testWidgets('接收端视频显示首帧封面且播放图标位于封面中央', (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var frameRequests = 0;
+    messenger.setMockMethodCallHandler(_videoFrameChannel, (_) async {
+      frameRequests++;
+      return null;
+    });
     final cache = PaintingBinding.instance.imageCache;
     addTearDown(() {
+      messenger.setMockMethodCallHandler(_videoFrameChannel, null);
       cache.clear();
       cache.clearLiveImages();
     });
@@ -75,9 +85,107 @@ void main() {
         tester.getCenter(frame));
     expect(
         find.bySemanticsIdentifier(
-            'tim.rich.video.video_message.${'https://example.com/video.mp4'.hashCode}'),
+            'tim.rich.video_message.video.${'https://example.com/video.mp4'.hashCode}'),
         findsOneWidget);
+    expect(frameRequests, 0);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('远端封面缺失或失效后取视频首帧，取帧失败仍显示播放占位', (tester) async {
+    final cache = PaintingBinding.instance.imageCache;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(_videoFrameChannel, null);
+      cache.clear();
+      cache.clearLiveImages();
+    });
+    final bytes = (await tester.runAsync(() async {
+      final image = await createTestImage(width: 32, height: 18);
+      try {
+        return (await image.toByteData(format: ui.ImageByteFormat.png))!
+            .buffer
+            .asUint8List();
+      } finally {
+        image.dispose();
+      }
+    }))!;
+
+    for (final (id, hasCover, canDecode) in [
+      ('missing', false, true),
+      ('broken', true, true),
+      ('unavailable', false, false),
+    ]) {
+      final video = 'https://example.com/$id.mp4?signature=value';
+      final cover = hasCover ? 'https://example.com/$id.jpg' : null;
+      final requests = <MethodCall>[];
+      messenger.setMockMethodCallHandler(_videoFrameChannel, (call) async {
+        requests.add(call);
+        return canDecode ? bytes : null;
+      });
+      final brokenCover = Completer<ImageInfo>();
+      if (cover != null) {
+        final scale = tester.view.devicePixelRatio * 1.5;
+        final provider = ResizeImage(CachedNetworkImageProvider(cover),
+            width: (256 * scale).ceil(),
+            height: (144 * scale).ceil(),
+            policy: ResizeImagePolicy.fit);
+        // 用缓存控制远端封面的失败时机，验证等待封面时不会提前取帧。
+        cache.putIfAbsent(await provider.obtainKey(ImageConfiguration.empty),
+            () => OneFrameImageStreamCompleter(brokenCover.future));
+      }
+      final message = MessageInfo(
+        msgID: id,
+        messageType: MessageType.custom,
+        messagePayload: CustomMessagePayload(
+          customData: RichContentMessage([
+            RichTextBlock('视频说明'),
+            RichFileBlock(video, '$id.mp4', 123, 'video/mp4',
+                thumbnailUrl: cover,
+                width: hasCover ? 160 : null,
+                height: hasCover ? 90 : null),
+          ]).toCustomData(preserveLegacyDimensions: true),
+        ),
+      );
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: CustomMessageWidget(
+            message: message,
+            isSelf: false,
+            maxWidth: 400,
+          ),
+        ),
+      ));
+      final play = find.byIcon(AppIcons.videoPlay);
+      expect(play, findsOneWidget);
+      final center = tester.getCenter(play);
+      if (cover != null) {
+        expect(requests, isEmpty);
+        brokenCover.completeError(StateError('封面已失效'));
+      }
+
+      // 图片在真实引擎线程解码，逐帧处理消息回调直至静态画面出现在气泡中。
+      if (canDecode) {
+        for (var frame = 0;
+            frame < 50 && find.byType(RawImage).evaluate().isEmpty;
+            frame++) {
+          await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 10)));
+          await tester.pump();
+        }
+      }
+      await tester.pumpAndSettle();
+      expect(requests.map((call) => (call.method, call.arguments)), [
+        ('readFirstFrame', video),
+      ]);
+      if (canDecode) {
+        expect(tester.widget<RawImage>(find.byType(RawImage)).image!.width, 32);
+      } else {
+        expect(find.byType(ChatMediaPlaceholder), findsOneWidget);
+      }
+      expect(tester.getCenter(play), center);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
   });
 
   testWidgets('富文本视频复用文件协议并显示播放图标，回填和置顶摘要仍识别为视频', (tester) async {
@@ -183,8 +291,8 @@ void main() {
           RichImageBlock(url, 1080, 1920),
       ]);
       final identifier = video
-          ? 'tim.rich.video.portrait.${'https://example.com/portrait.mp4'.hashCode}'
-          : 'tim.rich.image.portrait.${url.hashCode}';
+          ? 'tim.rich.portrait.video.${'https://example.com/portrait.mp4'.hashCode}'
+          : 'tim.rich.portrait.image.${url.hashCode}';
       await tester.pumpWidget(MaterialApp(
           home: Scaffold(
               body: CustomMessageWidget(

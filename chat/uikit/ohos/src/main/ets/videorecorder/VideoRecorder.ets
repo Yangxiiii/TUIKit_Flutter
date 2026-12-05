@@ -32,7 +32,7 @@ import VideoRecorderHelper, {
  *   - OHOS 用系统 cameraPicker,不支持美颜/编辑/多档画质,这些参数(videoQuality/
  *     isSupportBeauty 等)当前全部忽略,只吃 recordMode + isDefaultFrontCamera
  *   - 权限:cameraPicker 是系统组件,拉起时自己会走 CAMERA/MIC 授权流程,
- *     加上 Dart 上层已经先 Permission.checkAndRequest([camera]),不用二次申请
+ *     Dart 上层已按拍照或录像模式申请所需权限，原生页面无需再次申请。
  *
  * 方法通道 : 'tencent_chat_uikit/video_recorder' startRecord({录制模式, 视频质量, 最短时长毫秒, 最长时长毫秒, 是否默认前置摄像头, 支持编辑,
  * 支持美颜, ..., 主色, 语言代码, 国家代码, 脚本代码})

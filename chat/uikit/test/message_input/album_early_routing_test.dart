@@ -14,6 +14,13 @@ import 'package:tuikit_atomic_x/album_picker/album_picker_platform.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel('atomic_x/permission'),
+          (_) async => 'granted',
+        );
+  });
 
   testWidgets('聊天和富文本相册均支持拍照，只有 iOS 在打开时传入最近项目类型', (tester) async {
     const method = MethodChannel('atomic_x/album_picker');
@@ -21,11 +28,25 @@ void main() {
     final messenger = tester.binding.defaultBinaryMessenger;
     final cameraFlags = <bool?>[];
     final initialAlbums = <String?>[];
+    final originalLimits = <int?>[];
+    final checkedPermissions = <String?>[];
+    final permissionChannel = const MethodChannel('atomic_x/permission');
+    messenger.setMockMethodCallHandler(permissionChannel, (call) async {
+      expect(call.method, 'checkPermissionStatus');
+      checkedPermissions.add(call.arguments['permission'] as String?);
+      return 'granted';
+    });
     messenger.setMockMethodCallHandler(events, (_) async => null);
     messenger.setMockMethodCallHandler(method, (call) async {
       expect(call.method, 'pickMedia');
       cameraFlags.add(call.arguments['showsCameraItem'] as bool?);
+      final prompt = call.arguments['cameraPermissionPrompt'] as Map;
+      expect(prompt['title'], '摄像头权限未开启');
+      expect(prompt['message'], contains('无法拍照'));
+      expect(prompt['cancel'], '暂不开启');
+      expect(prompt['confirm'], '前往设置');
       initialAlbums.add(call.arguments['iosInitialAlbum'] as String?);
+      originalLimits.add(call.arguments['originalPreflightLimitBytes'] as int?);
       expect(call.arguments.containsKey('preferRecentAlbum'), isFalse);
       return null;
     });
@@ -35,14 +56,22 @@ void main() {
       messenger.setMockMethodCallHandler(events, null);
     });
 
-    const chat = Scaffold(
+    final chat = Scaffold(
       body: Column(
-        children: [Spacer(), MessageInput(conversationID: 'c2c_album_camera')],
+        children: [
+          const Spacer(),
+          MessageInput(
+            conversationID: 'c2c_album_camera',
+            config: ChatMessageInputConfig(
+              mediaSender: (_) async => CompletionHandler(),
+            ),
+          ),
+        ],
       ),
     );
     final richAlbum =
         find.bySemanticsIdentifier('tim.rich_content_overlay_toolbar.album');
-    await tester.pumpWidget(const MaterialApp(home: chat));
+    await tester.pumpWidget(MaterialApp(home: chat));
     await tester
         .tap(find.bySemanticsIdentifier('tim.message_input_toolbar.album'));
     await tester.pumpAndSettle();
@@ -67,9 +96,74 @@ void main() {
     await tester.tap(richAlbum);
     await tester.pumpAndSettle();
     expect(cameraFlags, [true, true, true]);
+    expect(originalLimits, List.filled(3, ChatMediaKind.video.nativeLimitBytes));
+    // 打开相册只核对图库权限，摄像头权限留给网格内点击。
+    expect(checkedPermissions, ['photos', 'photos', 'photos']);
   },
       variant: const TargetPlatformVariant(
           {TargetPlatform.android, TargetPlatform.iOS}));
+
+  testWidgets('鸿蒙富文本视频确认后收起编辑器，迟到的失败事件仍结束占位', (tester) async {
+    const method = MethodChannel('atomic_x/album_picker');
+    const events = MethodChannel('atomic_x/album_picker_events');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    late String sessionId;
+    messenger.setMockMethodCallHandler(events, (_) async => null);
+    messenger.setMockMethodCallHandler(method, (call) async {
+      sessionId = call.arguments['sessionId'] as String;
+      return null;
+    });
+    addTearDown(() async {
+      await AlbumPickerPlatform.dispose();
+      messenger.setMockMethodCallHandler(method, null);
+      messenger.setMockMethodCallHandler(events, null);
+    });
+    Future<void> emit(String type, Map<String, Object?> fields) =>
+        messenger.handlePlatformMessage(
+            events.name,
+            const StandardMethodCodec().encodeSuccessEnvelope({
+              'sessionId': sessionId,
+              'type': type,
+              ...fields,
+            }),
+            (_) {});
+
+    await tester.pumpWidget(MaterialApp(
+      theme: ThemeData(platform: TargetPlatform.ohos),
+      home: const Scaffold(
+          body: Column(children: [
+        Spacer(),
+        MessageInput(conversationID: 'c2c_deferred_video'),
+      ])),
+    ));
+    final expand = find.byKey(const Key('open_rich_content_editor'));
+    await tester.tap(expand);
+    await tester.pumpAndSettle();
+    await tester.tap(
+        find.bySemanticsIdentifier('tim.rich_content_overlay_toolbar.album'));
+    await tester.pumpAndSettle();
+    const video = {'id': 7, 'mediaType': 1, 'fileExtension': 'mp4'};
+    await emit('onPickConfirm', {
+      'pickedAlbumMedias': [video]
+    });
+    await tester.pump();
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+
+    // 原编辑页销毁后才收到原生终态；重开时应恢复失败标记，不能一直显示加载。
+    await tester.tap(find.byTooltip('收起富文本编辑器'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.byTooltip('收起富文本编辑器'), findsNothing);
+    await emit(
+        'onMediaProcessing', {'data': video, 'progress': 1.0, 'error': true});
+    await emit('onMediaProcessed', {});
+    await tester.pump();
+    await tester.tap(expand);
+    await tester.pumpAndSettle();
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(find.byIcon(Icons.broken_image_outlined), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 
   test('压缩时先显示文件占位，导出后按实际大小移交或清理', () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;

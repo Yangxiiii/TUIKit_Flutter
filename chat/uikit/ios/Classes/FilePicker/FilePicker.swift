@@ -13,6 +13,7 @@ public struct FilePickerConfig {
     }
 }
 
+/// 接收系统文档选择器导入的临时副本，将其保留到发送结束后仍可读取的位置。
 public class FilePicker: NSObject, UIDocumentPickerDelegate {
     private let logger = Logger(subsystem: "FilePicker", category: "Core")
     
@@ -20,6 +21,8 @@ public class FilePicker: NSObject, UIDocumentPickerDelegate {
     
     public var onFilePicked: ((_ filePaths: [String]) -> Void)?
     public var onCanceled: (() -> Void)?
+    /// 系统已返回文档，但无法保留完整选择时通知调用方重新选择。
+    public var onImportFailed: (() -> Void)?
     
     private weak var presentingViewController: UIViewController?
     private var currentConfig: FilePickerConfig?
@@ -87,13 +90,16 @@ public class FilePicker: NSObject, UIDocumentPickerDelegate {
                 }
             }
             
-            // Copy file to app's documents directory
-            //
-            // 将文件复制到应用的文档目录
-            if let copiedPath = copyFileToDocuments(url: url) {
-                filePaths.append(copiedPath)
-            } else {
-                logger.error("Failed to copy file: \(url.lastPathComponent)")
+            do {
+                filePaths.append(try retainImportedFile(url: url))
+            } catch {
+                // 多选作为一批交还，失败时只清理本次已接管的导入副本。
+                for path in filePaths {
+                    try? FileManager.default.removeItem(at: URL(fileURLWithPath: path).deletingLastPathComponent())
+                }
+                logger.error("保留导入文件失败: \(error.localizedDescription)")
+                onImportFailed?()
+                return
             }
         }
         
@@ -182,45 +188,21 @@ public class FilePicker: NSObject, UIDocumentPickerDelegate {
         return contentTypes.isEmpty ? [.item] : contentTypes
     }
     
-    private func copyFileToDocuments(url: URL) -> String? {
+    /// 两种系统选择器配置均为导入模式；移动的是应用临时副本，原始文档由提供方保管。
+    private func retainImportedFile(url: URL) throws -> String {
+        let manager = FileManager.default
+        let documents = try manager.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
+        // 每份副本有独立目录，即使多选同名文档也保留原名。
+        let directory = documents.appendingPathComponent("files", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let destination = directory.appendingPathComponent(url.lastPathComponent)
         do {
-            let fileManager = FileManager.default
-            let documentsDirectory = try fileManager.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
-            let filesDirectory = documentsDirectory.appendingPathComponent("files", isDirectory: true)
-            
-            // Create files directory if it doesn't exist
-            //
-            // 如果文件目录不存在则创建
-            if !fileManager.fileExists(atPath: filesDirectory.path) {
-                try fileManager.createDirectory(at: filesDirectory, withIntermediateDirectories: true, attributes: nil)
-            }
-            
-            // Generate unique filename
-            //
-            // 生成唯一文件名
-            let timestamp = Int(Date().timeIntervalSince1970 * 1000)
-            let fileName = url.lastPathComponent
-            let uniqueFileName = "\(timestamp)_\(fileName)"
-            let destinationURL = filesDirectory.appendingPathComponent(uniqueFileName)
-            
-            // Remove existing file if it exists
-            //
-            // 如果文件存在则删除
-            if fileManager.fileExists(atPath: destinationURL.path) {
-                try fileManager.removeItem(at: destinationURL)
-            }
-            
-            // Copy file
-            //
-            // 复制文件
-            try fileManager.copyItem(at: url, to: destinationURL)
-            
-            logger.info("File copied to: \(destinationURL.path)")
-            return destinationURL.path
-            
+            try manager.moveItem(at: url, to: destination)
         } catch {
-            logger.error("Error copying file: \(error.localizedDescription)")
-            return nil
+            try? manager.removeItem(at: directory)
+            throw error
         }
+        return destination.path
     }
 }

@@ -225,7 +225,10 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
   /// 取消或重新打开编辑时递增，旧保存结果不能关闭新的编辑会话。
   int _editRevision = 0;
 
-  /// 长按菜单是独立路由，通过此状态同步打开后发生的置顶权限变更。
+  /// 会话退出时主动关闭同页的选区操作面板。
+  VoidCallback? _closeSelectionActions;
+
+  /// 操作面板独立构建，通过此状态同步打开后发生的置顶权限变更。
   late final _stickyActionVisibility = ValueNotifier(_canModifySticky);
 
   /// 群聊只有宿主确认权限后才展示置顶，单聊沿用现有动作配置。
@@ -269,18 +272,21 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
     _pageInteractions.dispose();
     _keyboardDismissTicker?.dispose();
     _editRevision++;
+    _closeSelectionActions?.call();
     _stickyActionVisibility.dispose();
     _overlay.dispose();
     super.dispose();
   }
 
-  /// 根据宿主权限编排置顶动作，底部操作路由布局后上报气泡避让边界。
-  void _showActions(
-      MessageInfo message,
-      GlobalKey bubble,
-      BuildContext? bubbleContent,
-      List<MessageMenuItem> original,
-      void Function(EmojiPickerModelItem)? reaction) {
+  /// 编排操作面板和气泡避让，正文菜单上滑时清除当前选区。
+  Future<void> _showActions(
+    MessageInfo message,
+    GlobalKey bubble,
+    BuildContext? bubbleContent,
+    List<MessageMenuItem> original,
+    void Function(EmojiPickerModelItem)? reaction, {
+    VoidCallback? clearTextSelection,
+  }) {
     Future<void> open() async {
       // 长按始终进入操作面板，先退出旧多选；只有面板中的明确点击才能重新进入多选。
       _multiSelectState?.onCancel();
@@ -313,6 +319,9 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
       await MessageActionSheet.show(
         context,
         items: items,
+        keepSelectionGesture: clearTextSelection != null,
+        onUserDragUp: clearTextSelection,
+        onSelectionSheetOpened: (close) => _closeSelectionActions = close,
         onDismissByBackgroundDrag: _overlay.clear,
         stickyActionVisibility: _stickyActionVisibility,
         recallExpiresAt:
@@ -335,6 +344,7 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
                 if (mounted) reaction(emoji);
               },
       );
+      if (clearTextSelection != null) _closeSelectionActions = null;
       if (mounted && _editingMessage == null) {
         // 进入编辑后由新编辑区继续报告边界，普通关闭才在这里复原位移。
         _overlay.clear();
@@ -342,9 +352,9 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
     }
 
     final guard = widget.messageInputConfig.actionGuard;
-    unawaited(guard == null
+    return guard == null
         ? open()
-        : guard.singleFlight<void>('tim.message.actions', open));
+        : guard.singleFlight<void>('tim.message.actions', open);
   }
 
   /// 防重保护完整反馈过程，重复调用方不能各自展示相同提示。
@@ -1182,6 +1192,10 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
             actionGuard: widget.messageInputConfig.actionGuard,
             config: config,
             showActions: _showActions,
+            showSelectionActions:
+                (message, anchor, row, items, reaction, clearSelection) =>
+                    _showActions(message, anchor, row, items, reaction,
+                        clearTextSelection: clearSelection),
             onMessagesChanged: _onEditWindowChanged,
             onMessagesDeleted: widget.messageStickyConfig?.onMessagesDeleted,
             child: guardedPage);

@@ -8,7 +8,8 @@ import 'rich_content_message.dart';
 
 /// 同一 URL 可以出现在不同消息或块中，位置以消息标识和块序号区分。
 List<({int index, RichContentBlock block, ImageElement element})>
-    richContentMediaEntries(RichContentMessage content, {String messageId = ''}) {
+    richContentMediaEntries(RichContentMessage content,
+        {String messageId = ''}) {
   final media = <({int index, RichContentBlock block, ImageElement element})>[];
   for (final (index, block) in content.blocks.indexed) {
     final mediaId = 'rich:${Uri.encodeComponent(messageId)}:$index';
@@ -24,8 +25,8 @@ List<({int index, RichContentBlock block, ImageElement element})>
         media.add((
           index: index,
           block: block,
-          element:
-              ImageElement(type: 1, imagePath: thumbnailUrl ?? '', mediaId: mediaId)
+          element: ImageElement(
+              type: 1, imagePath: thumbnailUrl ?? '', mediaId: mediaId)
         ));
       default:
         break;
@@ -37,13 +38,28 @@ List<({int index, RichContentBlock block, ImageElement element})>
 /// 独立正文只浏览自身附件，视频下载继续使用宿主的账号隔离下载。
 void showRichContentMediaViewer(
     BuildContext context, RichContentMessage content, int blockIndex,
-    {ChatFileDownloader? downloadVideo}) {
+    {ChatFileDownloader? downloadVideo,
+    ChatCachedVideoLookup? findCachedVideo}) {
   final media = richContentMediaEntries(content);
   final initial = media.indexWhere((item) => item.index == blockIndex);
   if (initial < 0) return;
+  RichFileBlock? videoFor(String? id) {
+    final block =
+        media.where((item) => item.element.mediaId == id).firstOrNull?.block;
+    return block is RichFileBlock ? block : null;
+  }
+
   ImageViewer.view(context,
       imageElements: media.map((item) => item.element).toList(growable: false),
-      initialIndex: initial, onEventTriggered: (event, complete) async {
+      initialIndex: initial,
+      findCachedVideo: findCachedVideo == null
+          ? null
+          : (element) async {
+              final video = videoFor(element.mediaId);
+              return video == null
+                  ? null
+                  : findCachedVideo(richContentVideoFile(video));
+            }, onEventTriggered: (event, complete) async {
     if (event['event'] == 'onLoadMore') {
       complete({'elements': <ImageElement>[], 'hasMoreData': false});
       return;
@@ -52,10 +68,8 @@ void showRichContentMediaViewer(
       complete(null);
       return;
     }
-    final id = (event['param'] as Map?)?['mediaId'];
-    final target =
-        media.where((item) => item.element.mediaId == id).firstOrNull;
-    if (target?.block case final RichFileBlock video) {
+    final id = (event['param'] as Map?)?['mediaId'] as String?;
+    if (videoFor(id) case final video?) {
       try {
         complete(await downloadRichContentVideo(video, downloadVideo));
         return;
@@ -71,10 +85,12 @@ void showRichContentMediaViewer(
 Future<List<String>> downloadRichContentVideo(
     RichFileBlock video, ChatFileDownloader? download) async {
   if (download == null) return const [];
-  final path = await download(BigFileMessage(
-      url: video.url,
-      name: video.name,
-      size: video.size,
-      requirePlayableVideo: true));
-  return [path];
+  return [await download(richContentVideoFile(video))];
 }
+
+/// 下载和缓存查询使用同一份地址、文件名和大小，统一校验本地文件可播放性。
+BigFileMessage richContentVideoFile(RichFileBlock video) => BigFileMessage(
+    url: video.url,
+    name: video.name,
+    size: video.size,
+    requirePlayableVideo: true);

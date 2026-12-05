@@ -83,8 +83,10 @@ void main() {
     expect(StickyMessageEvent.canPin(message), isFalse);
   });
 
-  testWidgets('群置顶和单聊使用同一个提示布局，群操作者来自 SDK 发送人', (tester) async {
+  testWidgets('群置顶按 SDK 发送人读取共享姓名，缺少资料时使用群名片', (tester) async {
     final message = MessageInfo(
+      msgID: 'legacy-pin',
+      to: 'team',
       messageType: MessageType.custom,
       conversationType: ConversationType.group,
       from: MessageSenderInfo(userID: 'member', nameCard: '群成员'),
@@ -104,6 +106,81 @@ void main() {
     expect(find.text('群成员 置顶了内容', findRichText: true), findsOneWidget);
     expect(find.textContaining('会议通知', findRichText: true), findsNothing);
     expect(find.byType(CircleAvatar), findsNothing);
+    await tester.pumpWidget(MaterialApp(
+      home: AppUserAvatarScope(
+        accountId: 'me',
+        requestUsers: null,
+        profiles: const {
+          (userId: 'member', groupId: null): (
+            realName: '张三',
+            nickname: '个人昵称',
+            avatarUrl: null,
+            sort: null,
+            signature: null,
+          ),
+          (userId: 'member', groupId: 'team'): (
+            realName: null,
+            nickname: '当前群昵称',
+            avatarUrl: null,
+            sort: null,
+            signature: null,
+          ),
+        },
+        child: Scaffold(
+          body: CustomMessageWidget(
+              message: message, isSelf: false, maxWidth: 358),
+        ),
+      ),
+    ));
+    expect(find.text('张三(当前群昵称) 置顶了内容', findRichText: true), findsOneWidget);
+    expect(find.textContaining('载荷姓名', findRichText: true), findsNothing);
+  });
+
+  testWidgets('后端置顶和取消提示按操作人 ID 显示共享资料中的姓名', (tester) async {
+    for (final (type, action) in [
+      ('message.pinned', '置顶了内容'),
+      ('message.unpinned', '移除了置顶内容'),
+    ]) {
+      final message = MessageInfo(
+        msgID: type,
+        conversationType: ConversationType.c2c,
+        messageType: MessageType.custom,
+        from: MessageSenderInfo(userID: 'system'),
+        messagePayload: CustomMessagePayload(
+          customData: jsonEncode({
+            'businessID': 'oa_system_notice',
+            'version': 1,
+            'eventId': type,
+            'type': type,
+            'occurredAt': '2026-12-03T12:00:00+08:00',
+            'data': {
+              'messageId': 'im',
+              'operator': {'userId': 'member', 'nameSnapshot': '旧姓名'},
+            },
+          }),
+        ),
+      );
+      await tester.pumpWidget(MaterialApp(
+        home: AppUserAvatarScope(
+          accountId: 'me',
+          requestUsers: null,
+          profiles: const {
+            (userId: 'member', groupId: null): (
+              realName: '张三',
+              nickname: '个人昵称',
+              avatarUrl: null,
+              sort: null,
+              signature: null,
+            ),
+          },
+          child: Scaffold(
+            body: CustomMessageWidget(
+                message: message, isSelf: false, maxWidth: 358),
+          ),
+        ),
+      ));
+      expect(find.text('张三(个人昵称) $action', findRichText: true), findsOneWidget);
+    }
   });
 
   testWidgets('置顶提示保持系统布局与统一摘要，不显示普通气泡、头像或时间', (tester) async {

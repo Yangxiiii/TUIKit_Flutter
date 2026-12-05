@@ -3,17 +3,7 @@ import fs from '@ohos.file.fs';
 import picker from '@ohos.file.picker';
 
 /**
- * OHOS 端 file picker 核心工具类。
- * 与 harmony/atomic_x/filepicker/components/FilePicker.ets 逻辑一致(直接复用),
- * 额外增加:选完后把 file://docs/... URI 拷贝到应用沙盒 cacheDir 再返回绝对路径。
- *
- * 【为什么必须拷贝到沙盒】
- * 鸿蒙 DocumentViewPicker 返回的是跨应用授权的 URI(file://docs/...),
- * 授权只对当前 ArkTS 进程内的 @ohos.file.fs 生效;
- * IMSDK 底层通过 FFI(C++)读文件时拿不到 ArkTS 层的授权 context,
- * 直接把 URI 塞给 IMSDK 会返回 6017 Failed to create im message。
- * 所以要在这里 fs.copyFile 把内容复制到 context.cacheDir 下,
- * 交给 FFI 一个普通的沙盒绝对路径即可自由读。
+ * 系统文档选择结果。延迟复制时路径是授权 URI，不能直接交给 IM SDK。
  */
 
 export interface PickerResult {
@@ -23,12 +13,14 @@ export interface PickerResult {
   extension: string;
 }
 
+/** 为鸿蒙文档选择页读取元数据，并为需要本地路径的发送流程创建沙盒副本。 */
 export default class FilePickerHelper {
   private static readonly TAG = 'ChatUiKit.FilePickerHelper';
   private static readonly DEFAULT_MAX_COUNT = 9;
   private static readonly SANDBOX_SUBDIR = 'file_picker';
 
-  static async pickFiles(maxCount: number, cacheDir: string | null): Promise<PickerResult[]> {
+  /** 独立选择页先展示元数据；其他入口仍在返回时取得可读副本。 */
+  static async pickFiles(maxCount: number, cacheDir: string | null, deferSandboxCopy: boolean): Promise<PickerResult[]> {
     const max = maxCount > 0 ? maxCount : FilePickerHelper.DEFAULT_MAX_COUNT;
     try {
       const documentPicker = new picker.DocumentViewPicker();
@@ -36,6 +28,23 @@ export default class FilePickerHelper {
       const uris = await documentPicker.select(options);
       if (!uris || uris.length === 0) {
         return [];
+      }
+
+      // 展示列表只需要文件名和字节数；取消、取消勾选和超限拒绝均无需复制内容。
+      if (deferSandboxCopy) {
+        const entries: PickerResult[] = [];
+        for (const uri of uris) {
+          const name = FilePickerHelper.getFileNameFromPath(uri);
+          const file = await fs.open(uri, fs.OpenMode.READ_ONLY);
+          try {
+            const stat = await fs.stat(file.fd);
+            entries.push({ filePath: uri, fileName: name, fileSize: stat.size,
+              extension: FilePickerHelper.getFileExtension(name) });
+          } finally {
+            await fs.close(file);
+          }
+        }
+        return entries;
       }
 
       const sandboxDir = await FilePickerHelper.ensureSandboxDir(cacheDir);
@@ -75,8 +84,24 @@ export default class FilePickerHelper {
     } catch (e) {
       const err = e as BusinessError;
       console.error(`${FilePickerHelper.TAG} pickFiles failed code=${err.code}, msg=${err.message}`);
+      if (deferSandboxCopy) {
+        throw new Error(err.message);
+      }
       return [];
     }
+  }
+
+  /** 发送前凭系统选择器授予的只读权限复制文档，返回 SDK 可访问的绝对路径。 */
+  static async copyPickedDocument(uri: string, cacheDir: string | null): Promise<string> {
+    const sandbox = await FilePickerHelper.ensureSandboxDir(cacheDir);
+    if (sandbox === null) {
+      throw new Error('文件缓存目录不可用');
+    }
+    const path = await FilePickerHelper.copyToSandbox(uri, sandbox, FilePickerHelper.getFileNameFromPath(uri));
+    if (path === null) {
+      throw new Error('无法读取文档或写入缓存');
+    }
+    return path;
   }
 
   /** 确保 ${cacheDir}/file_picker 存在,返回子目录绝对路径。 */
@@ -121,10 +146,17 @@ export default class FilePickerHelper {
         fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC,
       );
       await fs.copyFile(srcFile.fd, dstFile.fd);
+      // 只有完整副本才能交给 SDK；截断文件和磁盘写满都走同一清理路径。
+      if ((await fs.stat(dstFile.fd)).size !== (await fs.stat(srcFile.fd)).size) {
+        throw new Error('文件复制不完整');
+      }
       return dstPath;
     } catch (e) {
       console.error(`${FilePickerHelper.TAG} copyToSandbox failed src=${srcUri}`,
         (e as BusinessError).message);
+      if (dstFile !== null) {
+        await fs.unlink(dstPath);
+      }
       return null;
     } finally {
       if (srcFile !== null) {
