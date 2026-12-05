@@ -190,6 +190,10 @@ abstract class MessageListConfigProtocol {
   bool get isSupportReaction;
   bool get isSupportTranslate;
   bool get isSupportTongue;
+  /// 当前账号已确认阅读的群提及序号，用于移除其他设备已处理的提醒。
+  Set<int> get groupMentionReadSequences;
+  /// 只有当前前台视口内确认可见的提及才通知宿主。
+  ValueChanged<Set<int>>? get onGroupMentionsRead;
   bool get isSupportQuote;
 }
 
@@ -472,6 +476,12 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   bool get isSupportTongue => _isSupportTongue;
 
   @override
+  final Set<int> groupMentionReadSequences;
+
+  @override
+  final ValueChanged<Set<int>>? onGroupMentionsRead;
+
+  @override
   bool get isSupportQuote => _isSupportQuote;
 
   const ChatMessageListConfig({
@@ -536,6 +546,8 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
     bool isSupportReaction = true,
     bool isSupportTranslate = true,
     bool isSupportTongue = true,
+    this.groupMentionReadSequences = const {},
+    this.onGroupMentionsRead,
     bool isSupportQuote = true,
   })  : _userTextBubbleCornerRadius = textBubbleCornerRadius,
         _userAlignment = alignment,
