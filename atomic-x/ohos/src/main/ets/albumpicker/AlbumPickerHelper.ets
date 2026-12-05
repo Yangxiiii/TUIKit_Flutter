@@ -113,7 +113,7 @@ export default class AlbumPickerHelper {
     }
   }
 
-  /// 在选择器仍持有读取授权时，按选择顺序拷贝媒体到沙盒并补齐视频信息。
+  /// 按系统选择顺序拷贝已授权的媒体，并为视频补齐封面。
   /// 单项拷贝失败时跳过该项，调用方可比对数量以决定是否接受部分结果。
   static async exportSelectedMedia(
     uris: string[],
@@ -128,72 +128,79 @@ export default class AlbumPickerHelper {
 
     const results: AlbumPickResult[] = [];
     for (const uri of uris) {
-      const fileName = AlbumPickerHelper.getFileNameFromPath(uri);
-      const ext = AlbumPickerHelper.getFileExtension(fileName);
-      const mediaTypeIndex = AlbumPickerHelper.resolveMediaTypeIndex(ext);
+      const item = AlbumPickerHelper.describeMedia(uri);
 
       // 视频分支:必须在拷贝到沙盒 *之前* 用原 media library URI 拿 asset,
       // 因为 asset 只认 file://media/... 这类系统 URI。拷贝到沙盒之后原 URI 就丢了。
       // 拿不到 asset(权限缺失 / 非 media URI / ctx 空)时返回 {0, ''},由拷贝后 fallback 兜底。
       let assetMeta: VideoAssetMeta = { durationMs: 0, thumbnailPath: '' };
-      if (mediaTypeIndex === AlbumPickMode.VIDEO && ctx !== null) {
+      if (item.mediaTypeIndex === AlbumPickMode.VIDEO && ctx !== null) {
         assetMeta = await AlbumPickerHelper.resolveVideoMetadataFromAsset(uri, sandboxDir, ctx);
       }
 
-      const sandboxPath = await AlbumPickerHelper.copyToSandbox(uri, sandboxDir, fileName);
+      const sandboxPath = await AlbumPickerHelper.copyToSandbox(uri, sandboxDir, item.fileName);
       if (sandboxPath === null) {
         console.warn(`${AlbumPickerHelper.TAG} skip media: copy failed for ${uri}`);
         continue;
       }
 
-      let size = 0;
+      item.filePath = sandboxPath;
+      item.durationMs = assetMeta.durationMs;
+      item.videoThumbnailPath = assetMeta.thumbnailPath;
       try {
-        const stat = await fs.stat(sandboxPath);
-        size = stat.size;
+        item.fileSize = (await fs.stat(sandboxPath)).size;
       } catch (statErr) {
         console.warn(`${AlbumPickerHelper.TAG} stat failed for ${sandboxPath}`,
           (statErr as BusinessError).message);
       }
 
-      // 视频必须补齐 duration + 缩略图,否则:
-      //   1) VideoMessagePayload.videoDuration=0 -> bubble 显示 00:00
-      //   2) videoSnapshotPath 为空 -> Dart 侧只能用黑图占位,且部分场景 IMSDK
-      //      createVideoMessage 因 snapshot 缺失导致发送失败(bug#161206638)。
-      let durationMs = assetMeta.durationMs;
-      let videoThumbnailPath = assetMeta.thumbnailPath;
-      if (mediaTypeIndex === AlbumPickMode.VIDEO
-        && (durationMs === 0 || videoThumbnailPath.length === 0)) {
-        console.info(`${AlbumPickerHelper.TAG} asset path incomplete ` +
-          `(duration=${durationMs}, thumb='${videoThumbnailPath}'), fallback to AVMetadataExtractor`);
-        const fb = await AlbumPickerHelper.resolveVideoMetadataFromFile(sandboxPath, sandboxDir);
-        if (durationMs === 0) {
-          durationMs = fb.durationMs;
-        }
-        if (videoThumbnailPath.length === 0) {
-          videoThumbnailPath = fb.thumbnailPath;
-        }
+      if (item.mediaTypeIndex === AlbumPickMode.VIDEO) {
+        await AlbumPickerHelper.completeVideoMetadata(item);
       }
-      // 双路径都拿不到缩略图 -> 兜底黑图,保证 IMSDK createVideoMessage 不会因缺 snapshot 失败
-      if (mediaTypeIndex === AlbumPickMode.VIDEO && videoThumbnailPath.length === 0) {
-        videoThumbnailPath = await AlbumPickerHelper.generateBlackThumbnail(sandboxDir);
-        console.info(`${AlbumPickerHelper.TAG} both paths failed, fallback black thumb=${videoThumbnailPath}`);
-      }
-      if (mediaTypeIndex === AlbumPickMode.VIDEO) {
-        console.info(`${AlbumPickerHelper.TAG} video meta durationMs=${durationMs} ` +
-          `thumb=${videoThumbnailPath.length > 0 ? 'ok' : 'empty'} path=${sandboxPath}`);
-      }
-
-      results.push({
-        filePath: sandboxPath,
-        fileName: fileName,
-        fileSize: size,
-        extension: ext,
-        mediaTypeIndex: mediaTypeIndex,
-        durationMs: durationMs,
-        videoThumbnailPath: videoThumbnailPath,
-      });
+      results.push(item);
     }
     return results;
+  }
+
+  /// 从图库 URI 或编辑稿路径取得名称和类型，此时还没有可发送的沙盒文件。
+  static describeMedia(path: string): AlbumPickResult {
+    const fileName = AlbumPickerHelper.getFileNameFromPath(path);
+    return {
+      filePath: '',
+      fileName,
+      fileSize: 0,
+      extension: AlbumPickerHelper.getFileExtension(fileName),
+      mediaTypeIndex: AlbumPickerHelper.isVideoPath(fileName) ? AlbumPickMode.VIDEO : AlbumPickMode.IMAGE,
+      durationMs: 0,
+      videoThumbnailPath: '',
+    };
+  }
+
+  /// 用确认时打开的描述符拷贝媒体，图库关闭后也无需重新申请 URI 访问权限。
+  /// 出错时保留已创建的路径，供调用方统一回收；来源描述符仍由调用方关闭。
+  static async copyOpenedMedia(source: fs.File, item: AlbumPickResult, cacheDir: string): Promise<void> {
+    const sandboxDir = await AlbumPickerHelper.ensureSandboxDir(cacheDir);
+    if (sandboxDir === null) throw new Error('相册缓存不可用');
+    const path = await AlbumPickerHelper.copyToSandbox(source, sandboxDir, item.fileName);
+    if (path === null) throw new Error('相册文件复制失败');
+    item.filePath = path;
+    item.fileSize = (await fs.stat(path)).size;
+    if (item.fileSize <= 0) throw new Error('相册文件为空');
+  }
+
+  /// 仅用已复制的沙盒文件补齐时长和封面，关闭图库后也可执行。
+  static async completeVideoMetadata(item: AlbumPickResult): Promise<void> {
+    if (item.durationMs > 0 && item.videoThumbnailPath.length > 0) return;
+    const dir = item.filePath.slice(0, item.filePath.lastIndexOf('/'));
+    const info = await AlbumPickerHelper.resolveVideoMetadataFromFile(item.filePath, dir);
+    if (item.durationMs === 0) item.durationMs = info.durationMs;
+    // 消息和富文本都需要可读封面，设备取帧失败时沿用黑色缩略图。
+    if (item.videoThumbnailPath.length === 0) {
+      item.videoThumbnailPath = info.thumbnailPath || await AlbumPickerHelper.generateBlackThumbnail(dir);
+    } else if (info.thumbnailPath.length > 0) {
+      // 图库已有封面时只取时长，释放这次额外生成的首帧。
+      await fs.unlink(info.thumbnailPath).catch(() => {});
+    }
   }
 
   /** 确保 ${cacheDir}/album_picker 存在,返回子目录绝对路径。 */
@@ -216,11 +223,10 @@ export default class AlbumPickerHelper {
   }
 
   /**
-   * 把 photoAccessHelper 返回的 file://media/... URI 拷贝到沙盒。
-   * 用 fd 方式,兼容跨应用授权 URI(参考 filepicker 同名函数)。
+   * 拷贝时用描述符兼容图库授权 URI；当调用方传入已打开的文件时保留其所有权。
    */
   private static async copyToSandbox(
-    srcUri: string,
+    source: string | fs.File,
     sandboxDir: string,
     fileName: string,
   ): Promise<string | null> {
@@ -229,16 +235,19 @@ export default class AlbumPickerHelper {
     let srcFile: fs.File | null = null;
     let dstFile: fs.File | null = null;
     try {
-      srcFile = await fs.open(srcUri, fs.OpenMode.READ_ONLY);
+      const opened = typeof source === 'string' ? await fs.open(source, fs.OpenMode.READ_ONLY) : source;
+      if (typeof source === 'string') srcFile = opened;
       dstFile = await fs.open(
         dstPath,
         fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC,
       );
-      await fs.copyFile(srcFile.fd, dstFile.fd);
+      await fs.copyFile(opened.fd, dstFile.fd);
       return dstPath;
     } catch (e) {
-      console.error(`${AlbumPickerHelper.TAG} copyToSandbox failed src=${srcUri}`,
+      console.error(`${AlbumPickerHelper.TAG} copyToSandbox failed`,
         (e as BusinessError).message);
+      // 空间不足等写入错误可能留下不完整的文件，只回收本次创建的副本。
+      if (dstFile !== null) await fs.unlink(dstPath).catch(() => {});
       return null;
     } finally {
       if (srcFile !== null) {
@@ -618,12 +627,9 @@ export default class AlbumPickerHelper {
     return n;
   }
 
-  private static resolveMediaTypeIndex(ext: string): number {
-    const lower = ext.toLowerCase();
-    if (VIDEO_EXT.includes(lower)) {
-      return AlbumPickMode.VIDEO; // 1
-    }
-    return AlbumPickMode.IMAGE;
+  /// 按选图导出所支持的视频后缀判断，编辑副本和图库路径共用同一规则。
+  static isVideoPath(path: string): boolean {
+    return VIDEO_EXT.includes(AlbumPickerHelper.getFileExtension(path));
   }
 
   private static getFileNameFromPath(filePath: string): string {

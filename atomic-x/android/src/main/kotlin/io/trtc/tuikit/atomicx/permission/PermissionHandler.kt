@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.MethodChannel
@@ -36,9 +37,16 @@ class PermissionHandler(
         private const val PERMISSION_NOTIFICATION = "notification"
         private const val PERMISSION_SYSTEM_ALERT_WINDOW = "systemAlertWindow"
         private const val PERMISSION_DISPLAY_OVER_OTHER_APPS = "displayOverOtherApps"
+
+        /** 原生相册收到摄像头授权回包后，与 Flutter 权限入口共享授权历史。 */
+        internal fun markCameraRequested(context: Context) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_EVER_REQUESTED_PREFIX + PERMISSION_CAMERA, true).apply()
+        }
     }
 
     private var activity: Activity? = null
+    /** 系统授权和悬浮窗授权页共用的等待结果，回包后释放。 */
     private var pendingResult: MethodChannel.Result? = null
     private var requestedPermissionTypes: List<String>? = null
     private var pendingOverlayPermissionTypes: List<String>? = null
@@ -233,6 +241,11 @@ class PermissionHandler(
             result.error("NO_ACTIVITY", "Activity is not available", null)
             return
         }
+        // 原生回调只有一个请求编号，须保留先发出的结果，避免两个入口相互覆盖。
+        if (pendingResult != null) {
+            result.error("PERMISSION_REQUEST_IN_PROGRESS", null, null)
+            return
+        }
 
         // Separate overlay permissions from regular permissions
         val (overlayPermissions, regularPermissions) = permissionTypes.partition { isOverlayPermission(it) }
@@ -247,7 +260,7 @@ class PermissionHandler(
         
         if (androidPermissions.isEmpty() && overlayPermissions.isEmpty()) {
             // No runtime permission needed, return granted for all
-            val resultMap = permissionTypes.associateWith { "granted" }
+            val resultMap = permissionTypes.associateWith { checkPermissionStatus(it) }
             result.success(resultMap)
             return
         }
@@ -300,8 +313,8 @@ class PermissionHandler(
             )
             currentActivity.startActivityForResult(intent, OVERLAY_PERMISSION_REQUEST_CODE)
         } catch (e: Exception) {
-            // If opening settings fails, return denied status
-            val resultMap = overlayPermissions.associateWith { "denied" }
+            // 专用系统页未能打开，和用户正常返回且未授权区分开。
+            val resultMap = overlayPermissions.associateWith { "permanentlyDenied" }
             result.success(resultMap)
             clearPendingRequest()
         }
@@ -379,6 +392,12 @@ class PermissionHandler(
      * with a subsequent `request()` call to filter out false positives.
      */
     fun checkPermissionStatus(permissionType: String): String {
+        // Android 12 及以下只有系统通知开关，没有可请求的通知弹窗。
+        if (permissionType == PERMISSION_NOTIFICATION && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            val context = activity ?: pluginBinding.applicationContext
+            return if (NotificationManagerCompat.from(context).areNotificationsEnabled()) "granted"
+                else "permanentlyDenied"
+        }
         val status = resolvePermissionStatus(permissionType)
         // If resolve says permanentlyDenied but the permission has never been
         // requested, it is a false positive — report as denied instead.
@@ -407,11 +426,8 @@ class PermissionHandler(
             return true
         }
 
-        // The system dialog has returned a result — the user made a choice.
-        // Persist that these permission types have been requested at least once,
-        // so that future checkPermissionStatus() calls can accurately
-        // distinguish "never asked" from "permanently denied".
-        markAsRequested(permissionTypes)
+        // 系统中断时回包可能为空，不把它记为用户已做过选择。
+        if (grantResults.isNotEmpty()) markAsRequested(permissionTypes)
 
         // If we have pending overlay permissions, request them now
         if (!overlayPermissions.isNullOrEmpty()) {

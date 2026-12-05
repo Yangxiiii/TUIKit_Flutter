@@ -30,8 +30,10 @@ interface AlbumPickerDialogOptions {
   mediaType: photoAccessHelper.PhotoViewMIMETypes;
   /// 宿主允许的单次选择上限。
   maxCount: number;
-  /// 是否展示拍摄入口，具体权限由系统组件处理。
+  /// 是否展示原生相册内的拍摄入口。
   showsCameraItem: boolean;
+  /// 原生相册在系统停止询问时使用的应用主题和文案。
+  cameraPermissionPrompt?: Map<string, string>;
   /// 宿主传入的选中色，缺省时由相册采用默认值。
   primaryColor: string | undefined;
   /// 主窗口沉浸布局的系统栏避让尺寸，单位为 vp。
@@ -42,7 +44,7 @@ interface AlbumPickerDialogOptions {
   onEditSave: (path: string) => void;
   /// 编辑失败仍留在弹层，提示由该窗口显示。
   onEditToast: (message: string) => void;
-  /// 导出完成后关闭相册并移交沙盒文件。
+  /// 确认已取得选集的读取权限，关闭相册并移交文件描述符。
   onConfirm: (selection: AlbumPickerSelection[]) => void;
   /// 关闭相册并释放 Dart 选择会话。
   onCancel: () => void;
@@ -64,8 +66,8 @@ function buildAlbumPicker(options: AlbumPickerDialogOptions) {
         mediaType: options.mediaType,
         maxCount: options.maxCount,
         showsCameraItem: options.showsCameraItem,
+        cameraPermissionPrompt: options.cameraPermissionPrompt,
         primaryColor: options.primaryColor ?? '#0370ED',
-        toastBottomInset: options.systemInsets.bottom,
         onConfirm: options.onConfirm,
         onCancel: options.onCancel,
       })
@@ -87,11 +89,13 @@ interface AlbumPickerSession {
   restoreSystemBars: () => Promise<void>;
   /// Dart 请求原件资料时才在媒体事件中附带文件名和大小。
   includeSourceMetadata: boolean;
+  /// 聊天估算超限时使用原件的字节阈值，其他调用不启用预判。
+  originalPreflightLimitBytes?: number;
   /// 关闭过程中拒绝同一窗口重复打开或重复确认。
   closing: boolean;
   /// 弹层消失和关闭失败都可能通知退出，系统栏恢复期间只处理一次。
   finishing?: boolean;
-  /// 仅在确认后暂存导出结果，弹层退出后才交给调用方。
+  /// 确认后暂存已打开的选集，退出后由后台流程消费和释放。
   selection?: AlbumPickerSelection[];
   /// 独立编辑通过原方法调用返回，选择相册仍使用事件通道。
   editResult?: MethodResult;
@@ -105,7 +109,7 @@ interface MediaWithId {
   selection: AlbumPickerSelection;
 }
 
-/// 在 Flutter 主窗口展示鸿蒙相册和编辑器，关闭后把导出文件交回发起方。
+/// 在 Flutter 主窗口展示鸿蒙相册和编辑器，关闭后依次回传确认和导出结果。
 export default class AlbumPicker implements MethodCallHandler, StreamHandler {
   private static readonly TAG = 'AtomicX.AlbumPicker';
   private static readonly METHOD_CHANNEL_NAME = 'atomic_x/album_picker';
@@ -215,6 +219,7 @@ export default class AlbumPicker implements MethodCallHandler, StreamHandler {
             photoAccessHelper.PhotoViewMIMETypes.IMAGE_VIDEO_TYPE),
         maxCount: (call.argument('maxCount') as number | null) ?? 1,
         showsCameraItem: call.argument('showsCameraItem') === true,
+        cameraPermissionPrompt: call.argument('cameraPermissionPrompt') as Map<string, string> | undefined,
         // Dart 传入 0xAARRGGBB，ArkUI 使用带井号的颜色字符串。
         primaryColor: typeof primaryColor === 'string' && /^0x[\da-f]{8}$/i.test(primaryColor) ?
           `#${primaryColor.slice(2)}` : undefined,
@@ -242,6 +247,7 @@ export default class AlbumPicker implements MethodCallHandler, StreamHandler {
         content,
         restoreSystemBars: this.applyPickerSystemBars(hostWindow),
         includeSourceMetadata: call.argument('includeSourceMetadata') === true,
+        originalPreflightLimitBytes: call.argument('originalPreflightLimitBytes') as number | undefined,
         closing: false,
         editResult,
       };
@@ -337,14 +343,30 @@ export default class AlbumPicker implements MethodCallHandler, StreamHandler {
       return;
     }
 
-    // 此时文件已在沙盒内可读，同一快照用于确认和每个媒体的完成事件。
+    // 相册已释放，先按选择顺序预留占位，再逐个复制并准备可上传的文件。
+    const sink = this.eventSink;
     const medias = selection.map((item: AlbumPickerSelection): MediaWithId =>
       ({ id: ++this.mediaIdCounter, selection: item }));
     this.emitPickConfirm(session.id, medias, session.includeSourceMetadata);
     for (const m of medias) {
-      this.emitMediaProcessing(session.id, m, session.includeSourceMetadata);
+      if (this.eventSink !== sink) {
+        void AlbumPickerOutput.discard([m.selection]);
+        continue;
+      }
+      let failed = false;
+      try {
+        await AlbumPickerOutput.finishMedia(m.selection, session.originalPreflightLimitBytes);
+      } catch (_) {
+        // 单项失败也要结束其占位，其余已选媒体继续处理。
+        failed = true;
+      }
+      if (this.eventSink === sink) {
+        this.emitMediaProcessing(session.id, m, session.includeSourceMetadata, failed);
+      } else if (!failed) {
+        void AlbumPickerOutput.discard([m.selection]);
+      }
     }
-    this.emitProcessed(session.id);
+    if (this.eventSink === sink) this.emitProcessed(session.id);
   }
 
   /// 弹层退出或交接失败时删除尚未交付的沙盒副本。
@@ -352,24 +374,25 @@ export default class AlbumPicker implements MethodCallHandler, StreamHandler {
     if (path !== undefined) void fileIo.unlink(path).catch(() => {});
   }
 
-  /// 确认和逐项完成共用媒体映射，确保路径、原图状态、大小和标识一致。
-  private buildMediaPayload(m: MediaWithId, includeSourceMetadata: boolean): Record<string, ESObject> {
+  /// 确认和终态共用媒体标识，只有复制和处理成功才交付可上传的路径。
+  private buildMediaPayload(m: MediaWithId, includeSourceMetadata: boolean, ready: boolean): Record<string, ESObject> {
     const item = m.selection.media;
     const thumb = item.videoThumbnailPath;
+    const path = ready ? item.filePath : '';
     const payload: Record<string, ESObject> = {
       'id': m.id,
-      'uri': item.filePath,
+      'uri': path,
       'mediaType': item.mediaTypeIndex,
-      'mediaPath': item.filePath,
+      'mediaPath': path,
       'fileExtension': item.extension,
-      'fileSize': item.fileSize,
+      'fileSize': ready ? item.fileSize : m.selection.sourceSize ?? 0,
       'isOriginal': m.selection.isOriginal,
-      'videoThumbnailPath': thumb.length > 0 ? thumb : null,
+      'videoThumbnailPath': ready && thumb.length > 0 ? thumb : null,
       'duration': item.durationMs,
     };
     if (includeSourceMetadata && m.selection.sourceName !== undefined) {
       payload['sourceFileName'] = m.selection.sourceName;
-      payload['sourceFileSize'] = m.selection.sourceSize;
+      if (m.selection.sourceSize !== undefined) payload['sourceFileSize'] = m.selection.sourceSize;
     }
     return payload;
   }
@@ -380,7 +403,7 @@ export default class AlbumPicker implements MethodCallHandler, StreamHandler {
       console.warn(`${AlbumPicker.TAG} emitPickConfirm dropped: no listener`);
       return;
     }
-    const list = medias.map((m: MediaWithId) => this.buildMediaPayload(m, includeSourceMetadata));
+    const list = medias.map((m: MediaWithId) => this.buildMediaPayload(m, includeSourceMetadata, false));
     const payload: Record<string, ESObject> = {
       'type': 'onPickConfirm',
       'sessionId': sessionId,
@@ -390,11 +413,12 @@ export default class AlbumPicker implements MethodCallHandler, StreamHandler {
     sink.success(payload);
   }
 
-  /// 导出已在图库授权有效时完成，发送层收到完成事件才会替换占位并上传。
+  /// 编辑器按媒体标识结束占位，只有准备成功的媒体才可进入上传流程。
   private emitMediaProcessing(
     sessionId: string,
     m: MediaWithId,
     includeSourceMetadata: boolean,
+    failed: boolean,
   ): void {
     const sink = this.eventSink;
     if (sink === null) {
@@ -404,9 +428,9 @@ export default class AlbumPicker implements MethodCallHandler, StreamHandler {
     const payload: Record<string, ESObject> = {
       'type': 'onMediaProcessing',
       'sessionId': sessionId,
-      'data': this.buildMediaPayload(m, includeSourceMetadata),
+      'data': this.buildMediaPayload(m, includeSourceMetadata, !failed),
       'progress': 1.0,
-      'error': false,
+      'error': failed,
     };
     sink.success(payload);
   }

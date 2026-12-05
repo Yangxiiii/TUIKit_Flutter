@@ -3,7 +3,9 @@ import 'dart:convert';
 import 'package:flutter/cupertino.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+/// 通过共享偏好缓存提供本地设置的读取和持久化。
 class StorageUtil {
+  /// 复用当前进程已初始化的偏好实例。
   static SharedPreferences? _preferences;
 
   static init() async {
@@ -38,6 +40,9 @@ class StorageUtil {
     Object? value = _preferences!.get(key);
     return value;
   }
+
+  /// 立即读取已初始化的缓存，尚未加载时返回空值且不会触发存储访问。
+  static Object? getCached(String key) => _preferences?.get(key);
 
   static Future<bool> remove(String key) async {
     _preferences ??= await SharedPreferences.getInstance();

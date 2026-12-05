@@ -7,6 +7,7 @@ import 'image_crop_page.dart';
 import 'image_cos_upload_manager.dart';
 import '../image_uploader.dart';
 
+/// 通过系统拍照或选择图片，将可读取的照片送入裁剪及上传流程。
 class ImageUploaderImpl {
   static const String sourceCamera = 'camera';
   static const String sourceGallery = 'gallery';
@@ -80,6 +81,7 @@ class ImageUploaderImpl {
     );
   }
 
+  /// 相机入口先取得系统权限；系统图片选择器只授权选中的文件。
   static Future<void> pickFromSource({
     required BuildContext context,
     required String source,
@@ -89,6 +91,15 @@ class ImageUploaderImpl {
     Function(int statusCode)? onCosUploadCompleted,
   }) async {
     try {
+      if (source == sourceCamera &&
+          !await Permission.checkAndRequest(context, [PermissionType.camera])) {
+        onPickCompleted(null);
+        return;
+      }
+      if (!context.mounted) {
+        onPickCompleted(null);
+        return;
+      }
       final imagePath =
           await ImageUploaderPlatform.pickImageNative(source: source);
       if (imagePath != null && context.mounted) {

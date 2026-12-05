@@ -28,6 +28,8 @@ export default class PermissionHandler {
   private static readonly TYPE_PHOTOS = 'photos';
   private static readonly TYPE_STORAGE = 'storage';
   private static readonly TYPE_NOTIFICATION = 'notification';
+  /** 登录读取设备标识的权限标识。 */
+  private static readonly TYPE_TRACKING = 'tracking';
   private static readonly TYPE_SYSTEM_ALERT_WINDOW = 'systemAlertWindow';
   private static readonly TYPE_DISPLAY_OVER_OTHER_APPS = 'displayOverOtherApps';
 
@@ -39,6 +41,8 @@ export default class PermissionHandler {
   // ohos 权限枚举值
   private static readonly PERM_CAMERA: Permissions = 'ohos.permission.CAMERA';
   private static readonly PERM_MIC: Permissions = 'ohos.permission.MICROPHONE';
+  /** 鸿蒙读取设备标识前必须请求的用户授权。 */
+  private static readonly PERM_TRACKING: Permissions = 'ohos.permission.APP_TRACKING_CONSENT';
   private static readonly PERM_READ_MEDIA: Permissions = 'ohos.permission.READ_IMAGEVIDEO';
   private static readonly PERM_WRITE_MEDIA: Permissions = 'ohos.permission.WRITE_IMAGEVIDEO';
 
@@ -59,6 +63,8 @@ export default class PermissionHandler {
         return [PermissionHandler.PERM_CAMERA];
       case PermissionHandler.TYPE_MICROPHONE:
         return [PermissionHandler.PERM_MIC];
+      case PermissionHandler.TYPE_TRACKING:
+        return [PermissionHandler.PERM_TRACKING];
       case PermissionHandler.TYPE_PHOTOS:
         // 鸿蒙上读相册应使用 photoAccessHelper.PhotoViewPicker,由系统临时授权,
         // READ_IMAGEVIDEO 属于受限权限(仅克隆/备份/同步场景可申请)。
@@ -174,10 +180,10 @@ export default class PermissionHandler {
       for (let i = 0; i < req.permissions.length; i++) {
         const p = req.permissions[i];
         const auth = req.authResults[i];
-        const shown = req.dialogShownResults ? req.dialogShownResults[i] : true;
+        const shown = req.dialogShownResults?.[i];
         if (auth === 0) {
           permStatus.set(p, PermissionHandler.STATUS_GRANTED);
-        } else if (!shown) {
+        } else if (shown === false) {
           // 用户之前勾了"不再询问"或系统禁止 -> 永久拒绝
           permStatus.set(p, PermissionHandler.STATUS_PERMANENTLY_DENIED);
         } else {

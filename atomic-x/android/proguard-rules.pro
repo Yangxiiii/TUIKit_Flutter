@@ -25,6 +25,10 @@
 # 保留整个 atomicx 包下的所有类和成员
 -keep class io.trtc.tuikit.atomicx.** { *; }
 -keepclassmembers class io.trtc.tuikit.atomicx.** { *; }
+# 保留 SDK 网格的点击回调，原生相册在转发拍照前需要检查权限。
+-keepclassmembers class io.trtc.tuikit.albumpickercore.api.AlbumPickerMediaGridView {
+    io.trtc.tuikit.albumpickercore.api.AlbumPickerMediaGridView$Listener listener;
+}
 
 # 保留 Kotlin 元数据（用于反射）
 -keepattributes *Annotation*

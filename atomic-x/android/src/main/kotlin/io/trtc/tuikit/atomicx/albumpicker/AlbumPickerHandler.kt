@@ -20,6 +20,7 @@ import io.trtc.tuikit.atomicx.utils.FileUtils
 import io.trtc.tuikit.albumpickercore.api.CompressQuality
 import java.io.File
 import java.io.FileOutputStream
+import java.util.UUID
 import java.util.concurrent.Executors
 
 /// 桥接 Flutter 与原生相册选择器，确认选择先通知占位，耗时媒体处理通过独立事件回传。
@@ -34,11 +35,14 @@ class AlbumPickerHandler(
         internal var pendingConfig: AlbumPickerConfig? = null
         internal var pendingTheme: AlbumPickerTheme? = null
         internal var pendingListener: AlbumPickerListener? = null
+        /** 当前相册的设置引导样式，打开相册时不会触发摄像头请求。 */
+        internal var pendingCameraPrompt: Map<String, String>? = null
 
         internal fun cleanup() {
             pendingConfig = null
             pendingTheme = null
             pendingListener = null
+            pendingCameraPrompt = null
         }
     }
 
@@ -63,8 +67,12 @@ class AlbumPickerHandler(
 
             Companion.pendingConfig = config
             Companion.pendingTheme = theme
+            Companion.pendingCameraPrompt = call.argument("cameraPermissionPrompt")
             Companion.pendingListener =
-                createAlbumPickerListener(call.argument<Boolean>("includeSourceMetadata") == true)
+                createAlbumPickerListener(
+                    call.argument<Boolean>("includeSourceMetadata") == true,
+                    call.argument<Number>("originalPreflightLimitBytes")?.toLong(),
+                )
 
             launchHostActivity()
         } catch (e: Exception) {
@@ -137,8 +145,10 @@ class AlbumPickerHandler(
         Companion.cleanup()
     }
 
-    private fun completeSession() {
+    private fun completeSession(expectedSessionId: String?) {
         mainHandler.post {
+            // 旧批次复制大文件时允许重新选图，结束事件不能抢占新会话的回复。
+            if (sessionId != expectedSessionId) return@post
             pendingResult?.success(null)
             pendingResult = null
         }
@@ -160,41 +170,67 @@ class AlbumPickerHandler(
     }
 
     /// 确认事件先回传原件资料，再处理缩略图，导出进度与确认共用同一队列。
-    private fun createAlbumPickerListener(includeSourceMetadata: Boolean): AlbumPickerListener {
+    private fun createAlbumPickerListener(
+        includeSourceMetadata: Boolean,
+        originalPreflightLimitBytes: Long?,
+    ): AlbumPickerListener {
         val capturedSessionId = sessionId
 
         return object : AlbumPickerListener {
+            /// 混合导出时按选中顺序合并两个来源的终态；普通批次沿用 SDK 回调。
+            private var terminalOrder: ArrayDeque<Long>? = null
+
+            /// 已准备好的终态在前面的选中项结束后再交付。
+            private val pendingTerminals = mutableMapOf<Long, Map<String, Any>>()
+
             override fun onPickConfirm(pickedAlbumMedias: List<AlbumMedia>, textMessage: String?) {
                 Log.d(TAG, "onPickConfirm: ${pickedAlbumMedias.size} items selected")
 
                 val host = AlbumPickerHostActivity.currentInstance
                 // 关闭界面前读取此次确认的选项，后台导出期间不再访问视图。
-                val original = includeSourceMetadata && host?.isSendingOriginal() == true
+                val original = host?.isSendingOriginal() == true
+                val originals = if (originalPreflightLimitBytes != null && !original) {
+                    host?.detachPreflightOriginals(originalPreflightLimitBytes).orEmpty()
+                } else {
+                    emptyMap()
+                }
                 host?.finish()
 
                 executor.execute {
+                    if (originals.isNotEmpty()) {
+                        terminalOrder = ArrayDeque(pickedAlbumMedias.map { it.id.toLong() })
+                    }
                     val event = mutableMapOf<String, Any>(
                         "type" to "onPickConfirm",
                         "pickedAlbumMedias" to pickedAlbumMedias.map { media ->
                             val data = buildMediaDataMap(media)
-                            if (original) data + sourceMetadata(media.uri) + ("isOriginal" to true)
-                            else data
+                            val preserve = original || media.uri?.let(originals::containsKey) == true
+                            if (!preserve) data else data + ("isOriginal" to true) +
+                                (if (includeSourceMetadata) sourceMetadata(media.uri) else emptyMap())
                         },
                     )
                     textMessage?.let { event["textMessage"] = it }
                     capturedSessionId?.let { event["sessionId"] = it }
                     mainHandler.post { eventSink(event) }
 
-                    // 先让聊天显示正确的占位，封面继续使用原有后台准备流程。
+                    // 先发整批确认，再交付原件，避免单项终态早于聊天占位。
                     for (media in pickedAlbumMedias) {
-                        if (media.videoThumbnailPath == null) {
+                        val name = media.uri?.let(originals::get)
+                        if (name != null) {
+                            val path = exportPreflightOriginal(media.uri, name)
+                            media.mediaPath = path
+                            if (path != null && media.mediaType == AlbumMediaType.VIDEO) {
+                                media.videoThumbnailPath = generateThumbnailForMedia(media)
+                            }
+                            emitProcessing(media, 1.0, path == null, original = path != null)
+                        } else if (media.videoThumbnailPath == null) {
                             media.videoThumbnailPath = generateThumbnailForMedia(media)
                         }
                     }
                 }
 
                 if (pickedAlbumMedias.isEmpty()) {
-                    completeSession()
+                    completeSession(capturedSessionId)
                 }
             }
 
@@ -206,27 +242,50 @@ class AlbumPickerHandler(
 
                 executor.execute {
                     try {
-                        val event = mutableMapOf<String, Any>(
-                            "type" to "onMediaProcessing",
-                            "data" to buildMediaDataMap(albumMedia),
-                            "progress" to progress.toDouble(),
-                            "error" to error,
-                        )
-                        capturedSessionId?.let { event["sessionId"] = it }
-                        mainHandler.post { eventSink(event) }
+                        emitProcessing(albumMedia, progress.toDouble(), error)
                     } catch (e: Exception) {
                         Log.e(TAG, "Error in onMediaProcessing", e)
                     }
                 }
             }
 
+            /// 原件和 SDK 的终态统一绑定本次确认的媒体标识和会话。
+            private fun emitProcessing(media: AlbumMedia, progress: Double, error: Boolean, original: Boolean = false) {
+                val data = buildMediaDataMap(media)
+                val event = mutableMapOf<String, Any>(
+                    "type" to "onMediaProcessing",
+                    "data" to if (original) data + ("isOriginal" to true) else data,
+                    "progress" to progress,
+                    "error" to error,
+                )
+                capturedSessionId?.let { event["sessionId"] = it }
+                val order = terminalOrder
+                if (order == null || (!error && progress < 1.0)) {
+                    mainHandler.post { eventSink(event) }
+                    return
+                }
+                val id = media.id.toLong()
+                if (id !in order) return
+                pendingTerminals[id] = event
+                while (order.isNotEmpty()) {
+                    val next = pendingTerminals.remove(order.first()) ?: break
+                    order.removeFirst()
+                    mainHandler.post { eventSink(next) }
+                }
+            }
+
             override fun onMediaProcessed() {
                 Log.d(TAG, "onMediaProcessed")
                 executor.execute {
+                    // 个别素材缺少终态时，其余已完成项仍需交给 Flutter，未完成项由整批结束清理。
+                    terminalOrder?.forEach { id ->
+                        pendingTerminals.remove(id)?.let { next -> mainHandler.post { eventSink(next) } }
+                    }
+                    terminalOrder = null
                     val event = mutableMapOf<String, Any>("type" to "onMediaProcessed")
                     capturedSessionId?.let { event["sessionId"] = it }
                     mainHandler.post { eventSink(event) }
-                    mainHandler.post { completeSession() }
+                    completeSession(capturedSessionId)
                 }
             }
 
@@ -236,8 +295,31 @@ class AlbumPickerHandler(
                 capturedSessionId?.let { event["sessionId"] = it }
                 mainHandler.post { eventSink(event) }
                 AlbumPickerHostActivity.currentInstance?.finish()
-                completeSession()
+                completeSession(capturedSessionId)
             }
+        }
+    }
+
+    /// 流式复制已分流的内容 URI，使用独立目录保留文件名，失败后仅回收本次副本。
+    private fun exportPreflightOriginal(uri: Uri?, sourceName: String): String? {
+        if (uri == null) return null
+        val context = ContextProvider.appContext
+        val targetDir = File(context.cacheDir, "album_picker/${UUID.randomUUID()}")
+        val name = File(sourceName).name.takeUnless { it.isBlank() || it == "." || it == ".." }
+            ?: "media"
+        val target = File(targetDir, name)
+        return try {
+            check(targetDir.mkdirs())
+            val copied = context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            }
+            if (copied == null || copied <= 0L) throw IllegalStateException("相册原件不可读")
+            target.absolutePath
+        } catch (e: Exception) {
+            target.delete()
+            targetDir.delete()
+            Log.w(TAG, "相册原件复制失败", e)
+            null
         }
     }
 

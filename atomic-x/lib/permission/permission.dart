@@ -1,10 +1,7 @@
 import 'package:app_ui/app_ui.dart';
-import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:tuikit_atomic_x/base_component/base_component.dart'
-    hide AlertDialog;
 
 import 'permission_method_channel.dart';
 
@@ -33,6 +30,9 @@ enum PermissionType {
   /// Notifications permission
   notification('notification'),
 
+  /// 鸿蒙登录读取设备标识时所需的系统跟踪授权。
+  tracking('tracking'),
+
   /// System alert window permission (overlay/floating window)
   /// - iOS: Not applicable (always granted)
   /// - Android: SYSTEM_ALERT_WINDOW permission
@@ -55,7 +55,7 @@ enum PermissionType {
   String get platformValue => identifier;
 }
 
-/// Permission status returned by the platform.
+/// 平台权限状态，用于区分系统可继续询问与需要手动开启的情况。
 enum PermissionStatus {
   /// Fully granted — the feature is available.
   granted('granted'),
@@ -94,6 +94,9 @@ enum PermissionStatus {
   /// String value of the status
   final String value;
 
+  /// 完整授权和系统允许的部分授权均可使用相应功能。
+  bool get isUsable => this == granted || this == limited;
+
   /// Parse status from string
   static PermissionStatus fromString(String value) {
     switch (value.toLowerCase()) {
@@ -117,11 +120,35 @@ enum PermissionStatus {
   }
 }
 
-/// Permission module for handling platform permissions.
+/// 通过平台桥接读取系统权限，并为无法再弹出系统授权的入口提供公共设置提示。
 class Permission {
   Permission._(); // Private constructor to prevent instantiation
 
+  /// 与各端共享同一个系统权限通道，查询和请求使用相同的权限标识。
   static final PermissionMethodChannel _channel = PermissionMethodChannel();
+
+  /// 全屏原生相册在自己的窗口中显示引导，沿用 Flutter 的本地化文案和语义颜色。
+  static Map<String, String> albumCameraPrompt(BuildContext context) {
+    final text = AppLocalization.of(context);
+    final colors = context.appColors;
+    String colorValue(Color color) =>
+        '#${color.toARGB32().toRadixString(16).padLeft(8, '0')}';
+    return {
+      'title': text.resolve(
+          'chat.uikit.callPermissionTitle.camera', '摄像头权限未开启'),
+      'message': text.resolve('chat.uikit.albumCameraPermissionMessage',
+          '无法拍照，请前往系统设置开启摄像头权限。'),
+      'cancel': text.resolve('chat.uikit.callPermissionLater', '暂不开启'),
+      'confirm': text.resolve('chat.uikit.permissionOpenSettings', '前往设置'),
+      'surface': colorValue(colors.dialogBackground),
+      'foreground': colorValue(colors.dialogForeground),
+      'secondary': colorValue(colors.outline),
+      'secondaryText': colorValue(colors.textPrimary),
+      'primary': colorValue(colors.primary),
+      'primaryText': colorValue(colors.onPrimary),
+      'scrim': colorValue(colors.scrim.withValues(alpha: .4)),
+    };
+  }
 
   /// Check permission status
   static Future<PermissionStatus> check(PermissionType permission) async {
@@ -173,149 +200,142 @@ class Permission {
     }
   }
 
-  /// Request permissions with smart dialog behavior.
-  ///
-  /// Returns `true` if all requested permissions are granted or limited.
-  /// Returns `false` if any permission is not granted.
-  ///
-  /// Behavior:
-  /// 1. **Check** the current status of each permission via `checkPermissionStatus`
-  ///    on the native side. On Android, this only reports `permanentlyDenied` for
-  ///    permissions that have been requested at least once (persisted via
-  ///    SharedPreferences), avoiding false positives on devices like Huawei where
-  ///    `shouldShowRationale` returns false for never-requested permissions.
-  /// 2. **Request** permissions via the normal flow, which on the native side
-  ///    also uses `checkPermissionStatus` — the same `hasEverBeenRequested`
-  ///    guard ensures only previously-requested permissions can be reported
-  ///    as `permanentlyDenied`.
-  /// 3. Show settings dialog **only when BOTH** `check` and `request` return
-  ///    `permanentlyDenied`. This filters out:
-  ///    - "Never asked" false positives: check → denied (not yet requested),
-  ///      request → any status → no dialog.
-  ///    - "User just chose Don't Ask Again": check → denied (shouldShow was true),
-  ///      request → permanentlyDenied → no dialog (respects user's immediate choice).
-  ///
-  /// [context] is required for showing the permission dialog.
-  /// [permissionTypes] is the list of permissions to request.
+  /// 优先使用系统授权；仅把此轮无法弹出系统询问的拒绝交给设置引导。
+  /// 锁屏接听可关闭安卓已拒绝状态的探测，避免等待一个不会弹出的授权窗口。
+  static Future<PermissionStatus> authorize(
+    PermissionType type, {
+    PermissionStatus? initialStatus,
+    Future<bool> Function()? beforeRequest,
+    bool retryBlockedOnAndroid = true,
+  }) async {
+    if (kIsWeb) return PermissionStatus.granted;
+    final previous = initialStatus ?? await check(type);
+    if (previous.isUsable) return previous;
+
+    // iOS 可直接确认已拒绝；安卓前台入口仍可探测一次，避免厂商返回不准确的状态。
+    if (previous == PermissionStatus.permanentlyDenied &&
+        (defaultTargetPlatform == TargetPlatform.iOS || !retryBlockedOnAndroid)) {
+      return previous;
+    }
+    if (beforeRequest != null && !await beforeRequest()) {
+      return PermissionStatus.denied;
+    }
+    final requested = (await request([type]))[type] ?? PermissionStatus.denied;
+    if (requested.isUsable) return requested;
+    // 鸿蒙回包明确给出系统弹窗是否出现；其他平台本次刚拒绝时不叠加说明。
+    if (requested == PermissionStatus.permanentlyDenied &&
+        (previous == PermissionStatus.permanentlyDenied ||
+            defaultTargetPlatform == TargetPlatform.ohos)) {
+      return requested;
+    }
+    return PermissionStatus.denied;
+  }
+
+  /// 按调用顺序核对功能所需的权限，缺少任一权限时不继续开启设备。
   static Future<bool> checkAndRequest(
     BuildContext context,
-    List<PermissionType> permissionTypes,
-  ) async {
-    if (kIsWeb) {
-      return true;
-    }
-
-    // Step 1: Check current status.
-    bool checkReturnedPermanentlyDenied = false;
-    for (final type in permissionTypes) {
-      final status = await Permission.check(type);
+    List<PermissionType> permissionTypes, {
+    PermissionStatus? initialStatus,
+    bool Function()? isCurrent,
+  }) async {
+    bool active() => context.mounted && (isCurrent?.call() ?? true);
+    for (final (index, type) in permissionTypes.indexed) {
+      if (!active()) return false;
+      final status = await authorize(
+        type,
+        initialStatus: index == 0 ? initialStatus : null,
+        beforeRequest: () async => active(),
+      );
+      if (!context.mounted || isCurrent?.call() == false) return false;
+      if (status.isUsable) continue;
       if (status == PermissionStatus.permanentlyDenied) {
-        checkReturnedPermanentlyDenied = true;
-        break;
+        await showSettingsPrompt(context, type, isCurrent: isCurrent);
       }
+      return false;
     }
-
-    // Step 2: Always request — this serves as either the normal permission
-    // request or a probe to verify a real permanentlyDenied.
-    Map<PermissionType, PermissionStatus> statusMap =
-        await Permission.request(permissionTypes);
-
-    bool allGranted = permissionTypes.every((type) {
-      final status = statusMap[type] ?? PermissionStatus.denied;
-      return status == PermissionStatus.granted ||
-          status == PermissionStatus.limited;
-    });
-
-    if (allGranted) {
-      return true;
-    }
-
-    // Step 3: Show settings dialog only when BOTH conditions are met:
-    //   a) check() returned permanentlyDenied (pre-request signal)
-    //   b) request() also returned permanentlyDenied (post-request confirmation)
-    // This filters out the false-positive "never asked" case: if the permission
-    // was truly never asked, request() will trigger the system dialog and return
-    // granted/denied (not permanentlyDenied), so condition (b) won't be met.
-    //
-    // It also handles the "user just chose Don't Ask Again" case: check()
-    // returned denied (shouldShow was true), so condition (a) won't be met,
-    // and we return silently — respecting the user's immediate choice.
-    if (checkReturnedPermanentlyDenied) {
-      bool requestReturnedPermanentlyDenied = permissionTypes.any((type) {
-        final status = statusMap[type] ?? PermissionStatus.denied;
-        return status == PermissionStatus.permanentlyDenied;
-      });
-
-      if (requestReturnedPermanentlyDenied && context.mounted) {
-        // Find the first permanently denied permission type for the dialog message.
-        final permanentlyDeniedType = permissionTypes.firstWhere(
-          (type) =>
-              (statusMap[type] ?? PermissionStatus.denied) ==
-              PermissionStatus.permanentlyDenied,
-          orElse: () => permissionTypes.first,
-        );
-        final bool shouldOpenSettings =
-            await showPermissionDialog(context, permanentlyDeniedType);
-        if (shouldOpenSettings) {
-          await Permission.openAppSettings();
-        }
-      }
-    }
-
-    return false;
+    return true;
   }
 
-  /// Show a dialog informing the user that permission is needed,
-  /// with options to cancel or go to app settings.
-  ///
-  /// The dialog content varies based on [permissionType] to show
-  /// a specific message for each permission (camera, microphone, etc.).
-  ///
-  /// Returns `true` if the user chooses to open settings, `false` otherwise.
+  /// 已确认系统无法继续询问时展示设置入口，只有明确点击才打开系统设置。
+  static Future<void> showSettingsPrompt(
+    BuildContext context,
+    PermissionType type, {
+    bool Function()? isCurrent,
+  }) async {
+    if (!context.mounted || isCurrent?.call() == false) return;
+    final confirmed = await showPermissionDialog(context, type);
+    if (confirmed && context.mounted && isCurrent?.call() != false) {
+      await openAppSettings();
+    }
+  }
+
+  /// 弹窗关闭、返回及取消均按未授权处理，设置跳转由调用方决定。
   static Future<bool> showPermissionDialog(
-      BuildContext context, PermissionType permissionType) {
-    final completer = Completer<bool>();
-    final atomicLocal = AppLocalization.of(context);
+    BuildContext context,
+    PermissionType permissionType,
+  ) async =>
+      await showDialog<bool>(
+        context: context,
+        barrierColor: context.appColors.scrim.withValues(alpha: .4),
+        barrierDismissible: false,
+        builder: (dialogContext) => buildSettingsPrompt(
+          dialogContext,
+          permissionType,
+          onCancel: () => Navigator.of(dialogContext).pop(false),
+          onConfirm: () => Navigator.of(dialogContext).pop(true),
+        ),
+      ) ??
+      false;
 
-    AtomicAlertDialog.show(
-      context,
-      title: atomicLocal.permissionNeeded,
-      content: _getPermissionDeniedText(atomicLocal, permissionType),
-      cancelText: atomicLocal.cancel,
-      confirmText: atomicLocal.confirm,
-      barrierDismissible: false,
-      onConfirm: () {
-        if (!completer.isCompleted) {
-          completer.complete(true);
-        }
-      },
-      onCancel: () {
-        if (!completer.isCompleted) {
-          completer.complete(false);
-        }
-      },
+  /// 供普通对话框和通话浮层共用的权限说明布局及操作文案。
+  static Widget buildSettingsPrompt(
+    BuildContext context,
+    PermissionType type, {
+    required VoidCallback onCancel,
+    required VoidCallback onConfirm,
+    String semanticsIdentifier = 'app.permission',
+  }) {
+    final text = AppLocalization.of(context);
+    final (title, content) = switch (type) {
+      PermissionType.camera => (
+          text.resolve('chat.uikit.callPermissionTitle.camera', '摄像头权限未开启'),
+          text.resolve('chat.uikit.callPermissionContent.camera',
+              '无法使用视频功能，请前往系统设置开启摄像头权限。'),
+        ),
+      PermissionType.microphone => (
+          text.resolve('chat.uikit.callPermissionTitle.microphone', '麦克风权限未开启'),
+          text.resolve('chat.uikit.callPermissionContent.microphone',
+              '无法使用语音功能，请前往系统设置开启麦克风权限。'),
+        ),
+      PermissionType.photos => (
+          text.resolve('chat.uikit.permissionPhotosTitle', '相册权限未开启'),
+          text.permissionDeniedPhotos,
+        ),
+      PermissionType.storage => (
+          text.resolve('chat.uikit.permissionStorageTitle', '存储权限未开启'),
+          text.permissionDeniedStorage,
+        ),
+      PermissionType.notification => (
+          text.resolve('chat.uikit.permissionNotificationTitle', '通知权限未开启'),
+          text.permissionDeniedNotification,
+        ),
+      PermissionType.tracking => (
+          text.resolve('auth.devicePermissionTitle', '设备标识权限未开启'),
+          text.resolve('auth.devicePermissionSettings', '请前往系统设置开启设备标识权限后再登录。'),
+        ),
+      PermissionType.systemAlertWindow || PermissionType.displayOverOtherApps => (
+          text.resolve('chat.uikit.callOverlayPermissionTitle', '悬浮窗权限未开启'),
+          text.resolve('chat.uikit.callOverlayPermissionContent', '请前往系统设置开启悬浮窗权限。'),
+        ),
+    };
+    return AppAlertDialog(
+      title: title,
+      content: content,
+      semanticsIdentifier: semanticsIdentifier,
+      cancelText: text.resolve('chat.uikit.callPermissionLater', '暂不开启'),
+      confirmText: text.resolve('chat.uikit.permissionOpenSettings', '前往设置'),
+      onCancel: onCancel,
+      onConfirm: onConfirm,
     );
-
-    return completer.future;
-  }
-
-  /// Returns the localized permission-denied text for the given [permissionType].
-  static String _getPermissionDeniedText(
-      AppLocalizedText l10n, PermissionType permissionType) {
-    switch (permissionType) {
-      case PermissionType.camera:
-        return l10n.permissionDeniedCamera;
-      case PermissionType.microphone:
-        return l10n.permissionDeniedMicrophone;
-      case PermissionType.photos:
-        return l10n.permissionDeniedPhotos;
-      case PermissionType.storage:
-        return l10n.permissionDeniedStorage;
-      case PermissionType.notification:
-        return l10n.permissionDeniedNotification;
-      case PermissionType.systemAlertWindow:
-      case PermissionType.displayOverOtherApps:
-        return l10n.permissionDeniedContent;
-    }
   }
 }

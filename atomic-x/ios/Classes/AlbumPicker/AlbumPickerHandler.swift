@@ -93,7 +93,8 @@ class AlbumPickerHandler: NSObject {
               + " sessionId: \(sessionId)")
 
         presentAlbumPicker(config: config, theme: theme, sessionId: sessionId,
-                           includeSourceMetadata: args["includeSourceMetadata"] as? Bool == true)
+                           includeSourceMetadata: args["includeSourceMetadata"] as? Bool == true,
+                           cameraPrompt: args["cameraPermissionPrompt"] as? [String: String])
     }
 
     // MARK: - Argument Parsing
@@ -147,6 +148,7 @@ class AlbumPickerHandler: NSObject {
         if let maxOutputFileSize = args["maxOutputFileSizeInMB"] as? Int {
             config.maxOutputFileSizeInMB = maxOutputFileSize
         }
+        config.originalPreflightLimitBytes = (args["originalPreflightLimitBytes"] as? NSNumber)?.int64Value
 
         return config
     }
@@ -172,7 +174,7 @@ class AlbumPickerHandler: NSObject {
 
     /// 在主线程初始化带本次相册配置的选择器，再呈现全屏宿主。
     private func presentAlbumPicker(config: AlbumPickerConfig, theme: AlbumPickerTheme, sessionId: String,
-                                    includeSourceMetadata: Bool) {
+                                    includeSourceMetadata: Bool, cameraPrompt: [String: String]?) {
         print("[AlbumPickerHandler] presentAlbumPicker sessionId=\(sessionId)")
         DispatchQueue.main.async { [weak self] in
             guard let self = self, let viewController = self.viewController else {
@@ -203,7 +205,12 @@ class AlbumPickerHandler: NSObject {
             self.delegateProxies[sessionId] = proxy
             albumPickerView.delegate = proxy
 
-            albumPickerView.initialize(config: config, theme: theme)
+            var pickerConfig = config
+            if config.showsCameraItem, let cameraPrompt {
+                let cameraPermission = AlbumCameraPermission(prompt: cameraPrompt)
+                pickerConfig.authorizeCamera = cameraPermission.request(from:onGranted:)
+            }
+            albumPickerView.initialize(config: pickerConfig, theme: theme)
             let hostVC = AlbumPickerHostViewController(albumPickerView: albumPickerView)
             hostVC.modalPresentationStyle = .fullScreen
             viewController.present(hostVC, animated: true)
@@ -271,6 +278,7 @@ class AlbumPickerHandler: NSObject {
             "fileExtension": fileExtension,
             "fileSize": fileSize,
             "duration": durationMs,
+            "isOriginal": albumMedia.isOriginal,
         ]
         if let thumbnail = albumMedia.videoThumbnailPath {
             dict["videoThumbnailPath"] = thumbnail
@@ -482,7 +490,6 @@ class AlbumPickerDelegateProxy: NSObject, AlbumPickerDelegate {
     /// 读取选择器确认时记录的原图状态，并在导出前回传分流所需的资料。
     func onPickConfirm(pickedAlbumMedias: [AlbumMedia], textMessage: String?) {
         print("[AlbumPickerHandler] onPickConfirm: \(pickedAlbumMedias.count) items, sessionId=\(sessionId)")
-        let original = includeSourceMetadata && pickedAlbumMedias.first?.isOriginal == true
 
         DispatchQueue.main.async { [weak handler] in
             handler?.viewController?.dismiss(animated: true)
@@ -491,14 +498,15 @@ class AlbumPickerDelegateProxy: NSObject, AlbumPickerDelegate {
         serialQueue.async { [weak self] in
             guard let self = self else { return }
 
-            let source = original ? self.sourceMetadata(pickedAlbumMedias) : [:]
+            let source = self.includeSourceMetadata
+                ? self.sourceMetadata(pickedAlbumMedias.filter(\.isOriginal))
+                : [:]
             // 先回传分流依据，封面准备随后仍在同一队列完成。
             var event: [String: Any] = [
                 "type": "onPickConfirm",
                 "sessionId": self.sessionId,
                 "pickedAlbumMedias": pickedAlbumMedias.map { media in
-                    var data = self.handler?.buildMediaDataDict(albumMedia: media) ?? [:]
-                    if original { data["isOriginal"] = true }
+                    let data = self.handler?.buildMediaDataDict(albumMedia: media) ?? [:]
                     return data.merging(source[media.id] ?? [:]) { current, _ in current }
                 },
             ]
@@ -576,6 +584,7 @@ class AlbumPickerDelegateProxy: NSObject, AlbumPickerDelegate {
 // MARK: - AlbumPickerHostViewController
 
 /// 全屏承载已按入口参数初始化的原生相册选择器。
+/// 全屏承载腾讯相册，保留当前 Flutter 路由和聊天草稿。
 private class AlbumPickerHostViewController: UIViewController {
     private let albumPickerView: AlbumPickerView
 
@@ -600,6 +609,7 @@ private class AlbumPickerHostViewController: UIViewController {
             albumPickerView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
         ])
     }
+
 }
 
 

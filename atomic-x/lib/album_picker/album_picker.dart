@@ -120,6 +120,9 @@ class AlbumPickerConfig {
   final int? maxSelectionCount;
   final int? itemsPerRow;
   final bool? showsCameraItem;
+
+  /// 相册自己的窗口展示拍照权限引导时使用的应用文案与主题色。
+  final Map<String, String>? cameraPermissionPrompt;
   final AlbumPickerStyle? style;
   final AlbumPickerLanguage? language;
   final AlbumPickerCompressQuality? compressQuality;
@@ -128,6 +131,9 @@ class AlbumPickerConfig {
 
   /// 在选择确认事件补充原件资料，供聊天在创建占位前分流。
   final bool includeSourceMetadata;
+
+  /// 已压缩媒体的保守估算超过此字节数时使用原件；为空时沿用平台默认行为。
+  final int? originalPreflightLimitBytes;
 
   /// iOS 打开时优先选中的相册。为空时读取 [preferRecentAlbum]。
   final AlbumPickerIosInitialAlbum? iosInitialAlbum;
@@ -140,12 +146,14 @@ class AlbumPickerConfig {
     this.maxSelectionCount,
     this.itemsPerRow,
     this.showsCameraItem,
+    this.cameraPermissionPrompt,
     this.style,
     this.language,
     this.compressQuality,
     this.maxVideoDurationInSeconds,
     this.maxOutputFileSizeInMB,
     this.includeSourceMetadata = false,
+    this.originalPreflightLimitBytes,
     this.iosInitialAlbum,
     this.preferRecentAlbum = false,
   });
@@ -161,11 +169,8 @@ class AlbumPicker {
   static Future<String?> editImage({required String imagePath}) =>
       AlbumPickerPlatform.editImageNative(imagePath);
 
-  /// Callbacks mirror native AlbumPickerDelegate / AlbumPickerListener:
-  /// - [onPickConfirm]: User confirmed selection. Provides all selected media.
-  /// - [onMediaProcessing]: A media item is being processed (export/compress).
-  /// - [onMediaProcessed]: All media items have finished processing.
-  /// - [onCancel]: User cancelled the picker.
+  /// 确认时 [onPickConfirm] 返回选集，最终本地路径由 [onMediaProcessing]
+  /// 的成功终态提供。[onMediaProcessed] 表示整批结束，[onCancel] 表示取消选择。
   static Future<void> pickMedia({
     AlbumPickerConfig? config,
     AlbumPickerTheme? theme,

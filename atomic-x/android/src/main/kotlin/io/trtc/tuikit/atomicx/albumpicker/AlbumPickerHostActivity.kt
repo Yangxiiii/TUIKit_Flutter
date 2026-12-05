@@ -1,11 +1,21 @@
 package io.trtc.tuikit.atomicx.albumpicker
 
+import android.net.Uri
 import android.os.Bundle
+import android.provider.MediaStore
 import android.util.Log
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.children
+import io.trtc.tuikit.albumpickercore.api.AlbumPickerMediaGridView
+import io.trtc.tuikit.albumpickercore.api.AlbumPickerMediaType
 import io.trtc.tuikit.albumpickercore.api.AlbumPickerStore
+import io.trtc.tuikit.albumpickercore.api.AlbumMediaModel
+import io.trtc.tuikit.albumpickercore.api.CompressQuality
 
-/// 承载腾讯相册界面，确认时提供当前会话的原文件选择状态。
+/// 承载腾讯相册界面，在确认时读取原图开关并分流可直接复制的媒体。
 class AlbumPickerHostActivity : AppCompatActivity() {
 
     companion object {
@@ -14,6 +24,10 @@ class AlbumPickerHostActivity : AppCompatActivity() {
     }
 
     private var pickerView: AlbumPickerView? = null
+    /** 摄像头权限回调仅作用于发起拍照的当前相册窗口。 */
+    private var cameraPermission: AlbumCameraPermission? = null
+    /** 等 SDK 的原生网格挂载完后替换拍照回调。 */
+    private var gridObserver: ViewTreeObserver.OnGlobalLayoutListener? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -29,26 +43,104 @@ class AlbumPickerHostActivity : AppCompatActivity() {
             return
         }
 
-        pickerView = AlbumPickerView(this)
-        setContentView(pickerView)
+        val picker = AlbumPickerView(this)
+        pickerView = picker
+        setContentView(picker)
+        picker.initialize(config = config, theme = theme, listener = listener)
+        AlbumPickerHandler.pendingCameraPrompt?.takeIf { config.showsCameraItem }
+            ?.let { installCameraPermission(picker, it) }
+    }
 
-        pickerView?.initialize(config = config, theme = theme, listener = listener)
+    /** 透传其他网格操作，继续由 SDK 负责相机选项和拍摄结果交付。 */
+    private fun installCameraPermission(picker: AlbumPickerView, copy: Map<String, String>) {
+        val permission = AlbumCameraPermission(this, copy)
+        cameraPermission = permission
+        gridObserver = ViewTreeObserver.OnGlobalLayoutListener {
+            val grid = findMediaGrid(picker) ?: return@OnGlobalLayoutListener
+            removeGridObserver()
+            permission.intercept(grid)
+        }.also(picker.viewTreeObserver::addOnGlobalLayoutListener)
+    }
+
+    private fun findMediaGrid(view: View): AlbumPickerMediaGridView? = when (view) {
+        is AlbumPickerMediaGridView -> view
+        is ViewGroup -> view.children.firstNotNullOfOrNull(::findMediaGrid)
+        else -> null
+    }
+
+    private fun removeGridObserver() {
+        gridObserver?.let { pickerView?.viewTreeObserver?.removeOnGlobalLayoutListener(it) }
+        gridObserver = null
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        cameraPermission?.onPermissionResult(requestCode, grantResults)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) cameraPermission?.onPermissionWindowShown()
     }
 
     /// 腾讯当前回调未公开勾选状态；读取其主视图持有的 Store，SDK 变更时由导出大小兜底。
-    internal fun isSendingOriginal(): Boolean? {
+    internal fun isSendingOriginal(): Boolean? = pickerStore()?.state?.isOriginalSelected?.value
+
+    /// 1.0.0.9 先回调确认再读取选集进行编码，将确定直出的条目移交给桥接层。
+    internal fun detachPreflightOriginals(limit: Long): Map<Uri, String> {
+        val store = pickerStore() ?: return emptyMap()
+        if (limit <= 0 || store.state.isOriginalSelected.value) return emptyMap()
+        val shortEdge = if (store.config.compressQuality == CompressQuality.HIGH) 1440 else 1080
+        val selected = store.state.selectedMedias.value
+        val (originals, standard) = selected.partition { shouldKeepOriginal(it.media, limit, shortEdge) }
+        if (originals.isEmpty()) return emptyMap()
+        store.updateSelectedMedias(standard)
+        return originals.associate { it.media.uri to it.media.mediaName }
+    }
+
+    /// 只对尺寸可读的 JPEG 和时长已知的视频预判，编辑稿仍由 SDK 导出。
+    private fun shouldKeepOriginal(media: AlbumMediaModel, limit: Long, shortEdge: Int): Boolean {
+        if (media.size <= limit || media.editedBitmap != null) return false
+        val sourceSize = media.size.toDouble()
+        if (media.type == AlbumPickerMediaType.VIDEO) {
+            // 以低码率和原件减半估算，短视频继续压缩。
+            return minOf(sourceSize / 2, media.duration * 125.0) > limit
+        }
+        val extension = media.mediaName.substringAfterLast('.', "").lowercase()
+        if (sourceSize / 4 <= limit || (extension != "jpg" && extension != "jpeg")) return false
+        // 查询图库已有的尺寸，按目标短边缩小并预留四倍压缩空间，不在确认时解码图片。
+        val fields = arrayOf(
+            MediaStore.MediaColumns.WIDTH, MediaStore.MediaColumns.HEIGHT, MediaStore.MediaColumns.MIME_TYPE,
+        )
+        return runCatching {
+            contentResolver.query(media.uri, fields, null, null, null)?.use { metadata ->
+                if (!metadata.moveToFirst() || metadata.getString(2) != "image/jpeg") return@use false
+                val pixels = minOf(metadata.getInt(0), metadata.getInt(1))
+                if (pixels <= 0) return@use false
+                val scale = minOf(1.0, shortEdge.toDouble() / pixels)
+                sourceSize * scale * scale / 4 > limit
+            } ?: false
+        }.getOrDefault(false)
+    }
+
+    /// 复用主视图的 Store，避免创建第二套选中状态。
+    private fun pickerStore(): AlbumPickerStore? {
         val mainView = pickerView?.getChildAt(0) ?: return null
         return runCatching {
             val field = mainView.javaClass.declaredFields
                 .singleOrNull { it.type == AlbumPickerStore::class.java }
                 ?: return@runCatching null
             field.isAccessible = true
-            val store = field.get(mainView) as? AlbumPickerStore
-            store?.state?.isOriginalSelected?.value
+            field.get(mainView) as? AlbumPickerStore
         }.getOrNull()
     }
 
     override fun onDestroy() {
+        removeGridObserver()
+        cameraPermission?.dispose()
+        cameraPermission = null
         super.onDestroy()
         if (currentInstance == this) {
             currentInstance = null

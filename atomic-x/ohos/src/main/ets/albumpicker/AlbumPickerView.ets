@@ -4,6 +4,7 @@ import {
   ClickType,
   DataType,
   ItemInfo,
+  ItemType,
   PhotoBrowserRange,
   PhotoBrowserUIElement,
   PhotoPickerComponent,
@@ -13,11 +14,14 @@ import {
   ReminderMode,
   SelectMode,
 } from '@ohos.file.PhotoPickerComponent';
+import { common } from '@kit.AbilityKit';
+import { camera, cameraPicker } from '@kit.CameraKit';
 import { fileIo, fileUri } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { AlbumImageEditor } from './AlbumImageEditor';
-import { NativeToast, NativeToastState } from '../components/feedback/NativeToast';
 import { AlbumPickerOutput, AlbumPickerSelection } from './AlbumPickerOutput';
+import PermissionHandler from '../permission/PermissionHandler';
+import { openAlbumCameraSettingsPrompt } from './AlbumCameraSettingsPrompt';
 
 /// 对齐安卓相册的 album_picker_dark_background，供网格、工具栏和系统栏共用。
 export const ALBUM_PICKER_BACKGROUND = '#393939';
@@ -46,13 +50,13 @@ export struct AlbumPickerView {
   @Prop mediaType: photoAccessHelper.PhotoViewMIMETypes = photoAccessHelper.PhotoViewMIMETypes.IMAGE_VIDEO_TYPE;
   /// 单次确认最多返回的媒体数量，默认与聊天相册一致。
   @Prop maxCount: number = 9;
-  /// 控制嵌入式网格的拍摄入口，拍摄和权限交互由系统处理。
+  /// 控制嵌入式网格的拍摄入口。
   @Prop showsCameraItem: boolean = true;
+  /// 未配置时沿用系统图库的默认拍照入口。
+  cameraPermissionPrompt?: Map<string, string>;
   /// 发送按钮与选中编号使用的十六进制主题色。
   @Prop primaryColor: string = '#0370ED';
-  /// 外层相册容器已为系统保留的底部空间，Toast 只补足整屏距离。
-  @Prop toastBottomInset: number = 0;
-  /// 所选媒体全部落盘后回调，调用方接管文件并决定关闭时机。
+  /// 所选媒体全部打开后回调，调用方关闭弹层并接管描述符。
   onConfirm: (selection: AlbumPickerSelection[]) => void = () => {};
   /// 从相册网格取消时回调，由调用方关闭页面。
   onCancel: () => void = () => {};
@@ -83,13 +87,13 @@ export struct AlbumPickerView {
   @State private original: boolean = false;
   /// 系统就绪回调完成前无法调用预览和切换相册。
   @State private pickerReady: boolean = false;
-  /// 从确认开始到调用方接管文件期间冻结操作，避免重复导出。
+  /// 从确认开始到调用方接管描述符期间冻结操作，避免重复确认。
   @State private exporting: boolean = false;
-  /// 页面销毁后终止结果交付并回收已生成的缓存文件。
+  /// 页面销毁后终止结果交付并回收未交接的描述符和编辑稿。
   private active: boolean = false;
+  /// 摄像头请求、设置引导和拍摄期间拒绝重复点击。
+  private openingCamera: boolean = false;
   @State private pickerController: PickerController = new PickerController();
-  /// 图库、系统数量回调和图片编辑页共享一条提示。
-  @State private toast: NativeToastState = new NativeToastState();
   private pickerOptions: PickerOptions = new PickerOptions();
 
   aboutToAppear(): void {
@@ -122,7 +126,6 @@ export struct AlbumPickerView {
 
   aboutToDisappear(): void {
     this.active = false;
-    this.toast.clear();
     if (!this.exporting) {
       void this.discardEdits();
     }
@@ -167,16 +170,21 @@ export struct AlbumPickerView {
       return false;
     }
     try {
-      // 空 URI 表示默认图库。同步已选 URI 后，已选项在切换回原相册时仍可见。
+      // 空 URI 表示默认图库。切换请求交给系统后收起列表，避免盖住已切换的网格。
       this.pickerController.setData(DataType.SET_ALBUM_URI, uri);
-      this.pickerController.setData(DataType.SET_SELECTED_URIS, this.selectedUris);
-      this.albumName = uri.length === 0 ? '' : (album.albumName ?? '相册');
-      this.showingAlbums = false;
-      return true;
     } catch (_) {
       this.notify('暂时无法切换相册，请重试');
       return false;
     }
+    this.albumName = uri.length === 0 ? '' : (album.albumName ?? '相册');
+    this.showingAlbums = false;
+    try {
+      this.pickerController.setData(DataType.SET_SELECTED_URIS, this.selectedUris);
+    } catch (_) {
+      // 同步选中标记失败也不能让相册列表继续遮住网格；发送选集仍由应用保留。
+      console.warn('相册切换后暂时无法同步勾选状态');
+    }
+    return true;
   }
 
   /// 按系统授权回调追加 URI，忽略重复通知和越过上限的异常回调。
@@ -350,16 +358,17 @@ export struct AlbumPickerView {
     }
   }
 
-  /// 平台窗口关闭时可能无法展示提示，提示失败不影响保留编辑稿。
+  /// 使用系统提示，避免全屏透明组件覆盖图库授权区域。
   private notify(message: string): void {
+    if (!this.active) return;
     try {
-      this.toast.show(this.getUIContext(), message);
+      this.getUIContext().getPromptAction().showToast({ message });
     } catch (_) {
       console.warn('相册窗口无法显示提示');
     }
   }
 
-  /// 释放当前会话的所有编辑稿，已确认的媒体由导出工具另行复制交付。
+  /// 释放当前会话的所有编辑稿，已打开的描述符可继续读取原内容。
   private async discardEdits(): Promise<void> {
     const paths = this.previousEdits.concat(Array.from(this.editedImages.values()));
     this.editedImages.clear();
@@ -376,14 +385,14 @@ export struct AlbumPickerView {
     }
   }
 
-  /// 确认先在授权仍有效时导出快照，失败时留在相册供用户重试。
+  /// 确认时只打开媒体，授权失败时留在相册供用户重试。
   private async confirm(): Promise<void> {
     const context = this.getUIContext().getHostContext();
     if (context === undefined || this.exporting || this.showingAlbums || this.selectedUris.length === 0) {
       return;
     }
     this.exporting = true;
-    // 用编辑文件替换来源，沿用导出工具对选择顺序和完整数量的保证。
+    // 打开编辑稿或图库来源时保留勾选顺序，后续复制不再依赖界面授权。
     const uris = this.selectedUris.slice();
     const paths = uris.map((uri: string) => this.editedImages.get(uri) ?? uri);
     let selection: AlbumPickerSelection[];
@@ -405,10 +414,12 @@ export struct AlbumPickerView {
         item.isOriginal = false;
         // 编辑稿的文件名和大小不作为原件信息回传给聊天发送层。
         item.sourceName = undefined;
+        item.sourceSize = undefined;
       }
     });
-    await this.discardEdits();
-    // 宿主可以在导出期间外部退出页面，此时由组件回收未交付的文件。
+    // 交接前描述符已持有编辑稿内容，可独立回收编辑稿路径。
+    void this.discardEdits();
+    // 宿主可能在读取授权期间退出，此时由组件回收未交付的描述符。
     if (!this.active) {
       await AlbumPickerOutput.discard(selection);
       return;
@@ -595,9 +606,13 @@ export struct AlbumPickerView {
       pickerOptions: this.pickerOptions,
       pickerController: this.pickerController,
       onPickerControllerReady: () => {
-        // 控制器就绪后隐藏系统返回按钮，预览和网格共用应用的导航栏。
-        this.pickerController.setPhotoBrowserUIElementVisibility([PhotoBrowserUIElement.BACK_BUTTON], false);
         this.pickerReady = true;
+        // 隐藏系统返回按钮只是样式设置，失败时选图和相册切换仍可用。
+        try {
+          this.pickerController.setPhotoBrowserUIElementVisibility([PhotoBrowserUIElement.BACK_BUTTON], false);
+        } catch (_) {
+          console.warn('相册预览保留系统返回按钮');
+        }
       },
       onSelect: (uri: string) => this.select(uri),
       onExceedMaxSelected: () => this.notify(`最多选择${this.selectionLimit()}项`),
@@ -605,7 +620,7 @@ export struct AlbumPickerView {
         this.selectedUris = this.selectedUris.filter((selected: string) => selected !== uri);
         this.updatePreviewCheckbox();
       },
-      onItemClicked: (_item: ItemInfo, _click: ClickType) => this.allowGalleryAction(),
+      onItemClicked: (item: ItemInfo, _click: ClickType) => this.handleGalleryItem(item),
       onSelectedItemsDeleted: (items: BaseItemInfo[]) => {
         this.selectedUris = this.selectedUris.filter((uri: string) =>
           !items.some((item: BaseItemInfo) => item.uri === uri));
@@ -652,11 +667,72 @@ export struct AlbumPickerView {
     })
       .layoutWeight(1)
       .width('100%')
+    // 系统相册列表和图库都是独立的原生组件，列表展开时需隐藏底层图库以免手势冲突。
+    .visibility(this.showingAlbums ? Visibility.Hidden : Visibility.Visible)
+    .hitTestBehavior(this.exporting ? HitTestMode.None : HitTestMode.Default)
   }
 
   /// 浮层显示或导出期间拦截系统图库回调，避免底层状态随手势变化。
   private allowGalleryAction(): boolean {
     return !this.exporting && !this.showingAlbums;
+  }
+
+  /// 相册组件的点击回调同步返回；拍照交给异步授权流程，照片仍进入当前选集。
+  private handleGalleryItem(item?: ItemInfo): boolean {
+    // 普通图片的勾选由系统处理，不能被拍摄等待或下拉列表的过渡状态拦截。
+    if (item?.itemType !== ItemType.CAMERA) return true;
+    if (!this.allowGalleryAction()) return false;
+    const prompt = this.cameraPermissionPrompt;
+    if (prompt == null) return true;
+    if (!this.openingCamera) {
+      // 先结束图库的同步点击回调，再发起可能改变窗口焦点的权限请求。
+      setTimeout(() => {
+        if (this.active && !this.openingCamera && this.allowGalleryAction()) void this.openCamera(prompt);
+      }, 0);
+    }
+    return false;
+  }
+
+  /// 授权只发生在点击拍照时，返回图库后保留当前选集并补入新的拍摄结果。
+  private async openCamera(prompt: Map<string, string>): Promise<void> {
+    if (!this.active || this.selectedUris.length >= this.selectionLimit()) {
+      return;
+    }
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (context === undefined) return;
+    this.openingCamera = true;
+    try {
+      const permission = new PermissionHandler();
+      permission.setAbilityContext(context);
+      let status = await permission.checkPermissionStatus('camera');
+      if (status !== 'granted' && this.active) {
+        status = (await permission.requestPermissions(['camera']))['camera'];
+      }
+      if (!this.active) return;
+      if (status === 'permanentlyDenied') {
+        const openSettings = await openAlbumCameraSettingsPrompt(this.getUIContext(), prompt);
+        if (openSettings && this.active) permission.openAppSettings();
+        return;
+      }
+      if (status !== 'granted' || !this.allowGalleryAction()) return;
+      const types: cameraPicker.PickerMediaType[] =
+        this.mediaType === photoAccessHelper.PhotoViewMIMETypes.VIDEO_TYPE
+          ? [cameraPicker.PickerMediaType.VIDEO]
+          : this.mediaType === photoAccessHelper.PhotoViewMIMETypes.IMAGE_VIDEO_TYPE
+            ? [cameraPicker.PickerMediaType.PHOTO, cameraPicker.PickerMediaType.VIDEO]
+            : [cameraPicker.PickerMediaType.PHOTO];
+      const result = await cameraPicker.pick(context, types, {
+        cameraPosition: camera.CameraPosition.CAMERA_POSITION_BACK,
+      });
+      if (this.active && this.allowGalleryAction() && result.resultCode === 0 && result.resultUri) {
+        this.select(result.resultUri);
+        this.pickerController.setData(DataType.SET_SELECTED_URIS, this.selectedUris);
+      }
+    } catch (error) {
+      console.warn(`相册无法继续拍摄：${error}`);
+    } finally {
+      this.openingCamera = false;
+    }
   }
 
   @Builder
@@ -796,8 +872,6 @@ export struct AlbumPickerView {
           this.header()
         }
       }
-      // 提示绘制在图库和编辑页上方，触摸仍交给当前操作区域。
-      NativeToast({ state: this.toast, bottomInset: this.toastBottomInset })
     }
     .width('100%')
     .height('100%')

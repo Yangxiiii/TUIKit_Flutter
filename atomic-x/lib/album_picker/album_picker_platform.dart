@@ -200,6 +200,8 @@ class AlbumPickerPlatform {
           'maxCount': config?.maxSelectionCount,
           'gridCount': config?.itemsPerRow,
           'showsCameraItem': config?.showsCameraItem,
+          if (config?.cameraPermissionPrompt case final prompt?)
+            'cameraPermissionPrompt': prompt,
           'style': config?.style != null ? _convertStyle(config!.style!) : null,
           'language': config?.language != null
               ? _convertLanguage(config!.language!)
@@ -208,6 +210,8 @@ class AlbumPickerPlatform {
           'maxVideoDurationInSeconds': config?.maxVideoDurationInSeconds,
           'maxOutputFileSizeInMB': config?.maxOutputFileSizeInMB,
           'includeSourceMetadata': config?.includeSourceMetadata ?? false,
+          if (config?.originalPreflightLimitBytes case final limit?)
+            'originalPreflightLimitBytes': limit,
           // 显式的 iOS 相册类型优先，旧调用方仍可使用布尔参数。
           if (isIos && iosInitialAlbum != null)
             'iosInitialAlbum': iosInitialAlbum.name
