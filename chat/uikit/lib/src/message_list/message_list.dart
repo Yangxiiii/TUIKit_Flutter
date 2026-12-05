@@ -385,6 +385,12 @@ class _MessageListState extends State<MessageList>
   @override
   void didUpdateWidget(covariant MessageList oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final mentionReads = widget.config.groupMentionReadSequences;
+    if (!setEquals(oldWidget.config.groupMentionReadSequences, mentionReads) &&
+        _remainingAtInfoList.any((item) => mentionReads.contains(item.msgSeq))) {
+      _remainingAtInfoList.removeWhere((item) => mentionReads.contains(item.msgSeq));
+      _activateAtMentionTongueIfNeeded();
+    }
     if (oldWidget.pageInteractions != widget.pageInteractions) {
       oldWidget.pageInteractions
           ?.removeListener(_locationHighlight.onUserInteraction);
@@ -966,6 +972,7 @@ class _MessageListState extends State<MessageList>
           ChatEntryTrace.mark('group.first_message_layout');
         }
         _consumeVisibleUnread(positions);
+        _consumeVisibleMentions(positions);
         _currentViewportAnchor = viewportAnchor;
       }
     }
@@ -1339,18 +1346,16 @@ class _MessageListState extends State<MessageList>
           _messages = _visibleMessages(state.messageList.value.reversed);
           isLoading = false;
         });
-        _scrollToSeq(targetSeq, alignment: 0);
         final idx = _messages.indexWhere((m) {
-          final seq = int.tryParse(m.rawMessage?.seq ?? '') ?? 0;
-          return seq == targetSeq;
+          return m.sequence == targetSeq;
         });
-        if (idx != -1) {
+        // 精确目标缺失时保留提醒，不能用邻近消息代替被提及的原文。
+        if (idx != -1 && _itemScrollController.isAttached) {
+          _itemScrollController.jumpTo(index: idx, alignment: 0);
           setState(() {
             _locationHighlight.show(_messages[idx].msgID);
           });
         }
-        _remainingAtInfoList.removeWhere((info) => info.msgSeq == targetSeq);
-        _consumeNewMessagesThrough(targetSeq);
         // Mark this nav "processed" without leaving the 2-frame settle
         // window — a subsequent notifyListeners in this window will fall
         // through this switch to the default branch instead of
@@ -1494,6 +1499,7 @@ class _MessageListState extends State<MessageList>
             if (atType != null &&
                 sequence != null &&
                 sequence > 0 &&
+                !widget.config.groupMentionReadSequences.contains(sequence) &&
                 !_remainingAtInfoList.any((info) => info.msgSeq == sequence)) {
               // 实时到达的 @ 消息不会写回初始 groupAtInfoList，
               // 因此在本地补入队列，确保历史位置也能直接跳转。
@@ -2307,6 +2313,48 @@ class _MessageListState extends State<MessageList>
     _activateAtMentionTongueIfNeeded();
   }
 
+  /// 只处理当前前台视口已完成布局的提及，保留仍在屏外的条目。
+  void _consumeVisibleMentions(Iterable<ItemPosition> positions) {
+    if (!mounted ||
+        !widget.conversationID.startsWith(groupConversationIDPrefix) ||
+        (_remainingAtInfoList.isEmpty &&
+            widget.config.onGroupMentionsRead == null) ||
+        ModalRoute.of(context)?.isCurrent == false ||
+        (WidgetsBinding.instance.lifecycleState != null &&
+            WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed)) {
+      return;
+    }
+    final pending = _remainingAtInfoList.map((item) => item.msgSeq).toSet();
+    final currentUserId = LoginStore.shared.loginState.loginUserInfo?.userID;
+    final visible = <int>{};
+    for (final position in positions) {
+      if (position.index < 0 || position.index >= _messages.length) continue;
+      final start = position.itemLeadingEdge;
+      final end = position.itemTrailingEdge;
+      final height = (end - start).clamp(0.0, 1.0);
+      final clipped = end.clamp(0.0, 1.0) - start.clamp(0.0, 1.0);
+      final message = _messages[position.index];
+      final sequence = message.sequence;
+      if (sequence != null &&
+          sequence > 0 &&
+          height > 0 &&
+          clipped >= height * 0.8 &&
+          !widget.config.groupMentionReadSequences.contains(sequence) &&
+          (pending.contains(sequence) ||
+              (!message.isSentBySelf &&
+                  resolveGroupAtType(message.atUserList, currentUserId) !=
+                      null))) {
+        visible.add(sequence);
+      }
+    }
+    if (visible.isEmpty) return;
+    if (visible.any(pending.contains)) {
+      _remainingAtInfoList.removeWhere((info) => visible.contains(info.msgSeq));
+      _activateAtMentionTongueIfNeeded();
+    }
+    widget.config.onGroupMentionsRead?.call(visible);
+  }
+
   void _initAtMentionTongue() {
     final atInfoList = widget.groupAtInfoList;
     if (atInfoList == null || atInfoList.isEmpty) return;
@@ -2316,7 +2364,9 @@ class _MessageListState extends State<MessageList>
     // 按 msgSeq 升序排序（最旧的在前）以便顺序浏览
     _remainingAtInfoList = {
       for (final item in atInfoList)
-        if (item.msgSeq > 0) item.msgSeq: item,
+        if (item.msgSeq > 0 &&
+            !widget.config.groupMentionReadSequences.contains(item.msgSeq))
+          item.msgSeq: item,
     }.values.toList()
       ..sort((a, b) => a.msgSeq.compareTo(b.msgSeq));
     if (_remainingAtInfoList.isEmpty) return;
@@ -3059,35 +3109,29 @@ class _MessageListState extends State<MessageList>
     // Try to find the @message in the current list
     //
     // 尝试在当前列表中找到 @message
-    final targetIndex = _messages.indexWhere((m) {
-      final seq = int.tryParse(m.rawMessage?.seq ?? '') ?? 0;
-      return seq == targetSeq;
-    });
+    final targetIndex = _messages.indexWhere((m) => m.sequence == targetSeq);
 
     if (targetIndex != -1) {
       // Message found in current list
       //
       // 在当前列表中找到消息
       final targetMessage = _messages[targetIndex];
-      if (targetMessage.msgID != null) {
+      if (targetMessage.msgID.isNotEmpty) {
         // Only scroll if target is not already visible on screen
         //
         // 只有当目标在屏幕上不可见时才滚动
         final positions = _itemPositionsListener.itemPositions.value;
-        final isVisible = positions.any((pos) => pos.index == targetIndex);
-        if (!isVisible) {
+        final isVisible = positions.any((pos) =>
+            pos.index == targetIndex &&
+            pos.itemLeadingEdge >= 0 &&
+            pos.itemTrailingEdge <= 1);
+        if (!isVisible && _itemScrollController.isAttached) {
           _itemScrollController.jumpTo(index: targetIndex, alignment: 0);
         }
         setState(() {
           _locationHighlight.show(targetMessage.msgID);
         });
       }
-      // Mark this @message as consumed, activate next
-      //
-      // 将此 @message 标记为已使用，并激活下一个
-      _remainingAtInfoList.removeWhere((info) => info.msgSeq == targetSeq);
-      _consumeNewMessagesThrough(targetSeq);
-      _activateAtMentionTongueIfNeeded();
     } else {
       // Message not in current list, reload around the target seq.
       // Enter _NavToAtMention(targetSeq) so the _onMessageListStateChanged
@@ -3138,24 +3182,18 @@ class _MessageListState extends State<MessageList>
     // 执行后，_itemPositionsListener 只有在布局完成后（下一帧）才会触发。然后 _scrollListener 再次检查 `is _NavIdle`
     // ——如果立即退出，可能会触发不想要的加载。第 1 帧：jumpTo → 构建 + 布局，位置更新 第 2 帧：滚动监听器触发；此时退出导航状态是安全的。
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      WidgetsBinding.instance.ensureVisualUpdate();
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _navigationState is _NavToAtMention) {
+        if (!mounted) return;
+        if (_navigationState is _NavToAtMention) {
           setState(() {
             _navigationState = const _NavIdle();
           });
         }
+        _consumeVisibleMentions(_itemPositionsListener.itemPositions.value);
       });
     });
-  }
-
-  /// 跳转后移除目标及其之前的新消息，保留下方尚未查看的数量。
-  void _consumeNewMessagesThrough(int targetSeq) {
-    final previousCount = _pendingNewMessages.length;
-    _pendingNewMessages
-        .removeWhere((message) => !isMessageAfterSequence(message, targetSeq));
-    final consumedCount = previousCount - _pendingNewMessages.length;
-    _newMessageCount =
-        _newMessageCount > consumedCount ? _newMessageCount - consumedCount : 0;
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   // ==================== Multi-select mode ====================
