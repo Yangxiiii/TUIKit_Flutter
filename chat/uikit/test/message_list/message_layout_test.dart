@@ -27,6 +27,7 @@ import 'package:flutter/rendering.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import 'package:tencent_cloud_chat_sdk/enum/V2TimAdvancedMsgListener.dart';
+import 'package:tencent_cloud_chat_sdk/enum/V2TimConversationListener.dart';
 import 'package:tencent_cloud_chat_sdk/enum/V2TimGroupListener.dart';
 import 'package:tencent_cloud_chat_sdk/enum/history_msg_get_type_enum.dart';
 import 'package:tencent_cloud_chat_sdk/enum/image_types.dart';
@@ -41,6 +42,7 @@ import 'package:tencent_cloud_chat_sdk/models/v2_tim_user_full_info.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_conversation.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_conversation_result.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_group_info_result.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_group_at_info.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_group_member_full_info.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_message_receipt.dart';
@@ -1457,8 +1459,6 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('本机窗口在云端完成前显示，实时消息和云端合并后无重复且不清空本地', (tester) async {
-    SharedPreferences.setMockInitialValues({});
   testWidgets('桌面拒接的缓存、实时回执和云端历史只生成一个单聊气泡', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final original = TencentImSDKPlugin.v2TIMManager;
@@ -1520,6 +1520,8 @@ void main() {
     expect(find.text('已拒绝'), findsNWidgets(2));
   });
 
+  testWidgets('本机窗口在云端完成前显示，实时消息和云端合并后无重复且不清空本地', (tester) async {
+    SharedPreferences.setMockInitialValues({});
     final original = TencentImSDKPlugin.v2TIMManager;
     final sdk = _Sdk('/single');
     TencentImSDKPlugin.v2TIMManager = sdk;
@@ -2536,6 +2538,82 @@ void main() {
     );
   });
 
+  testWidgets('群聊打开期间按同步已读序号移除屏外提及', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/layout');
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    sdk.messages.chronologicalHistory = List.generate(
+      50,
+      (index) => _Message(
+        'group-message-${index + 1}',
+        groupId: 'visual',
+        timestampOverride: 1700000000 + index,
+      ),
+    );
+    final conversations = ConversationListStore.create();
+    V2TimConversation group(String id, int? readSequence) => V2TimConversation(
+          conversationID: id,
+          type: 2,
+          groupReadSequence: readSequence,
+          groupAtInfoList: [
+            V2TimGroupAtInfo(seq: '4', atType: 1),
+            V2TimGroupAtInfo(seq: '8', atType: 2),
+          ],
+        );
+    void notifyRead(List<V2TimConversation> rows) {
+      for (final listener in sdk.conversations.listeners.toList()) {
+        listener.onConversationChanged(rows);
+      }
+    }
+
+    var clearCalls = 0;
+    await tester.pumpWidget(MaterialApp(
+      home: ProviderScope(
+        child: ChatPage(
+          conversation: ConversationInfo(
+            conversationID: 'group_visual',
+            type: ConversationType.group,
+            groupAtInfoList: [
+              GroupAtInfo(msgSeq: 4, atType: GroupAtType.atMe),
+              GroupAtInfo(msgSeq: 8, atType: GroupAtType.atAll),
+            ],
+          ),
+          groupMentionConversations: conversations.state.conversationList,
+          onInitialMessagesLoaded: () => clearCalls++,
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('有2条@你'), findsOneWidget);
+    expect(clearCalls, 0);
+
+    // 其他群的已读和旧 SDK 缺少已读序号时都保留提醒。
+    notifyRead([group('group_other', 100), group('group_visual', null)]);
+    await tester.pumpAndSettle();
+    expect(find.text('有2条@你'), findsOneWidget);
+    // 同步回调还可能带旧名单，按当前群已读序号只扣除覆盖到的提及。
+    notifyRead([group('group_visual', 4)]);
+    await tester.pumpAndSettle();
+    expect(find.text('有1条@你'), findsOneWidget);
+    expect(clearCalls, 0);
+    expect(find.text('group-message-50').hitTestable(), findsOneWidget);
+
+    notifyRead([group('group_visual', 2)]);
+    await tester.pumpAndSettle();
+    expect(find.text('有1条@你'), findsOneWidget);
+
+    notifyRead([group('group_visual', 8)]);
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsIdentifier('tim.groupMention.jump'), findsNothing);
+    expect(clearCalls, 1);
+    notifyRead([group('group_visual', 8)]);
+    await tester.pumpAndSettle();
+    expect(clearCalls, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('群聊大量未读时同时显示普通未读和提及，点击可跳到首屏外的原消息', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final original = TencentImSDKPlugin.v2TIMManager;
@@ -2549,6 +2627,9 @@ void main() {
     sdk.messages
       ..limitHistoryPages = true
       ..chronologicalHistory = List.generate(50, (i) => message(i + 1));
+    final conversations = ValueNotifier<List<ConversationInfo>>([]);
+    addTearDown(conversations.dispose);
+    var clearCalls = 0;
 
     Widget page({List<GroupAtInfo>? mentions, int unreadCount = 0}) =>
         MaterialApp(
@@ -2560,6 +2641,8 @@ void main() {
                 groupAtInfoList: mentions,
                 unreadCount: unreadCount,
               ),
+              groupMentionConversations: conversations,
+              onInitialMessagesLoaded: () => clearCalls++,
             ),
           ),
         );
@@ -2598,6 +2681,7 @@ void main() {
     final mention = find.bySemanticsIdentifier('tim.groupMention.jump');
     expect(unread, findsOneWidget);
     expect(find.text('有3条@你'), findsOneWidget);
+    expect(clearCalls, 1);
     expect(tester.getBottomRight(mention),
         tester.getBottomRight(find.byType(MessageList)) - const Offset(16, 16));
 
@@ -2621,6 +2705,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('group-message-8').hitTestable(), findsOneWidget);
     expect(mention, findsNothing);
+    expect(clearCalls, 2);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -4461,9 +4546,28 @@ final class _Groups implements V2TIMGroupManager {
   dynamic noSuchMethod(Invocation call) => super.noSuchMethod(call);
 }
 
+/// 测试从 SDK 会话回调注入群已读状态，并经真实会话仓库交给聊天页。
 final class _Conversations implements V2TIMConversationManager {
   _Conversations(this.scene);
   final String scene;
+
+  /// 保留仓库注册的监听，以便注入同账号其他设备的会话变更。
+  final listeners = <V2TimConversationListener>{};
+
+  @override
+  Future<void> addConversationListener({
+    required V2TimConversationListener listener,
+  }) async {
+    listeners.add(listener);
+  }
+
+  @override
+  Future<void> removeConversationListener({
+    V2TimConversationListener? listener,
+  }) async {
+    listeners.remove(listener);
+  }
+
   @override
   dynamic noSuchMethod(Invocation call) => switch (call.memberName) {
         #getConversation => Future.value(
@@ -4499,9 +4603,6 @@ final class _Conversations implements V2TIMConversationManager {
         #markC2CMessageAsRead ||
         #markGroupMessageAsRead =>
           Future.value(V2TimCallback(code: 0, desc: '')),
-        #addConversationListener ||
-        #removeConversationListener =>
-          Future<void>.value(),
         _ => throw StateError('夹具未覆盖会话入口: ${call.memberName}'),
       };
 }

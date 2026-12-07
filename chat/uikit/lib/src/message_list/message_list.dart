@@ -23,7 +23,8 @@ import 'package:flutter/material.dart' hide AlertDialog;
 import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter/foundation.dart' show mergeSort, setEquals;
+import 'package:flutter/foundation.dart'
+    show ValueListenable, mergeSort, setEquals;
 import 'widgets/message_actions_scope.dart';
 import 'widgets/join_in_group_call_widget.dart';
 import 'widgets/message_overlay_avoider.dart';
@@ -220,7 +221,7 @@ class MessageList extends StatefulWidget {
 
   final OnUserClick? onUserClick;
 
-  /// 首次SDK消息窗口成功加载且非空后通知业务，失败或空窗口不清未读。
+  /// 首次 SDK 窗口非空且加载成功后通知业务；同步提及期间延后清整组未读。
   final VoidCallback? onInitialMessagesLoaded;
 
   /// 首屏请求完成且加载状态已发布后通知辅助能力，空结果或失败也触发，不能用于清未读。
@@ -261,10 +262,11 @@ class MessageList extends StatefulWidget {
   /// 多选状态变化回调（包括操作方法）
   final void Function(MultiSelectState? state)? onMultiSelectStateChanged;
 
-  /// Group at-mention info list from ConversationInfo for tongue navigation
-  ///
-  /// 来自ConversationInfo的群@提及信息列表，用于小舌头导航
+  /// 进入聊天时从会话获取的群提及，用于初始化跳转提示。
   final List<GroupAtInfo>? groupAtInfoList;
+
+  /// 当前登录账号的会话快照；空值沿用独立列表的本地提及处理。
+  final ValueListenable<List<ConversationInfo>>? groupMentionConversations;
 
   /// Initial unread count from ConversationInfo when entering the chat
   ///
@@ -311,6 +313,7 @@ class MessageList extends StatefulWidget {
     this.onMultiSelectModeChanged,
     this.onMultiSelectStateChanged,
     this.groupAtInfoList,
+    this.groupMentionConversations,
     this.initialUnreadCount = 0,
   });
 
@@ -394,8 +397,7 @@ class _NavReloadingLatest extends _NavigationState {
   const _NavReloadingLatest();
 }
 
-/// 协调聊天首屏与路由转场，以及消息分页、可见性已读回执和列表内跳转。
-/// 协调聊天消息窗口、视口定位和当前页面的未读提醒。
+/// 协调聊天消息窗口、首屏和分页，并更新当前页面的可见已读和提及提示。
 class _MessageListState extends State<MessageList>
     with TickerProviderStateMixin, AutomaticKeepAliveClientMixin {
   /// 每个锚点两侧各缓存 20 条，与 SDK 双向分页的单侧页大小保持一致。
@@ -410,17 +412,22 @@ class _MessageListState extends State<MessageList>
   static String _viewportKey(String userID, String conversationID) =>
       '$userID\u0000$conversationID';
 
-  /// 同步宿主的输入回底请求、删除记录和指定消息定位，保留离线窗口的独立刷新流程。
+  /// 同步宿主配置、会话监听和消息定位，保留离线窗口的独立刷新流程。
   @override
   void didUpdateWidget(covariant MessageList oldWidget) {
     super.didUpdateWidget(oldWidget);
     _repeatFilter.reset();
+    // 宿主可按精确序号同步已读，打开的群聊同时跟随 SDK 会话快照。
     final mentionReads = widget.config.groupMentionReadSequences;
     if (!setEquals(oldWidget.config.groupMentionReadSequences, mentionReads) &&
         _remainingAtInfoList.any((item) => mentionReads.contains(item.msgSeq))) {
       _remainingAtInfoList
           .removeWhere((item) => mentionReads.contains(item.msgSeq));
       _activateAtMentionTongueIfNeeded();
+    }
+    if (oldWidget.groupMentionConversations !=
+        widget.groupMentionConversations) {
+      _listenForGroupMentionReads(oldWidget.groupMentionConversations);
     }
     if (oldWidget.pageInteractions != widget.pageInteractions) {
       oldWidget.pageInteractions
@@ -480,7 +487,7 @@ class _MessageListState extends State<MessageList>
     final visible = <MessageInfo>[];
     final seen = <String>{};
     for (final message in messages) {
-      // 在线会控和腾讯群呼叫信令不占消息行，历史恢复与离线输入也统一过滤。
+      // 在线会控不占消息行，历史恢复与离线输入也统一过滤。
       if (GroupCallControlMessage.isMessage(message) ||
           widget.config.hiddenMessageIDs.contains(message.msgID) ||
           (widget.offlineMessages != null &&
@@ -735,6 +742,15 @@ class _MessageListState extends State<MessageList>
   /// 尚未在当前窗口浏览的提及，按群消息序号提供定位。
   List<GroupAtInfo> _remainingAtInfoList = [];
 
+  /// 当前窗口确认过的最大群已读序号，迟到的回调或消息不能恢复旧提及。
+  int _groupMentionReadSequence = 0;
+
+  /// 有屏外提及时暂缓整组清未读，优先保留首次加载的宿主回调。
+  VoidCallback? _deferredUnreadClear;
+
+  /// 后台收到同步已读时，等回前台再补交暂缓的清未读操作。
+  AppLifecycleListener? _mentionLifecycle;
+
   // ASR display manager for voice-to-text feature
   //
   // ASR显示管理器，用于语音转文字功能
@@ -924,6 +940,7 @@ class _MessageListState extends State<MessageList>
 
     _initAtMentionTongue();
     _initUnreadTongue();
+    _listenForGroupMentionReads(null);
   }
 
   /// 时间分组直接显示次要文字，避免把分隔时间渲染为灰底标签。
@@ -944,6 +961,8 @@ class _MessageListState extends State<MessageList>
 
   @override
   void dispose() {
+    widget.groupMentionConversations?.removeListener(_syncGroupMentionRead);
+    _mentionLifecycle?.dispose();
     _entryAnimation?.removeStatusListener(_onEntryStatus);
     _entryFinished?.complete(false);
     widget.pageInteractions
@@ -1292,9 +1311,15 @@ class _MessageListState extends State<MessageList>
     // 先提交首屏显示，再启动置顶等辅助查询；清未读仍只接受后面的非空成功信号。
     widget.onInitialLoadFinished?.call();
 
-    // 只有真实非空消息窗口加载成功才能清未读，旧快照或空响应不能代替成功信号。
+    // 只有真实非空消息窗口加载成功才能清未读。有屏外提及时保留云端已读上报空间。
     if (loadSucceeded && _messageListStore.state.messageList.value.isNotEmpty) {
-      widget.onInitialMessagesLoaded?.call();
+      final onLoaded = widget.onInitialMessagesLoaded;
+      if (widget.groupMentionConversations != null &&
+          _remainingAtInfoList.isNotEmpty) {
+        _deferredUnreadClear = onLoaded ?? _deferredUnreadClear;
+      } else {
+        onLoaded?.call();
+      }
     }
 
     if (_pendingUnreadCheck && initialRenderComplete) {
@@ -1600,42 +1625,25 @@ class _MessageListState extends State<MessageList>
                 sticky != null ||
                 message.messageType == MessageType.tips ||
                 message.status == MessageStatus.revoked);
-        if (!isGroupNotice && notice == null && sticky == null) {
-          _clearUnreadCount();
-        }
         // 用户尚未操作时保留定位目标，新增消息交给提醒入口。
         final isAtBottom = _navigationState is! _NavToLoadedMessage &&
             !_locationHighlight.awaitingInteraction &&
             _isUserAtBottom();
+        if (!isGroupNotice &&
+            widget.config.isSupportTongue &&
+            (!isAtBottom || widget.groupMentionConversations != null)) {
+          _queueIncomingMention(message);
+        }
+        // 先登记提及再判断能否清未读，避免本机的整组上报覆盖刚到的提及。
+        if (!isGroupNotice && notice == null && sticky == null) {
+          _clearUnreadCount();
+        }
         if (!isLoading && isAtBottom) {
           _scrollToBottom();
         } else if (!isAtBottom &&
             !isGroupNotice &&
             widget.config.isSupportTongue) {
-          final atType = message.conversationType == ConversationType.group &&
-                  !message.isSentBySelf
-              ? resolveGroupAtType(
-                  message.atUserList,
-                  LoginStore.shared.loginState.loginUserInfo?.userID,
-                )
-              : null;
           setState(() {
-            final sequence = message.sequence;
-            if (atType != null &&
-                sequence != null &&
-                sequence > 0 &&
-                !widget.config.groupMentionReadSequences.contains(sequence) &&
-                !_remainingAtInfoList.any((info) => info.msgSeq == sequence)) {
-              // 实时到达的 @ 消息不会写回初始 groupAtInfoList，
-              // 因此在本地补入队列，确保历史位置也能直接跳转。
-              _remainingAtInfoList.add(
-                GroupAtInfo(msgSeq: sequence, atType: atType),
-              );
-              _remainingAtInfoList.sort((a, b) => a.msgSeq.compareTo(b.msgSeq));
-              final nextAt = _remainingAtInfoList.first;
-              _atMessageSeq = nextAt.msgSeq;
-              _atMentionText = _getAtMentionTextForType(nextAt.atType);
-            }
             if (!_pendingNewMessages
                 .any((pending) => pending.msgID == message.msgID)) {
               _pendingNewMessages.add(message);
@@ -2480,11 +2488,19 @@ class _MessageListState extends State<MessageList>
     }
   }
 
-  /// 保留盖在其他页面下或退到后台时收到的未读，等用户实际返回聊天。
-  void _clearUnreadCount() {
+  /// 只在前台当前会话提交本机的整会话已读。
+  bool get _canClearUnread {
     final lifecycle = WidgetsBinding.instance.lifecycleState;
-    if (ModalRoute.of(context)?.isCurrent == false ||
-        (lifecycle != null && lifecycle != AppLifecycleState.resumed)) {
+    return ModalRoute.isCurrentOf(context) != false &&
+        (lifecycle == null || lifecycle == AppLifecycleState.resumed);
+  }
+
+  /// 有待查看的提及时暂缓清未读，避免本机提前推进所有设备的群已读序号。
+  void _clearUnreadCount() {
+    if (!_canClearUnread) return;
+    if (widget.groupMentionConversations != null &&
+        _remainingAtInfoList.isNotEmpty) {
+      _deferredUnreadClear ??= _clearUnreadCount;
       return;
     }
     ConversationListStore conversationListStore =
@@ -2493,7 +2509,79 @@ class _MessageListState extends State<MessageList>
         conversationID: widget.conversationID);
   }
 
+  /// 提及处理完后补交一次暂缓操作，页面被覆盖时等到再次可见。
+  void _flushDeferredUnreadClear() {
+    final clear = _deferredUnreadClear;
+    if (clear == null || _remainingAtInfoList.isNotEmpty || !_canClearUnread) {
+      return;
+    }
+    _deferredUnreadClear = null;
+    clear();
+  }
+
   // ==================== Tongue (小舌头) ====================
+
+  /// 会话监听只随在线群聊窗口存在，数据源切换时解除旧绑定。
+  void _listenForGroupMentionReads(
+    ValueListenable<List<ConversationInfo>>? previous,
+  ) {
+    previous?.removeListener(_syncGroupMentionRead);
+    final current = widget.groupMentionConversations;
+    if (current == null) {
+      _mentionLifecycle?.dispose();
+      _mentionLifecycle = null;
+      _deferredUnreadClear = null;
+      return;
+    }
+    current.addListener(_syncGroupMentionRead);
+    _mentionLifecycle ??= AppLifecycleListener(
+      onResume: _flushDeferredUnreadClear,
+    );
+    _syncGroupMentionRead();
+  }
+
+  /// 仅将当前群尚未同步已读的有效提及加入跳转队列。
+  void _queueIncomingMention(MessageInfo message) {
+    final sequence = message.sequence;
+    if (message.conversationType != ConversationType.group ||
+        message.isSentBySelf ||
+        sequence == null ||
+        sequence <= _groupMentionReadSequence ||
+        widget.config.groupMentionReadSequences.contains(sequence) ||
+        _remainingAtInfoList.any((item) => item.msgSeq == sequence)) {
+      return;
+    }
+    final atType = resolveGroupAtType(
+      message.atUserList,
+      LoginStore.shared.loginState.loginUserInfo?.userID,
+    );
+    if (atType == null) return;
+    _remainingAtInfoList.add(GroupAtInfo(msgSeq: sequence, atType: atType));
+    _remainingAtInfoList.sort((a, b) => a.msgSeq.compareTo(b.msgSeq));
+    _activateAtMentionTongueIfNeeded();
+  }
+
+  /// 跟随同账号的群已读序号，仅移除已覆盖的提及，保留较新的原有跳转目标。
+  void _syncGroupMentionRead() {
+    final conversation = widget.groupMentionConversations?.value
+        .where((item) => item.conversationID == widget.conversationID)
+        .firstOrNull;
+    // AtomicX 5.0.2 的公开会话字段没有已读序号，需从保留的 SDK 会话读取。
+    // ignore: invalid_use_of_internal_member
+    final sequence = conversation?.rawConversation?.groupReadSequence ?? 0;
+    if (sequence <= _groupMentionReadSequence) return;
+    _groupMentionReadSequence = sequence;
+    final count = _remainingAtInfoList.length;
+    _remainingAtInfoList.removeWhere((item) => item.msgSeq <= sequence);
+    if (_remainingAtInfoList.length == count) return;
+    if (_isInitialLoad) {
+      // 首屏还未就绪时只更新初始跳转目标，等布局完成再显示浮动按钮。
+      _atMessageSeq = _remainingAtInfoList.firstOrNull?.msgSeq;
+      _pendingAtType = _remainingAtInfoList.firstOrNull?.atType;
+    } else {
+      _activateAtMentionTongueIfNeeded();
+    }
+  }
 
   /// 消费当前前台聊天中实际看到的提及，屏外和后台消息继续保留。
   void _consumeVisibleMention(int sequence) {
@@ -2532,6 +2620,7 @@ class _MessageListState extends State<MessageList>
     final pending = _remainingAtInfoList.map((item) => item.msgSeq).toSet();
     final currentUserId = LoginStore.shared.loginState.loginUserInfo?.userID;
     final visible = <int>{};
+    // 布局缓存也会报告屏外条目，按实际裁切后的可见比例确认已读。
     for (final position in positions) {
       if (position.index < 0 || position.index >= _messages.length) continue;
       final start = position.itemLeadingEdge;
@@ -2541,7 +2630,7 @@ class _MessageListState extends State<MessageList>
       final message = _messages[position.index];
       final sequence = message.sequence;
       if (sequence != null &&
-          sequence > 0 &&
+          sequence > _groupMentionReadSequence &&
           height > 0 &&
           clipped >= height * 0.8 &&
           !widget.config.groupMentionReadSequences.contains(sequence) &&
@@ -2553,6 +2642,7 @@ class _MessageListState extends State<MessageList>
       }
     }
     if (visible.isEmpty) return;
+    // 先更新本地提示，宿主收到本批已读后可以同步其他设备。
     if (visible.any(pending.contains)) {
       _remainingAtInfoList.removeWhere((info) => visible.contains(info.msgSeq));
       _activateAtMentionTongueIfNeeded();
@@ -2750,6 +2840,13 @@ class _MessageListState extends State<MessageList>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _atomicLocale = AppLocalization.of(context);
+    if (widget.groupMentionConversations != null &&
+        ModalRoute.isCurrentOf(context) != false &&
+        _deferredUnreadClear != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _flushDeferredUnreadClear();
+      });
+    }
 
     // 本机查询与路由并行；首轮屏外布局和非空窗口的 SDK 刷新等入场后执行。
     if (!_initialLoadStarted && _useCompactEntryCache) {
@@ -2982,6 +3079,7 @@ class _MessageListState extends State<MessageList>
         _tongueType = _computeTongueType();
       }
     });
+    _flushDeferredUnreadClear();
   }
 
   void _onBackToLatestTongueTap() {

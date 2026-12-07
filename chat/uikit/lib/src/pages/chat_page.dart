@@ -88,8 +88,11 @@ class ChatPage extends AppBaseStatefulPage {
   /// 搜索或引用进入时的定位消息；为空时恢复最新消息窗口。
   final MessageInfo? message;
 
-  /// 消息首次加载成功后交给业务清未读；失败及页面销毁不会触发。
+  /// 消息首次加载成功后交给业务清未读；同步提及时等屏外提及处理完毕。
   final VoidCallback? onInitialMessagesLoaded;
+
+  /// 宿主会话列表的实时快照，用当前群已读序号更新已打开的提及提示。
+  final ValueListenable<List<ConversationInfo>>? groupMentionConversations;
 
   /// 首次窗口请求结束后通知宿主；空会话也触发，只用于记录打开等辅助动作。
   final VoidCallback? onInitialLoadFinished;
@@ -156,6 +159,7 @@ class ChatPage extends AppBaseStatefulPage {
     this.enableSuccessfulDelete = false,
     this.message,
     this.onInitialMessagesLoaded,
+    this.groupMentionConversations,
     this.onInitialLoadFinished,
     this.onMessageWindowChanged,
     this.onMessageVisible,
@@ -985,6 +989,7 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
               onMessagesDeleted: widget.messageStickyConfig?.onMessagesDeleted,
               onMessageVisible: widget.onMessageVisible,
               onInitialMessagesLoaded: widget.onInitialMessagesLoaded,
+              groupMentionConversations: widget.groupMentionConversations,
               onInitialLoadFinished: () {
                 widget.onInitialLoadFinished?.call();
                 widget.messageStickyConfig?.onInitialLoadFinished?.call();
