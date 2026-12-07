@@ -158,10 +158,11 @@ class _GroupCallMediaState extends State<GroupCallMedia> {
         showOrganization: widget.showOrganizationFor?.call(member.id) == true,
         mainView: mainView,
         video: widget.videoBuilder(member.id),
+        // 未加入的被叫也可查看大图；全员未接时的主叫卡仅用于展示结果。
         onTap: onTap ??
-            (member.joined
-                ? () => setState(() => _focusedId = member.id)
-                : null),
+            (member.status == GroupCallMemberStatus.unansweredCaller
+                ? null
+                : () => setState(() => _focusedId = member.id)),
         onRetry:
             widget.onRetry == null ? null : () => widget.onRetry!(member.id),
       );

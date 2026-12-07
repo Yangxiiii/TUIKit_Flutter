@@ -222,6 +222,99 @@ void main() {
     }
   });
 
+  testWidgets('未接听成员的头像可从宫格放大并返回', (tester) async {
+    await tester.pumpWidget(_app(Center(
+        child: SizedBox(
+            width: 390,
+            height: 434,
+            child: GroupCallMedia(
+                members: [
+                  _member(0),
+                  _member(1, status: GroupCallMemberStatus.waiting),
+                ],
+                videoBuilder: (_) => const SizedBox.shrink())))));
+    final waitingCard = find.bySemanticsIdentifier('call.group.member.1');
+    final waitingAvatar =
+        find.descendant(of: waitingCard, matching: find.byType(AppUserAvatar));
+    expect(tester.getSize(waitingCard), const Size(195, 195));
+
+    await tester.tapAt(tester.getCenter(waitingAvatar));
+    await tester.pump();
+    expect(tester.getSize(waitingCard), const Size(390, 340));
+    expect(waitingAvatar, findsOneWidget);
+    expect(find.descendant(of: waitingCard, matching: find.text('未加入')),
+        findsOneWidget);
+    expect(find.bySemanticsIdentifier('call.group.thumbnail.0'), findsOneWidget);
+    expect(
+        tester
+            .getSemantics(waitingCard)
+            .getSemanticsData()
+            .hasAction(SemanticsAction.tap),
+        isTrue);
+
+    await tester.tapAt(tester.getCenter(waitingAvatar));
+    await tester.pump();
+    expect(tester.getSize(waitingCard), const Size(195, 195));
+  });
+
+  for (final status in [
+    GroupCallMemberStatus.rejected,
+    GroupCallMemberStatus.noResponse,
+    GroupCallMemberStatus.busy,
+    GroupCallMemberStatus.left,
+    GroupCallMemberStatus.canceled,
+  ]) {
+    final callee = _member(1, status: status);
+    testWidgets('未加入头像可放大且重呼按钮独立：${callee.statusLabel}', (tester) async {
+      final retried = <String>[];
+      await tester.pumpWidget(
+        _app(
+          Center(
+            child: SizedBox(
+              width: 390,
+              height: 434,
+              child: GroupCallMedia(
+                members: [_member(0), callee],
+                videoBuilder: (_) => const SizedBox.shrink(),
+                onRetry: retried.add,
+              ),
+            ),
+          ),
+        ),
+      );
+      final card = find.bySemanticsIdentifier('call.group.member.1');
+      final retry = find.bySemanticsIdentifier('call.group.reinvite.1');
+      // 重呼按钮覆盖头像中央，点头像其余区域只切换大小画面。
+      Future<void> tapAvatar() async {
+        await tester.tapAt(tester.getTopRight(card) + const Offset(-24, 24));
+        await tester.pump();
+      }
+
+      await tapAvatar();
+      expect(tester.getSize(card), const Size(390, 340));
+      expect(
+        find.descendant(of: card, matching: find.byType(AppUserAvatar)),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: card, matching: find.text('未加入')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: card, matching: find.text(callee.statusLabel)),
+        findsOneWidget,
+      );
+      expect(retried, isEmpty);
+      await tester.tap(retry);
+      await tester.pump();
+      expect(retried, ['1']);
+      expect(tester.getSize(card), const Size(390, 340));
+      await tapAvatar();
+      expect(tester.getSize(card), const Size(195, 195));
+      expect(retried, ['1']);
+    });
+  }
+
   testWidgets('九格、双人和大画面只保留每个成员一份视频纹理', (tester) async {
     final keys = {
       for (var index = 0; index < 9; index++) '$index': GlobalKey()

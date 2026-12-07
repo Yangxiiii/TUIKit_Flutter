@@ -57,7 +57,7 @@ class GroupCallMember {
   /// 当前场次邀请顺序，用于未加入分组倒序，未知时为0。
   final int invitedOrder;
 
-  /// 只有在场成员可以切换大画面和操作本人设备。
+  /// 仅实际入会的成员可使用通话媒体和设备操作。
   bool get joined => status == GroupCallMemberStatus.joined;
 
   /// 终态成员允许在仍有效的场次内重新邀请，等待中不得重复发信令。

@@ -583,11 +583,19 @@ void main() {
     expect(find.byType(GroupCallScene), findsOneWidget);
     expect(find.byType(CallScene), findsNothing);
     expect(find.text('群通话'), findsOneWidget);
-    expect(
-      find.bySemanticsIdentifier('call.group.member.waiting'),
-      findsOneWidget,
-    );
+    final waiting = find.bySemanticsIdentifier('call.group.member.waiting');
+    final gridSize = tester.getSize(waiting);
     expect(creating, 3);
+
+    // 等待成员切到大画面只放大头像，不新增原生纹理，也不发送通话操作。
+    await tester.tap(waiting);
+    await renderGroupFrame();
+    expect(tester.getSize(waiting).width, greaterThan(gridSize.width));
+    expect(creating, 3);
+    expect(actions, ['accept']);
+    await tester.tap(waiting);
+    await renderGroupFrame();
+    expect(tester.getSize(waiting), gridSize);
 
     // 宫格聚焦继续使用同一个鸿蒙纹理，不为同一成员重复订阅。
     await tester.tap(find.bySemanticsIdentifier('call.group.member.joined'));
