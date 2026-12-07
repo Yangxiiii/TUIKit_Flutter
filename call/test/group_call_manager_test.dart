@@ -169,7 +169,9 @@ void main() {
       });
 
       expect(await manager.accept(fromSystem: true), isTrue);
-      expect(voipRequests, isEmpty);
+      expect(voipRequests.single.method, 'confirmVoIPAnswer');
+      expect(voipRequests.single.arguments, 'system-incoming');
+      voipRequests.clear();
       statuses['microphone'] = 'permanentlyDenied';
       expect(await manager.accept(), isFalse);
       expect(voipRequests, isEmpty);
@@ -216,7 +218,10 @@ void main() {
       store.operation = null;
       expect(await manager.accept(), isTrue);
       expect(store.responses, ['accept', 'accept']);
-      expect(requests.last, 'joinIncomingVoIP');
+      expect(requests.sublist(3), [
+        'joinIncomingVoIP',
+        'confirmVoIPAnswer',
+      ]);
       expect(store.hangups, 0);
     });
 

@@ -625,10 +625,13 @@ class CallManager {
       // 兼容没有系统接听入口的旧原生插件，接通后再按场次清理横幅。
       platform.dismissIncomingVoIP(callId);
     }
-    if (accepted && usesSystemAudio && !isGroup) {
+    if (accepted && usesSystemAudio) {
       bool isCurrent() =>
           epoch == _deviceEpoch && _activeCallMatching(callId) != null;
       if (!isCurrent()) return accepted;
+      // 每场接听成功都同步系统，群通话可以直接交给会控准备设备。
+      platform.confirmVoIPAnswer(callId);
+      if (isGroup) return accepted;
       final audioReady = await platform.waitForVoIPAudio(callId);
       if (isCurrent() && audioReady) {
         await _openDevices(

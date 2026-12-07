@@ -648,6 +648,7 @@ void main() {
       ]);
       expect(requests.map((request) => request.$1), [
         'joinIncomingVoIP',
+        'confirmVoIPAnswer',
         'waitForVoIPAudio',
       ]);
     }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));

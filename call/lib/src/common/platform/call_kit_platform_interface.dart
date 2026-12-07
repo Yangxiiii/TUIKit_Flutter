@@ -66,6 +66,9 @@ abstract class TUICallKitPlatform extends PlatformInterface {
   /// SDK 接听失败时释放匹配的系统接听动作，允许原邀请重试。
   void failVoIPAnswer(String callId) {}
 
+  /// SDK 接听成功后，将对应的 iOS 系统会话同步为已接通。
+  void confirmVoIPAnswer(String callId) {}
+
   /// 等待对应 iOS 系统通话的音频激活，其他平台可直接准备媒体。
   Future<bool> waitForVoIPAudio(String callId) async => true;
 

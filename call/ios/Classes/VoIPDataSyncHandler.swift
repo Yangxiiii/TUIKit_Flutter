@@ -150,6 +150,13 @@ class VoIPDataSyncHandler: NSObject, TUIServiceProtocol, TUICallObserver, CXCall
         }
     }
 
+    /// 将 SDK 确认的同场接通同步给系统，原生监听和 Flutter 回包可先后到达。
+    func confirmVoIPAnswer(callID: String) {
+        if #available(iOS 17.4, *) {
+            VoIPSystemConversation.shared.confirmConnection(callID: callID)
+        }
+    }
+
     /// Flutter 已收到 SDK 接听成功回执。确认系统动作后等待同一场的录音会话。
     func waitForSystemAudio(callID: String, completion: @escaping (Bool) -> Void) {
         guard #available(iOS 17.4, *) else {
@@ -267,9 +274,7 @@ class VoIPDataSyncHandler: NSObject, TUIServiceProtocol, TUICallObserver, CXCall
     func onCallBegin(callId: String, mediaType: TUICallMediaType, info: TUICallObserverExtraInfo) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if #available(iOS 17.4, *) {
-                VoIPSystemConversation.shared.confirmConnection(callID: callId)
-            }
+            self.confirmVoIPAnswer(callID: callId)
             if self.systemActionCallID == callId { self.releaseSystemActionTask() }
         }
     }
@@ -554,11 +559,16 @@ private final class VoIPSystemConversation: ConversationManagerDelegate {
         resetAnswerAudio(uuid)
     }
 
-    /// 只有 SDK 确认对应邀请接通时才向系统完成接听操作。
+    /// SDK 确认接通后为原 UUID 上报已连接，再完成待处理的系统接听操作。
     func confirmConnection(callID: String) {
-        let uuid = callIDs.withLock { $0.first(where: { $0.value.callID == callID })?.key }
-        guard let uuid else { return }
-        pendingJoins.removeValue(forKey: uuid)?.fulfill(dateConnected: Date())
+        guard let uuid = callIDs.withLock({ $0.first(where: { $0.value.callID == callID })?.key }),
+              let join = pendingJoins.removeValue(forKey: uuid) else { return }
+        let connectedAt = Date()
+        // 系统界面状态和接听动作回执分别更新，同场 SDK 重复回包不会再次上报。
+        if let conversation = activeConversation(uuid) {
+            manager.reportConversationEvent(.conversationConnected(connectedAt), for: conversation)
+        }
+        join.fulfill(dateConnected: connectedAt)
     }
 
     /// 接听信令和音频激活是两个独立回调，开麦只等待同一场次的系统音频。
@@ -583,9 +593,13 @@ private final class VoIPSystemConversation: ConversationManagerDelegate {
 
     /// 向系统报告通话结束，已退出的界面无需再次报告。
     private func endConversation(_ uuid: UUID) {
-        guard let call = manager.conversations.first(where: { $0.uuid == uuid }),
-              call.state != .left, call.state != .leaving else { return }
+        guard let call = activeConversation(uuid) else { return }
         manager.reportConversationEvent(.conversationEnded(Date(), .remoteEnded), for: call)
+    }
+
+    /// 各状态上报只作用于相同 UUID，忽略已经离场或正在离场的系统会话。
+    private func activeConversation(_ uuid: UUID) -> Conversation? {
+        manager.conversations.first { $0.uuid == uuid && $0.state != .left && $0.state != .leaving }
     }
 
     /// 两个接听入口均按系统 UUID 配置音频，只有一个入口提交信令。
@@ -618,6 +632,10 @@ private final class VoIPSystemConversation: ConversationManagerDelegate {
                 if let oldAudio = self.answerAudio { self.resetAnswerAudio(oldAudio.uuid) }
                 self.answerAudio = (uuid, false, [])
                 self.pendingJoins[uuid] = join
+                // 系统收到 App 的接听动作后先停止来电响铃，等待 SDK 确认接通。
+                if let conversation = self.activeConversation(uuid) {
+                    manager.reportConversationEvent(.conversationStartedConnecting(Date()), for: conversation)
+                }
                 if let appJoin = self.pendingAppJoins.removeValue(forKey: uuid) {
                     // Flutter 的应用内接听已在等待回包，回推系统按钮事件会重复进入同一接听任务。
                     appJoin.completion(true)

@@ -160,6 +160,15 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
     methodChannel.invokeMethod<void>('failVoIPAnswer', callId).ignore();
   }
 
+  /// 仅向 iOS 发送当前接通的通话 ID，由系统会话桥同时处理 SDK 的原生回调。
+  @override
+  void confirmVoIPAnswer(String callId) {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.iOS || callId.isEmpty) {
+      return;
+    }
+    methodChannel.invokeMethod<void>('confirmVoIPAnswer', callId).ignore();
+  }
+
   /// 最多等十秒。系统未激活时保留已接通的通话与手动设备入口。
   @override
   Future<bool> waitForVoIPAudio(String callId) async {

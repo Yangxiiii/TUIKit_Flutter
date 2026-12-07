@@ -86,6 +86,12 @@ public class TencentCallsUikitPlugin: NSObject, FlutterPlugin, VoIPDataSyncHandl
                 voIPDataSyncHandler.failVoIPAnswer(callID: callID)
             }
             result(nil)
+        case "confirmVoIPAnswer":
+            // SDK 接听成功后同步系统会话，群通话不依赖单聊的音频等待入口。
+            if let callID = call.arguments as? String, !callID.isEmpty {
+                voIPDataSyncHandler.confirmVoIPAnswer(callID: callID)
+            }
+            result(nil)
         case "observeSystemPhoneDuring":
             // Flutter 以实际接通场次注册，传空值表示已结束或登出。
             voIPDataSyncHandler.observeSystemPhone(during: call.arguments as? String)
