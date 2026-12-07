@@ -14,13 +14,14 @@ final richContentMarkdownExtensionSet = md.ExtensionSet([
   ...md.ExtensionSet.gitHubFlavored.inlineSyntaxes,
 ]);
 
-/// 按聊天气泡的 Markdown 语法提取可见文字，供单行摘要使用。
-String richContentMarkdownPlainText(String source) {
-  return parseRichContentMarkdown(source)
+/// 按聊天气泡的 Markdown 语法提取可见文字；摘要默认省略两端空白。
+String richContentMarkdownPlainText(String source,
+    {bool preserveEdgeWhitespace = false}) {
+  final text = parseRichContentMarkdown(source)
       .map(_nodePlainText)
       .where((text) => text.isNotEmpty)
-      .join('\n')
-      .trim();
+      .join('\n');
+  return preserveEdgeWhitespace ? text : text.trim();
 }
 
 /// 使用与聊天气泡一致的语法解析节点，供摘要保留文字及行内样式。

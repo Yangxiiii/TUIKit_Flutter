@@ -255,7 +255,7 @@ final class RichTextBlock extends RichContentBlock {
     final boundary = text.indexOf('\n\n');
     final heading = boundary < 0 ? text : text.substring(0, boundary);
     return (
-      text: richContentMarkdownPlainText(heading),
+      text: richContentMarkdownPlainText(heading, preserveEdgeWhitespace: true),
       body: boundary < 0 ? '' : text.substring(boundary + 2),
     );
   }

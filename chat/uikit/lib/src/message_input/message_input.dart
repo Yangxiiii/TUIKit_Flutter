@@ -1027,17 +1027,17 @@ class MessageInputState extends State<MessageInput>
         _titleController.text.isNotEmpty) {
       _richContentDraft = _buildInlineRichContentDraft();
     }
-    // 普通正文按实际发送的文本计数；富文本按当前序列化结果计数。
-    final trimmed = text.trim();
+    // 输入阶段仍限制编辑内容的体积，正文首尾空白行在提交消息时过滤。
+    final hasText = text.trim().isNotEmpty;
     final exceeded = _inlineRichContentEnabled
         ? _richContentDraft.isOverByteLimit
-        : messageTextByteCount(trimmed) > messageTextByteLimit;
+        : hasText && messageTextByteCount(text) > messageTextByteLimit;
     _updateTextLimitFeedback(exceeded,
         edited: textChanged && !fromEditorHandoff);
     if (_inlineRichContentEnabled) _queueRichContentUploads(_richContentDraft);
     final canSend = _inlineRichContentEnabled
         ? _canSubmitRichContentDraft(_richContentDraft)
-        : trimmed.isNotEmpty && !exceeded;
+        : hasText && !exceeded;
     if (canSend != _showSendButton) {
       setState(() {
         _showSendButton = canSend;
@@ -1288,19 +1288,19 @@ class MessageInputState extends State<MessageInput>
     );
   }
 
-  /// 在统一并发边界内发送文字或纯表情，保留现有发送前清理与失败消息重试策略。
+  /// 过滤首尾空白行后，在统一并发边界内发送文字、提及或纯表情。
   Future<void> _handleTextSendMessagePayload() async {
     await _runTextSend(() async {
       final value = _textEditingController.value;
       if (value.composing.isValid && !value.composing.isCollapsed) return false;
-      final original = value.text;
-      final leading = original.length - original.trimLeft().length;
-      final text = original.trim();
-      final mentions = MessageMentions.encode(text,
-          _textEditingController.mentionsIn(leading, leading + text.length), 0);
+      final outgoing = stripOuterBlankMessageLines(value.text,
+          mentions: _textEditingController.mentionsIn(0, value.text.length));
+      final text = outgoing.text;
       if (text.isEmpty || messageTextByteCount(text) > messageTextByteLimit) {
         return false;
       }
+      // 提及必须按过滤后的正文校验，编辑器仍使用原草稿坐标。
+      final mentions = MessageMentions.encode(text, outgoing.mentions, 0);
       final messageInfo = _createTextOrFaceMessage(text)
         ..atUserList = MessageMentions.targets(mentions);
       final draft = mentions.isEmpty ? null : _buildInlineRichContentDraft();
@@ -1750,34 +1750,37 @@ class MessageInputState extends State<MessageInput>
     });
   }
 
-  /// 纯媒体在后台逐条发送；图文仍在全部附件就绪后提交一条消息。
+  /// 使用过滤后的正文发送；纯媒体后台逐条发送，图文等全部附件就绪后提交。
   Future<bool> _sendRichContentDraft(RichContentDraft draft) =>
       _runTextSend(() async {
         if (widget.connectionUnavailable || widget.sendMuted) return false;
-        if (!_canSubmitRichContentDraft(draft)) return false;
-        if (draft.isMediaOnly) {
+        final outgoing = draft.withoutOuterBlankLinesForSend();
+        if (!_canSubmitRichContentDraft(outgoing)) return false;
+        if (outgoing.isMediaOnly) {
           return _queueSeparateRichContentMedia(draft);
         }
         // 只有图文消息需要等远端地址，失败时保留草稿供重试。
-        if (!draft.canSend) {
+        if (!outgoing.canSend) {
           _queueRichContentUploads(draft, retryFailed: true);
           return false;
         }
         // 表情与富文本分别使用实际计数时选定的消息体。
-        final mentions = draft.messageMentions;
+        final mentions = outgoing.messageMentions;
         final MessageInfo message;
-        final nativeText = mentions.isNotEmpty ? draft.nativeMentionText : null;
+        final nativeText =
+            mentions.isNotEmpty ? outgoing.nativeMentionText : null;
         if (nativeText != null) {
           message = _createTextOrFaceMessage(nativeText);
-        } else if (draft.faceText case final String text) {
+        } else if (outgoing.faceText case final String text) {
           message = _createTextOrFaceMessage(text);
         } else {
-          final content = draft.toMessage();
+          final content = outgoing.toMessage();
           if (content == null) return false;
           message = _createRichContentMessage(content);
         }
         message.atUserList = MessageMentions.targets(mentions);
         final result = await _sendMessage(message, mentions: mentions);
+        // 成功后仍以原草稿核对，避免过滤后的副本被误判为用户继续输入。
         if (result.isSuccess) _clearSentRichContentDraft(draft);
         return result.isSuccess;
       });

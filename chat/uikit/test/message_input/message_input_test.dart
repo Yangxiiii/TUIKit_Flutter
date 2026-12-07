@@ -525,6 +525,55 @@ void main() {
     });
   }
 
+  testWidgets('普通发送只过滤首尾空白行', (tester) async {
+    await mount(tester);
+    sdk.conversations.completeDraft('');
+    await tester.pump();
+    await enter(tester, '有内容');
+    final previousSend = sendButton(tester).onPressed!;
+
+    // 即使此前的发送回调仍可调用，发送前也必须以当前正文判空。
+    for (final blank in ['   ', '\n\r\n', ' \r\n　 ']) {
+      await enter(tester, blank);
+      expect(sendButton(tester).onPressed, isNull);
+      previousSend();
+      await tester.pump();
+    }
+    expect(sdk.messages.created, 0);
+
+    for (final (text, expected) in [
+      ('  单行消息  ', '  单行消息  '),
+      ('　\n 第一行 \n\n \t\n 第二行 \n  ', ' 第一行 \n\n \t\n 第二行 '),
+      ('\r\n 甲 \r\n \r\n 乙 \r　', ' 甲 \r\n \r\n 乙 '),
+    ]) {
+      await enter(tester, text);
+      sendButton(tester).onPressed!();
+      await tester.pump();
+      expect(sdk.messages.textMessages.last, expected);
+      sdk.messages.completeSend();
+      await tester.pump();
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('群聊原生提及发送保留空格和目标成员', (tester) async {
+    await mount(tester, conversationID: 'group_test');
+    sdk.conversations.completeDraft('');
+    await tester.pump();
+    await enter(tester, ' \n  ');
+    tester
+        .state<MessageInputState>(find.byType(MessageInput))
+        .insertMention(userID: 'member', displayName: '小张');
+    await tester.pump();
+    sendButton(tester).onPressed!();
+    await tester.pump();
+    final message = sdk.messages.mentionMessages.single;
+    expect(message.text, '  @小张 ');
+    expect(message.targets, ['member']);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('单个及多个纯表情调用SDK表情消息，混合正文仍调用文本消息', (tester) async {
     EmojiManager.configure(assetPackage: 'tuikit_atomic_x', emojis: const [
       EmojiPickerModelItem(
@@ -572,17 +621,67 @@ void main() {
     ]);
     await mount(tester);
     sdk.conversations.completeDraft(const RichContentDraft(
-      blocks: [RichContentDraftTextBlock(1, '[ZDEmoji_Like]')],
+      title: '   ',
+      blocks: [RichContentDraftTextBlock(1, '\n  [ZDEmoji_Like]  \n  ')],
     ).toPersistedString());
     await tester.pump();
     await tester
         .tap(find.bySemanticsIdentifier('tim.message_input_toolbar.send'));
     await tester.pump();
-    expect(sdk.messages.faceMessages, [(index: 0, data: '[ZDEmoji_Like]')]);
+    expect(sdk.messages.faceMessages, [(index: 0, data: '  [ZDEmoji_Like]  ')]);
     expect(sdk.messages.customData, isEmpty);
     sdk.messages.completeSend();
     await tester.pumpWidget(const SizedBox());
   });
+
+  for (final expanded in [true, false]) {
+    testWidgets('${expanded ? '展开' : '收起'}富文本发送只过滤首尾空白行',
+        (tester) async {
+      await mount(tester);
+      sdk.conversations.completeDraft('');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+      await tester.pumpAndSettle();
+
+      final title = find.byKey(const Key('rich_content_title'));
+      final body = find.byKey(const Key('rich_content_text_1'));
+      await tester.tap(title);
+      await tester.pump();
+      tester.testTextInput.enterText('  ');
+      await tester.tap(body);
+      await tester.pump();
+      tester.testTextInput.enterText(' \n\n　 ');
+      await tester.pumpAndSettle();
+      final editor = tester.state<RichContentEditorSheetState>(
+          find.byType(RichContentEditorSheet));
+      expect(editor.canSend, isFalse);
+      await editor.send();
+      expect(sdk.messages.created, 0);
+
+      await tester.tap(title);
+      await tester.pump();
+      tester.testTextInput.enterText('  通知 *原文*  ');
+      await tester.tap(body);
+      await tester.pump();
+      tester.testTextInput.enterText(' \n  **正文**  \n　\n 第二行 \n\n');
+      await tester.pumpAndSettle();
+      if (expanded) {
+        unawaited(editor.send());
+      } else {
+        await tester.tap(find.byTooltip('收起富文本编辑器'));
+        await tester.pumpAndSettle();
+        sendButton(tester).onPressed!();
+      }
+      await tester.pump();
+      final content = RichContentMessage.tryParse(sdk.messages.customData.single)!;
+      expect(content.title, '  通知 *原文*  ');
+      expect((content.blocks.single as RichTextBlock).leadingTitle!.body,
+          '  **正文**  \n　\n 第二行 ');
+      sdk.messages.completeSend();
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   testWidgets('权限等待期间松手或离开后，不补启动原生采音', (tester) async {
     // 共享硬件队列属于同一应用会话，两个场景在同一测试Zone中逐次释放。
@@ -2231,6 +2330,10 @@ final class _Messages implements V2TIMMessageManager {
   final customDescriptions = <String>[];
   final pushDescriptions = <String?>[];
   final textMessages = <String>[];
+
+  /// 捕获群聊原生提及创建时的正文和成员，无需登录 SDK。
+  final mentionMessages = <({String text, List<String> targets})>[];
+
   final faceMessages = <({int index, String data})>[];
   final forwardSources = <V2TimMessage>[];
   final filePaths = <String>[];
@@ -2262,6 +2365,15 @@ final class _Messages implements V2TIMMessageManager {
             messageInfo: _Message('forward_${source.msgID}')
               ..isForwardMessage = true,
           ),
+        ));
+      case #createTextAtMessage:
+        mentionMessages.add((
+          text: call.namedArguments[#text] as String,
+          targets: call.namedArguments[#atUserList] as List<String>,
+        ));
+        return Future.value(V2TimValueCallback<V2TimMsgCreateInfoResult>(
+          code: 1,
+          desc: '测试只观察提及创建参数',
         ));
       case #createTextMessage:
       case #createFaceMessage:

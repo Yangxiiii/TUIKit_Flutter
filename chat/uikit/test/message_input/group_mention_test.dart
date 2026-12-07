@@ -4,6 +4,7 @@ import 'package:tencent_chat_uikit/src/message_input/mention/mention_info.dart';
 import 'package:tencent_chat_uikit/src/message_input/mention/mention_text_editing_controller.dart';
 import 'package:tencent_chat_uikit/src/message_input/mention/message_mentions.dart';
 import 'package:tencent_chat_uikit/src/message_input/rich_content_draft.dart';
+import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
 
 void main() {
   test('位置按 UTF-16 计算，重复身份按首次出现生成提醒', () {
@@ -36,6 +37,26 @@ void main() {
     expect(restored.messageMentions.single['start'], 12);
     expect(restored.messageMentions.single['userID'], '42');
     expect(restored.hasSameContentAs(draft), isTrue);
+  });
+
+  test('移除正文外围空白行后仍能从富文本消息块恢复提及', () {
+    final draft = RichContentDraft(title: '  题  ', blocks: [
+      RichContentDraftTextBlock(1, ' \n  **@成员**  \n　  ', mentions: [
+        MentionInfo(userID: '42', displayName: '成员', startIndex: 6),
+      ]),
+    ]);
+    final outgoing = draft.withoutOuterBlankLinesForSend();
+    final message = outgoing.toMessage()!;
+    final block = message.blocks.whereType<RichTextBlock>().single;
+    final resolved = MessageMentions.decodeItems(
+      outgoing.messageMentions,
+      block.text,
+      0,
+    ).single;
+    expect(resolved.startIndex, block.text.indexOf('@成员'));
+    expect(resolved.userID, '42');
+    expect(block.leadingTitle!.body, '  **@成员**  ');
+    expect(RichContentDraft.fromMessage(message).title, draft.title);
   });
 
   test('覆盖选中的同名提及撤销身份，其余成员仍可提醒', () {

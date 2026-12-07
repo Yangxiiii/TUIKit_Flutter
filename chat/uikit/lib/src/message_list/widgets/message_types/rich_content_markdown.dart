@@ -22,6 +22,12 @@ class RichContentMarkdown extends StatelessWidget {
   /// 气泡链接使用设计蓝且不自动加下划线，独立正文沿用原链接样式。
   final bool useChatLinkColor;
 
+  /// 聊天段落保留编辑时的空格、软换行和段落之间的空白行。
+  final bool preserveParagraphWhitespace;
+
+  /// 首段为协议标记的独立标题，仍沿用标题与正文的段间距。
+  final bool hasLeadingTitle;
+
   /// 离线图文仍绘制链接样式，只开放文字拖选。
   final bool enableLinkTap;
 
@@ -42,6 +48,8 @@ class RichContentMarkdown extends StatelessWidget {
     required this.data,
     required this.textStyle,
     this.useChatLinkColor = false,
+    this.preserveParagraphWhitespace = false,
+    this.hasLeadingTitle = false,
     this.enableLinkTap = true,
     this.mentions = const [],
     this.highlightedMentionUserId,
@@ -78,6 +86,12 @@ class RichContentMarkdown extends StatelessWidget {
       display =
           display.replaceRange(mention.startIndex, mention.endIndex - 1, token);
     }
+    // 只在正文有换行或段落边缘空格时接管段落，普通单行继续使用原有行内布局。
+    final titleBoundary = hasLeadingTitle ? display.indexOf('\n\n') : -1;
+    final body =
+        titleBoundary < 0 ? display : display.substring(titleBoundary + 2);
+    final preserveWhitespace = preserveParagraphWhitespace &&
+        (body.trim() != body || body.contains('\n') || body.contains('\r'));
     final inlineBuilder = _InlineFormatBuilder(
       textStyle,
       linkColor,
@@ -94,18 +108,24 @@ class RichContentMarkdown extends StatelessWidget {
         textScaler: MediaQueryData.fromView(View.of(context)).textScaler,
       ),
       child: MarkdownBody(
-        // Markdown 会缓存相同正文的行内节点，权限或接收者变化时重建识别器。
+        // Markdown 会缓存相同正文的节点，排版模式、权限或接收者变化时重建。
         key: ValueKey((
           mentionsByToken.isEmpty ? null : highlightedMentionUserId,
           enableLinkTap,
+          preserveWhitespace,
+          hasLeadingTitle,
         )),
         data: display,
         styleSheet: style,
         softLineBreak: true,
         extensionSet: richContentMarkdownExtensionSet,
+        blockSyntaxes: [
+          if (preserveWhitespace) _ChatParagraphSyntax(hasLeadingTitle),
+        ],
         inlineSyntaxes: [
           if (mentionsByToken.isNotEmpty) _MentionSyntax(prefix),
           if (hasEmoji) _EmojiSyntax(),
+          if (preserveWhitespace) _ChatLineEndSpacesSyntax(),
         ],
         // 与会话列表共用行内样式转换，块级排版继续使用 MarkdownBody。
         builders: {
@@ -113,11 +133,104 @@ class RichContentMarkdown extends StatelessWidget {
             if (tag != 'code' || mentionsByToken.isNotEmpty) tag: inlineBuilder,
           if (mentionsByToken.isNotEmpty) 'zd-mention': inlineBuilder,
           if (hasEmoji) _EmojiSyntax.tag: inlineBuilder,
+          // 整段作为同一份 TextSpan 排版，行内格式两侧的换行仍控制同一个文本流。
+          if (preserveWhitespace) 'p': inlineBuilder,
         },
         // 消息文字中的 Markdown 图片不是附件块，不允许借此读取本地资源。
         imageBuilder: (uri, title, alt) => Text(alt ?? '', style: textStyle),
       ),
     );
+  }
+}
+
+/// 为聊天普通段落保留原始空白，列表、引用、标题及围栏代码继续使用 Markdown 块语法。
+final class _ChatParagraphSyntax extends md.ParagraphSyntax {
+  const _ChatParagraphSyntax(this._hasLeadingTitle);
+
+  /// 消息协议合并的标题有独立段落间隔，正文才按原始空白排列。
+  final bool _hasLeadingTitle;
+
+  /// 已在同一行闭合且后面没有冒号的方括号标签只属于行内内容。
+  static final _inlineBracketLabel = RegExp(r'^ {0,3}\[(?:\\.|[^\]\\])*\](?!:)');
+
+  @override
+  bool canParse(md.BlockParser parser) {
+    if (parser.parentSyntax != null ||
+        (_hasLeadingTitle && identical(parser.current, parser.lines.first))) {
+      return false;
+    }
+    // 自定义语法在默认语法前运行，只接管本应由普通段落处理的内容。
+    for (final syntax in parser.blockSyntaxes) {
+      if (identical(syntax, this)) continue;
+      if (syntax is md.ParagraphSyntax) return true;
+      if (!syntax.canParse(parser)) continue;
+      if (syntax is md.LinkReferenceDefinitionSyntax &&
+          _inlineBracketLabel.hasMatch(parser.current.content)) {
+        // 默认定义语法也会抢先尝试行首链接和表情，明确的行内标签仍由段落处理。
+        continue;
+      }
+      if (syntax is md.CodeBlockSyntax &&
+          parser.lines.length == (_hasLeadingTitle ? 3 : 1)) {
+        // 单行聊天正文原有的缩进是输入空格；围栏代码和多行缩进代码仍走块级解析。
+        final unindented =
+            parseRichContentMarkdown(parser.current.content.trim()).singleOrNull;
+        if (unindented is md.Element && unindented.tag == 'p') continue;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  @override
+  md.Node? parse(md.BlockParser parser) {
+    final (first, firstIsHeading) = _readParagraph(parser);
+    if (firstIsHeading) return null;
+    final children = <md.Node>[md.UnparsedContent(first.join('\n'))];
+
+    // 普通段落彼此独立解析行内格式，显示时用原有空白连接成同一个文本流。
+    while (!parser.isDone) {
+      final blankLines = <String>[];
+      while (!parser.isDone && parser.current.content.trim().isEmpty) {
+        blankLines.add(parser.current.content);
+        parser.advance();
+      }
+      if (blankLines.isEmpty) break;
+      if (parser.isDone || !canParse(parser)) {
+        parser.retreatBy(blankLines.length);
+        break;
+      }
+      final (next, nextIsHeading) = _readParagraph(parser);
+      if (nextIsHeading) {
+        // 把空行和标题候选行交回块解析器，保持标题下划线的原有语义。
+        parser.retreatBy(blankLines.length + next.length);
+        break;
+      }
+      children.add(md.Text('\n${blankLines.join('\n')}\n'));
+      children.add(md.UnparsedContent(next.join('\n')));
+    }
+    return md.Element('p', children);
+  }
+
+  /// 复用 Markdown 的段落终止判定，同时保留交给行内解析前的完整行尾。
+  (List<String>, bool) _readParagraph(md.BlockParser parser) {
+    final lines = <String>[];
+    md.BlockSyntax? boundary;
+    do {
+      lines.add(parser.current.content);
+      parser.advance();
+    } while (!parser.isDone && (boundary = interruptedBy(parser)) == null);
+    return (lines, boundary is md.SetextHeaderSyntax);
+  }
+}
+
+/// 行尾空格先按文字保留，避免被 Markdown 的软换行或硬换行语法消费。
+final class _ChatLineEndSpacesSyntax extends md.InlineSyntax {
+  _ChatLineEndSpacesSyntax() : super(r'(?<![ \t])[ \t]+(?=\n)');
+
+  @override
+  bool onMatch(md.InlineParser parser, Match match) {
+    parser.addNode(md.Text(match[0]!));
+    return true;
   }
 }
 

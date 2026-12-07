@@ -119,7 +119,8 @@ final class RichContentBody extends StatelessWidget {
             RichTextBlock(:final text, :final title) => standalone && title
                 ? _buildTitleBlock(text)
                 : _buildRichText(text, textStyle, index,
-                    index == receiptIndex ? receipt : null, selectText),
+                    index == receiptIndex ? receipt : null, selectText,
+                    hasLeadingTitle: title),
             RichImageBlock(:final url, :final width, :final height) =>
               media(_buildImage(
                 context,
@@ -211,13 +212,15 @@ final class RichContentBody extends StatelessWidget {
 
   /// 气泡中的链接使用设计蓝。回执附在正文末尾，后续图片继续独立占行。
   Widget _buildRichText(String text, TextStyle style, int index,
-      Widget? receipt, bool selectText) {
+      Widget? receipt, bool selectText, {required bool hasLeadingTitle}) {
     final source = message;
     final mentionReceiptBuilder = config.mentionReceiptBuilder;
     final markdown = RichContentMarkdown(
       data: text,
       textStyle: style,
       useChatLinkColor: !standalone,
+      preserveParagraphWhitespace: !standalone,
+      hasLeadingTitle: hasLeadingTitle,
       mentions: message == null
           ? const []
           : MessageMentions.read(message!, text, index),

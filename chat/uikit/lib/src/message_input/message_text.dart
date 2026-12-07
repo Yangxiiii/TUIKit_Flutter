@@ -4,12 +4,49 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show StringCharacters;
 
 import '../emoji_picker/emoji_manager.dart';
+import 'mention/mention_info.dart';
 
 /// 单条聊天文字或富文本消息体的 UTF-8 字节上限。
 const messageTextByteLimit = 10 * 1024;
 
 /// 按实际发送的 UTF-8 编码计数，中文和表情可能占用多个字节。
 int messageTextByteCount(String text) => utf8.encode(text).length;
+
+/// 匹配 CR 或 LF 之间的行内容，原文切片负责保留行间分隔符。
+final _messageTextLine = RegExp(r'[^\r\n]+');
+
+/// 仅移除正文两端的空白行，将提及移到新正文的 UTF-16 位置。
+/// 富文本遇到相邻附件时，可以保留靠近附件一侧的空白行。
+({String text, List<MentionInfo> mentions}) stripOuterBlankMessageLines(
+  String text, {
+  List<MentionInfo> mentions = const [],
+  bool stripStart = true,
+  bool stripEnd = true,
+}) {
+  int? first;
+  var last = 0;
+  for (final match in _messageTextLine.allMatches(text)) {
+    if (match[0]!.trim().isEmpty) continue;
+    first ??= match.start;
+    last = match.end;
+  }
+  if (first == null) return (text: '', mentions: const []);
+
+  // 从第一个有效行的行首截到最后一个有效行的行尾，中间空白和行内空格都在原文切片内。
+  final start = stripStart ? first : 0;
+  final end = stripEnd ? last : text.length;
+  if (start == 0 && end == text.length) {
+    return (text: text, mentions: mentions);
+  }
+  return (
+    text: text.substring(start, end),
+    mentions: [
+      for (final mention in mentions)
+        if (mention.startIndex >= start && mention.startIndex < end)
+          mention.copyWith(startIndex: mention.startIndex - start),
+    ],
+  );
+}
 
 /// 提交输入后按字节上限截断，保留完整字素和应用内表情令牌。
 TextEditingValue limitMessageText(TextEditingValue value) {

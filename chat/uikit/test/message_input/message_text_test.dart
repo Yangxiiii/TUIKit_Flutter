@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/message_input/message_text.dart';
 import 'package:tencent_chat_uikit/src/message_input/rich_content_draft.dart';
+import 'package:tencent_chat_uikit/src/message_input/message_input_config.dart';
 
 void main() {
   setUp(configureEmojiFixture);
@@ -41,6 +42,31 @@ void main() {
       ).canSend,
       isFalse,
     );
+  });
+
+  test('富文本发送保留附件周围和正文块之间的空白', () {
+    const attachment = RichContentDraftAttachmentBlock(3,
+        attachment: RichContentLocalAttachment(
+          type: RichContentAttachmentType.image,
+          localPath: '',
+          fileName: 'image',
+          fileSize: 0,
+          mimeType: 'image/png',
+        ));
+    const draft = RichContentDraft(blocks: [
+      RichContentDraftTextBlock(0, '\n　'),
+      RichContentDraftTextBlock(1, ' \n 第一段 \n\n'),
+      RichContentDraftTextBlock(2, '\n  '),
+      attachment,
+      RichContentDraftTextBlock(4, '\n\n 第二段 \n '),
+      RichContentDraftTextBlock(5, '\n '),
+    ]);
+    final outgoing = draft.withoutOuterBlankLinesForSend();
+    expect(outgoing.blocks.map((block) => block.id), [1, 2, 3, 4]);
+    expect(outgoing.blocks[2], same(attachment));
+    expect(outgoing.blocks.whereType<RichContentDraftTextBlock>().map((b) => b.text),
+        [' 第一段 \n\n', '\n  ', '\n\n 第二段 ']);
+    expect((draft.blocks[1] as RichContentDraftTextBlock).text, ' \n 第一段 \n\n');
   });
 
   test('退格完整删除原生组合表情和SDK令牌并正确放置光标', () {

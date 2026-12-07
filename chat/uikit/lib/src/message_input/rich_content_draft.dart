@@ -345,7 +345,7 @@ final class RichContentDraft {
 
   /// 返回会话列表使用的单行草稿摘要，避免展示内部持久化 JSON。
   String get plainTextPreview {
-    final values = <String>[if (title.isNotEmpty) title];
+    final values = <String>[if (title.trim().isNotEmpty) title];
     for (final block in blocks) {
       switch (block) {
         case RichContentDraftTextBlock block:
@@ -375,12 +375,12 @@ final class RichContentDraft {
                 ),
           );
 
-  /// 纯业务表情实际按表情消息发送，计数和发送使用同一份令牌。
+  /// 纯业务表情仍按表情消息发送，令牌及周围空格一同计数和发送。
   String? get faceText {
     if (blocks.any((block) => block is RichContentDraftAttachmentBlock)) {
       return null;
     }
-    final text = plainTextPreview.trim();
+    final text = plainTextPreview;
     return EmojiManager.isOnlyEmojis(text) ? text : null;
   }
 
@@ -479,8 +479,8 @@ final class RichContentDraft {
   /// 以最终正文块为准生成定位；标题合并会移动首段正文或插入独立块。
   List<Map<String, Object>> get messageMentions {
     final encoded = <Map<String, Object>>[];
-    final heading = title.trim();
-    final prefix = heading.isEmpty ? '' : '**${escapeMarkdown(heading)}**\n\n';
+    final heading = _encodedHeading;
+    final prefix = heading.isEmpty ? '' : '$heading\n\n';
     var index = 0;
     for (final block in blocks) {
       if (block is RichContentDraftTextBlock) {
@@ -523,6 +523,31 @@ final class RichContentDraft {
   RichContentMessage? toMessage() {
     if (!canSend) return null;
     return _buildContent();
+  }
+
+  /// 生成仅过滤正文首尾空白行的发送副本，附件与块间空白维持原位。
+  RichContentDraft withoutOuterBlankLinesForSend() {
+    bool hasBody(RichContentDraftBlock block) =>
+        block is! RichContentDraftTextBlock || block.text.trim().isNotEmpty;
+    final first = blocks.indexWhere(hasBody);
+    if (first < 0) return RichContentDraft(title: title);
+    final last = blocks.lastIndexWhere(hasBody);
+    final outgoing = blocks.sublist(first, last + 1);
+
+    // 附件也属于正文边界。遇到附件就停止，以免删掉它和其他内容之间的空白行。
+    for (final index in {0, outgoing.length - 1}) {
+      final block = outgoing[index];
+      if (block is! RichContentDraftTextBlock) continue;
+      final filtered = stripOuterBlankMessageLines(
+        block.text,
+        mentions: block.mentions,
+        stripStart: index == 0,
+        stripEnd: index == outgoing.length - 1,
+      );
+      outgoing[index] = RichContentDraftTextBlock(block.id, filtered.text,
+          mentions: filtered.mentions);
+    }
+    return RichContentDraft(title: title, blocks: outgoing);
   }
 
   /// 仅本地发送气泡使用本地媒体预览；该结果不能交给 SDK，发送仍须经过 toMessage 校验。
@@ -573,9 +598,9 @@ final class RichContentDraft {
           break;
       }
     }
-    final heading = title.trim();
-    if (heading.isNotEmpty) {
-      final encodedHeading = '**${escapeMarkdown(heading)}**';
+    // 使用与提及定位相同的标题编码，正文的起点与原始空格都可还原。
+    final encodedHeading = _encodedHeading;
+    if (encodedHeading.isNotEmpty) {
       if (messageBlocks.firstOrNull case final RichTextBlock first) {
         messageBlocks[0] =
             RichTextBlock('$encodedHeading\n\n${first.text}', title: true);
@@ -584,6 +609,16 @@ final class RichContentDraft {
       }
     }
     return RichContentMessage(List.unmodifiable(messageBlocks));
+  }
+
+  /// 纯空白标题不入消息；边缘空格用字符引用保留，使标准 Markdown 仍识别加粗。
+  String get _encodedHeading {
+    if (title.trim().isEmpty) return '';
+    final heading = escapeMarkdown(title).replaceAllMapped(
+      RegExp(r'^\s+|\s+$'),
+      (match) => match[0]!.codeUnits.map((code) => '&#$code;').join(),
+    );
+    return '**$heading**';
   }
 }
 

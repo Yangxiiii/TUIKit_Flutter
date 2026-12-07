@@ -428,6 +428,9 @@ void main() {
         );
         final conversation =
             '${type == ConversationType.group ? 'group' : 'c2c'}_rich_select';
+        final firstBlock = offline
+            ? '[开头](https://example.test)\n \n **重点**'
+            : '[开头](https://example.test) **重点**';
         await tester.pumpWidget(MaterialApp(
           home: Scaffold(body: Builder(builder: (context) {
             return MessageActionsScope(
@@ -442,11 +445,11 @@ void main() {
                     conversationType: type,
                     messageType: MessageType.custom,
                     messagePayload: CustomMessagePayload(
-                      customData: const RichContentMessage([
-                        RichTextBlock('[开头](https://example.test) **重点**'),
-                        RichFileBlock('https://example.test/demo.pdf', '附件.pdf',
-                            1024, 'application/pdf'),
-                        RichTextBlock('结尾 后记'),
+                      customData: RichContentMessage([
+                        RichTextBlock(firstBlock),
+                        const RichFileBlock('https://example.test/demo.pdf',
+                            '附件.pdf', 1024, 'application/pdf'),
+                        const RichTextBlock('结尾 后记'),
                       ]).toCustomData(),
                     ),
                     status: MessageStatus.sendSuccess,
@@ -469,7 +472,7 @@ void main() {
                   (w) => w is RichText && w.text.toPlainText().contains(word)),
             );
 
-        Offset textPoint(String word) {
+        Offset textPoint(String word, {bool atEnd = false}) {
           final paragraph = paragraphFor(word);
           final index = paragraph.text.toPlainText().indexOf(word);
           final box = paragraph
@@ -477,8 +480,11 @@ void main() {
                 TextSelection(
                     baseOffset: index, extentOffset: index + word.length),
               )
-              .first;
-          return paragraph.localToGlobal(box.toRect().center);
+              .first
+              .toRect();
+          // 选择词的两端，避免落在两字之间时由字形亲和性决定是否包含首字。
+          final x = atEnd ? box.right - 1 : box.left + 1;
+          return paragraph.localToGlobal(Offset(x, box.center.dy));
         }
 
         final bubble =
@@ -495,11 +501,10 @@ void main() {
           offline ? findsOneWidget : findsNothing,
         );
         final start = textPoint('重点');
-        final end = textPoint('结尾');
-        final link = tester.widget<RichText>(find.byWidgetPredicate((widget) =>
-            widget is RichText && widget.text.toPlainText() == '开头'));
-        final linkSpan =
-            link.text.getSpanForPosition(const TextPosition(offset: 1));
+        final end = textPoint('结尾', atEnd: true);
+        final link = paragraphFor('开头').text;
+        final linkSpan = link.getSpanForPosition(
+            TextPosition(offset: link.toPlainText().indexOf('开头') + 1));
         expect((linkSpan as TextSpan).recognizer, offline ? isNull : isNotNull);
         final reverse = type == ConversationType.group;
         final gesture = await tester.startGesture(reverse ? end : start);
@@ -515,7 +520,7 @@ void main() {
         expect(_selectionHandles, findsNWidgets(2));
         expect(tester.getRect(bubble), bounds);
         expect(textPoint('重点'), start);
-        expect(textPoint('结尾'), end);
+        expect(textPoint('结尾', atEnd: true), end);
         final copy = find.bySemanticsIdentifier('tim.message.action.copy');
         expect(
           tester
@@ -534,15 +539,15 @@ void main() {
         expect(_selectionHandles, findsNWidgets(2));
         await hold.up();
         await tester.pumpAndSettle();
-        // 菜单获取焦点后同一显示行的多段 Markdown 仍高亮，下一行未选中。
-        expect(paragraphFor('开头').selections, isNotEmpty);
+        // 菜单获取焦点后仍选中长按所在显示行，另一正文块不受影响。
+        if (!offline) expect(paragraphFor('开头').selections, isNotEmpty);
         expect(paragraphFor('重点').selections, isNotEmpty);
         expect(paragraphFor('结尾').selections, isEmpty);
         final menuCopy = find.bySemanticsIdentifier('tim.message.action.copy');
         expect(menuCopy, findsOneWidget);
         await tester.tap(menuCopy);
         await tester.pumpAndSettle();
-        expect(copied, '开头 重点');
+        expect(copied, offline ? ' 重点' : '开头 重点');
         expect(paragraphFor('重点').selections, isEmpty);
 
         // 全选可跨 Markdown 块，夹在中间的附件仍不进入剪贴板。
@@ -551,10 +556,17 @@ void main() {
         await tester.tap(find
             .bySemanticsIdentifier('tim.message.selectionToolbar.selectAll'));
         await tester.pumpAndSettle();
+        if (offline) {
+          final selected = paragraphFor('重点');
+          expect(selected.text.toPlainText(), '开头\n \n 重点');
+          expect(
+              selected.selections.single.textInside(selected.text.toPlainText()),
+              '开头\n \n 重点');
+        }
         await tester.tap(
             find.bySemanticsIdentifier('tim.message.selectionToolbar.copy'));
         await tester.pumpAndSettle();
-        expect(copied, '开头 重点\n结尾 后记');
+        expect(copied, offline ? '开头\n \n 重点\n结尾 后记' : '开头 重点\n结尾 后记');
         expect(find.byType(AdaptiveTextSelectionToolbar), findsNothing);
       }, variant: mobilePlatforms);
     }

@@ -20,6 +20,78 @@ import 'package:tencent_cloud_chat_sdk/models/v2_tim_user_full_info.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 
 void main() {
+  testWidgets('富文本气泡保留单行正文空格、格式和链接', (tester) async {
+    const url = 'https://example.com/path';
+    for (final (title, leading, source, visible, trailing) in [
+      ('', '  ', '**加粗**', '加粗', '  '),
+      ('  标题  ', '    ', '**加粗**', '加粗', '　 '),
+      ('', '  ', url, url, '  '),
+    ]) {
+      final content = RichContentDraft(title: title, blocks: [
+        RichContentDraftTextBlock(1, '$leading$source$trailing'),
+      ]).toMessage()!;
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: CustomMessageWidget(
+            message: MessageInfo(
+              messageType: MessageType.custom,
+              messagePayload: CustomMessagePayload(
+                customData: content.toCustomData(),
+              ),
+            ),
+            isSelf: true,
+            maxWidth: 400,
+            config: const ChatMessageListConfig(),
+          ),
+        ),
+      ));
+      final spans = tester.widgetList<RichText>(find.descendant(
+        of: find.byType(RichContentBody),
+        matching: find.byType(RichText),
+      ));
+      expect(spans.map((widget) => widget.text.toPlainText()).join(),
+          '$title$leading$visible$trailing');
+      final body = spans
+          .expand((widget) => _textSpans(widget.text))
+          .singleWhere((span) => span.text == visible);
+      if (source == url) {
+        expect(body.recognizer, isA<TapGestureRecognizer>());
+      } else {
+        expect(body.style?.fontWeight, FontWeight.bold);
+      }
+    }
+  });
+
+  testWidgets('富文本气泡保留正文中间的空格和连续空白行', (tester) async {
+    const source = '**甲**  \n  乙  \n \t\n\n  **丙**  丁  ';
+    const visible = '甲  \n  乙  \n \t\n\n  丙  丁  ';
+    final sent =
+        const RichContentMessage([RichTextBlock(source)]).toCustomData();
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: CustomMessageWidget(
+          message: MessageInfo(
+            messageType: MessageType.custom,
+            messagePayload: CustomMessagePayload(customData: sent),
+          ),
+          isSelf: false,
+          maxWidth: 400,
+          config: const ChatMessageListConfig(),
+        ),
+      ),
+    ));
+    final spans = tester.widgetList<RichText>(find.descendant(
+      of: find.byType(RichContentBody),
+      matching: find.byType(RichText),
+    ));
+    expect(spans.map((widget) => widget.text.toPlainText()).join(), visible);
+    final paragraph = spans.singleWhere((w) => w.text.toPlainText() == visible);
+    for (final word in ['甲', '丙']) {
+      final span = _textSpans(paragraph.text).singleWhere((s) => s.text == word);
+      expect(span.style?.fontWeight, FontWeight.bold);
+    }
+  });
+
   testWidgets('富文本收发两侧的四个气泡角均使用聊天页配置的圆角', (tester) async {
     const url = 'https://example.com';
     final message = MessageInfo(
@@ -609,10 +681,11 @@ void main() {
 
   testWidgets('文字块渲染常用 Markdown 与单波浪号下划线', (tester) async {
     const source = '**粗体** ~~删除~~ ~下划线~ *斜体* [链接](https://example.com)\n\n'
+        '下划线标题\n===\n\n'
         '1. 第一项\n2. 第二项\n\n'
         '- 无序项\n\n'
         '> 引用内容\n\n'
-        '```\n代码内容\n```';
+        '```\n代码内容\n\n  保留代码缩进\n```';
 
     await tester.pumpWidget(
       const MaterialApp(
@@ -621,6 +694,7 @@ void main() {
             child: RichContentMarkdown(
               data: source,
               textStyle: TextStyle(fontSize: 14),
+              preserveParagraphWhitespace: true,
             ),
           ),
         ),
@@ -638,11 +712,12 @@ void main() {
       '下划线',
       '斜体',
       '链接',
+      '下划线标题',
       '第一项',
       '第二项',
       '无序项',
       '引用内容',
-      '代码内容',
+      '代码内容\n\n  保留代码缩进',
     ]) {
       expect(visibleText, contains(value));
     }
