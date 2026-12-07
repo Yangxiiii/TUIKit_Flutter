@@ -3825,11 +3825,14 @@ void main() {
         home: Scaffold(
           body: Column(children: [
             MessageList(
-              conversationID: 'c2c_history_visual',
+              conversationID:
+                  withMention ? 'group_history_visual' : 'c2c_history_visual',
+              // 两个提醒并存时，群聊从最新位置进入，最早的提及留在视口外。
+              startAtLatest: withMention,
               groupAtInfoList: withMention
                   ? [
-                      GroupAtInfo(msgSeq: 19, atType: GroupAtType.atMe),
-                      GroupAtInfo(msgSeq: 20, atType: GroupAtType.atMe),
+                      GroupAtInfo(msgSeq: 1, atType: GroupAtType.atMe),
+                      GroupAtInfo(msgSeq: 2, atType: GroupAtType.atMe),
                     ]
                   : null,
               floatingMessageAction: MessageTongueWidget.highlighted(
@@ -3847,8 +3850,17 @@ void main() {
       // 首屏查询尚未返回时，提醒不能挂载在空视口上并提前开始计时。
       await tester.pump(const Duration(seconds: 1));
       expect(star, findsNothing);
-      history.complete(
-          V2TimValueCallback(code: 0, desc: '', data: sdk.messages._history()));
+      history.complete(V2TimValueCallback(
+        code: 0,
+        desc: '',
+        data: withMention
+            ? List.generate(
+                20,
+                (index) => _Message('history-${20 - index}',
+                    groupId: 'history_visual'),
+              )
+            : sdk.messages._history(),
+      ));
       sdk.messages.historyGate = null;
       await tester.pumpAndSettle();
       expect(star, findsOneWidget);
@@ -3877,6 +3889,8 @@ void main() {
       await tester.pump();
       expect(located, 1);
       expect(navigation, findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      VisibilityDetectorController.instance.notifyNow();
     });
   }
 
