@@ -141,6 +141,7 @@ void main() {
                   })),
         ));
         final bubble = find.bySemanticsIdentifier('tim.message.call.record');
+        expect(find.text('通话时长：00:03'), findsOneWidget);
         final content = tester.widget<Container>(find.byKey(contentKey));
         expect(
             find.descendant(

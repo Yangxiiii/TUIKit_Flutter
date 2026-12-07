@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ui' as ui;
 import 'package:atomic_x_core/impl/message/message_action_store_impl.dart';
 import 'package:atomic_x_core/impl/message/message_input_store_impl.dart';
@@ -1458,6 +1459,67 @@ void main() {
 
   testWidgets('本机窗口在云端完成前显示，实时消息和云端合并后无重复且不清空本地', (tester) async {
     SharedPreferences.setMockInitialValues({});
+  testWidgets('桌面拒接的缓存、实时回执和云端历史只生成一个单聊气泡', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/single');
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    MessageList.clearViewportSnapshots();
+    addTearDown(MessageList.clearViewportSnapshots);
+    final history = sdk.messages.historyGate =
+        Completer<V2TimValueCallback<List<V2TimMessage>>>();
+    V2TimMessage reject(String id, String invite) {
+      final custom = V2TimCustomElem(data: jsonEncode({
+        'businessID': 1,
+        'inviteID': invite,
+        'actionType': 4,
+        'inviter': 'visual',
+        'inviteeList': ['callee'],
+        'data': {'businessID': 'rtc_call', 'call_type': 2},
+      }));
+      return V2TimMessage.fromJson({
+        'message_msg_id': id,
+        'message_status': 2,
+        'message_conv_type': 1,
+        'message_conv_id': 'visual',
+        'message_sender': 'callee',
+        'message_is_from_self': true,
+        'message_server_time': 123,
+        'message_risk_type_identified': 0,
+        'message_elem_array': [custom.toJson()],
+      })..customElem = custom;
+    }
+
+    final cached = reject('cached', 'one');
+    final synced = reject('synced', 'one');
+    await tester.pumpWidget(AppUserAvatarScope(
+      accountId: 'callee',
+      requestUsers: null,
+      child: MaterialApp(
+        home: Column(children: [
+          MessageList(
+            conversationID: 'c2c_visual',
+            localMessagesLoader: () async =>
+                [ChatUtil.convertToUIMessage(cached)],
+          ),
+        ]),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('已拒绝'), findsOneWidget);
+    sdk.messages.listener!.onRecvNewMessage(synced);
+    await tester.pumpAndSettle();
+    expect(find.text('已拒绝'), findsOneWidget);
+    history.complete(
+        V2TimValueCallback(code: 0, desc: '', data: [cached, synced]));
+    await tester.pumpAndSettle();
+    expect(find.text('已拒绝'), findsOneWidget);
+    sdk.messages.listener!.onRecvNewMessage(reject('redial', 'two'));
+    await tester.pumpAndSettle();
+    expect(find.text('已拒绝'), findsNWidgets(2));
+  });
+
     final original = TencentImSDKPlugin.v2TIMManager;
     final sdk = _Sdk('/single');
     TencentImSDKPlugin.v2TIMManager = sdk;

@@ -6,8 +6,144 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/calling_message_data_provider.dart'
     show CallProtocolType;
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
 
 void main() {
+  testWidgets('桌面拒接同步到单聊只显示一条，两次来电各保留一条', (tester) async {
+    for (final viewer in ['callee', 'caller']) {
+      final peer = viewer == 'callee' ? 'caller' : 'callee';
+      MessageInfo reject(String id, String inviteId, {bool legacy = false}) {
+        final data = {
+          'businessID': legacy ? 'av_call' : 'rtc_call',
+          'call_type': 1,
+        };
+        return MessageInfo(
+          msgID: id,
+          timestamp: 123,
+          from: MessageSenderInfo(userID: 'callee'),
+          to: peer,
+          isSentBySelf: viewer == 'callee',
+          conversationType: ConversationType.c2c,
+          status: MessageStatus.sendSuccess,
+          messageType: MessageType.custom,
+          messagePayload: CustomMessagePayload(
+              customData: jsonEncode({
+            'actionType': 4,
+            'inviteID': inviteId,
+            'inviter': 'caller',
+            'inviteeList': ['callee'],
+            'data': legacy ? jsonEncode(data) : data,
+          })),
+        );
+      }
+
+      final desktop = reject('desktop', 'invite-1');
+      final sync = reject('synced', 'invite-1', legacy: true);
+      final next = reject('next', 'invite-2');
+      Future<void> show(List<MessageInfo> messages) async {
+        await tester.pumpWidget(ProviderScope(
+          child: AppUserAvatarScope(
+            accountId: viewer,
+            requestUsers: null,
+            child: MaterialApp(
+                home: Scaffold(
+              body: Column(children: [
+                MessageList(
+                  key: ValueKey(peer),
+                  conversationID: 'c2c_$peer',
+                  config: const ChatMessageListConfig(),
+                  offlineMessages: messages,
+                )
+              ]),
+            )),
+          ),
+        ));
+        await tester.pumpAndSettle();
+      }
+
+      final label = viewer == 'callee' ? '已拒绝' : '对方已拒绝';
+      await show([desktop]);
+      expect(find.text(label), findsOneWidget);
+      await show([sync, desktop]);
+      expect(find.text(label), findsOneWidget);
+      expect(tester.widget<MessageItem>(find.byType(MessageItem)).message.msgID,
+          'desktop');
+      await show([next, desktop, sync]);
+      expect(find.text(label), findsNWidgets(2));
+    }
+  });
+
+  test('单聊拒接保留能识别主叫的可见副本，兼容无邀请标识的历史和其他通话事件', () {
+    MessageInfo signal(
+      String id, {
+      String? invite = 'one',
+      String peer = 'caller',
+      bool hasInviter = true,
+      bool hidden = false,
+      bool busy = false,
+      bool multi = false,
+      int action = 4,
+      MessageStatus status = MessageStatus.sendSuccess,
+    }) =>
+        MessageInfo(
+          msgID: id,
+          to: peer,
+          conversationType: ConversationType.c2c,
+          from: MessageSenderInfo(userID: 'callee'),
+          status: status,
+          messageType: MessageType.custom,
+          rawMessage: hidden
+              ? V2TimMessage.fromJson({
+                  'message_risk_type_identified': 0,
+                  'message_elem_array': [],
+                  'message_is_excluded_from_unread_count': true,
+                  'message_excluded_from_last_message': true,
+                })
+              : null,
+          messagePayload: CustomMessagePayload(
+              customData: jsonEncode({
+            'actionType': action,
+            if (invite != null) 'inviteID': invite,
+            'inviteeList': ['callee', if (multi) 'another'],
+            'data': {
+              'businessID': 'rtc_call',
+              'call_type': 2,
+              'room_id': 123,
+              if (busy) 'line_busy': 1,
+              if (hasInviter) 'data': {'inviter': peer},
+            },
+          })),
+        );
+
+    final original = signal('original');
+    final oldCopy = signal('old', hasInviter: false);
+    final imported = signal('import',
+        status: MessageStatus.localImported, hasInviter: false);
+    final silent = signal('silent', hidden: true);
+    for (final batch in [
+      [silent, oldCopy, imported, original],
+      [original, imported, oldCopy, silent],
+    ]) {
+      expect(
+          CallingMessageDataProvider.visibleSdkCallHistory(batch), [original]);
+    }
+    final independent = [
+      original,
+      signal('redial', invite: 'two'),
+      signal('another-peer', peer: 'another'),
+      signal('no-id', invite: null),
+      signal('blank-id', invite: ' '),
+      signal('accepted', action: 3),
+      signal('busy', busy: true),
+      signal('missed', action: 5),
+      signal('multi', multi: true),
+      signal('failed', status: MessageStatus.sendFail),
+      signal('recalled', status: MessageStatus.revoked),
+    ];
+    expect(CallingMessageDataProvider.visibleSdkCallHistory(independent),
+        independent);
+  });
+
   testWidgets('单聊信令按当前会话账号和原发起人决定气泡方向', (tester) async {
     late BuildContext page;
     await tester.pumpWidget(AppUserAvatarScope(
@@ -128,7 +264,7 @@ void main() {
     }
     expect(CallingMessageDataProvider.isSdkGroupCallSignal(direct), isFalse);
     expect(CallingMessageDataProvider(direct, page, viewerId: 'peer').content,
-        '通话时长 00:00');
+        '通话时长：00:00');
   });
 
   testWidgets('离线通话载荷保留媒体、时长与列表摘要，拒绝异常 JSON', (tester) async {
@@ -145,8 +281,8 @@ void main() {
         (5, '00:05'),
         (600, '10:00'),
         (3599, '59:59'),
-        (3600, '1:00:00'),
-        (3601, '1:00:00')
+        (3600, '01:00:00'),
+        (3601, '01:00:00')
       ]) {
         final info = message(jsonEncode({
           'actionType': 1,
@@ -160,9 +296,9 @@ void main() {
         }));
         final parsed = CallingMessageDataProvider(info, page);
         expect(parsed.isCallingSignal, isTrue);
-        expect(parsed.content, '通话时长 $label');
+        expect(parsed.content, '通话时长：$label');
         expect(
-            MessageUtil.getMessageAbstract(info, page), '$prefix 通话时长 $label');
+            MessageUtil.getMessageAbstract(info, page), '$prefix 通话时长：$label');
       }
     }
     for (final raw in [
@@ -184,6 +320,87 @@ void main() {
     }));
     expect(
         CallingMessageDataProvider(multi, page).isTemporaryMultiParty, isTrue);
+  });
+
+  testWidgets('单聊信令为两种媒体分别按主叫和被叫展示气泡及摘要', (tester) async {
+    late BuildContext page;
+    for (final viewer in ['caller', 'callee']) {
+      await tester.pumpWidget(AppUserAvatarScope(
+        accountId: viewer,
+        requestUsers: null,
+        child: MaterialApp(home: Builder(builder: (context) {
+          page = context;
+          return const SizedBox();
+        })),
+      ));
+      for (final (media, prefix, callCmd) in [
+        (1, '[语音通话]', 'audioCall'),
+        (2, '[视频通话]', 'videoCall'),
+      ]) {
+        for (final (action, extra, callerText, calleeText) in [
+          (
+            4,
+            {
+              'data': {'cmd': 'line_busy'}
+            },
+            '对方忙线中',
+            '未接听'
+          ),
+          (4, {'line_busy': ''}, '对方忙线中', '未接听'),
+          (
+            1,
+            {
+              'data': {'cmd': callCmd}
+            },
+            '发起通话',
+            '发起通话'
+          ),
+          (2, <String, Object?>{}, '已取消', '对方已取消'),
+          (5, <String, Object?>{}, '对方无应答', '未接听'),
+          (3, <String, Object?>{}, '已接听', '已接听'),
+          (
+            1,
+            {
+              'call_end': 12,
+              'data': {'cmd': 'hangup'}
+            },
+            '通话时长：00:12',
+            '通话时长：00:12'
+          ),
+          (4, <String, Object?>{}, '对方已拒绝', '已拒绝'),
+        ]) {
+          final isCaller = viewer == 'caller';
+          final sender = action == 3 || action == 4 ? 'callee' : 'caller';
+          final data = {'call_type': media, ...extra};
+          for (final legacy in [false, true]) {
+            final inner = {
+              'businessID': legacy ? 'av_call' : 'rtc_call',
+              ...data,
+            };
+            final message = MessageInfo(
+              isSentBySelf: sender == viewer,
+              from: MessageSenderInfo(userID: sender),
+              to: isCaller ? 'callee' : 'caller',
+              conversationType: ConversationType.c2c,
+              messageType: MessageType.custom,
+              messagePayload: CustomMessagePayload(
+                  customData: jsonEncode({
+                'actionType': action,
+                'inviter': 'caller',
+                'inviteeList': ['callee'],
+                'data': legacy ? jsonEncode(inner) : inner,
+              })),
+            );
+            final expected = isCaller ? callerText : calleeText;
+            final parsed = CallingMessageDataProvider(message, page);
+            expect(parsed.content, expected);
+            expect(parsed.isOutgoingC2c, isCaller);
+            expect(MessageUtil.getMessageAbstract(message, page),
+                '$prefix $expected');
+          }
+        }
+      }
+    }
   });
 
   testWidgets('异常时长不伪造通话时长，取消与超时仍保持不同事件', (tester) async {

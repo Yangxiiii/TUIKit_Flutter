@@ -482,7 +482,6 @@ class _MessageListState extends State<MessageList>
     for (final message in messages) {
       // 在线会控和腾讯群呼叫信令不占消息行，历史恢复与离线输入也统一过滤。
       if (GroupCallControlMessage.isMessage(message) ||
-          CallingMessageDataProvider.isSdkGroupCallSignal(message) ||
           widget.config.hiddenMessageIDs.contains(message.msgID) ||
           (widget.offlineMessages != null &&
               message.status == MessageStatus.deleted)) {
@@ -504,7 +503,8 @@ class _MessageListState extends State<MessageList>
     _localWindow.reconcileRevocations(visible);
     return ConversationNotice.visibleMessages(
         GroupCallRecordMessage.visibleMessages(
-            _uploadMessageOrder.apply(visible),
+            _uploadMessageOrder.apply(
+                CallingMessageDataProvider.visibleSdkCallHistory(visible)),
             // 缓存首帧和来电恢复时，IM 资料可能尚未就绪，与气泡使用同一宿主账号。
             context
                     .getInheritedWidgetOfExactType<AppUserAvatarScope>()
