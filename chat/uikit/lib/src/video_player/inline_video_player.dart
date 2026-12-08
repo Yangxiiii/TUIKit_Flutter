@@ -8,12 +8,16 @@ import 'package:video_player/video_player.dart' as texture;
 
 /// 将平台视图或鸿蒙纹理播放器的状态统一交给 Flutter 控制条，随预览释放。
 class InlineVideoPlayerController extends ChangeNotifier {
+  /// 已落盘的视频路径，原生视图和鸿蒙纹理都从该文件解码。
   final String videoPath;
+
+  /// 消息提供的视频像素宽度，缺省为零时由原生播放器识别。
   final int width;
+
+  /// 消息提供的视频像素高度，缺省为零时由原生播放器识别。
   final int height;
 
   MethodChannel? _channel;
-  int? _viewId;
 
   /// 鸿蒙使用 Flutter 纹理避免系统播放器跳转，控制器与本次预览共用生命周期。
   texture.VideoPlayerController? _texturePlayer;
@@ -24,8 +28,17 @@ class InlineVideoPlayerController extends ChangeNotifier {
   /// 平台拒绝打开文件时显示错误，不继续等待首帧。
   bool _initializationFailed = false;
 
+  /// 回到首帧期间，重播和手动拖动需等复位指令完成。
+  Future<void>? _completionRewind;
+
+  /// 复位期间点了重播时暂存该请求，滑离或关闭视频会取消。
+  bool _playAfterRewind = false;
+
+  /// 播放完成即切换到暂停态，可接收重播操作。
   bool _isPlaying = false;
   bool _isReady = false;
+
+  /// 控制条使用的位置，播完复位期间忽略迟到的尾段进度。
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
   bool _isDisposed = false;
@@ -39,6 +52,8 @@ class InlineVideoPlayerController extends ChangeNotifier {
   /// 鸿蒙纹理解码失败后由预览显示可关闭的错误状态。
   bool get hasError =>
       _initializationFailed || (_texturePlayer?.value.hasError ?? false);
+
+  /// 当前控制条位置，播放完成后回到零。
   Duration get position => _position;
   Duration get duration => _duration;
   double get progress => _duration.inMilliseconds > 0
@@ -77,21 +92,31 @@ class InlineVideoPlayerController extends ChangeNotifier {
     final value = _texturePlayer!.value;
     _isReady = value.isInitialized;
     _isPlaying = value.isPlaying;
-    _position = value.position;
     _duration = value.duration;
+    if (_completionRewind == null) {
+      _position = value.position;
+      // 纹理播放器完成时会先暂停并跳到尾帧，收到尾帧位置后再复位。
+      if (value.isCompleted &&
+          !value.isPlaying &&
+          value.duration > Duration.zero &&
+          value.position == value.duration) {
+        _completePlayback();
+      }
+    }
     notifyListeners();
   }
 
+  /// 接通当前平台视图的播放指令和进度回调。
   void _onViewCreated(int viewId) {
     // 路由已离开时忽略迟到的平台视图回调，避免重新注册播放器监听。
     if (_isDisposed) return;
-    _viewId = viewId;
     _channel = MethodChannel('tencent_chat_uikit/inline_video_player_$viewId');
     _channel!.setMethodCallHandler(_handleMethodCall);
     // 原生视图可以在解码前接收播放指令，避免错过初始化阶段的就绪回调。
     notifyListeners();
   }
 
+  /// 将原生毫秒进度和播放事件映射到 Flutter 控制条。
   Future<dynamic> _handleMethodCall(MethodCall call) async {
     if (_isDisposed) return;
 
@@ -110,6 +135,8 @@ class InlineVideoPlayerController extends ChangeNotifier {
         notifyListeners();
         break;
       case 'onPositionChanged':
+        // 回到首帧期间忽略原生定时器迟到的尾段进度。
+        if (_completionRewind != null) break;
         final positionMs = call.arguments as int? ?? 0;
         _position = Duration(milliseconds: positionMs);
         notifyListeners();
@@ -120,8 +147,7 @@ class InlineVideoPlayerController extends ChangeNotifier {
         notifyListeners();
         break;
       case 'onCompleted':
-        _isPlaying = false;
-        _position = Duration.zero;
+        _completePlayback();
         notifyListeners();
         break;
       case 'onVideoSizeChanged':
@@ -133,7 +159,29 @@ class InlineVideoPlayerController extends ChangeNotifier {
     }
   }
 
+  /// 播完后保持暂停，并让原生画面和控制条一起回到起点。
+  void _completePlayback() {
+    _isPlaying = false;
+    _position = Duration.zero;
+    // 先暂停再定位，避免 ExoPlayer 保留播放意图并从头自动续播。
+    _completionRewind ??= Future<void>.microtask(() async {
+      try {
+        await _pause();
+        await _seekTo(Duration.zero);
+      } finally {
+        _completionRewind = null;
+      }
+    });
+  }
+
+  /// 开始或恢复当前视频，复位过程中的重播从首帧开始。
   Future<void> play() async {
+    if (_completionRewind case final rewind?) {
+      _playAfterRewind = true;
+      await rewind;
+      if (!_playAfterRewind) return;
+      _playAfterRewind = false;
+    }
     if (!canStart || _isDisposed || hasError) return;
     try {
       if (_texturePlayer case final player?) {
@@ -146,7 +194,14 @@ class InlineVideoPlayerController extends ChangeNotifier {
     }
   }
 
-  Future<void> pause() async {
+  /// 立即请求暂停，滑出页面时也可停止原生声音。
+  Future<void> pause() {
+    _playAfterRewind = false;
+    return _pause();
+  }
+
+  /// 复位本身也要暂停原生播放器，保留用户在此期间发出的重播请求。
+  Future<void> _pause() async {
     if (!canStart || _isDisposed) return;
     try {
       if (_texturePlayer case final player?) {
@@ -159,6 +214,7 @@ class InlineVideoPlayerController extends ChangeNotifier {
     }
   }
 
+  /// 按当前播放状态切换播放和暂停。
   Future<void> togglePlayPause() async {
     if (_isPlaying) {
       await pause();
@@ -167,7 +223,14 @@ class InlineVideoPlayerController extends ChangeNotifier {
     }
   }
 
+  /// 定位到用户选中的进度，等播完复位后再提交以免被覆盖。
   Future<void> seekTo(Duration position) async {
+    if (_completionRewind case final rewind?) await rewind;
+    await _seekTo(position);
+  }
+
+  /// 原生定位成功后同步控制条，忽略已退出预览的定位结果。
+  Future<void> _seekTo(Duration position) async {
     if (!canStart || _isDisposed) return;
     try {
       if (_texturePlayer case final player?) {
@@ -183,6 +246,7 @@ class InlineVideoPlayerController extends ChangeNotifier {
     }
   }
 
+  /// 将控制条的 0 到 1 比例转换成当前视频的毫秒位置。
   Future<void> seekToProgress(double progress) async {
     final targetPosition = Duration(
       milliseconds: (progress * _duration.inMilliseconds).toInt(),

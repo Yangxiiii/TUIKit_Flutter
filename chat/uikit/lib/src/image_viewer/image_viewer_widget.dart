@@ -7,6 +7,7 @@ import 'package:tuikit_atomic_x/base_component/base_component.dart'
     hide IconButton;
 import 'package:tencent_chat_uikit/src/video_player/video_player.dart';
 import 'package:tencent_chat_uikit/src/video_player/video_player_widget.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
 import 'image_element.dart';
@@ -76,17 +77,73 @@ class _VideoDownloadButton extends StatelessWidget {
   }
 }
 
+/// 原始尺寸把单指拖动交给预览页，第二指落下后由同一个识别器接管缩放。
+class _ImageScaleGestureRecognizer extends ScaleGestureRecognizer {
+  _ImageScaleGestureRecognizer()
+      : super(dragStartBehavior: DragStartBehavior.down);
+
+  /// 由图片提供手势锁定状态，放大后单指可平移。
+  late bool Function() canPan;
+
+  /// 保留仍按住的触点，单指已被拖动识别器接受时也能与第二指组成捏合。
+  final _touchPointers = <int>{};
+
+  @override
+  void addAllowedPointer(PointerDownEvent event) {
+    super.addAllowedPointer(event);
+    if (event.kind != PointerDeviceKind.touch) return;
+    final joined = _touchPointers.isNotEmpty;
+    _touchPointers.add(event.pointer);
+    // 图片在外层拖动之前收到按下事件，立即认领加入的触点，保留首次捏合位移。
+    if (joined) resolvePointer(event.pointer, GestureDisposition.accepted);
+  }
+
+  @override
+  void handleEvent(PointerEvent event) {
+    if (event is PointerUpEvent || event is PointerCancelEvent) {
+      _touchPointers.remove(event.pointer);
+    }
+    super.handleEvent(event);
+  }
+
+  @override
+  void rejectGesture(int pointer) {
+    // 单指拖动仍由获胜者处理；只保留触点坐标，等待可能加入的第二指。
+    if (!_touchPointers.contains(pointer)) super.rejectGesture(pointer);
+  }
+
+  @override
+  void resolve(GestureDisposition disposition) {
+    if (disposition == GestureDisposition.accepted &&
+        pointerCount < 2 &&
+        !canPan()) {
+      return;
+    }
+    super.resolve(disposition);
+  }
+}
+
 /// 对本地或远端图片提供捏合缩放、双击缩放及关闭交互。
 class _ImageItemView extends StatefulWidget {
   final ImageElement element;
   final VoidCallback onTap;
-  final ValueChanged<bool>? onZoomChanged;
+
+  /// 预览页按当前页码把缩放手势交给仍挂载的图片。
+  final int index;
+
+  /// 仅登记当前预览器内的图片实例，销毁时移除本页。
+  final Map<int, _ImageItemViewState> imageViews;
+
+  /// 捏合进行中或画面放大时暂停外层切页和纵向退出。
+  final ValueChanged<bool>? onInteractionChanged;
 
   const _ImageItemView({
     super.key,
     required this.element,
     required this.onTap,
-    this.onZoomChanged,
+    required this.index,
+    required this.imageViews,
+    this.onInteractionChanged,
   });
 
   @override
@@ -111,10 +168,8 @@ class _ImageItemViewState extends State<_ImageItemView>
   double _scale = 1.0;
   Offset _offset = Offset.zero;
 
-  // Whether currently zoomed in (for notifying parent)
-  //
-  // 是否当前已放大（用于通知父组件）
-  bool _isZoomed = false;
+  /// 图片捏合中或已放大时，将单指拖动从预览页交还给图片。
+  bool _interactionLocked = false;
 
   // Tracking values during an active gesture
   //
@@ -122,6 +177,9 @@ class _ImageItemViewState extends State<_ImageItemView>
   double _gestureStartScale = 1.0;
   Offset _gestureStartOffset = Offset.zero;
   Offset? _scaleStartFocalPoint;
+
+  /// 缩放起点在图片视口中的位置，平移仍以屏幕坐标计算连续位移。
+  Offset _scaleStartAnchor = Offset.zero;
 
   // Double tap
   //
@@ -153,6 +211,7 @@ class _ImageItemViewState extends State<_ImageItemView>
   @override
   void initState() {
     super.initState();
+    widget.imageViews[widget.index] = this;
     _animationController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 250),
@@ -196,18 +255,31 @@ class _ImageItemViewState extends State<_ImageItemView>
 
   @override
   void dispose() {
+    _unregisterView(widget);
     if (_sizeListener != null) _sizeStream?.removeListener(_sizeListener!);
     _animationController.dispose();
     super.dispose();
   }
 
-  /// Notify parent when zoomed state changes
-  ///
-  /// 当缩放状态变化时通知父组件
-  void _updateZoomState(bool zoomed) {
-    if (_isZoomed != zoomed) {
-      _isZoomed = zoomed;
-      widget.onZoomChanged?.call(zoomed);
+  @override
+  void didUpdateWidget(_ImageItemView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.index != widget.index) {
+      _unregisterView(oldWidget);
+      widget.imageViews[widget.index] = this;
+    }
+  }
+
+  /// 旧页退出时只清理自己的注册，保留历史分页已挂载的新页。
+  void _unregisterView(_ImageItemView view) {
+    if (view.imageViews[view.index] == this) view.imageViews.remove(view.index);
+  }
+
+  /// 只在锁定状态改变时通知父组件，避免每次缩放都重建外层预览。
+  void _updateInteractionLock(bool locked) {
+    if (_interactionLocked != locked) {
+      _interactionLocked = locked;
+      widget.onInteractionChanged?.call(locked);
     }
   }
 
@@ -223,7 +295,7 @@ class _ImageItemViewState extends State<_ImageItemView>
       _offset = Offset.lerp(Offset(_animStartOffset.dx, _animStartOffset.dy),
           Offset(_animEndOffset.dx, _animEndOffset.dy), t)!;
     });
-    _updateZoomState(newScale > 1.01);
+    _updateInteractionLock(newScale > 1.01 || _animEndScale > 1.01);
   }
 
   void _animateTo(double targetScale, Offset targetOffset) {
@@ -437,13 +509,17 @@ class _ImageItemViewState extends State<_ImageItemView>
   //
   // ─── 手势处理器 ───
 
+  /// 固定当前画面的缩放基准，双指一旦加入就暂停预览页手势。
   void _onScaleStart(ScaleStartDetails details) {
     _animationController.stop();
     _gestureStartScale = _scale;
     _gestureStartOffset = _offset;
     _scaleStartFocalPoint = details.focalPoint;
+    _scaleStartAnchor = details.localFocalPoint;
+    if (details.pointerCount >= 2) _updateInteractionLock(true);
   }
 
+  /// 双指围绕落点缩放，单指仅在图片放大后平移。
   void _onScaleUpdate(ScaleUpdateDetails details) {
     setState(() {
       // New scale
@@ -472,16 +548,9 @@ class _ImageItemViewState extends State<_ImageItemView>
         //
         // 捏合手势：围绕屏幕上的焦点进行缩放
         final double scaleChange = newScale / _gestureStartScale;
-        newOffset = Offset(
-          _scaleStartFocalPoint!.dx -
-              (_scaleStartFocalPoint!.dx - _gestureStartOffset.dx) *
-                  scaleChange +
-              focalDelta.dx,
-          _scaleStartFocalPoint!.dy -
-              (_scaleStartFocalPoint!.dy - _gestureStartOffset.dy) *
-                  scaleChange +
-              focalDelta.dy,
-        );
+        newOffset = _scaleStartAnchor -
+            (_scaleStartAnchor - _gestureStartOffset) * scaleChange +
+            focalDelta;
         // Pinch zoom: hard clamp (no elastic needed)
         //
         // 捏合缩放：硬限制（不需要弹性）
@@ -499,17 +568,22 @@ class _ImageItemViewState extends State<_ImageItemView>
         _offset = _elasticOffset(newOffset, newScale);
       }
 
-      _updateZoomState(newScale > 1.01);
+      _updateInteractionLock(details.pointerCount >= 2 || newScale > 1.01);
     });
   }
 
+  /// 触点变更时 Flutter 会结束当前缩放段，仍有两指就继续保留锁定。
   void _onScaleEnd(ScaleEndDetails details) {
+    if (details.pointerCount >= 2) {
+      _updateInteractionLock(true);
+      return;
+    }
     if (_scale < 1.0) {
       // Snap back to original size, centered
       //
       // 弹回到原始大小并居中
       _animateTo(1.0, Offset.zero);
-      _updateZoomState(false);
+      _updateInteractionLock(false);
     } else if (_scale <= 1.01) {
       // Ensure offset is zero at original scale
       //
@@ -517,7 +591,7 @@ class _ImageItemViewState extends State<_ImageItemView>
       if (_offset != Offset.zero) {
         _animateTo(1.0, Offset.zero);
       }
-      _updateZoomState(false);
+      _updateInteractionLock(false);
     } else {
       // Zoomed in: always snap back to clamped position.
       // Use distance threshold instead of exact equality to handle floating-point
@@ -542,7 +616,6 @@ class _ImageItemViewState extends State<_ImageItemView>
       //
       // 当前已放大 → 重置为原始状态
       _animateTo(1.0, Offset.zero);
-      _updateZoomState(false);
     } else {
       // Zoom to 2.5x at tap position
       //
@@ -560,7 +633,7 @@ class _ImageItemViewState extends State<_ImageItemView>
       targetOffset = _clampOffset(targetOffset, targetScale);
 
       _animateTo(targetScale, targetOffset);
-      _updateZoomState(true);
+      _updateInteractionLock(true);
     }
   }
 
@@ -571,19 +644,17 @@ class _ImageItemViewState extends State<_ImageItemView>
         _viewportSize = Size(constraints.maxWidth, constraints.maxHeight);
         return ClipRect(
           child: GestureDetector(
-            onScaleStart: _onScaleStart,
-            onScaleUpdate: _onScaleUpdate,
-            onScaleEnd: _onScaleEnd,
+            behavior: HitTestBehavior.opaque,
             onDoubleTapDown: (details) {
               _doubleTapDetails = details;
             },
             onDoubleTap: _handleDoubleTap,
             // 单点由手势识别器与缩放、拖动区分，任意缩放比例都可关闭。
             onTap: widget.onTap,
-            child: Container(
+            // 缩放只变换图片，点击区域仍覆盖整个浏览视口。
+            child: SizedBox(
               width: constraints.maxWidth,
               height: constraints.maxHeight,
-              color: Colors.transparent, // Ensure hit testing works
               child: Transform(
                 transform: Matrix4.identity()
                   // ignore: deprecated_member_use
@@ -680,6 +751,7 @@ class _VideoItemView extends StatelessWidget {
       onClose: onClose,
       showCloseButton: !compactControls,
       compactControls: compactControls,
+      backgroundColor: Colors.transparent,
       isActive: isCurrentPage,
       autoPlay: true,
     );
@@ -688,32 +760,28 @@ class _VideoItemView extends StatelessWidget {
   Widget _buildThumbnailWithButton() {
     // 缓存查询很快且不传输视频，避免先显示一个加载环，再切换到播放器的加载环。
     if (isCheckingCache) {
-      return ColoredBox(
-        color: Colors.black,
-        child: Center(child: _buildThumbnail()),
-      );
+      return Center(child: _buildThumbnail());
     }
     return GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTap: () {
         if (!isDownloading) {
           onDownloadTap();
         }
       },
-      child: Container(
-        color: Colors.black,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            Center(child: _buildThumbnail()),
-            Center(
-              child: _VideoDownloadButton(
-                element: element,
-                isDownloading: isDownloading,
-                onDownloadTap: onDownloadTap,
-              ),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          // 封面填充浏览区域，下载入口居中覆盖在封面上。
+          Center(child: _buildThumbnail()),
+          Center(
+            child: _VideoDownloadButton(
+              element: element,
+              isDownloading: isDownloading,
+              onDownloadTap: onDownloadTap,
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -785,7 +853,7 @@ class _LoadingIndicatorView extends StatelessWidget {
   }
 }
 
-/// 普通媒体和富文本媒体共用的全屏预览，提供缩放、分页、视频下载与播放。
+/// 普通媒体和富文本媒体共用的全屏预览，协调缩放、分页、上下滑退出与视频播放。
 class ImageViewerWidget extends StatefulWidget {
   /// 按浏览顺序排列的媒体，支持本地文件和已校验的远端封面。
   final List<ImageElement> imageElements;
@@ -817,6 +885,9 @@ class ImageViewerWidget extends StatefulWidget {
   /// 会话在边缘继续分页，即使当前窗口只有一张图。
   final bool loadMoreOnOverscroll;
 
+  /// 最初打开预览的入口，切换相邻媒体后仍返回该入口。
+  final BuildContext? origin;
+
   const ImageViewerWidget({
     Key? key,
     required this.imageElements,
@@ -829,18 +900,22 @@ class ImageViewerWidget extends StatefulWidget {
     this.reserveActionBar = false,
     this.actionBarBuilder,
     this.loadMoreOnOverscroll = false,
+    this.origin,
   }) : super(key: key);
 
   @override
   State<ImageViewerWidget> createState() => _ImageViewerWidgetState();
 }
 
-/// 管理预览页切换与媒体加载，关闭后忽略迟到的异步结果。
+/// 管理预览切页和加载，图片捏合或放大时暂停外层手势，关闭后忽略迟到结果。
 class _ImageViewerWidgetState extends State<ImageViewerWidget> {
   late List<ImageElement> _imageElements;
   late int _currentIndex;
   late int _previousIndex;
   late PageController _pageController;
+
+  /// 已挂载的图片由索引定位，缩放识别层独立于横向视口和预加载页面。
+  final _imageViews = <int, _ImageItemViewState>{};
 
   bool _isLoadingOlder = false;
   bool _isLoadingNewer = false;
@@ -869,11 +944,8 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
   Timer? _overscrollToastTimer;
   DateTime? _lastOverscrollTime;
 
-  /// Whether the current image is zoomed in (scale > 1.0).
-  /// When true, PageView scrolling is disabled so the user can pan the image.
-  ///
-  /// 当前图片是否已放大（缩放 > 1.0）。为真时禁用 PageView 滚动，以便用户平移图片。
-  bool _isImageZoomed = false;
+  /// 当前图片接管捏合或平移时，暂停预览的切页与纵向退出。
+  bool _imageGesturesLocked = false;
 
   @override
   void initState() {
@@ -975,7 +1047,7 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
     }
     setState(() {
       _currentIndex = index;
-      _isImageZoomed = false;
+      _imageGesturesLocked = false;
     });
     _handleIndexChange(index);
     unawaited(_checkCurrentVideoCache());
@@ -1182,13 +1254,23 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
 
   @override
   Widget build(BuildContext context) {
+    final current = _imageElements[_currentIndex];
     final actionBar = widget.actionBarBuilder?.call(
-        context, _imageElements[_currentIndex]);
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(
+        context, current);
+    return AppMediaPreviewDismiss(
+      backgroundColor: context.appColors.scrim.withValues(alpha: 1),
+      enabled: !_imageGesturesLocked,
+      onDismissed: _onImageTap,
+      origin: widget.origin,
+      mediaInsets: _mediaInsets(context, current),
+      // 工具栏绑定当前媒体；拖动时移除原生保存按钮，回弹后再显示。
+      overlay: actionBar == null
+          ? null
+          : Positioned(right: 16, bottom: 64, child: actionBar),
+      child: Stack(
         fit: StackFit.expand,
         children: [
+          // 补齐历史时保留当前媒体；稳定后继续从横向视口接收手势。
           if (_isUpdatingData && _currentIndex < _imageElements.length)
             _buildMediaItem(_imageElements[_currentIndex], _currentIndex)
           else
@@ -1230,7 +1312,7 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
                   );
                   return index < 0 ? null : index;
                 },
-                physics: _isImageZoomed
+                physics: _imageGesturesLocked
                     ? const NeverScrollableScrollPhysics()
                     : widget.loadMoreOnOverscroll
                         ? const PageScrollPhysics(
@@ -1256,12 +1338,71 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
           Center(
             child: _LoadingIndicatorView(isShowing: _showLoadingIndicator),
           ),
-          // 工具栏叠在页面底部，切换图片时重建动作，避免使用上一张图。
-          if (actionBar != null)
-            Positioned(right: 16, bottom: 64, child: actionBar),
+          // PageView 正在横滑时会屏蔽子节点触点，缩放层放在视口上方接收加入的第二指。
+          if (current.isImage)
+            Positioned.fill(
+              bottom: _mediaInsets(context, current).bottom,
+              child: _buildScaleGestureLayer(),
+            ),
         ],
       ),
     );
+  }
+
+  /// 原始尺寸的单指拖动和点击继续交给下层，捏合由当前图片处理。
+  Widget _buildScaleGestureLayer() => RawGestureDetector(
+        behavior: HitTestBehavior.translucent,
+        excludeFromSemantics: true,
+        gestures: {
+          _ImageScaleGestureRecognizer: GestureRecognizerFactoryWithHandlers<
+              _ImageScaleGestureRecognizer>(
+            _ImageScaleGestureRecognizer.new,
+            (recognizer) {
+              recognizer.canPan = () => _imageGesturesLocked;
+              recognizer.onStart =
+                  (details) => _imageViews[_currentIndex]?._onScaleStart(details);
+              recognizer.onUpdate =
+                  (details) => _imageViews[_currentIndex]?._onScaleUpdate(details);
+              recognizer.onEnd =
+                  (details) => _imageViews[_currentIndex]?._onScaleEnd(details);
+            },
+          ),
+        },
+      );
+
+  /// 画面的布局与操作区分开，收回入口时以当前图片或视频的显示区为中心。
+  EdgeInsets _mediaInsets(BuildContext context, ImageElement element) {
+    if (element.isImage &&
+        (widget.reserveActionBar || widget.actionBarBuilder != null)) {
+      return EdgeInsets.only(bottom: _imageBottomInset(context));
+    }
+    if (element.isVideo && _videoPathOf(element) != null) {
+      return VideoPlayerWidget.pictureInsetsOf(context,
+          compactControls: widget.reserveActionBar);
+    }
+    return EdgeInsets.zero;
+  }
+
+  /// 图片和退场动画均避开底部安全区及操作栏保留区。
+  double _imageBottomInset(BuildContext context) =>
+      MediaQuery.paddingOf(context).bottom.clamp(34.0, double.infinity) + 4;
+
+  /// 当前视频可能已在预览期间由缓存查询或下载补齐。
+  String? _videoPathOf(ImageElement element) =>
+      element.videoPath?.isNotEmpty == true
+          ? element.videoPath
+          : _videoCache[element.resourceKey]?.path;
+
+  /// 两指到齐时收回单指已拖动的页距，保证当前图片稳定地承接缩放。
+  void _setImageGesturesLocked(int index, bool locked) {
+    if (index != _currentIndex || _imageGesturesLocked == locked) return;
+    setState(() => _imageGesturesLocked = locked);
+    if (locked &&
+        _pageController.hasClients &&
+        (_pageController.position.isScrollingNotifier.value ||
+            _pageController.page != index)) {
+      _pageController.jumpToPage(index);
+    }
   }
 
   Widget _buildMediaItem(ImageElement element, int index) {
@@ -1275,14 +1416,10 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
           key: ValueKey(element),
           element: element,
           onTap: _onImageTap,
-          onZoomChanged: (isZoomed) {
-            if (index != _currentIndex) return;
-            if (_isImageZoomed != isZoomed) {
-              setState(() {
-                _isImageZoomed = isZoomed;
-              });
-            }
-          },
+          index: index,
+          imageViews: _imageViews,
+          onInteractionChanged: (locked) =>
+              _setImageGesturesLocked(index, locked),
         ),
       );
       if (!widget.reserveActionBar && widget.actionBarBuilder == null) {
@@ -1297,30 +1434,28 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
             child: SizedBox(
               width: double.infinity,
               // 会话和搜索共用预览保留区，系统栏变化时继续避开底部安全区。
-              height: MediaQuery.paddingOf(context)
-                      .bottom
-                      .clamp(34.0, double.infinity) +
-                  4,
+              height: _imageBottomInset(context),
             ),
           ),
         ],
       );
     } else if (element.isVideo) {
       final cached = _videoCache[element.resourceKey];
-      return _VideoItemView(
-        element: element,
-        videoPath: element.videoPath?.isNotEmpty == true
-            ? element.videoPath
-            : cached?.path,
-        isCheckingCache: isCurrentPage &&
-            widget.findCachedVideo != null &&
-            _needsVideoCacheCheck(element) &&
-            cached?.checking != false,
-        isDownloading: _downloadingVideoElements.contains(element.resourceKey),
-        isCurrentPage: isCurrentPage,
-        onDownloadTap: () => _downloadVideo(element),
-        onClose: _onImageTap,
-        compactControls: widget.reserveActionBar,
+      return Semantics(
+        identifier: isCurrentPage ? 'tim.mediaViewer.video' : null,
+        child: _VideoItemView(
+          element: element,
+          videoPath: _videoPathOf(element),
+          isCheckingCache: isCurrentPage &&
+              widget.findCachedVideo != null &&
+              _needsVideoCacheCheck(element) &&
+              cached?.checking != false,
+          isDownloading: _downloadingVideoElements.contains(element.resourceKey),
+          isCurrentPage: isCurrentPage,
+          onDownloadTap: () => _downloadVideo(element),
+          onClose: _onImageTap,
+          compactControls: widget.reserveActionBar,
+        ),
       );
     }
 

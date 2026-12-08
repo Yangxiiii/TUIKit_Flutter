@@ -13,7 +13,7 @@ import AudioPlayer from '../../audioplayer/AudioPlayer';
 import AudioRecorder from '../../audiorecorder/AudioRecorder';
 import FilePicker from '../../filepicker/FilePicker';
 import VideoRecorder from '../../videorecorder/VideoRecorder';
-import { readRemoteVideoFrame } from '../../videoplayer/RichVideoFrame';
+import { readRemoteVideoFrame, readRemoteVideoMetadata } from '../../videoplayer/RichVideoFrame';
 
 /** 将 Dart 的一次复制与鸿蒙剪贴板变更计数绑定，不存储消息内容。 */
 interface MessageClipboardEntry {
@@ -38,7 +38,7 @@ interface MessageClipboardEntry {
  */
 export default class TencentChatUikitPlugin implements FlutterPlugin, MethodCallHandler, AbilityAware {
   private channel: MethodChannel | null = null;
-  /** 首帧通道随引擎注册和解除。 */
+  /** 首帧与视频信息通道随引擎注册和解除。 */
   private videoFrameChannel: MethodChannel | null = null;
   /** 绑定本次纯文本写入的系统版本；剪贴板发生任何替换后即失效。 */
   private messageClipboard: MessageClipboardEntry | null = null;
@@ -99,6 +99,11 @@ export default class TencentChatUikitPlugin implements FlutterPlugin, MethodCall
   }
 
   onMethodCall(call: MethodCall, result: MethodResult): void {
+    // 视频信息只返回尺寸和时长，首帧方法继续返回图片字节。
+    if (call.method === 'readVideoMetadata') {
+      readRemoteVideoMetadata(call.args as string | null).then((metadata) => result.success(metadata));
+      return;
+    }
     if (call.method === 'readFirstFrame') {
       readRemoteVideoFrame(call.args as string | null).then((bytes) => result.success(bytes));
       return;

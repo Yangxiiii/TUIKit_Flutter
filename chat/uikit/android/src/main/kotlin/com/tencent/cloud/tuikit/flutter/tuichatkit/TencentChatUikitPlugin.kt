@@ -14,7 +14,9 @@ import com.tencent.cloud.tuikit.flutter.tuichatkit.audioplayer.AtomicAudioPlayer
 import com.tencent.cloud.tuikit.flutter.tuichatkit.audiorecorder.AtomicAudioRecorderPlugin
 import com.tencent.cloud.tuikit.flutter.tuichatkit.filepicker.AtomicFilePickerPlugin
 import com.tencent.cloud.tuikit.flutter.tuichatkit.videoplayer.AtomicVideoPlayerPlugin
+import com.tencent.cloud.tuikit.flutter.tuichatkit.videoplayer.readLocalVideoFrame
 import com.tencent.cloud.tuikit.flutter.tuichatkit.videoplayer.readRemoteVideoFrame
+import com.tencent.cloud.tuikit.flutter.tuichatkit.videoplayer.readRemoteVideoMetadata
 import com.tencent.cloud.tuikit.flutter.tuichatkit.videorecorder.AtomicVideoRecorderPlugin
 
 /** TencentChatUikitPlugin
@@ -81,17 +83,18 @@ class TencentChatUikitPlugin : FlutterPlugin, ActivityAware {
           }
         }
       }
-    // 视频寻址与解码在独立的串行后台队列中进行，避免阻塞主线程及剪贴板通道。
+    // 取帧和读取视频信息在串行后台队列中进行，避免阻塞主线程及剪贴板。
     val messenger = flutterPluginBinding.binaryMessenger
     videoFrameChannel = MethodChannel(
       messenger, "tencent_chat_uikit/video_frame", StandardMethodCodec.INSTANCE,
       messenger.makeBackgroundTaskQueue()
     ).also { channel ->
       channel.setMethodCallHandler { call, result ->
-        if (call.method == "readFirstFrame") {
-          result.success(readRemoteVideoFrame(call.arguments as? String))
-        } else {
-          result.notImplemented()
+        when (call.method) {
+          "readFirstFrame" -> result.success(readRemoteVideoFrame(call.arguments as? String))
+          "readLocalFirstFrame" -> result.success(readLocalVideoFrame(call.arguments as? String))
+          "readVideoMetadata" -> result.success(readRemoteVideoMetadata(call.arguments as? String))
+          else -> result.notImplemented()
         }
       }
     }

@@ -1,6 +1,5 @@
 package com.tencent.cloud.tuikit.flutter.tuichatkit.videoplayer
 import android.content.Context
-import android.graphics.Color
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -62,12 +61,8 @@ class InlineVideoPlayerPlatformView(
         val videoPath = creationParams?.get("videoPath") as? String ?: ""
         val videoUri = Uri.parse("file://$videoPath")
 
-        // Create container with black background
-        //
-        // 创建黑色背景的容器
-        containerView = FrameLayout(context).apply {
-            setBackgroundColor(Color.BLACK)
-        }
+        // 预览底色由 Flutter 绘制，原生留白透明才能随下拉露出原页面。
+        containerView = FrameLayout(context)
         
         // Create TextureView for video rendering (avoids SurfaceView buffer conflicts)
         //

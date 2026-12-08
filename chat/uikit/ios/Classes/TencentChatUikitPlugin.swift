@@ -43,6 +43,8 @@ public class TencentChatUikitPlugin: NSObject, FlutterPlugin {
       result("iOS " + UIDevice.current.systemVersion)
     case "readFirstFrame":
       readRemoteVideoFrame(call.arguments as? String, result: result)
+    case "readVideoMetadata":
+      readRemoteVideoMetadata(call.arguments as? String, result: result)
     case "canPlayLocalVideo":
       guard let path = call.arguments as? String, !path.isEmpty else {
         result(false)
@@ -71,9 +73,7 @@ public class TencentChatUikitPlugin: NSObject, FlutterPlugin {
 
   /// 原生异步读取 HTTP(S) 视频首帧，并在主线程向 Flutter 返回缩小后的 JPEG。
   private func readRemoteVideoFrame(_ source: String?, result: @escaping FlutterResult) {
-    guard let source = source, let url = URL(string: source),
-          let scheme = url.scheme, ["http", "https"].contains(scheme),
-          let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else {
+    guard let url = remoteVideoURL(source) else {
       result(nil)
       return
     }
@@ -91,6 +91,44 @@ public class TencentChatUikitPlugin: NSObject, FlutterPlugin {
         result(data.map { FlutterStandardTypedData(bytes: $0) })
       }
     }
+  }
+
+  /// 异步读取粘贴视频的实际显示尺寸和毫秒时长，主线程回传 Flutter。
+  private func readRemoteVideoMetadata(_ source: String?, result: @escaping FlutterResult) {
+    guard let url = remoteVideoURL(source) else {
+      result(nil)
+      return
+    }
+    let asset = AVURLAsset(url: url)
+    asset.loadValuesAsynchronously(forKeys: ["tracks", "duration"]) {
+      var metadata: [String: Int] = [:]
+      // 使用视频轨的显示变换，竖屏视频不能沿用未旋转的编码宽高。
+      if asset.statusOfValue(forKey: "tracks", error: nil) == .loaded,
+         let track = asset.tracks(withMediaType: .video).first {
+        let size = track.naturalSize.applying(track.preferredTransform)
+        if let width = Int(exactly: abs(size.width).rounded()), width > 0,
+           let height = Int(exactly: abs(size.height).rounded()), height > 0 {
+          metadata["width"] = width
+          metadata["height"] = height
+        }
+      }
+      if asset.statusOfValue(forKey: "duration", error: nil) == .loaded,
+         let durationMs = Int(exactly: (CMTimeGetSeconds(asset.duration) * 1000).rounded()),
+         durationMs > 0 {
+        metadata["durationMs"] = durationMs
+      }
+      DispatchQueue.main.async { result(metadata) }
+    }
+  }
+
+  /// 首帧和视频信息读取共用地址校验，完整保留查询参数。
+  private func remoteVideoURL(_ source: String?) -> URL? {
+    guard let source = source, let url = URL(string: source),
+          let scheme = url.scheme, ["http", "https"].contains(scheme),
+          let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else {
+      return nil
+    }
+    return url
   }
 
   /// 加载本地文件的可播状态及视频轨；结果回 Flutter 前切回主线程。

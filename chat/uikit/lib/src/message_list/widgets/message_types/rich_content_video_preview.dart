@@ -9,7 +9,7 @@ final class RichContentVideoPreview extends StatelessWidget {
   /// 发送方提供的封面或草稿的本地相册封面，始终优先加载。
   final ImageProvider? image;
 
-  /// 消息无可用封面时才解析视频首帧，编辑态只展示相册封面。
+  /// 远端视频无可用封面时才解析首帧，本地视频继续使用相册封面。
   final ImageProvider? fallbackImage;
 
   /// 视频封面首帧就绪之前使用的宿主占位图。
@@ -97,7 +97,7 @@ final class RichContentVideoPreview extends StatelessWidget {
     if (cover == null) return renderFallback();
     return render(cover, isEditing ? BoxFit.contain : BoxFit.cover,
         (_, __, ___) {
-      // 编辑器等未接入取帧的入口保留其已有的封面错误提示。
+      // 没有可用于取帧的视频地址时，保留封面错误提示。
       return fallback == null
           ? Icon(Icons.broken_image_outlined, color: colors.textColorTertiary)
           : renderFallback();

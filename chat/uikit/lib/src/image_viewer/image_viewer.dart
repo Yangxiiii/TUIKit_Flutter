@@ -80,7 +80,7 @@ class ImageViewer {
     return '';
   }
 
-  /// 打开全屏预览并在关闭后返回。可分页会话允许越界滑动请求历史。
+  /// 从媒体入口打开全屏预览，上下滑时收回入口。可分页会话允许越界请求历史。
   static Future<void> view(
     BuildContext context, {
     required List<ImageElement> imageElements,
@@ -100,10 +100,13 @@ class ImageViewer {
         showCloseButton: false,
         topRadius: 0,
         maxHeightFactor: 1,
-        backgroundColor: context.appColors.scrim.withValues(alpha: 1),
+        // 底色由预览绘制，浮层和遮罩保持透明才能随纵向滑动露出原页面。
+        backgroundColor: Colors.transparent,
+        maskColor: Colors.transparent,
         child: SizedBox(
           height: media.size.height - media.padding.bottom,
           child: ImageViewerWidget(
+            origin: context,
             imageElements: imageElements,
             initialIndex: initialIndex,
             onEventTriggered: onEventTriggered,
@@ -121,8 +124,8 @@ class ImageViewer {
     await navigator.push<void>(
       PageRouteBuilder<void>(
         opaque: false,
-        pageBuilder: (context, animation, secondaryAnimation) =>
-            ImageViewerWidget(
+        pageBuilder: (_, __, ___) => ImageViewerWidget(
+          origin: context,
           imageElements: imageElements,
           initialIndex: initialIndex,
           onEventTriggered: onEventTriggered,

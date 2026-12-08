@@ -76,7 +76,9 @@ class InlineVideoPlayerPlatformView: NSObject, FlutterPlatformView {
         binaryMessenger messenger: FlutterBinaryMessenger?
     ) {
         containerView = PlayerContainerView()
-        containerView.backgroundColor = .black
+        // 预览底色由 Flutter 绘制，原生留白透明才能随下拉露出原页面。
+        containerView.backgroundColor = .clear
+        containerView.isOpaque = false
         
         super.init()
         
