@@ -1,7 +1,22 @@
 import 'package:tuikit_atomic_x/base_component/base_component.dart'
-    show AppChatLocalizedText, AppLocalization, AppLocalizedText;
+    show AppChatLocalizedText, AppLocalizedText;
 
+/// 将通话 SDK 的状态与错误转换为呼叫入口使用的失败分类和提示。
 class ErrorParser {
+  /// SDK 发起回包的 101008 表示账号已有通话，旧桥接也可能只转发错误消息。
+  static bool isCallStartBusy(int? code, String? message) =>
+      code == -1203 ||
+      code == -1204 ||
+      code == 101008 ||
+      switch (message?.trim().toLowerCase()) {
+        'can not start call, already in call' ||
+        'the call status from the im server is not idle' ||
+        'already in an active call' ||
+        'already in calling state' => true,
+        _ => false,
+      };
+
+  /// 将已知错误码转换为当前语言的通话提示。
   static String? getErrorMessage(int errorCode, AppLocalizedText? l10n) {
     if (l10n == null) return null;
     switch (errorCode) {

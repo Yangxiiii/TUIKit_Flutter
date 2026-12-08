@@ -99,15 +99,23 @@ final class ConversationNotice {
     ];
   }
 
-  /// 欢迎语正文与摘要共用文案，聊天行只强调事件中的群名快照。
+  /// 记录欢迎事件的加入者，供会话摘要区分本人和其他成员。
+  String? get groupWelcomeMemberId => type == _groupWelcome
+      ? (_data['member'] as Map)['userId'] as String
+      : null;
+
+  /// 聊天正文使用事件中的群名快照，并在欢迎行内强调群名。
   ({String prefix, String groupName, String suffix})? get groupWelcomeParts {
-    if (type != 'group.welcome') return null;
+    if (type != _groupWelcome) return null;
     return (
       prefix: '欢迎加入 ',
       groupName: (_data['group'] as Map)['nameSnapshot'] as String,
       suffix: ' 群组',
     );
   }
+
+  /// 新成员入群后的欢迎通知类型。
+  static const _groupWelcome = 'group.welcome';
 
   /// 区分管理员任免事件，当前展示范围取决于 IM 实际投递。
   bool get isGroupAdminChange => type == _adminAdded || type == _adminRemoved;
@@ -350,7 +358,7 @@ final class ConversationNotice {
       'group.members_joined' => _members(data['members']),
       'group.member_left' => _person(member),
       // 欢迎语只显示群名，兼容服务端仅提供成员 ID 的载荷。
-      'group.welcome' => _named(data['group'], 'groupId') &&
+      _groupWelcome => _named(data['group'], 'groupId') &&
           member is Map &&
           _nonEmpty(member['userId']),
       _descriptionChanged =>

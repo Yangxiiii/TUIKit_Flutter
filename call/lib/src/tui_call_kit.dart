@@ -14,9 +14,18 @@ import 'manager/group_call_attendance_tracker.dart' show GroupCallAttendanceHand
 
 export 'manager/group_call_recording.dart' show GroupCallRecordingHandler;
 
-/// 宿主选人入口；groupId 为空表示独立多人，excludedUserIds 含已占名额成员和本人。
+/// 当前已选联系人的通话资料；本人、呼叫中和通话中的联系人锁定。
+typedef GroupCallPickerContact = ({
+  String id,
+  String name,
+  String? avatar,
+  bool locked,
+});
+
+/// 宿主选人入口；返回可编辑名单，固定联系人仅供展示，取消返回空值。
+/// groupId 为空表示独立多人，maxInvitees 为扣除固定成员后的可编辑人数。
 typedef GroupMemberPicker = Future<List<String>?> Function(BuildContext context,
-    String? groupId, Set<String> excludedUserIds, int maxInvitees);
+    String? groupId, List<GroupCallPickerContact> contacts, int maxInvitees);
 
 /// 宿主按当前登录账号查询真实机构岗位副标题；返回键必须是请求中的腾讯用户 ID。
 typedef GroupMemberSubtitleLoader = Future<Map<String, String>> Function(

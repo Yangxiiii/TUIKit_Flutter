@@ -2,10 +2,9 @@ import 'dart:async';
 import 'dart:math';
 import 'dart:io';
 import 'package:app_ui/app_ui.dart';
-import 'package:app_core/app_core.dart';
-import 'package:app_service/app_service.dart';
 import '../state/global_state.dart';
 import '../state/group_control_state.dart';
+import '../tui_call_kit.dart' show GroupCallPickerContact;
 import '../common/utils/error_parser.dart';
 import 'call_manager.dart';
 
@@ -157,7 +156,7 @@ class CallPageRouter {
     }
   }
 
-  /// 系统唤回 App 时直接替换来电横幅，首帧即可展示完整通话页。
+  /// 可直接替换来电横幅，使群聊接听或系统唤回后的首帧展示完整通话页。
   void showCallingPage({bool replaceIncomingBanner = false}) {
     pipController.onEnterPip = () {
       if (_currentPageType != CallPageType.none) {
@@ -189,14 +188,10 @@ class CallPageRouter {
     final epoch = CallManager.instance.sessionEpoch;
     final result = GlobalState.instance.groupCall.value;
     if (result case final retry? when retry.canRetry) {
-      unawaited(AppServiceLocator.get<ActionGuard>().singleFlight(
-          ('tim.call.picker', epoch, retry.callId),
-          () => _pickRetryInvitees(retry, epoch)));
+      unawaited(_pickRetryInvitees(retry, epoch));
       return;
     }
-    unawaited(AppServiceLocator.get<ActionGuard>().singleFlight(
-        ('tim.call.picker', epoch, callId),
-        () => _pickInvitees(callId, epoch)));
+    unawaited(_pickInvitees(callId, epoch));
   }
 
   /// 选人只更新下一次呼叫参数，返回时确认仍在原结果页及登录代次。
@@ -204,18 +199,13 @@ class CallPageRouter {
     final context = _callNavigatorKey.currentContext;
     final presentation = _callOverlayEntry;
     final manager = CallManager.instance;
-    final excluded = manager.groupRetryParticipantIds(result.callId);
-    if (context == null || presentation == null || excluded == null) return;
+    final retryIds = manager.groupRetryParticipantIds(result.callId);
+    if (context == null || presentation == null || retryIds == null) return;
     final text = AppLocalization.of(context);
     final picker = GlobalState.instance.groupMemberPicker;
     if (picker == null) {
       AppToast.show(text.resolve(
           'chat.uikit.groupCallPickerUnavailable', '暂时无法添加成员，请稍后重试'));
-      return;
-    }
-    final remaining = CallManager.maxParticipants - excluded.length;
-    if (remaining <= 0) {
-      AppToast.show(text.resolve('chat.uikit.groupCallFull', '通话人数已达9人上限'));
       return;
     }
     bool isCurrent() =>
@@ -225,10 +215,13 @@ class CallPageRouter {
         manager.groupRetryParticipantIds(result.callId) != null;
     try {
       // 原场次已经结束，选人确认后只保存名单，由「重新呼叫」发起新场次。
-      final selected = await picker(context,
-          result.groupId.isEmpty ? null : result.groupId, excluded, remaining);
+      final selected = await picker(
+          context,
+          result.groupId.isEmpty ? null : result.groupId,
+          _pickerContacts(retryIds, {result.inviterId}),
+          CallManager.maxParticipants - 1);
       if (selected == null || selected.isEmpty || !isCurrent()) return;
-      if (manager.addGroupRetryInvitees(result.callId, selected)) {
+      if (manager.saveGroupRetryInvitees(result.callId, selected)) {
         AppToast.show(text.resolve(
             'chat.uikit.groupCallRetryMembersAdded', '已加入下次呼叫名单'));
       }
@@ -240,19 +233,17 @@ class CallPageRouter {
     }
   }
 
-  /// 临时多人必须由宿主提供组织选人；缺少入口时明确提示，不查询空群 ID。
+  /// 根据本场占位打开宿主选人，返回时按原场次与实时容量提交。
   Future<void> _pickInvitees(String callId, int epoch) async {
+    final manager = CallManager.instance;
     final call = CallStore.shared.state.activeCall.value;
     final accountId = LoginStore.shared.loginState.loginUserInfo?.userID;
     final context = _callNavigatorKey.currentContext;
     final presentation = _callOverlayEntry;
-    if (context == null ||
-        callId.isEmpty ||
-        call.mediaType == null ||
-        CallStore.shared.state.selfInfo.value.status !=
-            CallParticipantStatus.accept) {
-      return;
-    }
+    if (context == null || !manager.canInviteInActiveCall) return;
+    // 满员仍可查看名单；等待中和已接通的成员一起锁定。
+    final occupied = manager.occupiedUserIds;
+    final remaining = max(0, CallManager.maxParticipants - occupied.length);
     // 宿主可提供完整组织选人；只有明确群来源才允许退回 SDK 群成员列表。
     final picker = GlobalState.instance.groupMemberPicker;
     if (picker == null) {
@@ -265,27 +256,20 @@ class CallPageRouter {
       }
       return;
     }
-    // 等待中的邀请同样占名额，传给宿主的是只读集合，提交仍会再次校验。
-    final excluded =
-        Set<String>.unmodifiable(CallManager.instance.occupiedUserIds);
-    final remaining = CallManager.maxParticipants - excluded.length;
-    if (remaining <= 0) {
-      AppToast.show(AppLocalization.of(context)
-          .resolve('chat.uikit.groupCallFull', '通话人数已达9人上限'));
-      return;
-    }
     bool isCurrent() =>
         context.mounted &&
         identical(presentation, _callOverlayEntry) &&
-        epoch == CallManager.instance.sessionEpoch &&
+        epoch == manager.sessionEpoch &&
         accountId == LoginStore.shared.loginState.loginUserInfo?.userID &&
-        callId == CallStore.shared.state.activeCall.value.callId;
+        (callId.isEmpty ||
+            callId == CallStore.shared.state.activeCall.value.callId) &&
+        manager.canInviteInActiveCall;
     try {
       // 选人完成不能直接邀请：原浮层、账号、场次及代次必须都还有效。
       final selected = await picker(
           context,
           call.chatGroupId.isEmpty ? null : call.chatGroupId,
-          excluded,
+          _pickerContacts(occupied, occupied),
           remaining);
       if (!context.mounted ||
           !isCurrent() ||
@@ -293,18 +277,50 @@ class CallPageRouter {
           selected.isEmpty) {
         return;
       }
-      final result =
-          await CallManager.instance.invite(selected, expectedCallId: callId);
+      // 选人期间可能由振铃转为接通，提交使用同一代次中已补齐的信令 ID。
+      final result = await manager.invite(selected,
+          expectedCallId: CallStore.shared.state.activeCall.value.callId);
       if (!context.mounted || !isCurrent() || result.errorCode == 0) return;
       final text = AppLocalization.of(context);
-      AppToast.show(ErrorParser.getErrorMessage(result.errorCode, text) ??
-          text.callFailedToInitiateOrJoinCall);
+      AppToast.show(
+          result.errorCode == 101010
+              ? text.resolve('chat.uikit.groupCallFull', '已达人员上限')
+              : ErrorParser.getErrorMessage(result.errorCode, text) ??
+                  text.callFailedToInitiateOrJoinCall,
+          context: context);
     } catch (_) {
       if (context.mounted && isCurrent()) {
         AppToast.show(
             AppLocalization.of(context).callFailedToInitiateOrJoinCall);
       }
     }
+  }
+
+  /// 选人名单以当前占位为准，SDK 资料缺失时使用同场历史快照的姓名和头像。
+  List<GroupCallPickerContact> _pickerContacts(
+      Set<String> ids, Set<String> lockedIds) {
+    final state = CallStore.shared.state;
+    final sdk = {
+      for (final member in state.allParticipants.value) member.id: member,
+      state.selfInfo.value.id: state.selfInfo.value,
+    };
+    final history = {
+      for (final member in GlobalState.instance.groupCall.value?.members ?? [])
+        member.id: member,
+    };
+    return [
+      for (final id in ids)
+        (
+          id: id,
+          name: sdk[id]?.name.isNotEmpty == true
+              ? sdk[id]!.name
+              : history[id]?.name ?? '',
+          avatar: sdk[id]?.avatarURL.isNotEmpty == true
+              ? sdk[id]!.avatarURL
+              : history[id]?.avatarURL,
+          locked: lockedIds.contains(id),
+        ),
+    ];
   }
 
   void showIncomingBanner() {
@@ -336,7 +352,7 @@ class CallPageRouter {
     _hasManuallyShownCalling = false;
   }
 
-  /// 新来电从系统界面唤回时重建横幅浮层，普通 App 内切换沿用原动画。
+  /// 需要立即展示全屏时替换来电浮层，其他窗口切换沿用原动画。
   void _showPage(
     CallPageType pageType, {
     bool isManualSwitch = false,

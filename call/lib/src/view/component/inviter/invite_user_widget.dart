@@ -5,6 +5,7 @@ import 'package:tencent_cloud_chat_sdk/enum/group_member_filter_enum.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
 import 'package:tencent_calls_uikit/src/manager/call_page_router.dart';
+import 'package:tencent_calls_uikit/src/state/global_state.dart';
 
 /// 未配置宿主组织选人器时的群成员回退入口，提交始终经过场次校验。
 class InviteUserWidget extends StatefulWidget {
@@ -21,6 +22,9 @@ class InviteUserWidget extends StatefulWidget {
 class _InviteUserWidgetState extends State<InviteUserWidget> {
   /// 捕获原场次与群，异步返回后不允许作用于新通话。
   late final String _callId, _groupId;
+
+  /// SDK 尚未分配场次 ID 时，用通话代次识别原选人页面。
+  late final int _sessionEpoch;
   final List<_InviteMember> _members = [];
   final Set<String> _selected = {};
 
@@ -34,6 +38,7 @@ class _InviteUserWidgetState extends State<InviteUserWidget> {
     super.initState();
     _callId = CallStore.shared.state.activeCall.value.callId;
     _groupId = CallStore.shared.state.activeCall.value.chatGroupId;
+    _sessionEpoch = CallManager.instance.sessionEpoch;
     _loadMembers();
   }
 
@@ -61,18 +66,18 @@ class _InviteUserWidgetState extends State<InviteUserWidget> {
             : _error != null
                 ? Center(child: Text(_error!))
                 : ListenableBuilder(
-                    listenable: CallStore.shared.state.allParticipants,
+                    listenable: Listenable.merge([
+                      CallStore.shared.state.allParticipants,
+                      GlobalState.instance.groupCall,
+                    ]),
                     builder: (context, _) => ListView.builder(
                         itemCount: _members.length,
                         itemBuilder: (context, index) =>
                             _row(_members[index]))),
       );
 
-  Set<String> get _excluded => {
-        CallStore.shared.state.selfInfo.value.id,
-        ...CallStore.shared.state.allParticipants.value
-            .map((member) => member.id)
-      };
+  /// 回退列表和宿主选人共用同一份占位规则，超时后可以重新选择该人。
+  Set<String> get _excluded => CallManager.instance.occupiedUserIds;
 
   Widget _row(_InviteMember member) {
     final excluded = _excluded.contains(member.id);
@@ -83,9 +88,10 @@ class _InviteUserWidgetState extends State<InviteUserWidget> {
             onChanged: excluded || _submitting
                 ? null
                 : (selected) {
+                    final occupied = {..._selected, ..._excluded};
                     if (selected == true &&
-                        _selected.length + _excluded.length >= 9) {
-                      AppToast.show('通话最多支持9人');
+                        occupied.length >= CallManager.maxParticipants) {
+                      AppToast.show('已达人员上限', context: context);
                       return;
                     }
                     setState(() {
@@ -160,24 +166,35 @@ class _InviteUserWidgetState extends State<InviteUserWidget> {
     if (_submitting || !_sameCall) return;
     setState(() => _submitting = true);
     try {
-      final ids = _selected.where((id) => !_excluded.contains(id)).toList();
-      final result =
-          await CallManager.instance.invite(ids, expectedCallId: _callId);
+      final result = await CallManager.instance.invite(
+        _selected.toList(),
+        expectedCallId: CallStore.shared.state.activeCall.value.callId,
+      );
       if (!mounted || !_sameCall) return;
       if (result.errorCode == 0) {
         _goBack();
       } else {
-        AppToast.show('邀请失败（${result.errorCode}），请重试');
+        AppToast.show(
+          result.errorCode == 101010
+              ? '已达人员上限'
+              : '邀请失败（${result.errorCode}），请重试',
+          context: context,
+        );
       }
     } finally {
       if (mounted) setState(() => _submitting = false);
     }
   }
 
-  /// 群与场次同时一致才接受迟到的加载结果或提交。
-  bool get _sameCall =>
-      CallStore.shared.state.activeCall.value.callId == _callId &&
-      CallStore.shared.state.activeCall.value.chatGroupId == _groupId;
+  /// 选人期间 SDK 可以补齐 ID，换场或结束后则忽略加载及提交结果。
+  bool get _sameCall {
+    final call = CallStore.shared.state.activeCall.value;
+    final manager = CallManager.instance;
+    return (_callId.isEmpty || call.callId == _callId) &&
+        call.chatGroupId == _groupId &&
+        manager.sessionEpoch == _sessionEpoch &&
+        manager.canInviteInActiveCall;
+  }
 
   void _goBack() => widget.callbacks?.onShowCalling?.call();
 }

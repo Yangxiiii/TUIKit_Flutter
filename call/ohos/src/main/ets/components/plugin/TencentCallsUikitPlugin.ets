@@ -307,9 +307,9 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
     TUICallKit.createInstance(context).calls(userIds, mediaType, params)
       .then((): void => result.success(null))
       .catch((error: BusinessError): void => {
-        // 保留 SDK 明确的忙线和重复提交码，Flutter 可直接选择对应提示。
-        const code = error.code === -1203 || error.code === -1204 ? `${error.code}` : 'CALL_FAILED';
-        result.error(code, error.message, null);
+        // 服务端账号占用码 101008 也要传给 Flutter，原生错误消息缺失时仍能提示。
+        const isBusy = error.code === -1203 || error.code === -1204 || error.code === 101008;
+        result.error(isBusy ? `${error.code}` : 'CALL_FAILED', error.message, null);
       });
   }
 

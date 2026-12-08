@@ -6,12 +6,18 @@ import 'package:tencent_cloud_chat_sdk/enum/V2TimSignalingListener.dart';
 
 import '../state/group_call_metadata.dart';
 import '../state/group_call_snapshot.dart';
+import 'call_message_device_tracker.dart';
 import 'group_call_attendance_tracker.dart';
 import 'group_call_result_tracker.dart';
 
-/// 将鸿蒙原生事件还原为群或临时多人的 SDK 场次，复用三端的接通计时和结果发布。
+/// 将鸿蒙原生事件还原为群或临时多人的 SDK 场次，复用接通展示、计时与结果发布。
 final class HarmonyGroupCallRecords {
-  HarmonyGroupCallRecords(this._accountId, this._accepted, this._attendance) {
+  HarmonyGroupCallRecords(
+    this._accountId,
+    this._accepted,
+    this._attendance,
+    this._deviceTracker,
+  ) {
     results = GroupCallResultTracker(
       session: _session,
       accountId: _accountId,
@@ -27,6 +33,9 @@ final class HarmonyGroupCallRecords {
 
   /// 原主叫依据同场成员的实际加入与离场，更新定向参会记录。
   final GroupCallAttendanceTracker _attendance;
+
+  /// 同场原生接通快照进入与 Android、iOS 共用的聊天展示状态。
+  final CallMessageDeviceTracker _deviceTracker;
 
   /// 只接受原生 SDK 的场次事件，与 Flutter 引擎的展示状态隔离。
   final _session = GroupCallSession();
@@ -181,6 +190,7 @@ final class HarmonyGroupCallRecords {
     final previous = _session.value;
     if (previous?.callId == id && previous?.ended == false) return;
     if (previous != null && !previous.ended) {
+      _deviceTracker.ended(previous.callId);
       _attendance.finish(previous.callId, observedAt: _eventTime);
     }
     // 客户端初始 OA 呼叫统一等待 45 秒，旧版及横幅重入仅使用明确的 SDK 超时证据。
@@ -207,7 +217,7 @@ final class HarmonyGroupCallRecords {
     );
   }
 
-  /// 在场变化供本人计时及原主叫定向参会记录共同使用。
+  /// 将校验过的同场名单用于接听展示、本人计时及原主叫定向参会记录。
   void _progress(String account, GroupCallSnapshot current, Map details) {
     final id = current.callId;
     final joined = details['joined'];
@@ -238,8 +248,21 @@ final class HarmonyGroupCallRecords {
       _session.updateMember(user, GroupCallMemberStatus.left);
     }
     if (connected) {
-      _accepted.value = _session.attemptId;
-      if (current.inviterId == account) {
+      // 原生可能先确认本机接通。临时多人气泡还要从该快照匹配每位实际在场的被叫。
+      final attempt = _session.attemptId;
+      final isCaller = current.inviterId == account;
+      _deviceTracker.connected(
+        id,
+        outgoingMulti: isCaller && current.groupId.isEmpty && attempt != null
+            ? (
+                accountId: account,
+                attemptId: attempt,
+                peerIds: present.difference({account}),
+              )
+            : null,
+      );
+      _accepted.value = attempt;
+      if (isCaller) {
         _attendance.observe(
           callId: id,
           groupId: current.groupId,

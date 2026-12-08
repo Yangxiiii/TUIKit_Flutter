@@ -92,6 +92,168 @@ void main() {
     }
   });
 
+  testWidgets('连续引用共享竖线，普通段落隔开的引用各自绘线', (tester) async {
+    await tester.pumpWidget(const MaterialApp(
+      home: Scaffold(
+        body: RichContentMarkdown(
+          data: '> 第一段引用\n\n> 第二段引用\n\n\n> 第三段引用\n\n'
+              '正文\n\n> 独立引用\n\n```\n> 代码原文\n```',
+          textStyle: TextStyle(fontSize: 14),
+          useChatBubbleStyle: true,
+          preserveParagraphWhitespace: true,
+        ),
+      ),
+    ));
+
+    DecoratedBox quoteOf(String text) => tester.widget<DecoratedBox>(
+          find.ancestor(
+            of: find.text(text, findRichText: true),
+            matching: find.byWidgetPredicate((widget) =>
+                widget is DecoratedBox &&
+                widget.decoration is BoxDecoration &&
+                (widget.decoration as BoxDecoration).border
+                    is BorderDirectional),
+          ),
+        );
+
+    final firstQuote = quoteOf('第一段引用');
+    expect(quoteOf('第二段引用'), same(firstQuote));
+    expect(quoteOf('第三段引用'), same(firstQuote));
+    expect(quoteOf('独立引用'), isNot(same(firstQuote)));
+    expect(find.text('> 代码原文', findRichText: true), findsOneWidget);
+  });
+
+  testWidgets('富文本收发气泡的引用和列表对齐普通消息的左右留白', (tester) async {
+    const source = '普通段落\n\n> 引用内容\n\n9. 第一项\n10. 第二项\n\n- 无序项';
+    const colors = AppNormalColorScheme();
+    final message = MessageInfo(
+      messageType: MessageType.custom,
+      messagePayload: CustomMessagePayload(
+        customData:
+            const RichContentMessage([RichTextBlock(source)]).toCustomData(),
+      ),
+    );
+    for (final isSelf in [false, true]) {
+      final plainBubbleKey = GlobalKey();
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextMessageWidget(
+                bubbleKey: plainBubbleKey,
+                message: MessageInfo(
+                  messageType: MessageType.text,
+                  messagePayload: TextMessagePayload(text: '普通消息'),
+                ),
+                isSelf: isSelf,
+                maxWidth: 400,
+                config: const ChatMessageListConfig(),
+              ),
+              CustomMessageWidget(
+                message: message,
+                isSelf: isSelf,
+                maxWidth: 400,
+                config: const ChatMessageListConfig(),
+              ),
+            ],
+          ),
+        ),
+      ));
+
+      final quoteBox = find.ancestor(
+        of: find.text('引用内容', findRichText: true),
+        matching: find.byWidgetPredicate((widget) =>
+            widget is DecoratedBox &&
+            widget.decoration is BoxDecoration &&
+            (widget.decoration as BoxDecoration).border != null),
+      );
+      final quote = tester.widget<DecoratedBox>(quoteBox);
+      final quoteDecoration = quote.decoration as BoxDecoration;
+      expect(quoteDecoration.color, isNull);
+      expect(quoteDecoration.border, isA<BorderDirectional>());
+      final border = quoteDecoration.border! as BorderDirectional;
+      expect(border.start.width, greaterThan(0));
+      expect(border.start.color, colors.textTertiary);
+      expect(border.top, BorderSide.none);
+      expect(border.end, BorderSide.none);
+      expect(border.bottom, BorderSide.none);
+
+      final plainPadding = tester.widget<Container>(find.byKey(plainBubbleKey))
+          .padding!
+          .resolve(TextDirection.ltr);
+      final richBubble = tester.getRect(find.byWidgetPredicate(
+          (widget) => widget is Container && widget.child is RichContentBody));
+      final richBody = tester.getRect(find.byType(RichContentBody));
+      expect(richBubble.right - richBody.right, plainPadding.right);
+      expect(tester.getTopLeft(quoteBox).dx - richBubble.left, plainPadding.left);
+      expect((quote.child as Padding).padding.resolve(TextDirection.ltr).right,
+          0);
+      for (final (marker, label) in [
+        ('9.', '第一项'),
+        ('10.', '第二项'),
+        ('•', '无序项'),
+      ]) {
+        final bullet = find.byWidgetPredicate(
+            (widget) => widget is Text && widget.data?.trimRight() == marker);
+        final text = tester.widget<Text>(bullet);
+        expect(text.style?.color, colors.chatLink);
+        expect(text.style?.fontSize,
+            Theme.of(tester.element(bullet)).textTheme.bodyMedium?.fontSize);
+        expect(tester.getTopLeft(bullet).dx - richBubble.left, plainPadding.left);
+        expect(text.textAlign, TextAlign.start);
+
+        final markerText = tester.widget<RichText>(find.descendant(
+          of: bullet,
+          matching: find.byType(RichText),
+        ));
+        final prefix = TextPainter(
+          text: TextSpan(text: '$marker ', style: markerText.text.style),
+          textDirection: TextDirection.ltr,
+          textScaler: markerText.textScaler,
+        )..layout();
+        final prefixWidth = prefix.width;
+        prefix.dispose();
+        final labelStart =
+            tester.getTopLeft(find.text(label, findRichText: true));
+        expect(labelStart.dx - tester.getTopLeft(bullet).dx,
+            closeTo(prefixWidth, .01), reason: '$marker $label');
+      }
+      expect(tester.takeException(), isNull);
+    }
+  });
+
+  testWidgets('引用内的嵌套列表紧贴标记，正文可在窄气泡内换行', (tester) async {
+    const nestedText = '嵌套列表内容较长，需要在窄气泡里面分成多行显示';
+    await tester.pumpWidget(const MaterialApp(
+      home: Scaffold(
+        body: Align(
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: 220,
+            child: RichContentMarkdown(
+              data: '> 12. 外层列表\n>     - $nestedText',
+              textStyle: TextStyle(fontSize: 14),
+              useChatBubbleStyle: true,
+              preserveParagraphWhitespace: true,
+            ),
+          ),
+        ),
+      ),
+    ));
+
+    final parent = find.text('外层列表', findRichText: true);
+    final marker = find.text('• ');
+    final body = find.text(nestedText, findRichText: true);
+    expect(tester.getTopLeft(marker).dx, tester.getTopLeft(parent).dx);
+    expect(tester.getTopLeft(body).dx, tester.getTopRight(marker).dx);
+    expect(
+      tester.getSize(body).height,
+      greaterThan(tester.getSize(parent).height),
+    );
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('富文本收发两侧的四个气泡角均使用聊天页配置的圆角', (tester) async {
     const url = 'https://example.com';
     final message = MessageInfo(

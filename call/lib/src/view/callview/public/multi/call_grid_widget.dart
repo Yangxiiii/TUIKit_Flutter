@@ -9,6 +9,7 @@ import '../hint/timer_widget.dart';
 import '../participant/call_video_view.dart';
 import 'group_camera_capability.dart';
 import 'group_call_controls.dart';
+import 'group_call_hangup_dialog.dart';
 import 'group_call_recording_action.dart';
 import 'group_call_scene.dart';
 import 'group_call_member.dart';
@@ -179,6 +180,7 @@ class _CallGridWidgetState extends State<CallGridWidget> {
         selfId: self.id,
         incoming: incoming,
         connecting: connecting,
+        ended: ended,
         showMemberOrganizations:
             !ended &&
             inviterId == self.id &&
@@ -196,7 +198,6 @@ class _CallGridWidgetState extends State<CallGridWidget> {
                 groupCallId: id == self.id ? call.callId : null,
               )
             : const SizedBox.shrink(),
-        onRetry: !ended && call.callId.isNotEmpty ? _invite : null,
         controls: GroupCallControls(
           video: call.mediaType == CallMediaType.video,
           incoming: incoming,
@@ -310,23 +311,30 @@ class _CallGridWidgetState extends State<CallGridWidget> {
       return;
     }
     _ending = true;
-    final callId = CallStore.shared.state.activeCall.value.callId;
+    final call = CallStore.shared.state.activeCall.value;
     try {
       if (connected) {
-        final confirmed = await AppDialog.showAlert(
-          title: '是否挂断当前通话？',
-          content: '挂断后，仍在进行中的通话可以重新加入；已结束的通话需重新发起。',
-          confirmText: '挂断',
-          cancelText: '取消',
-          semanticsIdentifier: 'call.group.hangupConfirm',
-          theme: Theme.of(context),
-        );
-        if (confirmed != true) return;
+        // 群聊使用统一的退出提示，临时多人仍使用原确认文案。
+        final chatGroup = call.chatGroupId.isNotEmpty ||
+            GlobalState.instance.groupCall.value?.groupId.isNotEmpty == true;
+        final confirmation = chatGroup
+            ? confirmGroupCallHangup(context)
+            : AppDialog.showAlert(
+                title: '是否挂断当前通话？',
+                content: '挂断后，仍在进行中的通话可以重新加入；已结束的通话需重新发起。',
+                confirmText: '挂断',
+                cancelText: '取消',
+                semanticsIdentifier: 'call.group.hangupConfirm',
+                theme: Theme.of(context),
+              );
+        if (await confirmation != true) return;
       }
       if (!mounted ||
-          CallStore.shared.state.activeCall.value.callId != callId) {
+          CallStore.shared.state.activeCall.value.callId != call.callId ||
+          GlobalState.instance.groupCall.value?.ended == true) {
         return;
       }
+      // 在原场次中执行既有拒接或离开操作，主持交接由 CallManager 处理。
       if (incoming) {
         await CallManager.instance.reject();
       } else {

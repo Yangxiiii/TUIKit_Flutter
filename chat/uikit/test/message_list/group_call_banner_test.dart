@@ -5,6 +5,7 @@ import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/call_ui_extension.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/calling_message_data_provider.dart';
@@ -127,7 +128,65 @@ void main() {
         isA<SizedBox>());
   });
 
-  testWidgets('单行横幅区分跨端接听，本机接通后可返回同一场次', (tester) async {
+  testWidgets('主叫或其他已入会成员离场后仍可加入原场次', (tester) async {
+    final store = _CallStore();
+    final login = _LoginStore('former');
+    final device = ValueNotifier(const CallMessageDeviceState());
+    final observer = _JoinObserver();
+    TUIEventBus.shared.subscribe('call.startJoin', null, observer);
+    Widget banner({String groupId = 'group', String callId = 'call-1'}) =>
+        _host(JoinInGroupCallWidget(
+          userIDs: const ['remaining-a', 'remaining-b'],
+          mediaType: CallMediaType.video,
+          groupId: groupId,
+          callId: callId,
+          callStore: defaultTargetPlatform == TargetPlatform.ohos ? null : store,
+          loginStore: login,
+          deviceState: device,
+          memberNameLoader: (_, __) async => '在席成员',
+        ));
+    try {
+      await tester.pumpWidget(banner());
+      await tester.pumpAndSettle();
+      expect(find.text('立即加入'), findsNothing);
+
+      device.value = const CallMessageDeviceState(
+        joinedGroupCalls: {'call-1': (groupId: 'group', accountId: 'former')},
+      );
+      await tester.pump();
+      expect(find.text('立即加入'), findsOneWidget);
+      await tester.tap(find.bySemanticsIdentifier('tim.groupCallBanner.action'));
+      expect(observer.calls, ['call-1']);
+      expect(observer.mediaTypes, [CallMediaType.video]);
+      expect(observer.activeParticipantAccounts, [null]);
+
+      final priorAction =
+          tester.widget<FilledButton>(find.byType(FilledButton)).onPressed!;
+      login.account = 'never-joined';
+      priorAction();
+      await tester.pump();
+      expect(find.text('立即加入'), findsNothing);
+      expect(observer.calls, ['call-1']);
+      login.account = 'former';
+      await tester.pumpWidget(banner(callId: 'another-call'));
+      expect(find.text('立即加入'), findsNothing);
+      await tester.pumpWidget(banner(groupId: 'another-group'));
+      expect(find.text('立即加入'), findsNothing);
+    } finally {
+      TUIEventBus.shared.unsubscribe('call.startJoin', null, observer);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 500));
+      device.dispose();
+      store.dispose();
+      login.dispose();
+    }
+  }, variant: const TargetPlatformVariant({
+    TargetPlatform.android,
+    TargetPlatform.iOS,
+    TargetPlatform.ohos,
+  }));
+
+  testWidgets('单行横幅在跨端和本机接通后均显示只读已加入', (tester) async {
     final store = _CallStore();
     final login = _LoginStore('a');
     final observer = _JoinObserver();
@@ -146,7 +205,8 @@ void main() {
       expect(tester.getSize(find.byType(JoinInGroupCallWidget)),
           const Size(374, 60));
       expect(find.text('杨洋阳（一只羊）等2人正在语音通话'), findsOneWidget);
-      expect(find.text('已在其它设备接听'), findsOneWidget);
+      expect(find.text('已加入'), findsOneWidget);
+      expect(find.byType(TextButton), findsNothing);
       expect(find.text('立即加入'), findsNothing);
       expect(find.byType(Image), findsNothing);
       expect(find.byIcon(AppIcons.close), findsNothing);
@@ -155,19 +215,17 @@ void main() {
       store.state.selfInfo.value = _Participant(CallParticipantStatus.accept);
       store.state.activeCall.value = _CallInfo('other-call');
       await tester.pump();
-      expect(find.text('已在其它设备接听'), findsOneWidget);
+      expect(find.text('已加入'), findsOneWidget);
       store.state.activeCall.value = _CallInfo('call-1');
       await tester.pump();
       expect(find.text('已加入'), findsOneWidget);
       await tester.tap(find.text('已加入'));
-      expect(observer.calls, ['call-1']);
-      expect(observer.mediaTypes, [CallMediaType.audio]);
-      expect(observer.activeParticipantAccounts, ['a']);
+      expect(observer.calls, isEmpty);
 
       // SDK 结束后可保留 activeCall，必须同时核对本端成员状态。
       store.state.selfInfo.value = _Participant(CallParticipantStatus.none);
       await tester.pump();
-      expect(find.text('已在其它设备接听'), findsOneWidget);
+      expect(find.text('已加入'), findsOneWidget);
       expect(tester.takeException(), isNull);
     } finally {
       TUIEventBus.shared.unsubscribe('call.startJoin', null, observer);
@@ -209,6 +267,72 @@ void main() {
     login.dispose();
   });
 
+  testWidgets('群名单已含被叫但本机仍振铃时可以接听同场邀请', (tester) async {
+    final login = _LoginStore('b');
+    final store = _CallStore();
+    final device = ValueNotifier(const CallMessageDeviceState(
+      localGroupBanner: (
+        groupId: 'group',
+        callId: 'call-1',
+        accountId: 'b',
+        callerId: 'a',
+        mediaType: CallMediaType.audio,
+        joined: false,
+      ),
+      groupAcceptedElsewhere: {'old-call': 'b', 'call-1': 'other-account'},
+    ));
+    final observer = _JoinObserver();
+    TUIEventBus.shared.subscribe('call.startJoin', null, observer);
+    try {
+      await tester.pumpWidget(_host(JoinInGroupCallWidget(
+        userIDs: const ['a', 'b'],
+        mediaType: CallMediaType.audio,
+        groupId: 'group',
+        callId: 'call-1',
+        callStore: defaultTargetPlatform == TargetPlatform.ohos ? null : store,
+        loginStore: login,
+        deviceState: device,
+        memberNameLoader: (_, __) async => '甲',
+      )));
+      await tester.pumpAndSettle();
+      final join = find.text('立即加入');
+      expect(join, findsOneWidget);
+      expect(find.text('已加入'), findsNothing);
+      await tester.tap(join);
+      expect(observer.calls, ['call-1']);
+      if (defaultTargetPlatform != TargetPlatform.ohos) {
+        // Flutter 引擎的等待状态可能先于本地横幅快照。
+        store.state.activeCall.value = _CallInfo('call-1', inviterId: 'a');
+        store.state.selfInfo.value =
+            _Participant(CallParticipantStatus.waiting, id: 'b');
+        final previous = device.value;
+        device.value = const CallMessageDeviceState();
+        await tester.pump();
+        expect(join, findsOneWidget);
+        device.value = previous;
+      }
+      // 同账号、同场的跨端接听回调到达后，即使旧快照仍显示振铃也撤下按钮。
+      device.value = CallMessageDeviceState(
+        localGroupBanner: device.value.localGroupBanner,
+        groupAcceptedElsewhere: const {'call-1': 'b'},
+      );
+      await tester.pump();
+      expect(join, findsNothing);
+      expect(find.text('已加入'), findsOneWidget);
+    } finally {
+      TUIEventBus.shared.unsubscribe('call.startJoin', null, observer);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 500));
+      device.dispose();
+      store.dispose();
+      login.dispose();
+    }
+  }, variant: const TargetPlatformVariant({
+    TargetPlatform.android,
+    TargetPlatform.iOS,
+    TargetPlatform.ohos,
+  }));
+
   testWidgets('鸿蒙未受邀成员看不到横幅，同账号收到本场邀请后才可加入', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.ohos;
     final login = _LoginStore('guest');
@@ -236,9 +360,17 @@ void main() {
       await tester.tap(find.text('立即加入'));
       expect(observer.calls, ['call-1']);
       expect(observer.mediaTypes, [CallMediaType.audio]);
+      // 已确认跨设备接听时，旧的群名单还没有该成员也应立刻禁用。
+      device.value = const CallMessageDeviceState(
+        invitedAccounts: {'call-1': 'guest'},
+        groupAcceptedElsewhere: {'call-1': 'guest'},
+      );
+      await tester.pump();
+      expect(find.text('已加入'), findsOneWidget);
+      expect(find.text('立即加入'), findsNothing);
       login.account = 'a';
       await tester.pumpAndSettle();
-      expect(find.text('已在其它设备接听'), findsOneWidget);
+      expect(find.text('已加入'), findsOneWidget);
       device.value = const CallMessageDeviceState(connectedCallId: 'call-1');
       await tester.pump();
       expect(find.text('已加入'), findsOneWidget);
@@ -251,7 +383,7 @@ void main() {
     }
   });
 
-  testWidgets('未参会成员可加入同一场次，已接通后可返回，退出登录后隐藏', (tester) async {
+  testWidgets('未参会成员可加入，已接通后只读，退出登录后隐藏', (tester) async {
     final store = _CallStore();
     final login = _LoginStore('guest');
     final device = ValueNotifier(
@@ -281,6 +413,8 @@ void main() {
       await tester.pump();
       expect(summary, findsOneWidget);
       expect(action, findsOneWidget);
+      final staleAction =
+          tester.widget<FilledButton>(find.byType(FilledButton)).onPressed!;
       await tester.tap(find.text('立即加入'));
       expect(observer.calls, ['call-1']);
       expect(observer.mediaTypes, [CallMediaType.video]);
@@ -290,16 +424,19 @@ void main() {
           _Participant(CallParticipantStatus.accept, id: 'guest');
       await tester.pump();
       expect(find.text('已加入'), findsOneWidget);
+      final joined = find.bySemanticsIdentifier('tim.groupCallBanner.status');
+      expect(joined, findsOneWidget);
+      expect(tester.getSemantics(joined).getSemanticsData().hasAction(
+          SemanticsAction.tap), isFalse);
       await tester.tap(find.text('已加入'));
-      expect(observer.calls, ['call-1', 'call-1']);
-      final staleAction =
-          tester.widget<TextButton>(find.byType(TextButton)).onPressed!;
+      staleAction();
+      expect(observer.calls, ['call-1']);
 
       // 切换账号后，旧按钮不能用新账号发起请求。
       login.account = 'other-account';
       staleAction();
       await tester.pump();
-      expect(observer.calls, ['call-1', 'call-1']);
+      expect(observer.calls, ['call-1']);
       expect(summary, findsNothing);
       expect(find.text('立即加入'), findsNothing);
       login.account = 'guest';
@@ -315,7 +452,7 @@ void main() {
       login.account = null;
       lastAction();
       await tester.pump();
-      expect(observer.calls, ['call-1', 'call-1']);
+      expect(observer.calls, ['call-1']);
       expect(summary, findsNothing);
       expect(action, findsNothing);
     } finally {
@@ -335,9 +472,12 @@ Widget _host(Widget child) => MaterialApp(
     );
 
 final class _CallInfo extends Fake implements CallInfo {
-  _CallInfo(this.callId);
+  _CallInfo(this.callId, {this.inviterId = 'a'});
   @override
   final String callId;
+
+  @override
+  final String inviterId;
 }
 
 final class _Participant extends Fake implements CallParticipantInfo {

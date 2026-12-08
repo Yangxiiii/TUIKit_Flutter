@@ -100,6 +100,9 @@ class MessageInput extends StatefulWidget {
   /// 宿主配置的可见能力、附件上传器和统一操作守卫。
   final MessageInputConfigProtocol config;
 
+  /// 文件预览沿用消息列表提供的类型图标。
+  final ChatFileIconBuilder? fileIconBuilder;
+
   /// 离线时渲染原输入栏并阻止操作，无需初始化 IM 输入或草稿状态。
   final bool readOnly;
 
@@ -126,6 +129,7 @@ class MessageInput extends StatefulWidget {
     required this.conversationID,
     this.conversationDisplayName,
     this.config = const ChatMessageInputConfig(),
+    this.fileIconBuilder,
     this.readOnly = false,
     this.connectionUnavailable = false,
     this.sendMuted = false,
@@ -554,6 +558,11 @@ class MessageInputState extends State<MessageInput>
           .where((mention) => mention.endIndex <= insertion.length)
           .toList(),
     );
+    if (rich != null) {
+      // 粘贴立即生效，媒体信息返回后通过现有草稿流程更新仍在正文中的附件。
+      refreshPastedVideoMetadata(
+          insertion, _inlineRichContentAttachments, _mediaPreparation.publish);
+    }
   }
 
   /// 将撤回原文加入普通草稿；已有内容保留在前，避免静默覆盖用户输入。
@@ -563,18 +572,28 @@ class MessageInputState extends State<MessageInput>
     if (rich == null && recalled.text == null) return;
     collapseAllPanels();
     if (rich == null && !_inlineRichContentEnabled) {
-      // 纯文本保留当前草稿；富文本分支随后按原模型恢复附件和顺序。
+      // 纯文本原样追加；保留已有提及，并按草稿前缀偏移本次恢复的提及。
       final existing = _textEditingController.text;
-      final value = '${existing.isEmpty ? '' : '$existing\n'}${recalled.text!}';
+      final prefix = existing.isEmpty ? '' : '$existing\n';
+      final value = '$prefix${recalled.text!}';
+      for (final mention in recalled.textMentions) {
+        _textEditingController.addMention(
+            mention.copyWith(startIndex: prefix.length + mention.startIndex));
+      }
+      _textEditingController.isInternalUpdate = true;
       _textEditingController.value = TextEditingValue(
         text: value,
         selection: TextSelection.collapsed(offset: value.length),
       );
+      _textEditingController.isInternalUpdate = false;
     } else {
       final existing = _buildInlineRichContentDraft();
       final incoming = rich ??
           RichContentDraft(
-            blocks: [RichContentDraftTextBlock(0, recalled.text!)],
+            blocks: [
+              RichContentDraftTextBlock(0, recalled.text!,
+                  mentions: recalled.textMentions),
+            ],
           );
       final hasDraftTitle = existing.title.trim().isNotEmpty;
       final combined = [
@@ -591,7 +610,8 @@ class MessageInputState extends State<MessageInput>
       for (var i = 0; i < combined.length; i++) {
         final block = combined[i];
         blocks.add(switch (block) {
-          RichContentDraftTextBlock b => RichContentDraftTextBlock(i, b.text),
+          RichContentDraftTextBlock b =>
+            RichContentDraftTextBlock(i, b.text, mentions: b.mentions),
           RichContentDraftAttachmentBlock b => RichContentDraftAttachmentBlock(
               i,
               attachment: b.attachment,
@@ -1434,6 +1454,7 @@ class MessageInputState extends State<MessageInput>
             videoPlayIcon: widget.config.videoPlayIcon,
             imageLoadingPlaceholder: widget.config.imageLoadingPlaceholder,
             videoLoadingPlaceholder: widget.config.videoLoadingPlaceholder,
+            fileIconBuilder: widget.fileIconBuilder,
             onSend: _sendRichContentDraft,
             // 正文键入与工具栏遵守同一群聊提及开关。
             mentionPicker: _isGroupChat && widget.config.enableMention
@@ -3953,6 +3974,7 @@ class MessageInputState extends State<MessageInput>
       keyboardMode: _inlineKeyboardMode,
       inputFormatter: _messageInputFormatter,
       inlineAttachments: _inlineRichContentAttachments,
+      fileIconBuilder: widget.fileIconBuilder,
       videoPlayIcon: widget.config.videoPlayIcon,
       imageLoadingPlaceholder: widget.config.imageLoadingPlaceholder,
       videoLoadingPlaceholder: widget.config.videoLoadingPlaceholder,
@@ -4067,6 +4089,9 @@ class _MentionTextField extends StatefulWidget {
   /// 编辑态令牌对应的附件，用于按真实图片高度布局正文。
   final Map<int, RichContentDraftAttachmentBlock> inlineAttachments;
 
+  /// 普通输入和展开正文共用的文件类型图标。
+  final ChatFileIconBuilder? fileIconBuilder;
+
   /// 与展开编辑器共用的宿主播放图标。
   final ImageProvider? videoPlayIcon;
 
@@ -4089,6 +4114,7 @@ class _MentionTextField extends StatefulWidget {
     this.onExpand,
     this.inputFormatter,
     this.inlineAttachments = const {},
+    this.fileIconBuilder,
     this.videoPlayIcon,
     this.imageLoadingPlaceholder,
     this.videoLoadingPlaceholder,
@@ -4296,6 +4322,7 @@ class _MentionTextFieldState extends State<_MentionTextField> {
                                   widget.imageLoadingPlaceholder,
                               videoLoadingPlaceholder:
                                   widget.videoLoadingPlaceholder,
+                              fileIconBuilder: widget.fileIconBuilder,
                               attachments: widget.inlineAttachments,
                               mentionRanges: widget.controller.mentionEnds,
                               maxImageWidth: maxImageWidth,

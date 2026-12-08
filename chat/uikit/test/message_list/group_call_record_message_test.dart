@@ -46,7 +46,7 @@ MessageInfo _message(String id, String reporter,
   return MessageInfo(
       msgID: id,
       from: MessageSenderInfo(userID: sender ?? reporter),
-      to: group.isEmpty ? 'peer' : group,
+      to: group.isEmpty ? data.calleeId : group,
       status: MessageStatus.sendSuccess,
       conversationType:
           group.isEmpty ? ConversationType.c2c : ConversationType.group,
@@ -56,6 +56,36 @@ MessageInfo _message(String id, String reporter,
 }
 
 void main() {
+  test('可信同场个人或定向参会历史可以恢复群通话重入资格', () {
+    bool canRejoin(List<MessageInfo> messages,
+            {String viewer = 'peer', String group = 'group', String call = 'call'}) =>
+        GroupCallRecordMessage.hasJoinedGroupCall(messages,
+            viewerId: viewer, groupId: group, callId: call);
+    final own = _message('own', 'peer', group: 'group', seconds: 0);
+    final attendance = _message('attendance', 'caller',
+        group: 'group', attendee: 'peer', participantIds: ['caller', 'peer'],
+        outcome: GroupCallRecordOutcome.joined, seconds: 0);
+    final invitation = _message('start', 'caller', group: 'group',
+        attemptId: 'attempt', outcome: GroupCallRecordOutcome.started);
+    final missed = _message('missed', 'peer', group: 'group',
+        outcome: GroupCallRecordOutcome.unanswered, seconds: 0);
+    final interruptedBeforeJoin = _message('interrupted', 'peer', group: 'group',
+        outcome: GroupCallRecordOutcome.interrupted, seconds: 0);
+    final invalidSender = _message('other', 'peer', group: 'group', sender: 'third');
+    final local = _message('local', 'peer', group: 'group', caller: '',
+        participantIds: ['peer'], outcome: GroupCallRecordOutcome.interrupted, seconds: 0)
+      ..status = MessageStatus.localImported
+      ..isSentBySelf = true;
+
+    expect(canRejoin([own]), isTrue);
+    expect(canRejoin([attendance]), isTrue);
+    expect(canRejoin([local]), isTrue);
+    expect(canRejoin([invitation, missed, interruptedBeforeJoin, invalidSender]), isFalse);
+    expect(canRejoin([own], call: 'old-call'), isFalse);
+    expect(canRejoin([own], group: 'other-group'), isFalse);
+    expect(canRejoin([attendance], viewer: 'third'), isFalse);
+  });
+
   test('主叫定向的中途参会记录在同一气泡展示接通和累计时长', () {
     final joined = _message('attendance', 'caller',
         group: 'group',
@@ -172,6 +202,137 @@ void main() {
         GroupCallRecordMessage.visibleMessages([own1, text, own2], 'peer')
             .map((message) => message.msgID),
         ['text', 'own-2']);
+  });
+
+  test('临时多人被叫逐一离场时，主叫按单聊显示各自时长', () {
+    const attempt = 'same-attempt';
+    const completed = GroupCallRecordOutcome.completed;
+    const interrupted = GroupCallRecordOutcome.interrupted;
+    for (final (callee, seconds, outcome, label) in [
+      ('peer', 12, completed, '通话时长 00:12'),
+      ('third', 27, interrupted, '通话中断 00:27'),
+    ]) {
+      final start = _message('start', 'caller',
+          attendee: callee,
+          participantIds: ['caller', callee],
+          attemptId: attempt,
+          outcome: GroupCallRecordOutcome.started);
+      final personal = _message('personal', callee,
+          attendee: callee,
+          attemptId: attempt,
+          seconds: seconds,
+          outcome: outcome);
+      final end = _message('room-end', 'caller',
+          attendee: callee,
+          attemptId: attempt,
+          revision: 9,
+          seconds: 40);
+      final rejoined = _message('personal-2', callee,
+          attendee: callee,
+          attemptId: attempt,
+          revision: 2,
+          seconds: seconds + 5,
+          outcome: outcome);
+
+      // 首位离场时整场结果尚未到达，原发起气泡已经由该成员的终态替换。
+      expect(
+          GroupCallRecordMessage.visibleMessages([start, personal], 'caller'),
+          [personal]);
+      final record = GroupCallRecordMessage.fromMessage(personal, 'caller')!;
+      expect(GroupCallRecordMessage.content(record, 'caller'), label);
+      expect(GroupCallRecordMessage.content(record, callee), label);
+      final otherCallee = callee == 'peer' ? 'third' : 'peer';
+      expect(GroupCallRecordMessage.fromMessage(personal, otherCallee), isNull);
+      expect(GroupCallRecordMessage.fromMessage(personal, 'outsider'), isNull);
+      // 主叫稍后挂断或历史乱序时，整场时长不能覆盖已收到的个人结果。
+      expect(
+          GroupCallRecordMessage.visibleMessages(
+              [end, start, personal], 'caller'),
+          [personal]);
+      expect(
+          GroupCallRecordMessage.visibleMessages(
+              [personal, start, end], 'caller'),
+          [personal]);
+      expect(GroupCallRecordMessage.visibleMessages([start, end], 'caller'),
+          [end]);
+      expect(
+          GroupCallRecordMessage.visibleMessages(
+              [rejoined, end, personal, start], 'caller'),
+          [rejoined]);
+    }
+  });
+
+  testWidgets('同一临时多人请求的主叫气泡和摘要按被叫分别显示接听', (tester) async {
+    late BuildContext context;
+    await tester.pumpWidget(MaterialApp(home: Builder(builder: (value) {
+      context = value;
+      return const SizedBox();
+    })));
+    const attempt = 'shared-request';
+    for (final peer in ['peer', 'third']) {
+      final current = _message('current', 'caller',
+          attendee: peer,
+          participantIds: ['caller', peer],
+          attemptId: attempt,
+          outcome: GroupCallRecordOutcome.started);
+      final legacy = MessageInfo(
+        msgID: 'legacy',
+        from: MessageSenderInfo(userID: 'caller'),
+        to: peer,
+        status: MessageStatus.sendSuccess,
+        conversationType: ConversationType.c2c,
+        messageType: MessageType.custom,
+        messagePayload: CustomMessagePayload(
+          customData: jsonEncode(GroupCallStartData(
+            groupId: '',
+            callerId: 'caller',
+            mediaType: 'video',
+            inviteeIds: [peer],
+            attemptId: attempt,
+          ).toJson()),
+        ),
+      );
+      // 场次接通标识对所有受邀者相同，单独使用它无法确认当前对端。
+      for (final message in [current, legacy]) {
+        final display = CallingMessageDataProvider(message, context,
+            viewerId: 'caller');
+        expect(display.contentForAcceptedAttempt(attempt), '发起通话');
+        expect(display.conversationPreview(attempt), '[视频通话] 发起通话');
+        const device = CallMessageDeviceState(
+          connectedCallId: 'call',
+          connectedAttempt: attempt,
+          outgoingMultiAcceptance: (
+            accountId: 'caller',
+            attemptId: attempt,
+            peerIds: {'peer'},
+          ),
+        );
+        final expected = peer == 'peer' ? '已接听' : '发起通话';
+        expect(display.contentForAcceptedAttempt(attempt, deviceState: device),
+            expected);
+        expect(display.conversationPreview(attempt, device),
+            '[视频通话] $expected');
+        for (final (sender, request) in [
+          ('other-account', attempt),
+          ('caller', 'previous-request'),
+        ]) {
+          expect(
+              display.contentForAcceptedAttempt(attempt,
+                  deviceState: CallMessageDeviceState(
+                    outgoingMultiAcceptance: (
+                      accountId: sender,
+                      attemptId: request,
+                      peerIds: {peer},
+                    ),
+                  )),
+              '发起通话');
+        }
+        // 被叫接通自己的设备时继续使用本机邀请证据。
+        final incoming = CallingMessageDataProvider(message, context,
+            viewerId: peer);
+        expect(incoming.contentForAcceptedAttempt(attempt), '已接听');
+      }
+    }
   });
 
   test('忙线文案一致，中断仅显示本人的累计时长', () {
@@ -382,7 +543,7 @@ void main() {
     }
   });
 
-  testWidgets('另一端实时显示跨设备接听，实际参会和最终时长仍正确展示', (tester) async {
+  testWidgets('仅同场同账号的跨设备证据覆盖参会气泡和摘要', (tester) async {
     final device = ValueNotifier(const CallMessageDeviceState());
     addTearDown(device.dispose);
     final contextKey = GlobalKey();
@@ -416,11 +577,12 @@ void main() {
     );
     await tester.pump();
     expect(find.text('已在其它设备接听'), findsOneWidget);
-    expect(
-      CallingMessageDataProvider(started, contextKey.currentContext!, viewerId: 'peer')
-          .conversationPreview(null, device.value),
-      '已在其它设备接听',
-    );
+    String preview(MessageInfo message) => CallingMessageDataProvider(
+          message,
+          contextKey.currentContext!,
+          viewerId: 'peer',
+        ).conversationPreview(null, device.value);
+    expect(preview(started), '已在其它设备接听');
 
     final joined = _message('attendance', 'caller',
         group: 'group',
@@ -428,12 +590,65 @@ void main() {
         participantIds: ['caller', 'peer'],
         outcome: GroupCallRecordOutcome.joined,
         seconds: 0);
+    device.value = const CallMessageDeviceState();
     await show(joined);
-    expect(find.text('已在其它设备接听'), findsOneWidget);
+    expect(find.text('已接听'), findsOneWidget);
+    expect(preview(joined), '已接听');
     device.value = const CallMessageDeviceState(connectedCallId: 'call');
     await tester.pump();
     expect(find.text('已接听'), findsOneWidget);
+    device.value = const CallMessageDeviceState();
+    await tester.pump();
+    expect(find.text('已接听'), findsOneWidget);
 
+    device.value = const CallMessageDeviceState(
+      connectedCallId: 'different-call',
+      groupAcceptedElsewhere: {'call': 'different-account', 'old-call': 'peer'},
+    );
+    await tester.pump();
+    expect(find.text('已接听'), findsOneWidget);
+    device.value = const CallMessageDeviceState(
+      groupAcceptedElsewhere: {'call': 'peer'},
+    );
+    await tester.pump();
+    expect(find.text('已在其它设备接听'), findsOneWidget);
+    expect(preview(joined), '已在其它设备接听');
+    device.value = const CallMessageDeviceState(
+      connectedCallId: 'call',
+      groupAcceptedElsewhere: {'call': 'peer'},
+    );
+    await tester.pump();
+    expect(find.text('已接听'), findsOneWidget);
+
+    final historicalHandoff = _message('old-handoff', 'peer',
+        group: 'group',
+        outcome: GroupCallRecordOutcome.otherDeviceAccepted,
+        seconds: 0);
+    device.value = const CallMessageDeviceState();
+    await show(historicalHandoff);
+    expect(find.text('已在其它设备接听'), findsOneWidget);
+    const localBanner = (
+      groupId: 'group',
+      callId: 'call',
+      accountId: 'peer',
+      callerId: 'caller',
+      mediaType: CallMediaType.video,
+      joined: true,
+    );
+    device.value = CallMessageDeviceState(localGroupBanner: localBanner);
+    await tester.pump();
+    expect(find.text('已接听'), findsOneWidget);
+    expect(preview(historicalHandoff), '已接听');
+    device.value = const CallMessageDeviceState(
+      connectedCallId: 'call',
+      invitedAccounts: {'call': 'other-account'},
+    );
+    await tester.pump();
+    expect(find.text('已在其它设备接听'), findsOneWidget);
+
+    device.value = const CallMessageDeviceState(
+      groupAcceptedElsewhere: {'call': 'peer'},
+    );
     await show(_message('attendance', 'caller',
         group: 'group',
         attendee: 'peer',

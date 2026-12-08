@@ -92,6 +92,9 @@ class ConversationItem extends StatefulWidget {
 
 /// 维护会话摘要解析和按压交互，可见布局允许业务按设计替换。
 class _ConversationItemState extends State<ConversationItem> {
+  /// 会话摘要在各平台使用同一基础字号，保留 UIKit 的字体和字重。
+  static final _subtitleStyle = FontScheme.caption2Regular.copyWith(fontSize: 14);
+
   late AppLocalizedText atomicLocale;
 
   /// 会话行销毁时释放摘要节点，转场重建复用当前消息的语法解析。
@@ -213,6 +216,9 @@ class _ConversationItemState extends State<ConversationItem> {
       // 复用业务精确计数，草稿和@提醒仍由原有摘要解析处理。
       final unreadPrefix = _unreadPrefix();
       final draftIndicator = widget.draftIndicator;
+      final style = _subtitleStyle.copyWith(
+        color: colorsTheme.textColorSecondary,
+      );
 
       return RichText(
         maxLines: 1,
@@ -223,9 +229,7 @@ class _ConversationItemState extends State<ConversationItem> {
             if (unreadPrefix.isNotEmpty)
               TextSpan(
                 text: unreadPrefix,
-                style: FontScheme.caption2Regular.copyWith(
-                  color: colorsTheme.textColorSecondary,
-                ),
+                style: style,
               ),
             // 草稿标记和摘要共用单行省略，避免挤占免打扰图标的位置。
             if (draftIndicator != null)
@@ -236,7 +240,7 @@ class _ConversationItemState extends State<ConversationItem> {
             else
               TextSpan(
                 text: atomicLocale.draft,
-                style: FontScheme.caption2Regular.copyWith(
+                style: _subtitleStyle.copyWith(
                   color: colorsTheme.textColorError,
                 ),
               ),
@@ -244,9 +248,7 @@ class _ConversationItemState extends State<ConversationItem> {
               text: draftIndicator == null
                   ? ' $singleLineDraft'
                   : singleLineDraft,
-              style: FontScheme.caption2Regular.copyWith(
-                color: colorsTheme.textColorSecondary,
-              ),
+              style: style,
             ),
           ],
         ),
@@ -283,7 +285,7 @@ class _ConversationItemState extends State<ConversationItem> {
         (lastMessage == null
             ? null
             : widget.groupCallPreview?.call(lastMessage));
-    final style = FontScheme.caption2Regular.copyWith(
+    final style = _subtitleStyle.copyWith(
       color: colorsTheme.textColorSecondary,
     );
     final richPreview = customPreview == null
@@ -308,12 +310,8 @@ class _ConversationItemState extends State<ConversationItem> {
     final adminNotice = notice?.isGroupAdminChange == true
         ? _adminNoticeText(context, notice!)
         : null;
-    // 欢迎语中的群名是纯文本快照，保留原样供会话摘要展示。
-    final welcomeText =
-        notice?.groupWelcomeParts == null ? null : notice!.textFor(null);
     String replaceText = messagePreview?.content ??
         announcement?.preview ??
-        welcomeText ??
         groupInfo?.text ??
         adminNotice ??
         (richPreview != null
@@ -336,7 +334,7 @@ class _ConversationItemState extends State<ConversationItem> {
     // 回退的摘要可能来自其他人，只有原消息能提供提及操作者。
     final senderMessage = mention == null ? lastMessage : mention.message;
     // 通知正文自带主体时省略 IM 投递账号，抖一抖只显示一次发送人的姓名。
-    final omitSender = welcomeText != null ||
+    final omitSender = notice?.groupWelcomeMemberId != null ||
         groupInfo != null ||
         notice?.isGroupAdminChange == true ||
         notice?.isWindowShake == true;
@@ -386,18 +384,14 @@ class _ConversationItemState extends State<ConversationItem> {
             if (unreadPrefix.isNotEmpty)
               TextSpan(
                 text: unreadPrefix,
-                style: FontScheme.caption2Regular.copyWith(
-                  color: colorsTheme.textColorSecondary,
-                ),
+                style: style,
               ),
             if (senderPrefix.isNotEmpty)
               TextSpan(text: senderPrefix, style: style),
             richPreview ??
                 TextSpan(
                   text: replaceText,
-                  style: FontScheme.caption2Regular.copyWith(
-                    color: colorsTheme.textColorSecondary,
-                  ),
+                  style: style,
                 ),
           ],
         ),
@@ -408,9 +402,7 @@ class _ConversationItemState extends State<ConversationItem> {
 
     return Text(
       displayText,
-      style: FontScheme.caption2Regular.copyWith(
-        color: colorsTheme.textColorSecondary,
-      ),
+      style: style,
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
     );
@@ -445,12 +437,12 @@ class _ConversationItemState extends State<ConversationItem> {
       if (atAll.isNotEmpty)
         TextSpan(
           text: atAll,
-          style: FontScheme.caption2Regular.copyWith(color: colors.chatMention),
+          style: _subtitleStyle.copyWith(color: colors.chatMention),
         ),
       if (atMeStart >= 0)
         TextSpan(
           text: prefix.substring(atMeStart),
-          style: FontScheme.caption2Regular.copyWith(color: colors.danger),
+          style: _subtitleStyle.copyWith(color: colors.danger),
         ),
     ];
   }

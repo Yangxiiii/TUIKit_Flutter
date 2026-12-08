@@ -379,6 +379,16 @@ class MessageUtil {
           return localizations.messageTypeCustom;
         }
         final notice = ConversationNotice.fromMessage(messageInfo);
+        if (notice?.groupWelcomeMemberId case final memberId?) {
+          // 离线时优先使用宿主账号；身份未知时只提示有成员入群。
+          final scope = AppUserAvatarScope.maybeOf(context);
+          final accountId = scope == null
+              ? LoginStore.shared.loginState.loginUserInfo?.userID
+              : scope.accountId;
+          return accountId == memberId
+              ? localizations.groupJoinedBySelf
+              : localizations.groupJoinedByAnother;
+        }
         if (notice != null) return conversationNoticeText(notice);
         final announcement = OaAnnouncementMessage.fromMessage(messageInfo);
         if (announcement != null) return announcement.preview;

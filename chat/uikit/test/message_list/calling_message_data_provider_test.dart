@@ -9,6 +9,91 @@ import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
 
 void main() {
+  testWidgets('双端接听和拒绝只覆盖同场被叫的气泡与摘要', (tester) async {
+    late BuildContext context;
+    await tester.pumpWidget(MaterialApp(home: Builder(builder: (value) {
+      context = value;
+      return const SizedBox.shrink();
+    })));
+    const device = CallMessageDeviceState(directResults: {
+      'accepted': (
+        accountId: 'callee',
+        peerId: 'caller',
+        handoff: DirectCallHandoff.accepted,
+      ),
+      'rejected': (
+        accountId: 'callee',
+        peerId: 'caller',
+        handoff: DirectCallHandoff.rejected,
+      ),
+    });
+    CallingMessageDataProvider signal(
+      String id,
+      int action, {
+      String viewer = 'callee',
+      String peer = 'caller',
+      String? declaredId,
+    }) =>
+        CallingMessageDataProvider(
+          MessageInfo(
+            from:
+                MessageSenderInfo(userID: viewer == 'callee' ? 'callee' : peer),
+            to: viewer == 'callee' ? peer : 'callee',
+            isSentBySelf: true,
+            conversationType: ConversationType.c2c,
+            messageType: MessageType.custom,
+            messagePayload: CustomMessagePayload(
+                customData: jsonEncode({
+              'actionType': action,
+              'inviteID': id,
+              'inviter': peer,
+              'inviteeList': ['callee'],
+              'data': {
+                'businessID': 'rtc_call',
+                'call_type': 1,
+                if (action == 1) 'call_end': 9,
+                'data': {
+                  'inviter': peer,
+                  'cmd': action == 1 ? 'hangup' : 'audioCall',
+                  if (declaredId != null) 'call_id': declaredId,
+                },
+              },
+            })),
+          ),
+          context,
+          viewerId: viewer,
+        );
+
+    for (final (id, action, expected) in [
+      ('accepted', 1, '已在其它设备接听'),
+      ('accepted', 3, '已在其它设备接听'),
+      ('rejected', 4, '已在其它设备拒绝'),
+    ]) {
+      final call = signal(id, action);
+      expect(call.usesDeviceState, isTrue);
+      expect(
+          call.contentForAcceptedAttempt(null, deviceState: device), expected);
+      expect(call.conversationPreview(null, device), '[语音通话] $expected');
+    }
+    expect(signal('accepted', 1).conversationPreview(), '[语音通话] 通话时长 00:09');
+    expect(
+        signal('rejected', 4, viewer: 'caller')
+            .conversationPreview(null, device),
+        '[语音通话] 对方已拒绝');
+    expect(
+        signal('rejected', 4, peer: 'different')
+            .conversationPreview(null, device),
+        '[语音通话] 已拒绝');
+    expect(
+        signal('rejected', 4, declaredId: 'different')
+            .conversationPreview(null, device),
+        '[语音通话] 已拒绝');
+    expect(
+        signal('legacy-invite', 4, declaredId: 'rejected')
+            .conversationPreview(null, device),
+        '[语音通话] 已在其它设备拒绝');
+  });
+
   testWidgets('桌面拒接同步到单聊只显示一条，两次来电各保留一条', (tester) async {
     for (final viewer in ['callee', 'caller']) {
       final peer = viewer == 'callee' ? 'caller' : 'callee';
@@ -264,7 +349,7 @@ void main() {
     }
     expect(CallingMessageDataProvider.isSdkGroupCallSignal(direct), isFalse);
     expect(CallingMessageDataProvider(direct, page, viewerId: 'peer').content,
-        '通话时长：00:00');
+        '通话时长 00:00');
   });
 
   testWidgets('离线通话载荷保留媒体、时长与列表摘要，拒绝异常 JSON', (tester) async {
@@ -296,9 +381,9 @@ void main() {
         }));
         final parsed = CallingMessageDataProvider(info, page);
         expect(parsed.isCallingSignal, isTrue);
-        expect(parsed.content, '通话时长：$label');
+        expect(parsed.content, '通话时长 $label');
         expect(
-            MessageUtil.getMessageAbstract(info, page), '$prefix 通话时长：$label');
+            MessageUtil.getMessageAbstract(info, page), '$prefix 通话时长 $label');
       }
     }
     for (final raw in [
@@ -364,8 +449,8 @@ void main() {
               'call_end': 12,
               'data': {'cmd': 'hangup'}
             },
-            '通话时长：00:12',
-            '通话时长：00:12'
+            '通话时长 00:12',
+            '通话时长 00:12'
           ),
           (4, <String, Object?>{}, '对方已拒绝', '已拒绝'),
         ]) {

@@ -55,9 +55,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
   /// 已确认在群的成员头像长按时，向输入栏传递该成员的身份和名称。
   final OnUserLongPress? onUserLongPress;
 
-  /// Callback when call message is clicked in C2C conversation
-  ///
-  /// C2C会话中点击通话消息时的回调
+  /// 普通单聊点击通话记录时，向宿主传递对端和媒体类型用于回拨。
   final OnCallMessageClick? onCallMessageClick;
 
   /// 当前消息允许附加的菜单操作。
@@ -66,7 +64,10 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
   /// 宿主指定的布局、头像、气泡和回执能力。
   final MessageListConfigProtocol config;
 
-  /// 当前列表是否处于多选，仅改变复选框和点击行为，不重建消息气泡。
+  /// 仅用于实时振铃的只读正文，沿用消息行布局并跳过正式消息菜单和回应。
+  final Widget? readOnlyBubble;
+
+  /// 多选时头像列让位给勾选栏，气泡仍保持原来的收发方向。
   final bool isMultiSelectMode;
 
   /// 建群草稿中仅由整行响应勾选，气泡仍可加载在线媒体。
@@ -150,6 +151,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
     this.onCallMessageClick,
     this.customActions = const [],
     required this.config,
+    this.readOnlyBubble,
     this.isMultiSelectMode = false,
     this.selectionOnly = false,
     this.isSelected = false,
@@ -221,7 +223,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
           nickname: self?.nickname);
     }
 
-    // 通话方向跟随发起人，建群草稿沿用消息头像以保留整行勾选。
+    // 通话方向跟随发起人；只有在线单聊才用会话资料补齐旧信令。
     if (isOutgoingCall != null) {
       if (provider.content.isEmpty) {
         return Container();
@@ -237,14 +239,18 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
       }
     }
 
+    return _buildMessageLayout(isSelf, avatarURL, senderName, context);
+  }
+
+  /// 正式消息、异步补齐资料的通话记录和只读预览共用同一行布局。
+  Widget _buildMessageLayout(
+      bool isSelf, String? avatarURL, String senderName, BuildContext context) {
     final messageBubble = _buildMessageBubble(context, isSelf);
 
     if (message.messageType == MessageType.tips ||
         message.status == MessageStatus.revoked ||
         MessageUtil.isSystemStyleCustomMessagePayload(message, context)) {
-      // Check if system messages should be shown
-      //
-      // 检查是否应该显示系统消息
+      // 系统提示不占用头像或勾选栏，仍按宿主配置显示。
       if (!config.isShowSystemMessage) {
         return const SizedBox.shrink();
       }
@@ -285,9 +291,12 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
       Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const OaAnnouncementAvatar(),
-          const SizedBox(width: 8),
+          if (!isMultiSelectMode) ...[
+            const OaAnnouncementAvatar(),
+            const SizedBox(width: 8),
+          ],
           Flexible(
+            key: const ValueKey('messageBody'),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -308,24 +317,42 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
         ],
       );
 
-  /// 多选只增加复选框及点击行为，正文使用稳定键保留气泡状态和定位锚点。
+  /// 多选为同侧消息留出统一勾选栏，使用稳定键保留正文定位锚点。
   Widget _buildSelectableRow(Widget messageRow) {
-    return GestureDetector(
-      onTap: isMultiSelectMode ? onToggleSelection : null,
-      behavior: HitTestBehavior.opaque,
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          if (isMultiSelectMode) ...[
-            MessageCheckbox(isSelected: isSelected, isEnabled: true),
-            const SizedBox(width: 8),
+    final toggle = isMultiSelectMode ? onToggleSelection : null;
+    return Semantics(
+      identifier: toggle != null && message.msgID.isNotEmpty
+          ? 'tim.message.select.${Uri.encodeComponent(message.msgID)}'
+          : null,
+      checked: toggle == null ? null : isSelected,
+      // 保留正文节点的独立标识，勾选动作由整行语义节点提供。
+      explicitChildNodes: toggle != null,
+      onTap: toggle,
+      child: GestureDetector(
+        onTap: toggle,
+        excludeFromSemantics: true,
+        behavior: HitTestBehavior.opaque,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            if (isMultiSelectMode) ...[
+              // 只读通话预览占用相同的栏宽，隐藏勾选框和交互。
+              Visibility(
+                visible: toggle != null,
+                maintainSize: true,
+                maintainState: true,
+                maintainAnimation: true,
+                child: MessageCheckbox(isSelected: isSelected),
+              ),
+              const SizedBox(width: 8),
+            ],
+            Expanded(
+              key: const ValueKey('messageContent'),
+              // 建群草稿仍渲染媒体，勾选统一由整行处理。
+              child: IgnorePointer(ignoring: selectionOnly, child: messageRow),
+            ),
           ],
-          Expanded(
-            key: const ValueKey('messageContent'),
-            // 勾选由整行处理，内层仍渲染媒体但不能打开预览、菜单或重发。
-            child: IgnorePointer(ignoring: selectionOnly, child: messageRow),
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -445,6 +472,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
     );
   }
 
+  /// 用会话资料补齐旧版单聊来电头像和名称，再交回共用布局。
   Widget _buildWithConversationInfo(
       bool isSelf, String? defaultAvatarURL, String defaultSenderName) {
     return FutureBuilder<ConversationInfo?>(
@@ -493,6 +521,12 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
   /// 群聊只在组首显示发送者名称，避免重复昵称撑开连续气泡的间距。
   bool get _showsSenderName => !isGroup || !isContinuation;
 
+  /// 多选收起头像以及为对侧头像保留的空位。
+  bool get _showsLeftAvatar => !isMultiSelectMode && config.isShowLeftAvatar;
+
+  /// 多选时右侧气泡直接对齐列表边距。
+  bool get _showsRightAvatar => !isMultiSelectMode && config.isShowRightAvatar;
+
   /// 单聊媒体卡片的发送提示和回执共用一列，状态切换时保持正文可用宽度。
   Widget? _mediaStatusLane(Widget? indicator,
       {required bool isSelf, required bool beforeBubble}) {
@@ -527,6 +561,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
 
   /// 网络与缓存入口共用同一气泡，表情回应随正文刷新。
   Widget _buildMessageBubble(BuildContext context, bool isSelf) {
+    if (readOnlyBubble case final preview?) return preview;
     final bubble = _withReactionBar(
       context,
       isSelf,
@@ -545,7 +580,8 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
         onAsrBubbleLongPress: onAsrBubbleLongPress,
         translationDisplayManager: translationDisplayManager,
         onTranslationBubbleLongPress: onTranslationBubbleLongPress,
-        onCallMessageClick: onCallMessageClick,
+        // 多选点通话气泡时由消息行切换勾选，退出后恢复回拨。
+        onCallMessageClick: isMultiSelectMode ? null : onCallMessageClick,
         onQuotePreviewTap: onQuotePreviewTap,
         replyQuote: replyQuote,
         mergedMediaMessages: mergedMediaMessages,
@@ -554,39 +590,6 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
     );
     return config.messageContentWrapper?.call(context, message, bubble) ??
         bubble;
-  }
-
-  /// 通话资料异步补齐后仍使用相同菜单回调，删除与聚合规则不随布局路径丢失。
-  Widget _buildMessageLayout(
-      bool isSelf, String? avatarUrl, String senderName, BuildContext context) {
-    final messageBubble = _buildMessageBubble(context, isSelf);
-
-    if (message.messageType == MessageType.tips ||
-        message.status == MessageStatus.revoked ||
-        MessageUtil.isSystemStyleCustomMessagePayload(message, context)) {
-      // Check if system messages should be shown
-      //
-      // 检查是否应该显示系统消息
-      if (!config.isShowSystemMessage) {
-        return const SizedBox.shrink();
-      }
-      return messageBubble;
-    }
-
-    switch (config.alignment) {
-      case AppBuilder.MESSAGE_ALIGNMENT_TWO_SIDED:
-        return _buildTwoSidedLayout(
-            context, messageBubble, isSelf, avatarUrl, senderName);
-      case AppBuilder.MESSAGE_ALIGNMENT_LEFT:
-        return _buildLeftAlignedLayout(
-            context, messageBubble, isSelf, avatarUrl, senderName);
-      case AppBuilder.MESSAGE_ALIGNMENT_RIGHT:
-        return _buildRightAlignedLayout(
-            context, messageBubble, isSelf, avatarUrl, senderName);
-      default:
-        return _buildTwoSidedLayout(
-            context, messageBubble, isSelf, avatarUrl, senderName);
-    }
   }
 
   /// Build the optional attachment widget (ASR / translation bubble) that
@@ -628,7 +631,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
     );
   }
 
-  /// 各种对齐方式共用头像交互。多选时头像仅用于切换消息选择。
+  /// 各种对齐方式共用头像交互，合并详情的头像只读。
   Widget _buildSenderAvatar(
       BuildContext context, String? avatarUrl, String senderName,
       {required bool isSelf}) {
@@ -637,10 +640,9 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
         ? config.onGroupSenderAvatarTap
         : config.onDirectSenderAvatarTap;
     final fallbackTap = isSelf ? null : onUserClick;
-    // 转发详情只读，多选优先勾选消息，普通聊天由宿主打开名片。
-    final tap = switch ((isInMergedDetailView, isMultiSelectMode)) {
-      (true, _) => null,
-      (_, true) => onToggleSelection,
+    // 普通聊天由宿主打开名片，转发详情只展示来源头像。
+    final tap = switch (isInMergedDetailView) {
+      true => null,
       _ when userID.trim().isEmpty => null,
       _ when openContact != null => () => openContact(context, userID),
       _ when fallbackTap != null => () => fallbackTap(userID),
@@ -650,7 +652,6 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
     final mention = isGroup &&
             !isSelf &&
             !isInMergedDetailView &&
-            !isMultiSelectMode &&
             onUserLongPress != null &&
             (config.canMentionGroupAvatar?.call(context, userID) ??
                 config.avatarMentionMemberIds.contains(userID))
@@ -671,8 +672,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
     );
     return _groupAvatar(
       message.msgID.isNotEmpty &&
-              (mention != null ||
-                  (openContact != null && tap != null && !isMultiSelectMode))
+              (mention != null || (openContact != null && tap != null))
           ? Semantics(
               identifier: 'tim.message.avatar.${message.msgID}',
               child: avatar,
@@ -691,7 +691,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
     final locale = AppLocalization.of(context);
 
     // 详情沿用来源头像和昵称布局，只在交互入口限制操作。
-    final shouldShowAvatar = config.isShowLeftAvatar;
+    final shouldShowAvatar = _showsLeftAvatar;
     final shouldShowNickname = config.isShowLeftNickname && _showsSenderName;
 
     final statusIndicator = _buildSendStatus(context, colors);
@@ -717,6 +717,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
                 isSelf: isSelf),
           if (shouldShowAvatar) SizedBox(width: config.avatarSpacing),
           Flexible(
+            key: const ValueKey('messageBody'),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -794,6 +795,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Flexible(
+            key: const ValueKey('messageBody'),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
@@ -826,8 +828,8 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
               ],
             ),
           ),
-          if (config.isShowLeftAvatar) SizedBox(width: config.avatarSpacing),
-          if (config.isShowLeftAvatar)
+          if (_showsLeftAvatar) SizedBox(width: config.avatarSpacing),
+          if (_showsLeftAvatar)
             _buildSenderAvatar(context, displayAvatarUrl, displaySenderName,
                 isSelf: isSelf),
         ],
@@ -897,13 +899,14 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
 
     // 普通消息按对侧头像对齐，独立卡片和回复可以使用这段留白。
     final needLeftSpacer =
-        !standaloneCard && config.isShowLeftAvatar && replyQuote == null;
+        !standaloneCard && _showsLeftAvatar && replyQuote == null;
     final leftSpacerWidth =
         needLeftSpacer ? AvatarSize.s.value + config.avatarSpacing : 0.0;
 
     return [
       if (needLeftSpacer) SizedBox(width: leftSpacerWidth),
       Flexible(
+        key: const ValueKey('messageBody'),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
@@ -931,8 +934,8 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
           ],
         ),
       ),
-      if (config.isShowRightAvatar) SizedBox(width: config.avatarSpacing),
-      if (config.isShowRightAvatar)
+      if (_showsRightAvatar) SizedBox(width: config.avatarSpacing),
+      if (_showsRightAvatar)
         _buildSenderAvatar(context, displayAvatarUrl, displaySenderName,
             isSelf: true),
     ];
@@ -950,11 +953,12 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
         _buildSendStatus(context, SemanticColorScheme.of(context));
 
     return [
-      if (config.isShowLeftAvatar)
+      if (_showsLeftAvatar)
         _buildSenderAvatar(context, displayAvatarUrl, displaySenderName,
             isSelf: false),
-      if (config.isShowLeftAvatar) SizedBox(width: config.avatarSpacing),
+      if (_showsLeftAvatar) SizedBox(width: config.avatarSpacing),
       Flexible(
+        key: const ValueKey('messageBody'),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -986,7 +990,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
         ),
       ),
       // 对方普通消息按己方头像对齐，独立卡片和回复可以使用这段留白。
-      if (!standaloneCard && config.isShowRightAvatar && replyQuote == null)
+      if (!standaloneCard && _showsRightAvatar && replyQuote == null)
         SizedBox(width: AvatarSize.s.value + config.avatarSpacing),
     ];
   }

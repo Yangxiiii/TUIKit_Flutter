@@ -6,9 +6,9 @@ import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import 'package:tuikit_atomic_x/base_component/utils/tui_event_bus.dart';
 
 import '../utils/calling_message_data_provider.dart'
-    show CallMessageDeviceState;
+    show CallMessageDeviceState, LocalGroupCallBanner;
 
-/// 向群成员展示进行中的通话，并提供加入该场次或返回通话窗口的操作。
+/// 向同场参会者与被叫展示群通话，尚未入会或已离场的成员可操作。
 class JoinInGroupCallWidget extends StatefulWidget {
   const JoinInGroupCallWidget({
     required this.userIDs,
@@ -19,10 +19,11 @@ class JoinInGroupCallWidget extends StatefulWidget {
     this.loginStore,
     this.memberNameLoader,
     this.deviceState,
+    this.previousParticipantId,
     super.key,
   });
 
-  /// 群属性确认的去重参与者，顺序由腾讯数据决定。
+  /// 腾讯确认的群参与者，振铃早期可仅提供本机场次的原主叫。
   final List<String> userIDs;
 
   /// 当前通话的真实媒体类型，决定语音或视频文案。
@@ -31,7 +32,7 @@ class JoinInGroupCallWidget extends StatefulWidget {
   /// 用于查询参与者显示资料的群 ID。
   final String groupId;
 
-  /// 传入既有加入事件链的真实场次 ID。
+  /// 加入动作需要真实场次 ID，主叫振铃初期允许为空。
   final String callId;
 
   /// Flutter 通话默认使用共享 Store，宿主或测试可注入相同公开状态契约。
@@ -46,6 +47,9 @@ class JoinInGroupCallWidget extends StatefulWidget {
 
   /// 由宿主提供的本机接通状态，鸿蒙原生通话通过此入口更新横幅。
   final ValueListenable<CallMessageDeviceState>? deviceState;
+
+  /// 从当前群、当前场次的可信历史记录恢复的参会账号。
+  final String? previousParticipantId;
 
   /// 鸿蒙由原生通话引擎维护本端状态，横幅通过群属性取得可加入的场次。
   CallStore? get _store =>
@@ -63,27 +67,55 @@ class JoinInGroupCallWidget extends StatefulWidget {
         : null;
   }
 
-  /// 仅当前账号已接通同一场次时才显示“已加入”。
-  bool _hasJoined(String account) {
-    final device = deviceState?.value;
-    if (device?.connectedCallId == callId &&
-        (device?.invitedAccounts[callId] == account ||
-            userIDs.contains(account))) {
-      return true;
-    }
-    final store = _store;
-    if (store == null) return false;
-    final self = store.state.selfInfo.value;
-    return self.id == account &&
-        store.state.activeCall.value.callId == callId &&
-        self.status == CallParticipantStatus.accept;
+  /// 只采用属于当前账号、群及场次的本机状态。
+  LocalGroupCallBanner? _localCall(String account) {
+    final local = deviceState?.value.localGroupBanner;
+    return local != null &&
+            local.accountId == account &&
+            local.groupId == groupId &&
+            local.callId == callId
+        ? local
+        : null;
   }
 
-  /// 群属性里的本人已实际参会，其他账号必须收到过同一场次的 SDK 邀请。
-  bool _maySeeCall(String account) =>
-      userIDs.contains(account) ||
-      deviceState?.value.invitedAccounts[callId] == account ||
-      _hasJoined(account);
+  /// 同场主叫、已在本机或其它设备参会的被叫均显示只读状态。
+  bool _hasJoined(String account) {
+    final device = deviceState?.value;
+    // SDK 已确认跨设备接听时，迟到的本机振铃快照不能再打开接听入口。
+    if (device?.groupAcceptedElsewhere[callId] == account) return true;
+
+    // 本机同场状态优先于群名单。待接听者可能已出现在名单中。
+    final local = _localCall(account);
+    if (local != null) {
+      return local.callerId == account || local.joined;
+    }
+    final store = _store;
+    if (store != null) {
+      final self = store.state.selfInfo.value;
+      final call = store.state.activeCall.value;
+      if (self.id == account &&
+          call.callId == callId &&
+          self.status != CallParticipantStatus.none) {
+        return self.status == CallParticipantStatus.accept ||
+            call.inviterId == account;
+      }
+    }
+    // 没有本机场次时，兼容仅有群属性的其它设备参会状态。
+    return (device?.connectedCallId == callId &&
+            device?.invitedAccounts[callId] == account) ||
+        userIDs.contains(account);
+  }
+
+  /// 当前参会者、同场受邀者和曾经参会者均可查看仍在进行的场次。
+  bool _maySeeCall(String account) {
+    final device = deviceState?.value;
+    final previous = device?.joinedGroupCalls[callId];
+    return userIDs.contains(account) ||
+        device?.invitedAccounts[callId] == account ||
+        previousParticipantId == account ||
+        (previous?.groupId == groupId && previous?.accountId == account) ||
+        _hasJoined(account);
+  }
 
   /// 账号、邀请及接通状态变化时，横幅和聊天视口同步重算可见性。
   Listenable get visibilityChanges {
@@ -98,12 +130,10 @@ class JoinInGroupCallWidget extends StatefulWidget {
   /// 返回允许看到当前场次的登录账号，空值表示视口无需为横幅留白。
   String? get visibleAccount {
     final account = _loggedInAccount;
-    return account != null &&
-            callId.isNotEmpty &&
-            userIDs.length >= 2 &&
-            _maySeeCall(account)
-        ? account
-        : null;
+    if (account == null) return null;
+    if (_localCall(account) != null) return account;
+    return callId.isNotEmpty && userIDs.length >= 2 && _maySeeCall(account)
+        ? account : null;
   }
 
   @override
@@ -182,7 +212,6 @@ class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
         return _banner(
           context,
           joined: joined,
-          acceptedElsewhere: !joined && widget.userIDs.contains(account),
           onJoin: () => _join(account, callId),
         );
       },
@@ -192,7 +221,6 @@ class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
   /// 固定单行横幅只展示通话摘要与加入动作，超长姓名不挤压操作按钮。
   Widget _banner(BuildContext context,
       {required bool joined,
-      required bool acceptedElsewhere,
       required VoidCallback onJoin}) {
     final colors = context.appColors;
     final name = AppUserAvatarScope.personName(
@@ -229,54 +257,54 @@ class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
                 style: TextStyle(
                     fontSize: 14, height: 20 / 14, color: colors.textPrimary))),
         const SizedBox(width: 8),
-        // 已由另一端参会时给出状态，保留本机可加入和返回的操作入口。
-        if (acceptedElsewhere)
+        // 设计中的灰色「已加入」只播报状态，避免重复接听或者误触发返回通话。
+        if (joined)
           Semantics(
             identifier: 'tim.groupCallBanner.status',
-            child: Text('已在其它设备接听',
-                style: TextStyle(fontSize: 12, color: colors.textSecondary)),
+            enabled: false,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Text('已加入',
+                  style: TextStyle(
+                      fontSize: 14, height: 20 / 14, color: colors.textSecondary)),
+            ),
           )
         else
           Semantics(
             identifier: 'tim.groupCallBanner.action',
-            label: joined ? '已加入，返回通话' : '立即加入通话',
-            child: joined
-                ? TextButton(
-                    onPressed: onJoin,
-                    style: TextButton.styleFrom(
-                        foregroundColor: colors.textSecondary),
-                    child: const Text('已加入'))
-                : FilledButton(
-                    onPressed: onJoin,
-                    style: FilledButton.styleFrom(
-                        backgroundColor: colors.primary,
-                        foregroundColor: colors.onPrimary,
-                        minimumSize: const Size(64, 28),
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                        shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(6)),
-                        textStyle: const TextStyle(fontSize: 12)),
-                    child: const Text('立即加入')),
+            label: '立即加入通话',
+            child: FilledButton(
+              onPressed: onJoin,
+              style: FilledButton.styleFrom(
+                  backgroundColor: colors.primary,
+                  foregroundColor: colors.onPrimary,
+                  minimumSize: const Size(64, 28),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(6)),
+                  textStyle: const TextStyle(fontSize: 12)),
+              child: const Text('立即加入'),
+            ),
           ),
       ]),
     );
   }
 
-  /// 提交当前横幅的场次，其他设备正在参会时不发起重复加入。
+  /// 接听同场来电或重新加入仍在进行的场次，变为已加入后禁止再次提交。
   void _join(String account, String callId) {
     // 拒绝账号切换、场次切换或组件卸载后残留的点击回调。
     if (!mounted ||
+        callId.isEmpty ||
         widget.visibleAccount != account ||
         widget.callId != callId ||
-        (widget.userIDs.contains(account) && !widget._hasJoined(account))) {
+        widget._hasJoined(account)) {
       return;
     }
     final params = PublishParams()..isSticky = false;
-    // 群属性记录同场正在通话的账号；保留具体账号，切换登录后不得复用这个状态。
+    // 只发送 SDK 场次和媒体，通话端决定接听本机邀请还是加入已进行的通话。
     params.data = {
       'callId': callId,
       'mediaType': widget.mediaType,
-      if (widget.userIDs.contains(account)) 'activeParticipantAccount': account,
     };
     TUIEventBus.shared.publish('call.startJoin', null, params);
   }

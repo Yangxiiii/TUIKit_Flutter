@@ -127,11 +127,11 @@ class _PreviewPageState extends State<_PreviewPage> {
           inviterId: incoming ? 'user1' : 'self',
           selfId: 'self',
           incoming: incoming,
+          ended: ended,
           showMemberOrganizations: _preview == _Preview.nineWaiting,
           video: !incoming,
           initialFocusedId: focused ? 'self' : null,
           videoBuilder: (id) => _offlineVideo(members, id),
-          onRetry: ended ? null : (_) => _notice('离线预览：重新邀请'),
           onManage: () => _showMembers(members),
           controls: GroupCallControls(
               incoming: incoming,

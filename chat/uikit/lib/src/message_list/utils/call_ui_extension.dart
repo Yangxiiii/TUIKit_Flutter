@@ -39,15 +39,17 @@ final class GroupCallBannerData {
   /// 群属性中的参与者顺序；去重后至少两人才展示仍可加入的场次。
   final List<String> userIds;
 
-  /// 使用当前聊天配置的设备状态创建横幅，宿主替换监听源后按新的邀请记录判断。
+  /// 使用当前聊天的设备状态和同场历史参会事实创建横幅。
   JoinInGroupCallWidget banner(String groupId,
-          ValueListenable<CallMessageDeviceState>? deviceState) =>
+          ValueListenable<CallMessageDeviceState>? deviceState,
+          {String? previousParticipantId}) =>
       JoinInGroupCallWidget(
           userIDs: userIds,
           mediaType: mediaType,
           groupId: groupId,
           callId: callId,
-          deviceState: deviceState);
+          deviceState: deviceState,
+          previousParticipantId: previousParticipantId);
 }
 
 /// 解析腾讯维护的群通话属性，并为有效场次构建加入横幅。
@@ -62,6 +64,32 @@ abstract final class CallUIExtension {
     final data = parseGroupCallData(groupAttributes);
     if (groupId.trim().isEmpty || data == null) return const SizedBox.shrink();
     return data.banner(groupId, deviceState);
+  }
+
+  /// 群属性确认在场名单；同场参会记录确认重入资格，本机快照补充早期来电。
+  static JoinInGroupCallWidget? bannerForGroup(
+    String groupId,
+    GroupCallBannerData? attributes,
+    ValueListenable<CallMessageDeviceState>? deviceState, {
+    String? previousParticipantId,
+  }) {
+    final local = deviceState?.value.localGroupBanner;
+    final account = LoginStore.shared.loginState.loginUserInfo?.userID;
+    // 群属性滞后在上场时，优先使用当前账号同群的本机场次。
+    if (local != null &&
+        local.accountId == account &&
+        local.groupId == groupId &&
+        local.callId != attributes?.callId) {
+      return JoinInGroupCallWidget(
+        userIDs: [local.callerId],
+        mediaType: local.mediaType,
+        groupId: groupId,
+        callId: local.callId,
+        deviceState: deviceState,
+      );
+    }
+    return attributes?.banner(groupId, deviceState,
+        previousParticipantId: previousParticipantId);
   }
 
   /// 判断本群是否已有有效场次，兼容只提供房间号的旧版群属性。

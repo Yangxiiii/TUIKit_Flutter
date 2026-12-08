@@ -71,6 +71,288 @@ import 'package:tencent_chat_uikit/src/third_party/extended_text_field/extended_
     show ExtendedEditableText, ExtendedTextField;
 
 void main() {
+  for (final (caller, video) in [
+    (true, false),
+    (true, true),
+    (false, false),
+    (false, true),
+  ]) {
+    testWidgets('振铃气泡沿用同侧消息列并按发起时刻排列（主叫=$caller，视频=$video）', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final original = TencentImSDKPlugin.v2TIMManager;
+      final sdk = _Sdk('/history');
+      TencentImSDKPlugin.v2TIMManager = sdk;
+      addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+      final device = ValueNotifier(const CallMessageDeviceState());
+      addTearDown(device.dispose);
+      final history = sdk.messages.historyGate =
+          Completer<V2TimValueCallback<List<V2TimMessage>>>();
+      final windowMessages = <MessageInfo>[];
+      MultiSelectState? selection;
+      var redials = 0;
+      await tester.pumpWidget(MaterialApp(
+        home: AppUserAvatarScope(
+          accountId: 'me',
+          requestUsers: null,
+          child: Scaffold(
+            body: Column(children: [
+              MessageList(
+                conversationID: 'c2c_history_visual',
+                startAtLatest: true,
+                config: ChatMessageListConfig(
+                  callMessageDeviceState: device,
+                  isShowRightAvatar: true,
+                ),
+                onMessagesChanged: windowMessages.addAll,
+                onMultiSelectStateChanged: (value) => selection = value,
+                onCallMessageClick: (_, __) => redials++,
+              ),
+            ]),
+          ),
+        ),
+      ));
+      final bubble = find.bySemanticsIdentifier('tim.message.call.ringing');
+      expect(bubble, findsNothing);
+      device.value = CallMessageDeviceState(directRinging: (
+        accountId: 'me',
+        peerId: 'history_visual',
+        callId: caller ? '' : 'sdk-call',
+        isCaller: caller,
+        isVideo: video,
+        startedAtSeconds: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+      ));
+      // IM 历史尚未返回，无任何发起信令也应按本机 SDK 状态显示。
+      await tester.pump();
+      expect(bubble, findsOneWidget);
+      expect(find.text('发起通话'), findsOneWidget);
+      expect(find.byIcon(video ? AppIcons.cameraOn : AppIcons.phone3),
+          findsOneWidget);
+      final midpoint = tester.getCenter(find.byType(MessageList)).dx;
+      expect(tester.getCenter(bubble).dx,
+          caller ? greaterThan(midpoint) : lessThan(midpoint));
+      final startedAt = device.value.directRinging!.startedAtSeconds;
+      history.complete(V2TimValueCallback<List<V2TimMessage>>(
+        code: 0,
+        desc: '',
+        data: [
+          _Message('history-31',
+              timestampOverride: startedAt - 1, isSelfOverride: caller),
+        ],
+      ));
+      await tester.pumpAndSettle();
+      expect(bubble, findsOneWidget);
+      sdk.messages.listener!.onRecvNewMessage(
+          _Message('history-32', timestampOverride: startedAt + 1));
+      await tester.pumpAndSettle();
+
+      // 比较气泡同侧边缘，能检出遗漏头像列但仍处于正确半屏的情况。
+      Finder messageBubble(String id) => find.byWidgetPredicate(
+          (widget) => widget is TextMessageWidget && widget.message.msgID == id);
+      Rect row(String id) => tester.getRect(messageBubble(id));
+      final older = row('history-31');
+      final newer = row('history-32');
+      final ringing = tester.getRect(bubble);
+      expect(
+        (
+          caller ? ringing.right - older.right : ringing.left - older.left,
+          older.bottom < ringing.top,
+          ringing.bottom < newer.top,
+        ),
+        (0.0, true, true),
+      );
+      expect(windowMessages.map((message) => message.msgID).toSet(),
+          {'history-31', 'history-32'});
+      Finder item(String id) => find.byWidgetPredicate(
+          (widget) => widget is MessageItem && widget.message.msgID == id);
+      void expectAligned(Finder callBubble, String adjacentId) {
+        final call = tester.getRect(callBubble);
+        final adjacent = row(adjacentId);
+        expect(caller ? call.right : call.left,
+            caller ? adjacent.right : adjacent.left);
+      }
+
+      tester.widget<MessageItem>(item('history-31')).onEnterMultiSelectMode!();
+      await tester.pumpAndSettle();
+      expect(bubble, findsOneWidget);
+      expectAligned(bubble, 'history-31');
+      expect(find.byType(MessageCheckbox).hitTestable(), findsNWidgets(2));
+      await tester.tap(bubble);
+      expect(selection!.selectedCount, 0);
+      selection!.onCancel();
+      await tester.pumpAndSettle();
+      if (!caller && video) {
+        // 通话仍在另一设备继续，本机只有接听回调，没有接通或挂断消息。
+        device.value = CallMessageDeviceState(
+          directAccepted: device.value.directRinging,
+          directResults: const {
+            'sdk-call': (
+              accountId: 'me',
+              peerId: 'history_visual',
+              handoff: DirectCallHandoff.accepted,
+            ),
+          },
+        );
+        await tester.pumpAndSettle();
+        final accepted = find
+            .bySemanticsIdentifier('tim.message.call.other_device_accepted');
+        expect(accepted, findsOneWidget);
+        expect(find.text('已在其它设备接听'), findsOneWidget);
+        expect(bubble, findsNothing);
+        expect(tester.getRect(accepted).top, ringing.top);
+        expect(windowMessages.map((message) => message.msgID).toSet(),
+            {'history-31', 'history-32'});
+        tester
+            .widget<MessageItem>(item('history-31'))
+            .onEnterMultiSelectMode!();
+        await tester.pumpAndSettle();
+        expect(accepted, findsOneWidget);
+        expectAligned(accepted, 'history-31');
+        selection!.onCancel();
+        await tester.pumpAndSettle();
+
+        sdk.messages.listener!.onRecvNewMessage(_Message(
+          'history-35',
+          timestampOverride: startedAt + 8,
+          custom: V2TimCustomElem(
+              data: jsonEncode({
+            'actionType': 1,
+            'inviteID': 'sdk-call',
+            'inviter': 'history_visual',
+            'data': {
+              'businessID': 'rtc_call',
+              'call_type': 2,
+              'call_end': 8,
+              'data': {'cmd': 'hangup'},
+            },
+          })),
+        ));
+        await tester.pumpAndSettle();
+        expect(accepted, findsNothing);
+        expect(find.text('已在其它设备接听'), findsOneWidget);
+        expect(find.text('通话时长 00:08'), findsNothing);
+      } else if (!caller) {
+        // 旧 SDK 随后送来可见的发起信令时，保留真实气泡并撤下临时气泡。
+        sdk.messages.listener!.onRecvNewMessage(_Message(
+          'history-35',
+          timestampOverride: startedAt,
+          custom: V2TimCustomElem(
+            data: jsonEncode({
+              'actionType': 1,
+              'inviter': 'history_visual',
+              'data': {
+                'businessID': 'av_call',
+                'call_type': video ? 2 : 1,
+                'data': {'cmd': video ? 'videoCall' : 'audioCall'},
+              },
+            }),
+          ),
+        ));
+        await tester.pumpAndSettle();
+        expect(bubble, findsNothing);
+        expect(find.text('发起通话'), findsOneWidget);
+        expect(row('history-35').left, ringing.left);
+        expect(windowMessages.map((message) => message.msgID),
+            contains('history-35'));
+        final call = messageBubble('history-35');
+        await tester.tap(call);
+        expect(redials, 1);
+        tester
+            .widget<MessageItem>(item('history-31'))
+            .onEnterMultiSelectMode!();
+        await tester.pumpAndSettle();
+        expectAligned(call, 'history-31');
+        expect(
+          find.descendant(
+              of: item('history-35'), matching: find.byType(MessageCheckbox)),
+          findsOneWidget,
+        );
+        await tester.tap(call);
+        await tester.pumpAndSettle();
+        expect(selection!.selectedCount, 1);
+        expect(redials, 1);
+        selection!.onCancel();
+        await tester.pumpAndSettle();
+      }
+      device.value = const CallMessageDeviceState();
+      await tester.pumpAndSettle();
+      expect(bubble, findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  for (final group in [false, true]) {
+    testWidgets('${group ? '群聊' : '单聊'}转发多选时隐藏消息头像并释放头像列', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final original = TencentImSDKPlugin.v2TIMManager;
+      final groupId = group ? 'visual' : null;
+      final sdk = _Sdk('/single');
+      sdk.messages.chronologicalHistory = [
+        _Message('incoming', groupId: groupId, timestampOverride: 100),
+        _Message('outgoing',
+            groupId: groupId, timestampOverride: 120, isSelfOverride: true),
+      ];
+      TencentImSDKPlugin.v2TIMManager = sdk;
+      addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+      MessageList.clearViewportSnapshots();
+      addTearDown(MessageList.clearViewportSnapshots);
+      await tester.pumpWidget(ProviderScope(
+        child: MaterialApp(
+          home: ChatPage(
+            conversation: ConversationInfo(
+              conversationID: group ? 'group_visual' : 'c2c_visual',
+              type: group ? ConversationType.group : ConversationType.c2c,
+            ),
+            messageListConfig: ChatMessageListConfig(
+              isShowRightAvatar: true,
+              forwardHandler: (_, __) async => false,
+            ),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      Finder bubble(String id) => find.byWidgetPredicate((widget) =>
+          widget is TextMessageWidget && widget.message.msgID == id);
+      final incoming = bubble('incoming');
+      final outgoing = bubble('outgoing');
+      final avatars = find.descendant(
+          of: find.byType(MessageList), matching: find.byType(Avatar));
+      expect(avatars, findsNWidgets(2));
+      final incomingLeft = tester.getTopLeft(incoming).dx;
+      final outgoingRight = tester.getTopRight(outgoing).dx;
+      await tester.longPress(incoming);
+      await tester.pumpAndSettle();
+      await tester
+          .tap(find.bySemanticsIdentifier('tim.message.action.multiSelect'));
+      await tester.pumpAndSettle();
+      expect(avatars, findsNothing);
+      expect(tester.getTopLeft(incoming).dx, lessThan(incomingLeft));
+      expect(tester.getTopRight(outgoing).dx, greaterThan(outgoingRight));
+      final select = find.bySemanticsIdentifier('tim.message.select.incoming');
+      expect(select, findsOneWidget);
+      final content = find.bySemanticsIdentifier('tim.chat.message.incoming');
+      expect(tester.getSemantics(content).getSemanticsData().identifier,
+          'tim.chat.message.incoming');
+      expect(
+          tester
+              .getSemantics(select)
+              .getSemanticsData()
+              .hasAction(ui.SemanticsAction.tap),
+          isTrue);
+      await tester.tap(incoming);
+      await tester.pumpAndSettle();
+      expect(
+          tester
+              .widgetList<MessageCheckbox>(find.byType(MessageCheckbox))
+              .where((checkbox) => checkbox.isSelected),
+          hasLength(1));
+      await tester.tap(find.bySemanticsIdentifier('tim.chat.back'));
+      await tester.pumpAndSettle();
+      expect(avatars, findsNWidgets(2));
+      expect(tester.getTopLeft(incoming).dx, incomingLeft);
+      expect(tester.getTopRight(outgoing).dx, outgoingRight);
+    });
+  }
+
   for (final scenario in [
     (label: '群聊富文本单图', conversationId: 'group_visual', rich: true),
     (label: '单聊富文本单图', conversationId: 'c2c_visual', rich: true),
@@ -1571,6 +1853,66 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('快速重进时本机读取挂起仍能显示云端消息', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/single');
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    final navigator = GlobalKey<NavigatorState>();
+    final firstRead = Completer<List<MessageInfo>>();
+    final secondRead = Completer<List<MessageInfo>>();
+    final cloud = sdk.messages.historyGate =
+        Completer<V2TimValueCallback<List<V2TimMessage>>>();
+    var unreadClears = 0;
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: navigator,
+      home: const SizedBox.shrink(),
+    ));
+
+    void open(Completer<List<MessageInfo>> local) {
+      unawaited(navigator.currentState!.push(PageRouteBuilder<void>(
+        transitionDuration: Duration.zero,
+        reverseTransitionDuration: Duration.zero,
+        pageBuilder: (_, __, ___) => Scaffold(
+          body: Column(children: [
+            MessageList(
+              conversationID: 'c2c_visual',
+              startAtLatest: true,
+              localMessagesLoader: () => local.future,
+              onInitialMessagesLoaded: () => unreadClears++,
+            ),
+          ]),
+        ),
+      )));
+    }
+
+    open(firstRead);
+    await tester.pump();
+    navigator.currentState!.pop();
+    open(secondRead);
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 350));
+    // 两次本机读取都未完成时，只有重进后的页面应发起云端请求。
+    expect(sdk.messages.historyCalls, 1);
+    expect(unreadClears, 0);
+
+    cloud.complete(
+        V2TimValueCallback(code: 0, desc: '', data: [_Message('second')]));
+    await tester.pumpAndSettle();
+    expect(find.byType(TextMessageWidget), findsOneWidget);
+    expect(unreadClears, 1);
+
+    // 旧路由和已超时的本地回包都不能覆盖当前首屏。
+    firstRead.complete([ChatUtil.convertToUIMessage(_Message('first'))]);
+    secondRead.complete([ChatUtil.convertToUIMessage(_Message('third'))]);
+    await tester.pumpAndSettle();
+    expect(tester.widget<MessageItem>(find.byType(MessageItem)).message.msgID,
+        'second');
+    expect(sdk.messages.historyCalls, 1);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('普通群聊转场先布局可见消息，结束后恢复屏外缓冲', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final original = TencentImSDKPlugin.v2TIMManager;
@@ -2709,6 +3051,92 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  for (final hasSequence in [true, false]) {
+    testWidgets('群聊上翻扣减未读且重进保留进度，消息有序号：$hasSequence',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final original = TencentImSDKPlugin.v2TIMManager;
+      final sdk = _Sdk('/layout');
+      TencentImSDKPlugin.v2TIMManager = sdk;
+      addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+      MessageList.clearViewportSnapshots();
+      addTearDown(MessageList.clearViewportSnapshots);
+      final prefix = hasSequence ? 'unread-' : 'unread';
+      sdk.messages.limitHistoryPages = true;
+      sdk.messages.chronologicalHistory = List.generate(
+        40,
+        (index) => _Message(
+          '$prefix$index',
+          groupId: 'unread-progress',
+          timestampOverride: 1700000000 + index,
+        ),
+      );
+      Widget page() => MaterialApp(
+            home: ProviderScope(
+              child: ChatPage(
+                conversation: ConversationInfo(
+                  conversationID: 'group_unread-progress',
+                  type: ConversationType.group,
+                  unreadCount: 35,
+                ),
+              ),
+            ),
+          );
+      final unread = find.byWidgetPredicate((widget) =>
+          widget is MessageTongueWidget &&
+          widget.tongueState.type == TongueType.unreadMessages);
+      int count() =>
+          tester.widget<MessageTongueWidget>(unread).tongueState.unreadCount;
+
+      await tester.pumpWidget(page());
+      await tester.pumpAndSettle();
+      final initial = count();
+
+      // 普通滚动越过首屏后扣减，重新经过相同消息时沿用已经结算的条数。
+      await tester.drag(
+          find.byType(ScrollablePositionedList), const Offset(0, 465));
+      await tester.pumpAndSettle();
+      final afterScroll = count();
+      expect(afterScroll, lessThan(initial));
+      await tester.drag(
+          find.byType(ScrollablePositionedList), const Offset(0, -465));
+      await tester.pumpAndSettle();
+      expect(count(), afterScroll);
+
+      // 模拟 SDK 会话摘要仍返回同一批未读。重进回到最新位置并保留扣减结果。
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpWidget(page());
+      await tester.pumpAndSettle();
+      expect(find.text('${prefix}39').hitTestable(), findsOneWidget);
+      expect(count(), afterScroll);
+
+      // 翻过 SDK 分页边界看完后，重进同一批未读也应保持隐藏。
+      for (var attempt = 0;
+          attempt < 6 && unread.evaluate().isNotEmpty;
+          attempt++) {
+        await tester.drag(
+            find.byType(ScrollablePositionedList), const Offset(0, 375));
+        await tester.pumpAndSettle();
+      }
+      expect(unread, findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpWidget(page());
+      await tester.pumpAndSettle();
+      expect(unread, findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+
+      // 新消息形成另一批相同数量的未读，旧批次的浏览进度不能抵扣。
+      sdk.messages.chronologicalHistory!.add(
+        _Message('${prefix}40',
+            groupId: 'unread-progress', timestampOverride: 1700000040),
+      );
+      await tester.pumpWidget(page());
+      await tester.pumpAndSettle();
+      expect(count(), greaterThan(afterScroll));
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
   testWidgets('退出短会话后收到新消息，再进入时消息仍连续排列', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
@@ -3101,13 +3529,23 @@ void main() {
       }
     }
 
-    // 恢复同场邀请，再核对结束事件与迟到查询均能释放横幅。
-    device.value =
-        const CallMessageDeviceState(invitedAccounts: {'active-call': 'guest'});
-    await tester.pump();
+    // 原主叫离开后 SDK 群属性仍保留同场两名成员，离场参会者继续有重入入口。
+    device.value = const CallMessageDeviceState(
+      joinedGroupCalls: {'active-call': (accountId: 'guest', groupId: 'project')},
+    );
+    sdk.groups.attributes = const {
+      'inner_attr_kit_info': '{"business_type":"callkit","call_id":"active-call",'
+          '"call_media_type":"audio","user_list":[{"userid":"peer"},{"userid":"other"}]}',
+    };
+    notify('project');
+    await tester.pumpAndSettle();
+    expect(find.text('立即加入'), findsOneWidget);
+    expect(
+        tester.widget<JoinInGroupCallWidget>(banner).userIDs, ['peer', 'other']);
+    expect(topPadding(), 70);
     notify('another-group');
     await tester.pump();
-    expect(sdk.groups.attributeQueries, ['project']);
+    expect(sdk.groups.attributeQueries, ['project', 'project']);
 
     // 较早的属性回包仍含旧通话，但结束触发的最新回包已经清空场次。
     final earlier = Completer<V2TimValueCallback<Map<String, String>>>();
@@ -3118,6 +3556,7 @@ void main() {
     notify('project');
     await tester.pumpAndSettle();
     expect(banner, findsNothing);
+    expect(topPadding(), 16);
     earlier.complete(V2TimValueCallback(code: 0, desc: '', data: attrs));
     await tester.pumpAndSettle();
     expect(banner, findsNothing);
@@ -3125,6 +3564,59 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(milliseconds: 500));
     expect(sdk.groupListeners, isEmpty);
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.ohos, TargetPlatform.iOS, TargetPlatform.android}));
+
+  testWidgets('群属性缺失时用本机场次显示主叫和被叫横幅', (tester) async {
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _BannerSdk();
+    TUICallEngine.instance = _BannerEngine();
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    await LoginStore.shared
+        .login(sdkAppID: 1, userID: 'guest', userSig: 'test');
+    addTearDown(LoginStore.shared.logout);
+    final device = ValueNotifier(const CallMessageDeviceState());
+    addTearDown(device.dispose);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+          body: Column(children: [
+        MessageList(
+          conversationID: 'group_project',
+          config: ChatMessageListConfig(callMessageDeviceState: device),
+        ),
+      ])),
+    ));
+    await tester.pumpAndSettle();
+
+    // 主叫尚无场次标识时可看已加入；被叫只有取得 SDK 场次才能点击。
+    device.value = const CallMessageDeviceState(localGroupBanner: (
+      groupId: 'project',
+      callId: '',
+      accountId: 'guest',
+      callerId: 'guest',
+      mediaType: CallMediaType.audio,
+      joined: false,
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('已加入'), findsOneWidget);
+    expect(find.text('立即加入'), findsNothing);
+    device.value = const CallMessageDeviceState(localGroupBanner: (
+      groupId: 'project',
+      callId: 'incoming',
+      accountId: 'guest',
+      callerId: 'other',
+      mediaType: CallMediaType.video,
+      joined: false,
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('立即加入'), findsOneWidget);
+    device.value = const CallMessageDeviceState();
+    await tester.pumpAndSettle();
+    expect(find.byType(JoinInGroupCallWidget), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 500));
   },
       variant: const TargetPlatformVariant(
           {TargetPlatform.ohos, TargetPlatform.iOS, TargetPlatform.android}));

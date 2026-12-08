@@ -47,23 +47,25 @@ void main() {
     final messenger = tester.binding.defaultBinaryMessenger;
     final self = {'id': 'self', 'name': '本人', 'avatar': '', 'joined': true};
     final peer = {'id': 'peer', 'name': '远端成员', 'avatar': '', 'joined': false};
+    final waiting = List.generate(7, (i) => {...peer, 'id': 'waiting-$i'});
     var snapshot = <String, Object?>{
       'id': 'group-view',
-      'callId': 'group-call',
+      'callId': '',
       'groupId': 'chat-group',
       'chatGroup': true,
-      'accepted': true,
+      'accepted': false,
       'inviterId': 'self',
       'duration': 1,
       'self': self,
       'peer': peer,
-      'members': [self, peer],
+      'members': [self, peer, ...waiting],
     };
     final invites = <Object?>[];
+    final firstInvite = Completer<int>();
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'harmonyPresentationInvite') {
         invites.add(call.arguments);
-        return 0;
+        return invites.length == 1 ? firstInvite.future : 0;
       }
       return snapshot;
     });
@@ -72,15 +74,25 @@ void main() {
     final state = GlobalState.instance;
     final previousPicker = state.groupMemberPicker;
     addTearDown(() => state.groupMemberPicker = previousPicker);
-    state.groupMemberPicker = (context, groupId, excluded, remaining) {
+    var pickerOpens = 0;
+    state.groupMemberPicker = (context, groupId, contacts, remaining) {
+      pickerOpens++;
       expect(groupId, 'chat-group');
-      expect(excluded, {'self', 'peer'});
+      expect(contacts.every((member) => member.locked), isTrue);
+      final locked = contacts.map((member) => member.id).toSet();
+      if (pickerOpens == 1) {
+        expect(locked.length, 9);
+        expect(remaining, 0);
+        return Future.value(null);
+      }
+      expect(locked, {'self', 'peer'});
       expect(remaining, 7);
+      final invitee = pickerOpens == 2 ? 'new-peer' : 'new-peer-2';
       return Navigator.of(context).push<List<String>>(
         MaterialPageRoute(
           builder: (context) => Scaffold(
             body: TextButton(
-              onPressed: () => Navigator.pop(context, ['new-peer']),
+              onPressed: () => Navigator.pop(context, [invitee]),
               child: const Text('确认选人'),
             ),
           ),
@@ -99,6 +111,14 @@ void main() {
     final manage = find.bySemanticsIdentifier('call.group.manageMembers');
     await tester.tap(invite);
     await tester.pump();
+    expect(find.text('已达人员上限'), findsNothing);
+    expect(pickerOpens, 1);
+    expect(invites, isEmpty);
+
+    snapshot['members'] = [self, peer];
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.tap(invite);
+    await tester.pump();
     await tester.pump(const Duration(milliseconds: 650));
     await tester.tap(find.text('确认选人'));
     await tester.pump();
@@ -106,12 +126,39 @@ void main() {
     expect(invites, [
       {
         'id': 'group-view',
-        'callId': 'group-call',
+        'callId': '',
         'accountId': 'self',
         'userIds': ['new-peer'],
       },
     ]);
+    expect(pickerOpens, 2);
 
+    // 第一批信令未完成时，点击仍可打开新选人页，第二批有自己的提交结果。
+    await tester.tap(invite);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 650));
+    expect(pickerOpens, 3);
+    await tester.tap(find.text('确认选人'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 650));
+    expect(invites, hasLength(1));
+    await tester.pump(const Duration(seconds: 10));
+    await tester.pump();
+    expect(find.text('等待邀请结果超时，请重试'), findsOneWidget);
+    expect(invites.last, {
+      'id': 'group-view',
+      'callId': '',
+      'accountId': 'self',
+      'userIds': ['new-peer-2'],
+    });
+    // 第一批迟到的错误回包不能覆盖超时状态或阻塞第二批。
+    firstInvite.complete(101010);
+    await tester.pump();
+    expect(find.text('已达人员上限'), findsNothing);
+
+    snapshot['accepted'] = true;
+    snapshot['callId'] = 'group-call';
+    await tester.pump(const Duration(milliseconds: 250));
     expect(manage.hitTestable(), findsOneWidget);
     await tester.tap(manage);
     await tester.pump();
@@ -407,8 +454,14 @@ void main() {
     await tester.pump();
     await tester.pumpAndSettle();
     expect(find.bySemanticsIdentifier('call.restore'), findsOneWidget);
-    expect(find.text('呼叫超时'), findsOneWidget);
-    await tester.tap(find.text('呼叫超时'));
+    final timeoutLabel = find.text('呼叫超时');
+    expect(timeoutLabel, findsOneWidget);
+    final rendered = tester.widget<RichText>(
+      find.descendant(of: timeoutLabel, matching: find.byType(RichText)),
+    );
+    // 小窗挂在根路由外，检查最终合并后的文字样式。
+    expect(rendered.text.style?.decoration, anyOf(isNull, TextDecoration.none));
+    await tester.tap(timeoutLabel);
     await tester.pump();
     await tester.pumpAndSettle();
     expect(find.text('呼叫超时，无人接听'), findsOneWidget);
@@ -491,6 +544,100 @@ void main() {
       expect(actions, ['selectEarpiece', 'speaker']);
       expect(find.text('扬声器已开'), findsOneWidget);
       expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final chatGroup in [true, false]) {
+    testWidgets('鸿蒙${chatGroup ? '群语音' : '多人语音'}可手动开关摄像头并按实际状态显示画面', (
+      tester,
+    ) async {
+      const channel = MethodChannel('tencent_calls_uikit/harmony_presentation');
+      const capabilities = MethodChannel('tencent_calls_uikit');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      Map<String, Object?> member(String id) => {
+        'id': id,
+        'name': id,
+        'avatar': '',
+        'joined': true,
+        'camera': false,
+      };
+      final self = member('self');
+      final peer = member('peer');
+      final snapshot = <String, Object?>{
+        'id': 'audio-view',
+        'callId': 'audio-call',
+        'chatGroup': chatGroup,
+        'inviterId': 'self',
+        'accepted': false,
+        'video': false,
+        'duration': 0,
+        'self': self,
+        'peer': peer,
+        'members': [self, peer, if (!chatGroup) member('other')],
+      };
+      final actions = <Object?>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method != 'harmonyPresentationAction') return snapshot;
+        final action = call.arguments as Map<Object?, Object?>;
+        expect(action['id'], 'audio-view');
+        actions.add(action['action']);
+        if (action['action'] == 'camera') {
+          self['camera'] = self['camera'] != true;
+        }
+        return null;
+      });
+      messenger.setMockMethodCallHandler(capabilities, (_) async => 2);
+      messenger.setMockMethodCallHandler(SystemChannels.platform_views, (
+        call,
+      ) async {
+        if (call.method == 'create') return 1;
+        if (call.method == 'resize') {
+          final size = call.arguments as Map<Object?, Object?>;
+          return {'width': size['width'], 'height': size['height']};
+        }
+        return null;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(channel, null);
+        messenger.setMockMethodCallHandler(capabilities, null);
+        messenger.setMockMethodCallHandler(SystemChannels.platform_views, null);
+      });
+      await tester.pumpWidget(
+        const MaterialApp(home: HarmonyCallOverlay(child: Scaffold())),
+      );
+      await tester.pump();
+      final button = find.bySemanticsIdentifier('call.group.camera');
+      Finder video(String id) => find.byWidgetPredicate(
+        (widget) => widget is AndroidView && widget.creationParams == id,
+      );
+      await tester.tap(button);
+      expect(actions, isEmpty);
+      expect(video('self'), findsNothing);
+
+      // 接通与媒体来源分别来自快照，打开相机不会把场次改为视频邀请。
+      snapshot['accepted'] = true;
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(actions, ['camera']);
+      expect(find.text('摄像头已开'), findsOneWidget);
+      expect(video('self'), findsOneWidget);
+      expect(
+        tester.widget<GroupCallScene>(find.byType(GroupCallScene)).video,
+        isFalse,
+      );
+      await tester.tap(find.bySemanticsIdentifier('call.group.flip'));
+      await tester.pumpAndSettle();
+      expect(actions, ['camera', 'flip']);
+      peer['camera'] = true;
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(video('peer'), findsOneWidget);
+
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(actions, ['camera', 'flip', 'camera']);
+      expect(video('self'), findsNothing);
+      expect(video('peer'), findsOneWidget);
     });
   }
 

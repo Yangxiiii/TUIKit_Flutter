@@ -669,6 +669,28 @@ void main() {
     expect(attempts, hasLength(1));
   });
 
+  test('单聊发起仅将 SDK 明确的账号通话占用转换为忙线，空闲后可重试', () async {
+    for (final (code, message, expected) in [
+      (101008, 'can not start call, already in call', -1203),
+      (101008, null, -1203),
+      (-1406, 'the call status from the IM server is not idle', -1203),
+      (-1, ' Already in calling state ', -1203),
+      (-1406, 'network connection lost', -1406),
+      (-1, 'all invitees busy', -1),
+      (-1, null, -1),
+      (0, null, 0),
+    ]) {
+      store.operation = () async => CompletionHandler()
+        ..errorCode = code
+        ..errorMessage = message;
+      final result = await manager.calls(['peer'], CallMediaType.audio);
+      expect(result.errorCode, expected, reason: message);
+      if (expected == code) expect(result.errorMessage, message);
+      expect(GlobalState.instance.groupCall.value, isNull);
+    }
+    expect(store.starts, List.filled(8, ['peer']));
+  });
+
   test('群属性迟于提交更新时，SDK 通用失败按已确认的原场次返回占用', () async {
     final attempts = <String>[];
     manager.onGroupCallStarted = (_, _, _, _, attempt) async {
@@ -784,6 +806,59 @@ void main() {
     expect((await result).errorCode, -1203);
   });
 
+  test('连续保存两批追加邀请，第二批等待第一批回包后独立提交', () async {
+    store.state.activeCall.value =
+        FakeCallInfo(callId: 'active', mediaType: CallMediaType.audio);
+    store.state.selfInfo.value =
+        FakeParticipant('self', status: CallParticipantStatus.accept);
+    final pending = Completer<CompletionHandler>();
+    store.operation = () => pending.future;
+    final first = manager.invite(['a'], expectedCallId: 'active');
+    final second = manager.invite(['b'], expectedCallId: 'active');
+    await Future<void>.delayed(Duration.zero);
+    expect(store.invitations, [['a']]);
+    store.operation = null;
+    pending.complete(CompletionHandler());
+    expect((await first).errorCode, 0);
+    expect((await second).errorCode, 0);
+    expect(store.invitations, [['a'], ['b']]);
+  });
+
+  test('群主叫等候时也能邀请，八人等待占满，超时回调立即释放名额', () async {
+    store.state.activeCall.value = FakeCallInfo(
+      mediaType: CallMediaType.audio,
+      chatGroupId: 'group',
+      inviterId: 'self',
+    );
+    store.state.selfInfo.value = FakeParticipant('self');
+    final invitees = List.generate(8, (i) => 'waiting-$i');
+    final session = GlobalState.instance.groupCallSession;
+    session.begin(
+      callId: '',
+      groupId: 'group',
+      groupName: '',
+      inviterId: 'self',
+      mediaType: CallMediaType.audio,
+      memberIds: ['self', ...invitees],
+    );
+    store.state.allParticipants.value = [
+      for (final id in invitees) FakeParticipant(id),
+    ];
+
+    expect((await manager.invite(['new'], expectedCallId: '')).errorCode, 101010);
+    // 超时可先于 Store 从列表中删除该成员，提交需要立即释放占位。
+    session.updateMember(invitees.first, GroupCallMemberStatus.noResponse);
+    expect(manager.occupiedUserIds, {'self', ...invitees.skip(1)});
+    store.operation = () async => throw StateError('SDK 邀请失败');
+    expect((await manager.invite(['new'], expectedCallId: '')).errorCode, -3301);
+    expect(manager.occupiedUserIds, {'self', ...invitees.skip(1)});
+    store.operation = null;
+    expect((await manager.invite(['new'], expectedCallId: '')).errorCode, 0);
+    session.end('ended', CallEndReason.noResponse, isCaller: true);
+    expect((await manager.invite(['other'], expectedCallId: '')).errorCode, 101002);
+    expect(store.invitations, [['new'], ['new']]);
+  });
+
   test('群名仅在原账号和场次补齐，迟到查询结果不污染新通话', () async {
     store.state.activeCall.value = FakeCallInfo(
         callId: 'active', chatGroupId: 'g', mediaType: CallMediaType.audio);
@@ -827,9 +902,12 @@ void main() {
     final history = GlobalState.instance.groupCallSession;
     history.end('ended-call', CallEndReason.noResponse, isCaller: true);
     expect(manager.groupRetryParticipantIds('ended-call'), {'self', 'a', 'b'});
-    expect(manager.addGroupRetryInvitees('different-call', ['c']), isFalse);
+    expect(manager.saveGroupRetryInvitees('different-call', ['c']), isFalse);
+    expect(manager.saveGroupRetryInvitees('ended-call', ['a']), isFalse);
     expect(
-      manager.addGroupRetryInvitees('ended-call', [
+      manager.saveGroupRetryInvitees('ended-call', [
+        'a',
+        'b',
         'c',
         'd',
         'e',
@@ -840,11 +918,10 @@ void main() {
       ]),
       isFalse,
     );
-    expect(manager.addGroupRetryInvitees('ended-call', ['a', 'c']), isTrue);
+    expect(manager.saveGroupRetryInvitees('ended-call', ['a', 'c']), isTrue);
     expect(manager.groupRetryParticipantIds('ended-call'), {
       'self',
       'a',
-      'b',
       'c',
     });
     expect(history.value!.members.map((member) => member.id), [
@@ -856,9 +933,9 @@ void main() {
     expect(store.invitations, isEmpty);
 
     expect((await manager.retryGroupCall()).errorCode, 0);
-    expect(store.starts.last, ['a', 'b', 'c']);
+    expect(store.starts.last, ['a', 'c']);
     expect(store.invitations, isEmpty);
-    expect(manager.addGroupRetryInvitees('ended-call', ['d']), isFalse);
+    expect(manager.saveGroupRetryInvitees('ended-call', ['d']), isFalse);
   });
 
   test('全员未接重呼创建新请求，既不沿用 roomId 也不邀请已结束场次', () async {

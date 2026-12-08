@@ -281,7 +281,8 @@ class CustomMessageWidget extends StatelessWidget {
     );
   }
 
-  /// 按正文顺序展示文字、图片、视频及普通文件，媒体点击定位到共用预览器。
+  /// 按正文顺序展示图文和文件，聊天与详情各自约束留白及媒体宽度。
+  /// 媒体点击定位到共用预览器。
   Widget _buildRichContentMessage(
     BuildContext context,
     SemanticColorScheme colors,
@@ -317,8 +318,9 @@ class CustomMessageWidget extends StatelessWidget {
         constraints: BoxConstraints(
           maxWidth: wrapInBubble ? maxWidth * 0.7 : maxWidth,
         ),
+        // 有文字的图文气泡对齐普通文字的横向留白，纯媒体沿用自身尺寸。
         padding: wrapInBubble
-            ? const EdgeInsets.fromLTRB(16, 8, 16, 8)
+            ? EdgeInsets.symmetric(horizontal: hasText ? 14 : 16, vertical: 8)
             : EdgeInsets.zero,
         // 富文本外框沿用普通文字气泡的四角设置，收发方向只影响摆放位置。
         decoration: wrapInBubble

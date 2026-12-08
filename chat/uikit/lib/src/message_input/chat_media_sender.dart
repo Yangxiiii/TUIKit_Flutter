@@ -209,6 +209,7 @@ final class ChatFileTransferView {
       {this.progress,
       this.failed = false,
       this.interrupted = false,
+      this.failureMessage,
       this.placeholder,
       this.retry});
 
@@ -220,6 +221,9 @@ final class ChatFileTransferView {
 
   /// 会话清理等主动中断区别于普通失败。
   final bool interrupted;
+
+  /// 可直接展示的失败原因，空值沿用文件卡片的通用文案。
+  final String? failureMessage;
 
   /// 会话重新打开时用于恢复未发送完成的本地气泡，SDK接管后由宿主移除。
   final MessageInfo? placeholder;

@@ -10,6 +10,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rtc_room_engine/rtc_room_engine.dart' hide CallEndReason;
 import 'package:tencent_cloud_chat_sdk/manager/v2_tim_manager.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_callback.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_user_full_info.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_value_callback.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import 'package:tencent_calls_uikit/src/bridge/bootloader/bootloader.dart';
@@ -94,6 +96,95 @@ void main() {
     }
     expect(queried, [['invitee'], ['invitee']]);
   });
+
+  testWidgets('主叫满员可打开选人，超时后可连续开启新的选择',
+      (tester) async {
+    await AppServiceLocator.registerOrReplace(ActionGuard());
+    final im = TencentImSDKPlugin.v2TIMManager;
+    TencentImSDKPlugin.v2TIMManager = _IMMetrics();
+    final login = LoginStore.shared;
+    final originalAccount = login.loginState.loginUserInfo;
+    await login.setSelfInfo(userInfo: const UserProfile(userID: 'self'));
+    final engine = _Engine();
+    TUICallEngine.instance = engine;
+    final state = CallStore.shared.state;
+    final active = state.activeCall as ValueNotifier<CallInfo>;
+    final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+    final originalCall = active.value;
+    final originalSelf = self.value;
+    final global = GlobalState.instance;
+    final originalPicker = global.groupMemberPicker;
+    final navigatorKey = GlobalKey<NavigatorState>();
+    final router = CallPageRouter(
+      navigatorGetter: () => navigatorKey.currentState,
+    );
+    addTearDown(() async {
+      AppToast.dismiss();
+      router.closeAllPage();
+      global.groupMemberPicker = originalPicker;
+      global.clearGroupCall();
+      active.value = originalCall;
+      self.value = originalSelf;
+      await login.setSelfInfo(
+          userInfo: originalAccount ?? const UserProfile(userID: ''));
+      TencentImSDKPlugin.v2TIMManager = im;
+    });
+    final invitees = List.generate(8, (i) => 'waiting-$i');
+    global.groupCallSession.begin(
+      callId: '',
+      groupId: 'group',
+      groupName: '测试群',
+      inviterId: 'self',
+      mediaType: CallMediaType.audio,
+      memberIds: ['self', ...invitees],
+    );
+    var opens = 0;
+    global.groupMemberPicker = (context, groupId, contacts, remaining) async {
+      opens++;
+      expect(groupId, 'group');
+      expect(contacts.every((member) => member.locked), isTrue);
+      final lockedIds = contacts.map((member) => member.id).toSet();
+      if (opens == 1) {
+        expect(lockedIds, {'self', ...invitees});
+        expect(remaining, 0);
+        return null;
+      }
+      expect(lockedIds, {'self', ...invitees.skip(1)});
+      expect(remaining, 1);
+      return opens == 2 ? ['new'] : null;
+    };
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: navigatorKey,
+      builder: (_, child) => AppToast.host(child!),
+      home: const Scaffold(body: Text('聊天页')),
+    ));
+    active.value = _Call('group', outgoing: true, id: '');
+    self.value = _Participant('self');
+    // 桌面测试不挂载通话全屏的腾讯原生纹理；小窗使用同一个通话导航器。
+    router.showFloatingPage();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(CallManager.instance.canInviteInActiveCall, isTrue);
+    router.showInvitePage();
+    await tester.pump();
+    expect(find.text('已达人员上限'), findsNothing);
+    expect(opens, 1);
+    expect(engine.invitations, isEmpty);
+
+    global.groupCallSession.updateMember(
+        invitees.first, GroupCallMemberStatus.noResponse);
+    router.showInvitePage();
+    await tester.pump();
+    expect(opens, 2);
+    expect(engine.invitations, [['new']]);
+    router.showInvitePage();
+    await tester.pump();
+    expect(opens, 3);
+    await tester.pump(const Duration(seconds: 4));
+  }, variant: const TargetPlatformVariant({
+    TargetPlatform.android,
+    TargetPlatform.iOS,
+  }));
 
   testWidgets('群语音和群视频浮窗共用单聊白底卡片', (tester) async {
     TUICallEngine.instance = _Engine();
@@ -731,6 +822,18 @@ class _Engine extends Fake implements TUICallEngine {
   /// 按发生顺序记录测试关注的 SDK 调用。
   final operations = <String>[];
 
+  /// 收集 SDK 最终收到的账号，检查选人返回后仍按原场次提交。
+  final invitations = <List<String>>[];
+
+  @override
+  Future<TUIValueCallBack<List<String>>> inviteUser(
+    List<String> userIdList,
+    TUICallParams params,
+  ) async {
+    invitations.add(userIdList);
+    return TUIValueCallBack(code: TUIError.success, message: null, data: []);
+  }
+
   @override
   Future<TUIActionCallback> accept() async {
     operations.add('accept');
@@ -772,6 +875,11 @@ class _Engine extends Fake implements TUICallEngine {
 
 /// 在桌面回归测试中接收通话页的 IM 指标，避免加载移动端动态库。
 class _IMMetrics extends V2TIMManager {
+  @override
+  Future<V2TimCallback> setSelfInfo({
+    required V2TimUserFullInfo userFullInfo,
+  }) async => V2TimCallback(code: 0, desc: '');
+
   @override
   Future<V2TimValueCallback<Object>> callExperimentalAPI({
     required String api,

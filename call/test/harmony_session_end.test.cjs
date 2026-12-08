@@ -81,10 +81,66 @@ test('鸿蒙视频接听打开权限设置时不发送信令，授权后可重�
   assert.deepEqual(actions, ['去设置', '接听']);
 });
 
+for (const [scene, chatGroupId, inviteeIds] of [
+  ['群语音', 'group', ['peer']],
+  ['多人语音', '', ['peer', 'other']],
+]) {
+  test(`鸿蒙${scene}接通后可授权并直接开关本机摄像头`, async () => {
+    const operations = [];
+    let granted = false;
+    const state = {
+      activeCall: { callId: 'audio-call', chatGroupId, inviteeIds, mediaType: 0 },
+      selfInfo: { id: 'self', status: 2 },
+    };
+    const devices = {
+      state: { cameraStatus: 0 },
+      async openLocalCamera(front) {
+        operations.push(['开启摄像头', front]);
+        this.state.cameraStatus = 1;
+      },
+      closeLocalCamera() {
+        operations.push('关闭摄像头');
+        this.state.cameraStatus = 0;
+      },
+    };
+    const { FlutterCallPresentation } = load('components/plugin/FlutterCallPresentation.ets', {
+      atomicxcore: {
+        CallStore: { shared: () => ({ state }) },
+        DeviceStore: { shared: () => devices },
+        CallMediaType: { audio: 0, video: 1 },
+        CallParticipantStatus: { waiting: 1, accept: 2 },
+        DeviceStatus: { on: 1 },
+      },
+      ViewState: { ViewState: () => ({ router: 'full', isFrontCamera: true }), CallRoute: { none: 'none' } },
+      Permission: { Permission: { requestCameraInCall: async () => {
+        operations.push('检查权限');
+        return granted;
+      } } },
+    });
+    const presentation = new FlutterCallPresentation({}, {}, false);
+    presentation.presentationId = 'audio-view';
+    const camera = enabled => presentation.groupDevice('audio-view', 'audio-call', 'camera', enabled);
+
+    assert.equal(await presentation.groupDevice('audio-view', 'old-call', 'camera', null), false);
+    state.selfInfo.status = 1;
+    assert.equal(await camera(null), false);
+    assert.deepEqual(operations, []);
+    state.selfInfo.status = 2;
+    assert.equal(await camera(null), false);
+    assert.deepEqual(operations, ['检查权限']);
+    granted = true;
+    assert.equal(await camera(null), true);
+    assert.equal(await camera(true), true);
+    assert.equal(await camera(false), true);
+    assert.deepEqual(operations, ['检查权限', '检查权限', ['开启摄像头', true], '关闭摄像头']);
+    assert.equal(state.activeCall.mediaType, 0);
+  });
+}
+
 test('群通话追加邀请复核实际账号、场次和等待成员占位', async () => {
   const state = {
-    activeCall: { callId: 'call', chatGroupId: 'group', mediaType: 0 },
-    selfInfo: { id: 'self', status: 2 },
+    activeCall: { callId: '', inviterId: 'self', inviteeIds: ['waiting', 'left', 'loading'], chatGroupId: 'group', mediaType: 0 },
+    selfInfo: { id: 'self', status: 1 },
     allParticipants: [
       { id: 'peer', status: 2 },
       { id: 'waiting', status: 1 },
@@ -103,17 +159,24 @@ test('群通话追加邀请复核实际账号、场次和等待成员占位', as
   });
   const presentation = new FlutterCallPresentation({}, {}, false);
   presentation.presentationId = 'full-view';
-  const invite = ids => presentation.invite('full-view', 'call', 'self', ids);
+  const invite = ids => presentation.invite('full-view', state.activeCall.callId, 'self', ids);
   assert.equal(await presentation.invite('full-view', 'old-call', 'self', ['other']), 101002);
   assert.equal(await presentation.invite('full-view', 'call', 'old-user', ['other']), 101002);
-  assert.equal(await invite(['self', 'peer', 'waiting']), 101002);
-  assert.equal(await invite(['a', 'b', 'c', 'd', 'e', 'f', 'g']), 101010);
+  assert.equal(await invite(['self', 'peer', 'waiting', 'loading']), 101002);
+  assert.equal(await invite(['a', 'b', 'c', 'd', 'e', 'f']), 101010);
+  // 鸿蒙 Store 删除超时成员，但初始信令名单仍保留该成员。
+  state.allParticipants = state.allParticipants.filter(member => member.id !== 'waiting');
   assert.equal(await invite(['waiting', 'left', 'left', 'new']), 0);
-  assert.deepEqual(requests, [['left', 'new']]);
+  assert.deepEqual(requests, [['waiting', 'left', 'new']]);
+  state.activeCall.callId = 'call';
+  state.activeCall.inviterId = 'peer';
+  assert.equal(await invite(['other']), 101002);
+  state.selfInfo.status = 2;
+  assert.equal(await invite(['other']), 0);
 });
 
 /** 从原生 SDK 回调及 Flutter 方法通道驱动同一通话，以操作序列核对关页与注销顺序。 */
-function fixture() {
+function fixture({ acceptUpdatesStatus = true, onAccept } = {}) {
   const basicPhoneListeners = new Map();
   const ops = [];
   let onLoginEvent, callListener, onCallStatus, acknowledge, fail;
@@ -127,6 +190,11 @@ function fixture() {
   };
   const view = { router: 'none', clearPeerOrganization() {} };
   const store = { state, addListener: listener => { callListener = listener; },
+    accept: async () => {
+      ops.push('accept');
+      if (onAccept) await onAccept();
+      if (acceptUpdatesStatus) state.selfInfo.status = 2;
+    },
     hangup: () => signal('hangup'), reject: () => signal('reject'), callExperimentalAPI: async () => {} };
   const login = { state: { loginUserInfo: { userID: 'self' } },
     loginEventEmitter: { unsubscribe() {}, subscribe: (_, cb) => { onLoginEvent = cb; } },
@@ -232,7 +300,7 @@ test('鸿蒙发起保留 SDK 忙线码，其他错误仍使用原有失败协议
   f.state.activeCall.callId = '';
   f.state.selfInfo.status = 0;
   const args = { userIds: ['peer'], chatGroupId: 'group' };
-  for (const [sdkCode, code] of [[-1203, '-1203'], [-1204, '-1204'], [-1406, 'CALL_FAILED']]) {
+  for (const [sdkCode, code] of [[-1203, '-1203'], [-1204, '-1204'], [101008, '101008'], [-1406, 'CALL_FAILED']]) {
     assert.deepEqual(await f.start(args, async () => {
       throw Object.assign(new Error('SDK 呼叫失败'), { code: sdkCode });
     }), { code, message: 'SDK 呼叫失败' });
@@ -262,7 +330,9 @@ for (const [group, data] of [['group', '{}'], ['', '{"zdoaCallScene":"multi","ve
     const f = fixture();
     const events = [];
     f.listenToChatStatus((account, id, status, raw, details) => {
-      if (details) events.push({ account, id, status, raw, details: Object.fromEntries(details) });
+      if (details && ['groupBegin', 'groupProgress', 'groupResult'].includes(status)) {
+        events.push({ account, id, status, raw, details: Object.fromEntries(details) });
+      }
     });
     f.state.selfInfo.status = 1;
     f.state.activeCall.callId = '';
@@ -307,35 +377,195 @@ test('鸿蒙主叫先进入房间时保持等待，第一位被叫接通后才�
   f.state.activeCall.callId = '';
   f.state.activeCall.inviterId = 'self';
   const states = [];
+  const banners = [];
   f.listenToChatStatus((account, id, status, raw, details) => {
     if (status === 'groupProgress') states.push(details.get('connected'));
+    if (status === 'groupBanner') banners.push([id, details.get('group'), details.get('caller')]);
   });
   await f.submit(['peer'], { chatGroupId: 'g', userData: '' }, async () => {
+    // SDK 开始拨号时可能尚无群资料与场次 ID，主叫横幅仍有本次发起的来源。
+    f.state.selfInfo.status = 1;
+    f.call.start('', 1);
     f.state.activeCall.callId = 'g-call';
+    f.state.activeCall.chatGroupId = 'g';
+    f.state.activeCall.mediaType = 1;
     f.state.selfInfo.status = 2;
     f.state.allParticipants = [{ id: 'peer', status: 1 }];
-    f.call.start('g-call', 1);
+    f.status(2);
   });
   f.state.allParticipants[0].status = 2;
   f.status(2);
   f.call.end('g-call', 1, 1, 'self');
+  assert.deepEqual(banners[0], ['', 'g', 'self']);
+  assert.deepEqual(banners.at(-1), ['g-call', 'g', 'self']);
   assert.deepEqual(states, [false, true]);
 });
 
-test('鸿蒙加入 PC 发起的同账号通话时提示跨端接听，已在本机接通则恢复窗口', async () => {
+for (const groupId of ['', 'group']) {
+  test(`鸿蒙${groupId ? '群通话' : '临时多人'}用正式场次发布两位成员的接听状态`, async t => {
+    const f = fixture();
+    t.after(() => f.newLogin());
+    const room = 'room-local';
+    const callId = 'signaling-call';
+    const attempt = { oaCallAttemptId: '0123456789abcdef0123456789abcdef' };
+    const userData = JSON.stringify(groupId ? attempt : { ...attempt, zdoaCallScene: 'multi', version: 1 });
+    f.state.selfInfo.status = 0;
+    f.state.activeCall.callId = '';
+    const events = [];
+    f.listenToChatStatus((account, id, status, raw, details) => {
+      if (status === 'groupBegin') events.push([id, status, raw]);
+      if (status === 'groupProgress') events.push([id, status, details.get('connected'), [...details.get('joined')]]);
+      if (status === 'groupResult') events.push([id, status, details.get('reason')]);
+    });
+
+    await f.submit(['peer', 'other'], { chatGroupId: groupId, userData }, async () => {
+      Object.assign(f.state.activeCall, { callId: room, roomId: room, chatGroupId: groupId,
+        inviterId: 'self', inviteeIds: ['peer', 'other'], mediaType: 1 });
+      f.state.selfInfo.status = 1;
+      f.call.start(room, 1);
+    });
+    assert.deepEqual(events, []);
+
+    f.state.selfInfo.status = 2;
+    f.state.allParticipants = [{ id: 'peer', status: 2 }, { id: 'other', status: 1 }];
+    // 其他房间的状态不能消费本次邀请。
+    Object.assign(f.state.activeCall, { callId: 'other-call', roomId: 'other-room' });
+    f.status(2);
+    assert.deepEqual(events, []);
+
+    // 同一媒体房间补齐正式场次后，只有实际接听的成员进入气泡状态。
+    Object.assign(f.state.activeCall, { callId, roomId: room });
+    f.status(2);
+    f.state.allParticipants[1].status = 2;
+    f.status(2);
+    f.call.end(callId, 1, 1, 'self');
+    assert.deepEqual(events, [
+      [callId, 'groupBegin', userData],
+      [callId, 'groupProgress', true, ['peer']],
+      [callId, 'groupProgress', true, ['peer', 'other']],
+      [callId, 'groupResult', 1],
+    ]);
+  });
+}
+
+test('鸿蒙在正式场次补齐前取消仍保留原邀请并只结算一次', async t => {
+  const f = fixture();
+  t.after(() => f.newLogin());
+  f.state.selfInfo.status = 0;
+  f.state.activeCall.callId = '';
+  const room = 'room-local';
+  const events = [];
+  f.listenToChatStatus((account, id, status, raw, details) => {
+    if (status === 'groupBegin') events.push([id, status, raw]);
+    if (status === 'groupResult') events.push([id, status, details.get('reason')]);
+  });
+  await f.submit(['peer'], { chatGroupId: 'group', userData: '{}' }, async () => {
+    Object.assign(f.state.activeCall, { callId: room, roomId: room, chatGroupId: 'group', inviterId: 'self' });
+    f.state.selfInfo.status = 1;
+    f.call.start(room, 1);
+  });
+  assert.deepEqual(events, []);
+
+  f.state.selfInfo.status = 0;
+  f.call.end(room, 1, 6, 'self');
+  f.call.end(room, 1, 6, 'self');
+  assert.deepEqual(events, [[room, 'groupBegin', '{}'], [room, 'groupResult', 6]]);
+});
+
+test('鸿蒙仅有群名单时提示账号已参会，已在本机接通则恢复窗口', async () => {
   const f = fixture();
   f.state.selfInfo.status = 0;
   f.state.activeCall.callId = '';
   const args = { callId: 'pc-call', mediaType: 'audio', activeParticipantAccount: 'self' };
   await f.join(args);
-  assert.deepEqual(f.ops, ['已在其它设备接听']);
+  assert.deepEqual(f.ops, ['当前账号已在通话中']);
   assert.equal(f.view.router, 'none');
 
   f.state.activeCall.callId = 'pc-call';
   f.state.selfInfo.status = 2;
   await f.join(args);
-  assert.deepEqual(f.ops, ['已在其它设备接听']);
+  assert.deepEqual(f.ops, ['当前账号已在通话中']);
   assert.equal(f.view.router, 'full');
+});
+
+test('鸿蒙群来电只在本机未接通时用 SDK 原因 7 提示跨设备接听', async t => {
+  for (const acceptedHere of [true, false]) {
+    const f = fixture();
+    t.after(() => f.newLogin());
+    f.state.activeCall.chatGroupId = 'group';
+    f.state.selfInfo.status = 1;
+    const events = [];
+    f.listenToChatStatus((_, callId, status) => {
+      if (['connected', 'acceptedElsewhere', 'ended'].includes(status)) events.push([callId, status]);
+    });
+    f.call.receive('old', 1, '{}');
+    if (acceptedHere) {
+      await f.join({ callId: 'old', mediaType: 'audio' });
+      f.status(2);
+    }
+    f.call.end('old', 1, 7, 'self');
+    if (acceptedHere) {
+      assert.deepEqual(f.ops, ['accept']);
+      assert.equal(f.view.router, 'full');
+      assert.deepEqual(events, [['old', 'connected']]);
+      f.state.selfInfo.status = 0;
+      f.call.end('old', 1, 1, 'self');
+      assert.deepEqual(events, [['old', 'connected'], ['old', 'ended']]);
+      assert.equal(f.view.router, 'none');
+    } else {
+      assert.deepEqual(f.ops, ['已在其它设备接听', 'close']);
+      assert.deepEqual(events, [['old', 'acceptedElsewhere'], ['old', 'ended']]);
+    }
+  }
+});
+
+test('鸿蒙群横幅在属性出现前提供本机邀请，并由加入入口接听原邀请', async () => {
+  const f = fixture({ acceptUpdatesStatus: false });
+  const banners = [];
+  f.listenToChatStatus((account, id, status, raw, details) => {
+    if (status === 'groupBanner') banners.push([account, id, details.get('group'), details.get('joined')]);
+    if (status === 'groupBannerIdle') banners.push([account, id, 'idle']);
+  });
+  f.state.activeCall.chatGroupId = 'group';
+  f.state.activeCall.mediaType = 1;
+  f.state.selfInfo.status = 1;
+  f.call.receive('old', 1, '{}');
+  assert.deepEqual(banners.at(-1), ['self', 'old', 'group', false]);
+  await f.join({ callId: 'old', mediaType: 'video' });
+  assert.deepEqual(f.ops, ['accept']);
+  // SDK 成功结果先于状态回调，窗口也应先进入全屏。
+  const routeAfterAnswer = f.view.router;
+  f.state.selfInfo.status = 2;
+  f.status(2);
+  assert.deepEqual(banners.at(-1), ['self', 'old', 'group', true]);
+  f.call.end('old', 1, 1, 'self');
+  assert.equal(routeAfterAnswer, 'full');
+  assert.deepEqual(banners.at(-1), ['self', 'old', 'idle']);
+});
+
+test('鸿蒙群横幅接听回包晚于同场结束，不重新打开全屏', async () => {
+  let acceptStarted;
+  const started = new Promise(resolve => { acceptStarted = resolve; });
+  let acknowledgeAccept;
+  const accepted = new Promise(resolve => { acknowledgeAccept = resolve; });
+  const f = fixture({
+    acceptUpdatesStatus: false,
+    onAccept: () => {
+      acceptStarted();
+      return accepted;
+    },
+  });
+  f.state.activeCall.chatGroupId = 'group';
+  f.state.activeCall.mediaType = 1;
+  f.state.selfInfo.status = 1;
+  f.call.receive('old', 1, '{}');
+  const joining = f.join({ callId: 'old', mediaType: 'video' });
+  await started;
+  // 结束事件可能先收起界面，Store 仍保留原邀请直到下一帧。
+  f.call.end('old', 1, 1, 'peer');
+  acknowledgeAccept();
+  await joining;
+  assert.equal(f.view.router, 'none');
 });
 
 for (const [mediaType, label] of [[0, '语音'], [1, '视频']]) {

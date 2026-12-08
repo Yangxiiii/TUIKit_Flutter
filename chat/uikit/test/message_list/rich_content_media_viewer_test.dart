@@ -10,11 +10,13 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tuikit_atomic_x/base_component/base_component.dart' show Toast;
 import 'package:tencent_chat_uikit/src/image_viewer/image_element.dart';
+import 'package:tencent_chat_uikit/src/image_viewer/image_viewer.dart';
 import 'package:tencent_chat_uikit/src/image_viewer/image_viewer_widget.dart';
 import 'package:tencent_chat_uikit/src/message_list/message_list_config.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/big_file_message.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/custom_message_widget.dart';
+import 'package:tencent_chat_uikit/src/video_player/inline_video_player.dart';
 import 'package:tencent_chat_uikit/src/video_player/video_player_widget.dart';
 import 'package:tencent_chat_uikit/src/video_player/video_player.dart';
 import 'package:app_ui/app_ui.dart' show AppVideoLoadingIndicator;
@@ -250,7 +252,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.getRect(picture).width, greaterThan(before));
 
-    await tester.dragFrom(center, const Offset(0, 70));
+    await tester.dragFrom(center, const Offset(0, 180));
+    await tester.pumpAndSettle();
+    await tester.dragFrom(center, const Offset(0, -180));
     await tester.pumpAndSettle();
     expect(dismiss, findsOneWidget);
     expect(
@@ -265,6 +269,151 @@ void main() {
     await tester.pump(const Duration(milliseconds: 350));
     await tester.pumpAndSettle();
     expect(find.byType(ImageViewerWidget), findsNothing);
+    semantics.dispose();
+  });
+
+  const pinchPlatforms = TargetPlatformVariant({
+    TargetPlatform.android,
+    TargetPlatform.iOS,
+    TargetPlatform.ohos,
+  });
+
+  testWidgets('双指小幅拉开时第一段移动就放大图片', (tester) async {
+    final semantics = tester.ensureSemantics();
+    await mount(tester);
+    await tester.tap(
+        find.bySemanticsIdentifier('tim.rich.rich.image.${image1.hashCode}'));
+    await tester.pumpAndSettle();
+
+    final picture = find.descendant(
+      of: find.bySemanticsIdentifier('tim.image_viewer.dismiss'),
+      matching: find.byWidgetPredicate((widget) =>
+          widget is Image &&
+          widget.image == const CachedNetworkImageProvider(image1)),
+    );
+    final before = tester.getRect(picture);
+    final left = await tester.startGesture(before.center - const Offset(40, 0));
+    final right = await tester.startGesture(before.center + const Offset(40, 0));
+    await left.moveBy(const Offset(-8, 0));
+    await tester.pump();
+    expect(tester.getRect(picture).width, greaterThan(before.width * 1.04));
+    await left.up();
+    await right.up();
+    await tester.pumpAndSettle();
+    // 鸿蒙引擎的滚动采样定时器会在画面静止后完成。
+    await tester.pump(const Duration(milliseconds: 600));
+    semantics.dispose();
+  }, variant: pinchPlatforms);
+
+  for (final (direction, drift) in [
+    ('下拉', const Offset(0, 28)),
+    ('横滑', const Offset(-30, 0)),
+  ]) {
+    testWidgets('第一指已经开始$direction，第二指落下仍能接续缩放', (tester) async {
+      final semantics = tester.ensureSemantics();
+      await mount(tester);
+      await tester.tap(
+          find.bySemanticsIdentifier('tim.rich.rich.image.${image1.hashCode}'));
+      await tester.pumpAndSettle();
+
+      final dismiss = find.bySemanticsIdentifier('tim.image_viewer.dismiss');
+      final picture = find.descendant(
+        of: dismiss,
+        matching: find.byWidgetPredicate((widget) =>
+            widget is Image &&
+            widget.image == const CachedNetworkImageProvider(image1)),
+      );
+      final before = tester.getRect(picture);
+      final left =
+          await tester.startGesture(before.center - const Offset(40, 0));
+      await left.moveBy(drift);
+      await tester.pump();
+      final right =
+          await tester.startGesture(before.center + const Offset(40, 0));
+      await right.moveBy(const Offset(30, 0));
+      await left.moveBy(const Offset(-20, 0));
+      await tester.pumpAndSettle();
+      expect(tester.getRect(picture).width, greaterThan(before.width * 1.25));
+      final controller = tester.widget<PageView>(find.byType(PageView)).controller;
+      expect(controller!.page, controller.initialPage.toDouble());
+      await left.up();
+      await right.up();
+      await tester.pumpAndSettle();
+      expect(picture, findsOneWidget);
+      semantics.dispose();
+    }, variant: pinchPlatforms);
+  }
+
+  testWidgets('图片上下滑都跟随进度缩向原缩略图，短滑和取消会回弹', (tester) async {
+    final semantics = tester.ensureSemantics();
+    await mount(tester);
+    final tile =
+        find.bySemanticsIdentifier('tim.rich.rich.image.${image2.hashCode}');
+    final origin = tester.getRect(tile);
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+
+    final dismiss = find.bySemanticsIdentifier('tim.image_viewer.dismiss');
+    final page = find.byType(PageView);
+    final fade = find.ancestor(of: page, matching: find.byType(Opacity)).first;
+    final before = tester.getRect(page);
+    final center = tester.getCenter(dismiss);
+    final shortDrag = await tester.startGesture(center);
+    await shortDrag.moveBy(const Offset(0, 52));
+    await tester.pump();
+    final firstFrame = tester.getRect(page);
+    final firstOpacity = tester.widget<Opacity>(fade).opacity;
+    final towardOrigin = origin.center - before.center;
+    final movement = firstFrame.center - before.center;
+    expect((firstFrame.center - origin.center).distance,
+        lessThan(towardOrigin.distance));
+    expect(movement.dx, isNot(closeTo(0, .01)));
+    expect(movement.dx * towardOrigin.dy - movement.dy * towardOrigin.dx,
+        closeTo(0, .1));
+    expect(firstFrame.width, lessThan(before.width));
+    expect(firstOpacity, lessThan(1));
+    expect(find.text('媒体说明', findRichText: true), findsOneWidget);
+    await shortDrag.moveBy(const Offset(0, 30));
+    await tester.pump();
+    expect((tester.getCenter(page) - origin.center).distance,
+        lessThan((firstFrame.center - origin.center).distance));
+    expect(tester.widget<Opacity>(fade).opacity, lessThan(firstOpacity));
+    await shortDrag.moveBy(const Offset(0, -30));
+    await tester.pump();
+    expect(tester.getRect(page), firstFrame);
+    await shortDrag.up();
+    await tester.pumpAndSettle();
+    expect(tester.getRect(page), before);
+
+    // 同样的上滑距离应得到同位置、大小和透明度，短滑松手仍停留在预览。
+    final shortUpwardDrag = await tester.startGesture(center);
+    await shortUpwardDrag.moveBy(const Offset(0, -52));
+    await tester.pump();
+    expect(tester.getRect(page), firstFrame);
+    expect(tester.widget<Opacity>(fade).opacity, firstOpacity);
+    await shortUpwardDrag.up();
+    await tester.pumpAndSettle();
+    expect(tester.getRect(page), before);
+
+    final canceledDrag = await tester.startGesture(center);
+    await canceledDrag.moveBy(const Offset(0, 155));
+    await tester.pump();
+    await canceledDrag.cancel();
+    await tester.pumpAndSettle();
+    expect(tester.getRect(page), before);
+
+    // 上甩距离未过普通阈值，仍应沿原轨迹收回。
+    await tester.flingFrom(center, const Offset(0, -78), 1400);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 180));
+    expect((tester.getCenter(page) - origin.center).distance, lessThan(12));
+    final opacity = tester.widget<Opacity>(
+      find.ancestor(of: page, matching: find.byType(Opacity)).first,
+    );
+    expect(opacity.opacity, inExclusiveRange(0, .3));
+    await tester.pumpAndSettle();
+    expect(dismiss, findsNothing);
+    expect(find.text('媒体说明', findRichText: true), findsOneWidget);
     semantics.dispose();
   });
 
@@ -420,6 +569,142 @@ void main() {
     expect(calls, ['play', 'pause']);
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: const TargetPlatformVariant({TargetPlatform.android}));
+
+  testWidgets('无封面视频播完回到首帧，播放和暂停按钮与画面同心', (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    final frameCalls = <MethodCall>[];
+    const frameChannel = MethodChannel('tencent_chat_uikit/video_frame');
+    messenger.setMockMethodCallHandler(frameChannel, (call) async {
+      frameCalls.add(call);
+      return null;
+    });
+    final rewind = Completer<void>();
+    late MethodChannel player;
+    messenger.setMockMethodCallHandler(SystemChannels.platform_views,
+        (call) async {
+      if (call.method != 'create') return null;
+      final id = (call.arguments as Map)['id'];
+      player = MethodChannel('tencent_chat_uikit/inline_video_player_$id');
+      messenger.setMockMethodCallHandler(player, (call) async {
+        calls.add(call);
+        if (call.method == 'seekTo' && call.arguments == 0) await rewind.future;
+        return null;
+      });
+      return defaultTargetPlatform == TargetPlatform.android ? 1 : null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(SystemChannels.platform_views, null);
+      messenger.setMockMethodCallHandler(player, null);
+      messenger.setMockMethodCallHandler(frameChannel, null);
+    });
+
+    Future<void> emit(String method, [Object? arguments]) async {
+      await messenger.handlePlatformMessage(
+        player.name,
+        const StandardMethodCodec()
+            .encodeMethodCall(MethodCall(method, arguments)),
+        (_) {},
+      );
+      await tester.pump();
+    }
+
+    await tester.pumpWidget(MaterialApp(
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(
+            padding: const EdgeInsets.only(top: 44, bottom: 34)),
+        child: child!,
+      ),
+      home: Scaffold(
+        body: Align(
+          alignment: Alignment.topRight,
+          child: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => ImageViewer.view(context,
+                  imageElements: const [
+                    ImageElement(
+                        type: 1,
+                        imagePath: '',
+                        videoPath: '/tmp/video-without-cover.mp4'),
+                  ],
+                  initialIndex: 0,
+                  onEventTriggered: (_, complete) => complete(null)),
+              child: const Text('打开视频'),
+            ),
+          ),
+        ),
+      ),
+    ));
+    final openVideo = find.widgetWithText(TextButton, '打开视频');
+    final origin = tester.getCenter(openVideo);
+    await tester.tap(openVideo);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 220));
+    await emit('onReady', {'duration': 5000});
+    await emit('onPlayingChanged', true);
+    final centerButton =
+        find.bySemanticsIdentifier('tim.mediaViewer.playPause');
+    final picture = find.byType(InlineVideoPlayer);
+    final pauseCenter = tester.getCenter(centerButton);
+    await emit('onPositionChanged', 3000);
+    await tester.tap(centerButton);
+    await emit('onPlayingChanged', false);
+    expect(calls.last.method, 'pause');
+    expect(find.text('00:03'), findsOneWidget);
+    expect(find.byIcon(Icons.videocam), findsNothing);
+    expect(frameCalls, isEmpty);
+
+    await tester.tap(centerButton);
+    await emit('onPlayingChanged', true);
+    await tester.pump(const Duration(seconds: 3));
+    expect(centerButton, findsNothing);
+    await emit('onCompleted');
+    expect(find.byIcon(Icons.videocam), findsNothing);
+    expect(find.text('00:00'), findsOneWidget);
+    expect((calls.last.method, calls.last.arguments), ('seekTo', 0));
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      final frame = frameCalls.single;
+      expect((frame.method, frame.arguments),
+          ('readLocalFirstFrame', '/tmp/video-without-cover.mp4'));
+    } else {
+      expect(frameCalls, isEmpty);
+    }
+    expect(pauseCenter, tester.getCenter(picture));
+    expect(tester.getCenter(centerButton), tester.getCenter(picture));
+    expect(
+      tester.getSemantics(centerButton).getSemanticsData().hasAction(
+            SemanticsAction.tap,
+          ),
+      isTrue,
+    );
+    // 原生播放器尚未回复定位请求时，点重播也必须等复位完成。
+    await tester.tap(centerButton);
+    await tester.pump();
+    expect(calls.last.method, 'seekTo');
+    rewind.complete();
+    await tester.pump();
+    expect(calls.last.method, 'play');
+    final beforeDrag = tester.getCenter(picture);
+    final drag = await tester.startGesture(beforeDrag + const Offset(80, 0));
+    await drag.moveBy(const Offset(0, 50));
+    await tester.pump();
+    final firstDistance = (tester.getCenter(picture) - origin).distance;
+    expect(firstDistance, lessThan((beforeDrag - origin).distance));
+    await drag.moveBy(const Offset(0, 100));
+    await tester.pump();
+    final beforeRelease = tester.getRect(picture);
+    expect((beforeRelease.center - origin).distance, lessThan(firstDistance));
+    await drag.up();
+    await tester.pump();
+    expect(tester.getRect(picture), beforeRelease);
+    await tester.pump(const Duration(milliseconds: 180));
+    expect((tester.getCenter(picture) - origin).distance, lessThan(15));
+    await tester.pumpAndSettle();
+    expect(find.byType(VideoPlayerWidget), findsNothing);
+    expect(calls.last.method, 'pause');
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.android, TargetPlatform.iOS}));
 
   testWidgets('下载过程中关闭预览，迟到结果不得触发已销毁页面更新', (tester) async {
     final pending = Completer<String>();

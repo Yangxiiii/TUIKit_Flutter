@@ -168,6 +168,12 @@ final class RichContentDraftAttachmentBlock extends RichContentDraftBlock {
   /// 远端资源及视频封面均已就绪，可以直接编码进消息而不再上传。
   bool get isReadyToSend => _isReadyAttachment(this);
 
+  /// 已有远端地址的普通文件可在正文里预览，文件仍按原附件块发送。
+  bool get isInlineFilePreview =>
+      !attachment.isInlineMedia &&
+      attachment.localPath.isEmpty &&
+      isReadyToSend;
+
   /// 原生媒体消息需要已导出的文件及尺寸，视频还需要本地封面。
   bool get hasPreparedLocalMedia =>
       status != RichContentAttachmentStatus.preparing &&
@@ -231,8 +237,9 @@ final class RichContentDraft {
 
   const RichContentDraft({this.title = '', this.blocks = const []});
 
-  /// 复制和撤回复用已发送图文的附件及预览信息，远端附件无需重复上传。
-  factory RichContentDraft.fromMessage(RichContentMessage message) {
+  /// 恢复已发送图文及远端附件；撤回重编可用原消息云端扩展恢复提及。
+  factory RichContentDraft.fromMessage(RichContentMessage message,
+      {String? cloudCustomData}) {
     final blocks = <RichContentDraftBlock>[];
     // 按已发送消息的顺序恢复文字和远端附件，块ID仅在当前草稿内重新编号。
     for (var i = 0; i < message.blocks.length; i++) {
@@ -240,7 +247,17 @@ final class RichContentDraft {
       if (block is RichTextBlock) {
         final text =
             i == 0 ? block.leadingTitle?.body ?? block.text : block.text;
-        if (text.isNotEmpty) blocks.add(RichContentDraftTextBlock(i, text));
+        if (text.isNotEmpty) {
+          // 先按传输正文校验，再扣除已拆到标题输入框的前缀。
+          final offset = block.text.length - text.length;
+          final mentions =
+              MessageMentions.readCloudData(cloudCustomData, block.text, i);
+          blocks.add(RichContentDraftTextBlock(i, text, mentions: [
+            for (final mention in mentions)
+              if (mention.startIndex >= offset)
+                mention.copyWith(startIndex: mention.startIndex - offset),
+          ]));
+        }
         continue;
       }
       final image = block is RichImageBlock ? block : null;
@@ -448,7 +465,7 @@ final class RichContentDraft {
         canSubmit;
   }
 
-  /// 比较用户编辑的内容与附件身份，忽略上传状态和远端地址的变化。
+  /// 比较用户编辑的内容与附件身份，忽略上传状态及视频信息校正。
   bool hasSameContentAs(RichContentDraft other) {
     if (title != other.title || blocks.length != other.blocks.length) {
       return false;
@@ -466,7 +483,7 @@ final class RichContentDraft {
             RichContentDraftAttachmentBlock a,
             RichContentDraftAttachmentBlock b
           ):
-          if (a.id != b.id || !identical(a.attachment, b.attachment)) {
+          if (a.id != b.id || !a.attachment.hasSameIdentityAs(b.attachment)) {
             return false;
           }
         default:

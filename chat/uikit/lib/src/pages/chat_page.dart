@@ -1068,6 +1068,7 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
                   sendMuted: widget.sendMuted,
                   conversationID: widget.conversation.conversationID,
                   config: widget.messageInputConfig,
+                  fileIconBuilder: widget.messageListConfig.fileIconBuilder,
                   replyConfig: widget.messageReplyConfig,
                   onLocalMessageSent:
                       widget.messageRecallConfig?.onLocalMessageSent,

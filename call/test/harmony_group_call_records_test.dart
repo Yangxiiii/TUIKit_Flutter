@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tencent_calls_uikit/src/manager/call_message_device_tracker.dart';
 import 'package:tencent_calls_uikit/src/manager/group_call_attendance_tracker.dart';
 import 'package:tencent_calls_uikit/src/manager/group_call_result_tracker.dart';
 import 'package:tencent_calls_uikit/src/manager/harmony_group_call_records.dart';
@@ -13,6 +14,7 @@ void main() {
   late ValueNotifier<String?> accepted;
   late List<GroupCallResultReport> reports;
   late List<GroupCallAttendanceReport> attendance;
+  late CallMessageDeviceTracker device;
   late HarmonyGroupCallRecords records;
 
   setUp(() {
@@ -20,12 +22,14 @@ void main() {
     accepted = ValueNotifier(null);
     attendance = [];
     reports = [];
+    device = CallMessageDeviceTracker();
     records = HarmonyGroupCallRecords(
       () => account,
       accepted,
       GroupCallAttendanceTracker(
         onError: (e, s) => Error.throwWithStackTrace(e, s),
       )..setHandler((report) async => attendance.add(report)),
+      device,
     );
     records.results.setHandler((report) async => reports.add(report));
   });
@@ -33,6 +37,7 @@ void main() {
     records.clear();
     records.results.dispose();
     accepted.dispose();
+    device.dispose();
   });
 
   Future<void> open(
@@ -68,6 +73,24 @@ void main() {
     'atMs': second * 1000,
     'reason': reason,
     'user': user,
+  });
+
+  test('鸿蒙临时多人只发布已入会的被叫，旧场次快照不覆盖当前记录', () async {
+    account = 'caller';
+    await open('');
+    await progress(2);
+    expect(device.value.outgoingMultiAcceptance?.peerIds, isEmpty);
+    await progress(3, joined: ['peer']);
+    final first = device.value.outgoingMultiAcceptance;
+    expect((first?.accountId, first?.attemptId), ('caller', attempt));
+    expect(first?.peerIds, {'peer'});
+    await progress(4, joined: ['other'], id: 'old-call');
+    expect(device.value.outgoingMultiAcceptance, same(first));
+    // 第一人已经离场，第二人接听时仍保留第一人的接听事实供终态接管。
+    await progress(5, joined: ['other']);
+    expect(device.value.outgoingMultiAcceptance?.peerIds, {'peer', 'other'});
+    await open('', id: 'next-call');
+    expect(device.value.outgoingMultiAcceptance, isNull);
   });
 
   for (final group in ['group', '']) {

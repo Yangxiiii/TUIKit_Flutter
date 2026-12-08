@@ -10,6 +10,69 @@ import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 import '../fixtures/emoji_fixture.dart';
 
 void main() {
+  testWidgets('iOS 会话摘要、草稿、富文本和提及统一使用 14 号字', (tester) async {
+    final plain = MessageInfo(
+      messageType: MessageType.text,
+      messagePayload: TextMessagePayload(text: '普通摘要'),
+    );
+    final rich = MessageInfo(
+      messageType: MessageType.custom,
+      messagePayload: CustomMessagePayload(
+        customData: const RichContentMessage([RichTextBlock('**富文本摘要**')])
+            .toCustomData(),
+      ),
+    );
+    for (final (message, draft, mentions, label) in [
+      (plain, null, false, '普通摘要'),
+      (plain, '草稿摘要', false, '草稿摘要'),
+      (rich, null, true, '富文本摘要'),
+    ]) {
+      await tester.pumpWidget(MaterialApp(
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(
+            textScaler: const TextScaler.linear(1.25),
+          ),
+          child: child!,
+        ),
+        home: Scaffold(
+          body: ConversationItem(
+            conversation: ConversationInfo(
+              conversationID: mentions ? 'group_summary' : 'c2c_summary',
+              type: mentions ? ConversationType.group : ConversationType.c2c,
+              lastMessage: message,
+              draft: draft,
+              unreadCount: mentions ? 1 : 0,
+              groupAtInfoList: [
+                if (mentions) GroupAtInfo(msgSeq: 1, atType: GroupAtType.atMe),
+              ],
+            ),
+            contentBuilder: (_, subtitle) => subtitle,
+            config: const ChatConversationActionConfig(),
+          ),
+        ),
+      ));
+
+      final subtitle = tester.widget<RichText>(find.descendant(
+        of: find.byType(ConversationItem),
+        matching: find.byType(RichText),
+      ));
+      expect(subtitle.text.toPlainText(), contains(label));
+      if (mentions) {
+        final locale =
+            AppLocalization.of(tester.element(find.byType(ConversationItem)));
+        expect(subtitle.text.toPlainText(),
+            contains(locale.conversationListAtMe));
+      }
+      final sizes = _textSpans(subtitle.text)
+          .where((span) => span.text?.trim().isNotEmpty == true)
+          .map((span) => span.style?.fontSize);
+      expect(sizes, everyElement(14), reason: label);
+      if (identical(message, plain) && draft == null) {
+        expect(subtitle.textScaler.scale(14), 17.5);
+      }
+    }
+  }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
+
   testWidgets('会话摘要的最新消息发送失败时使用叹号', (tester) async {
     for (final status in [MessageStatus.sendFail, MessageStatus.sendSuccess]) {
       await tester.pumpWidget(MaterialApp(

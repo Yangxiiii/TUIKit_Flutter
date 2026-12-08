@@ -10,6 +10,7 @@ import 'package:tuikit_atomic_x/base_component/utils/tui_event_bus.dart';
 
 import '../../state/group_call_metadata.dart';
 import '../../tui_call_kit.dart' show GroupMemberSubtitleLoader;
+import '../utils/error_parser.dart';
 
 /// 管理鸿蒙原生通话登录及呼叫入口，兼容由宿主独立管理 Flutter 聊天的模式。
 final class HarmonyCallBridge implements TUIObserver {
@@ -215,11 +216,11 @@ final class HarmonyCallBridge implements TUIObserver {
     () => _calls(userIds, mediaType, params ?? CallParams()),
   );
 
-  /// 合并结果页新增的成员，沿用原场次参数重新走通话准入和权限检查。
+  /// 有编辑结果时使用保存后的名单，沿用原场次参数重新走通话准入和权限检查。
   Future<void> retryGroupCall(
     String groupId,
     CallMediaType mediaType, {
-    Iterable<String> extraUserIds = const [],
+    List<String>? selectedUserIds,
   }) =>
       _guard.singleFlight('tim.call.admission', () async {
         final last = _lastGroupCall;
@@ -229,7 +230,7 @@ final class HarmonyCallBridge implements TUIObserver {
           throw StateError('原通话资料已失效');
         }
         await _calls(
-          [...last.ids, ...extraUserIds],
+          selectedUserIds ?? last.ids,
           last.mediaType,
           last.params,
         );
@@ -307,8 +308,11 @@ final class HarmonyCallBridge implements TUIObserver {
       await _channel.invokeMethod<void>('harmonyCalls', arguments);
     } on PlatformException catch (error) {
       _checkSession(epoch);
-      if (error.code == '-1203' || error.code == '-1204') throw _callBusyError();
-      // 旧版原生层可能只返回 CALL_FAILED，只有查到同群场次才归为占用。
+      // 原生通道可能用 CALL_FAILED 包装 SDK 错误，仍可按明确的账号占用消息识别。
+      if (ErrorParser.isCallStartBusy(int.tryParse(error.code), error.message)) {
+        throw _callBusyError();
+      }
+      // 其余失败须复核到同群场次才归为占用，单聊保留原错误。
       if (groupId.isNotEmpty) {
         final active = await queryHasActiveGroupCall(groupId);
         _checkSession(epoch);

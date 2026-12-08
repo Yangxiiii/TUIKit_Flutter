@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../emoji_picker/emoji_manager.dart';
@@ -15,12 +16,16 @@ import '../../message_list/widgets/chat_media_placeholder.dart';
 import 'package:app_ui/app_ui.dart'
     show AppIcons, AppColorBuildContext, AppToast;
 import 'package:tencent_chat_uikit/src/file_picker/file_picker.dart';
+import 'package:tencent_chat_uikit/src/message_input/chat_media_sender.dart';
 import 'package:tencent_chat_uikit/src/message_input/message_input_config.dart';
 import 'package:tencent_chat_uikit/src/message_input/rich_content_draft.dart';
 import 'package:tencent_chat_uikit/src/message_input/rich_content_selection_format.dart';
 import 'package:tencent_chat_uikit/src/message_input/src/chat_special_text_span_builder.dart';
 import 'package:tencent_chat_uikit/src/message_input/utils/image_size_reader.dart';
+import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/file_message_widget.dart'
+    show ChatFileCard;
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/rich_content_video_preview.dart';
+import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/rich_video_frame_image.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text_field/extended_text_field.dart';
 import 'package:tuikit_atomic_x/album_picker/album_picker.dart';
 import 'package:tuikit_atomic_x/base_component/base_component.dart'
@@ -471,6 +476,9 @@ final class RichContentEditorSheet extends StatefulWidget {
   /// 视频导出或首帧封面解码期间展示的宿主占位图。
   final ImageProvider? videoLoadingPlaceholder;
 
+  /// 远端文件预览与聊天气泡共用的类型图标。
+  final ChatFileIconBuilder? fileIconBuilder;
+
   /// 把草稿交给 MessageInput 创建本地发送气泡，接管成功返回 true。
   final Future<bool> Function(RichContentDraft draft) onSend;
 
@@ -533,6 +541,7 @@ final class RichContentEditorSheet extends StatefulWidget {
     this.videoPlayIcon,
     this.imageLoadingPlaceholder,
     this.videoLoadingPlaceholder,
+    this.fileIconBuilder,
     this.onClose,
     this.onToolbarChanged,
     this.onDraftChanged,
@@ -824,7 +833,7 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
     );
   }
 
-  /// 把已保存图片和视频还原为同一文本控制器中的原子占位元素。
+  /// 把图片、视频和远端文件还原为正文中的原子附件，保留已有本地文件卡片。
   void _restoreDraft(RichContentDraft draft) {
     for (final block in draft.blocks) {
       _nextBlockId = _nextBlockId > block.id ? _nextBlockId : block.id + 1;
@@ -847,7 +856,7 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
                 mention.copyWith(startIndex: start + mention.startIndex));
           }
         case RichContentDraftAttachmentBlock block
-            when block.attachment.isInlineMedia:
+            when block.attachment.isInlineMedia || block.isInlineFilePreview:
           currentText ??= _newTextBlock();
           if (!_blocks.contains(currentText)) _blocks.add(currentText);
           _inlineMedia[block.id] = block;
@@ -1033,6 +1042,11 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
         );
     block.controller.value = _limitInput(original, next,
         (body) => _buildDraft(editedId: block.id, body: body).byteCount);
+    if (draft != null && block.controller.text != original.text) {
+      // 输入监听已清理截断的附件；回包可交给宿主，以便收起后继续更新同一草稿。
+      refreshPastedVideoMetadata(
+          insertion, _inlineMedia, widget.onMediaPrepared ?? applyPreparedMedia);
+    }
     editor?.hideToolbar();
   }
 
@@ -1614,6 +1628,7 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
                       videoPlayIcon: widget.videoPlayIcon,
                       imageLoadingPlaceholder: widget.imageLoadingPlaceholder,
                       videoLoadingPlaceholder: widget.videoLoadingPlaceholder,
+                      fileIconBuilder: widget.fileIconBuilder,
                       attachments: _inlineMedia,
                       mentionRanges: block.controller.mentionEnds,
                       maxImageWidth: maxImageWidth,
@@ -1734,22 +1749,26 @@ final class RichContentAttachmentSpanBuilder
   /// 视频导出或首帧封面解码期间展示的宿主占位图。
   final ImageProvider? videoLoadingPlaceholder;
 
+  /// 交给文件卡片选择对应的类型图标。
+  final ChatFileIconBuilder? fileIconBuilder;
+
   /// 按稳定 ID 索引的附件草稿块。
   final Map<int, RichContentDraftAttachmentBlock> attachments;
 
-  /// 图片及视频封面在当前输入区可使用的最大宽度。
+  /// 文件卡片、图片和视频封面在当前正文可使用的最大宽度。
   final double maxImageWidth;
 
   /// 当前屏幕的物理像素倍率，必须为正数；按显示尺寸计算媒体解码上限。
   final double devicePixelRatio;
 
-  /// 本次构建中有效媒体令牌的结束偏移，用于合并连续媒体的上下间隔。
-  Set<int> _mediaEnds = {};
+  /// 本次构建中带预览的附件令牌结束偏移，用于合并连续附件的间隔。
+  Set<int> _attachmentEnds = {};
 
   RichContentAttachmentSpanBuilder({
     this.videoPlayIcon,
     this.imageLoadingPlaceholder,
     this.videoLoadingPlaceholder,
+    this.fileIconBuilder,
     required this.attachments,
     required this.maxImageWidth,
     this.devicePixelRatio = 1,
@@ -1765,37 +1784,36 @@ final class RichContentAttachmentSpanBuilder
         '${super.tokenStartPattern.pattern}|$richContentAttachmentTokenStart',
       );
 
-  /// 媒体行只使用封面和间隔决定高度，文字行保留主题行距及原文偏移。
+  /// 附件行按封面或卡片高度排版，正文保留主题行距及原文偏移。
   @override
   TextSpan build(
     String data, {
     TextStyle? textStyle,
     SpecialTextGestureTapCallback? onTap,
   }) {
-    // 相邻媒体共用一份 8px 间隔，避免上下边距叠加成 16px。
-    _mediaEnds = attachments.isEmpty
+    // 相邻卡片和媒体共用一份 8px 间隔，避免上下边距叠加成 16px。
+    _attachmentEnds = attachments.isEmpty
         ? const {}
         : {
             for (final match
                 in richContentAttachmentTokenPattern.allMatches(data))
-              if (attachments[int.parse(match.group(1)!)]
-                      ?.attachment
-                      .isInlineMedia ==
-                  true)
+              if (attachments[int.parse(match.group(1)!)] case final block?
+                  when block.attachment.isInlineMedia ||
+                      block.isInlineFilePreview)
                 match.end,
           };
     final source = super.build(data, textStyle: textStyle, onTap: onTap);
-    if (_mediaEnds.isEmpty) return source;
+    if (_attachmentEnds.isEmpty) return source;
     final children = <InlineSpan>[];
-    var afterMedia = false;
+    var afterAttachment = false;
     for (final span in source.children ?? const <InlineSpan>[]) {
-      final isMedia =
-          span is ExtendedWidgetSpan && _mediaEnds.contains(span.textRange.end);
-      // 媒体行的高度由封面及边距决定，不叠加主题的文字行距。
-      if (isMedia) {
+      final isAttachment = span is ExtendedWidgetSpan &&
+          _attachmentEnds.contains(span.textRange.end);
+      // 附件行按封面或卡片和边距计算高度，避免叠加正文行距。
+      if (isAttachment) {
         children
             .add(TextSpan(style: const TextStyle(height: 1), children: [span]));
-      } else if (afterMedia &&
+      } else if (afterAttachment &&
           span is TextSpan &&
           span.children == null &&
           (span.text?.startsWith('\n') ?? false)) {
@@ -1808,9 +1826,9 @@ final class RichContentAttachmentSpanBuilder
       } else {
         children.add(TextSpan(style: source.style, children: [span]));
       }
-      afterMedia = isMedia;
+      afterAttachment = isAttachment;
     }
-    // 段落末尾只有换行时，引擎会把上一媒体行高再计入空行；用无原文的字形恢复正常文字行高。
+    // 段落末尾的空行用无原文的字形恢复正常行高，避免再次计入上一附件的高度。
     if (data.endsWith('\n')) {
       children.add(SpecialTextSpan(
         text: '\u200B',
@@ -1837,11 +1855,14 @@ final class RichContentAttachmentSpanBuilder
         attachments: attachments,
         imageLoadingPlaceholder: imageLoadingPlaceholder,
         videoLoadingPlaceholder: videoLoadingPlaceholder,
+        fileIconBuilder: fileIconBuilder,
         maxImageWidth: maxImageWidth,
         devicePixelRatio: devicePixelRatio,
         start: index!,
         margin: EdgeInsets.only(
-          top: _mediaEnds.contains(index - 1) ? 0 : _editorImageVerticalMargin,
+          top: _attachmentEnds.contains(index - 1)
+              ? 0
+              : _editorImageVerticalMargin,
           bottom: _editorImageVerticalMargin,
         ),
         textStyle: textStyle,
@@ -1879,10 +1900,14 @@ final class _EditorAttachmentText extends SpecialText {
   /// 视频处理及封面解码期间展示的占位图，和外层加载状态共用。
   final ImageProvider? videoLoadingPlaceholder;
 
+  /// 远端文件使用宿主文件图标，与会话里的文件卡片对齐。
+  final ChatFileIconBuilder? fileIconBuilder;
+
   _EditorAttachmentText({
     required this.attachments,
     this.imageLoadingPlaceholder,
     this.videoLoadingPlaceholder,
+    this.fileIconBuilder,
     required this.maxImageWidth,
     required this.devicePixelRatio,
     required this.start,
@@ -1894,12 +1919,14 @@ final class _EditorAttachmentText extends SpecialText {
           textStyle,
         );
 
+  /// 从附件令牌还原文件卡片或媒体封面，选中和删除均以整块为单位。
   @override
   InlineSpan finishText() {
     final id = int.tryParse(getContent());
     final block = id == null ? null : attachments[id];
     if (block == null) return TextSpan(text: toString(), style: textStyle);
     final attachment = block.attachment;
+    if (block.isInlineFilePreview) return _buildFileSpan(attachment);
     if (!attachment.isInlineMedia) {
       return SpecialTextSpan(
         text: attachment.fileName,
@@ -1953,32 +1980,29 @@ final class _EditorAttachmentText extends SpecialText {
         ),
       );
     }
+    // 本地视频优先用相册封面，已发送视频复用消息气泡的远端封面缓存。
     final path = attachment.thumbnailPath;
     final ImageProvider? original = attachment.isVideo
         ? path != null && path.isNotEmpty
             ? FileImage(File(path))
             : block.thumbnailUrl != null
-                ? NetworkImage(block.thumbnailUrl!)
+                ? CachedNetworkImageProvider(block.thumbnailUrl!)
                 : null
         : attachment.localPath.isNotEmpty || block.remoteUrl == null
             ? FileImage(File(attachment.localPath))
             : NetworkImage(block.remoteUrl!);
     // 解码按展示物理像素的 1.5 倍保留清晰度；fit 保留原比例且不放大小图。
-    final image = original == null
-        ? null
-        : ResizeImage(
-            original,
-            width: math.max(
-                1,
-                (size.width * devicePixelRatio * _editorMediaDecodeScale)
-                    .ceil()),
-            height: math.max(
-                1,
-                (size.height * devicePixelRatio * _editorMediaDecodeScale)
-                    .ceil()),
-            policy: ResizeImagePolicy.fit,
-          );
+    final decodeScale = devicePixelRatio * _editorMediaDecodeScale;
+    ResizeImage resize(ImageProvider source) => ResizeImage(
+          source,
+          width: math.max(1, (size.width * decodeScale).ceil()),
+          height: math.max(1, (size.height * decodeScale).ceil()),
+          policy: ResizeImagePolicy.fit,
+        );
+    final image = original == null ? null : resize(original);
     if (attachment.isVideo) {
+      // 历史消息可能缺少封面，远端封面也可能失效；按原视频地址按需取帧。
+      final videoUrl = block.remoteUrl;
       return ExtendedWidgetSpan(
         actualText: toString(),
         start: start,
@@ -1989,6 +2013,8 @@ final class _EditorAttachmentText extends SpecialText {
           padding: margin,
           child: RichContentVideoPreview(
             image: image,
+            fallbackImage:
+                videoUrl == null ? null : resize(RichVideoFrameImage(videoUrl)),
             loadingPlaceholder: videoLoadingPlaceholder,
             size: size,
             isEditing: true,
@@ -2021,6 +2047,29 @@ final class _EditorAttachmentText extends SpecialText {
       margin: margin,
     );
   }
+
+  /// 卡片在正文中独占一行，原文仅保留一个可整体删除的附件令牌。
+  InlineSpan _buildFileSpan(RichContentLocalAttachment attachment) =>
+      ExtendedWidgetSpan(
+        actualText: toString(),
+        start: start,
+        deleteAll: true,
+        alignment: PlaceholderAlignment.bottom,
+        child: Padding(
+          padding: margin,
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: IgnorePointer(
+              child: ChatFileCard(
+                name: attachment.fileName,
+                size: attachment.fileSize,
+                maxWidth: maxImageWidth,
+                fileIconBuilder: fileIconBuilder,
+              ),
+            ),
+          ),
+        ),
+      );
 }
 
 /// 在 120×160 及正文可用宽度内等比缩小媒体，小图保持原尺寸。

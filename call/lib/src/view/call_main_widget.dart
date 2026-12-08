@@ -14,6 +14,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tencent_calls_uikit/src/bridge/voip/fcm_data_sync_handler.dart';
 import 'package:tencent_calls_uikit/src/common/utils/foreground_service.dart';
+import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/manager/call_page_router.dart';
 import 'package:tencent_calls_uikit/src/view/callview/call_view.dart';
@@ -271,7 +272,8 @@ class _CallMainWidgetState extends State<CallMainWidget>
               showMinimize:
                   GlobalState.instance.enableFloatWindow && showsActions,
               showInvite: !incoming && showsActions,
-              inviteEnabled: call.callId.isNotEmpty || result?.canRetry == true,
+              inviteEnabled: CallManager.instance.canInviteInActiveCall ||
+                  result?.canRetry == true,
               onMinimize: _openFloatWindow,
               onInvite: _openInviteUser);
         },

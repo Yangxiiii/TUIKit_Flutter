@@ -112,7 +112,7 @@ class CallMessageWidget extends StatelessWidget {
                 color: style.color),
             const SizedBox(width: 8),
             Flexible(
-              // 待接听和正在参会的气泡使用本机状态，已结束的记录直接显示正文。
+              // 接听相关气泡可用同场本机状态修正文案，通话时长等终态仍直接显示。
               child: !provider.usesDeviceState ||
                       (accepted == null && device == null)
                   ? Text(provider.content, style: style)

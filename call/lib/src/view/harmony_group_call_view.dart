@@ -230,16 +230,22 @@ class _HarmonyGroupCallViewState extends State<HarmonyGroupCallView> {
       inviterId: widget.group.inviterId,
       selfId: widget.selfId,
       incoming: widget.incoming,
+      ended: widget.unanswered,
       onManage: widget.onManage,
       showMemberOrganizations:
           !widget.unanswered &&
           !widget.accepted &&
           widget.group.inviterId == widget.selfId,
       video: widget.video,
+      // 视频场次保留预置画面；语音场次只在已接通成员实际开镜头后挂载画面。
       videoBuilder: (id) =>
           !widget.unanswered &&
-              widget.video &&
-              members.any((member) => member.id == id && member.joined)
+              members.any(
+                (member) =>
+                    member.id == id &&
+                    member.joined &&
+                    (widget.video || member.cameraOn),
+              )
           ? widget.videoBuilder(id)
           : const SizedBox.shrink(),
       controls: GroupCallControls(
@@ -257,7 +263,9 @@ class _HarmonyGroupCallViewState extends State<HarmonyGroupCallView> {
         onRecord: widget.onRecord,
         microphoneOn: !widget.unanswered && widget.microphone,
         canOpenMicrophone: widget.control?.canOpenMicrophone ?? true,
-        canOpenCamera: widget.control?.canOpenCamera ?? false,
+        // 会控未建立时沿用接通后的默认本机权限，已知的禁止策略仍然有效。
+        canOpenCamera:
+            widget.accepted && (widget.control?.canOpenCamera ?? true),
         microphonePending:
             widget.control?.isDevicePending(
               widget.selfId,
@@ -284,7 +292,7 @@ class _HarmonyGroupCallViewState extends State<HarmonyGroupCallView> {
         ),
         speakerOn: widget.speaker,
         cameraOn: !widget.unanswered && widget.camera,
-        canFlip: widget.video && _canFlip,
+        canFlip: _canFlip,
         onEnd: () => widget.onAction('end'),
         onAccept: () => widget.onAction('accept'),
         onMicrophone: () => widget.onAction('microphone'),

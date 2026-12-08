@@ -29,13 +29,60 @@ enum CallParticipantRole { unknown, caller, callee }
 
 enum CallMessageDirection { incoming, outcoming }
 
-/// SDK 已在当前设备确认的接通事实，仅用于聊天气泡和会话摘要。
+/// 单聊振铃快照。主叫等待 SDK 分配场次时 [callId] 可空，时间为 Unix 秒。
+typedef DirectCallRinging = ({
+  String callId,
+  String accountId,
+  String peerId,
+  bool isCaller,
+  bool isVideo,
+  int startedAtSeconds,
+});
+
+/// 正式 IM 结果未到达时，气泡和摘要共用同一份单聊状态预览。
+typedef DirectCallPreview = ({DirectCallRinging call, bool acceptedElsewhere});
+
+/// 同一被叫账号在另一设备完成的单聊操作。
+enum DirectCallHandoff { accepted, rejected }
+
+/// 本机 SDK 已确认的其它设备处理结果，按原始来电身份约束展示。
+typedef DirectCallDeviceResult = ({
+  String accountId,
+  String peerId,
+  DirectCallHandoff handoff,
+});
+
+/// 当前主叫发起的临时多人请求及 SDK 确认接通过的被叫，成员集合对外只读。
+typedef OutgoingMultiCallAcceptance = ({
+  String accountId,
+  String attemptId,
+  Set<String> peerIds,
+});
+
+/// 群通话的本机 SDK 快照，主叫振铃初期的场次 ID 可以为空。
+typedef LocalGroupCallBanner = ({
+  String groupId,
+  String callId,
+  String accountId,
+  String callerId,
+  CallMediaType mediaType,
+  bool joined,
+});
+
+/// SDK 在当前设备确认的通话状态，仅用于聊天气泡和会话摘要。
 final class CallMessageDeviceState {
   const CallMessageDeviceState({
     this.connectedCallId,
     this.connectedAttempt,
     this.invitedAccounts = const {},
     this.acceptedElsewhereAttempts = const {},
+    this.outgoingMultiAcceptance,
+    this.localGroupBanner,
+    this.joinedGroupCalls = const {},
+    this.groupAcceptedElsewhere = const {},
+    this.directRinging,
+    this.directResults = const {},
+    this.directAccepted,
   });
 
   /// 本机当前接通的 SDK 场次 ID，空值表示本机未参会。
@@ -49,6 +96,42 @@ final class CallMessageDeviceState {
 
   /// SDK 确认被同账号另一端接听的邀请标识，调用方应提供不可变集合。
   final Set<String> acceptedElsewhereAttempts;
+
+  /// 隶属当前接通场次的逐人接听事实，结束或切号时释放。
+  final OutgoingMultiCallAcceptance? outgoingMultiAcceptance;
+
+  /// 本机当前的群通话，群属性尚未同步时也能显示主叫或被叫的横幅。
+  final LocalGroupCallBanner? localGroupBanner;
+
+  /// 本次登录里 SDK 已确认实际参加过的群场次，供离场后判断是否可重入。
+  final Map<String, ({String groupId, String accountId})> joinedGroupCalls;
+
+  /// SDK 确认由其它设备接听的场次及被叫账号，供群横幅和参会气泡核对同场身份。
+  final Map<String, String> groupAcceptedElsewhere;
+
+  /// 当前账号确认正在振铃的单聊，仅在同一会话显示临时气泡。
+  final DirectCallRinging? directRinging;
+
+  /// 按 SDK 场次 ID 保存当前账号近期的其它设备操作，仅本机可见。
+  final Map<String, DirectCallDeviceResult> directResults;
+
+  /// 最近一次在其它设备接通的来电，保留原时间和媒体，供 IM 结果接管前展示。
+  final DirectCallRinging? directAccepted;
+
+  /// 优先显示当前来电；同场已接听时保留同一条预览并更新状态。
+  DirectCallPreview? directPreviewFor([String? peerId]) {
+    final ringing = directRinging;
+    final accepted = directAccepted;
+    if (ringing != null &&
+        (peerId == null || ringing.peerId == peerId) &&
+        ringing.callId != accepted?.callId) {
+      return (call: ringing, acceptedElsewhere: false);
+    }
+    if (accepted != null && (peerId == null || accepted.peerId == peerId)) {
+      return (call: accepted, acceptedElsewhere: true);
+    }
+    return null;
+  }
 }
 
 /// 解析腾讯通话信令与 OA 通话消息，为聊天气泡、会话摘要及历史过滤提供展示信息。
@@ -76,6 +159,9 @@ class CallingMessageDataProvider {
   /// 腾讯原始邀请标识，同一次拒接同步到不同设备时可对应不同的 IM 消息。
   String? _inviteId;
 
+  /// 当前查看者账号，用于隔离其它登录账号的本机通话事实。
+  String _viewerId = '';
+
   /// 缺失或空白标识不能作为同一次通话的依据，保留历史气泡。
   static String? _validId(Object? value) =>
       value is String && value.trim().isNotEmpty ? value : null;
@@ -86,8 +172,8 @@ class CallingMessageDataProvider {
   /// OA 个人终态含完整多人身份，两人临时通话也不会被识别为普通单聊。
   GroupCallRecordData? _personalRecord;
 
-  /// 已校验的发起状态，升级前的发起消息可以缺少请求标识。
-  ({String? attemptId})? _callStart;
+  /// 已校验的发起状态。仅临时多人单聊保存对应的唯一被叫，旧消息可缺少请求标识。
+  ({String? attemptId, String? peerId})? _callStart;
 
   CallProtocolType get protocolType => _protocolType;
 
@@ -133,28 +219,103 @@ class CallingMessageDataProvider {
   // 上屏内容
   String get content => _content;
 
-  /// 只有待接听气泡及仍在场的定向记录需要监听本机参与状态。
-  bool get usesDeviceState =>
-      attemptId != null ||
-      _personalRecord?.outcome == GroupCallRecordOutcome.joined;
+  /// 原始场次标识来自业务信令，旧格式有时直接使用腾讯邀请标识。
+  String? get _directCallId {
+    final inner = _jsonData['data'];
+    return _validId(_jsonData['call_id']) ??
+        _validId(_jsonData['callId']) ??
+        (inner is Map
+            ? _validId(inner['call_id']) ?? _validId(inner['callId'])
+            : null) ??
+        _inviteId;
+  }
 
-  /// 气泡和摘要共用本机接听状态，真实终态仍取 IM 正文。
+  /// 只有被叫查看的同场发起、接听、挂断和拒绝记录可覆盖为其它设备文案。
+  bool get _allowsDirectHandoff =>
+      isCallingSignal &&
+      participantType == CallParticipantType.c2c &&
+      participantRole == CallParticipantRole.callee &&
+      !isTemporaryMultiParty &&
+      _directCallId != null &&
+      (protocolType == CallProtocolType.send ||
+          protocolType == CallProtocolType.accept ||
+          protocolType == CallProtocolType.hangup ||
+          protocolType == CallProtocolType.reject);
+
+  /// 正式可见的同场记录能接管预览，隐藏信令不会让本端提前撤掉气泡。
+  bool replacesDirectAcceptance(String callId) =>
+      !excludeFromHistory &&
+      _allowsDirectHandoff &&
+      _directCallId == callId &&
+      protocolType != CallProtocolType.reject;
+
+  /// 其它设备接听的临时预览和正式通话记录使用相同文案。
+  static const directAcceptedLabel = '已在其它设备接听';
+
+  /// 单聊设备处理、多人参会和群跨端接听记录都可随本机 SDK 状态更新。
+  bool get usesDeviceState =>
+      _allowsDirectHandoff ||
+      attemptId != null ||
+      _personalRecord?.outcome == GroupCallRecordOutcome.joined ||
+      (_personalRecord?.groupId.isNotEmpty == true &&
+          _personalRecord?.outcome == GroupCallRecordOutcome.otherDeviceAccepted);
+
+  /// 气泡和摘要共用本机同场的设备证据，账号、对端和动作匹配后才覆盖正文。
   String contentForAcceptedAttempt(String? acceptedAttempt,
       {CallMessageDeviceState? deviceState}) {
+    if (deviceState?.directResults[_directCallId] case final result?
+        when _allowsDirectHandoff) {
+      if (result.accountId == _viewerId && result.peerId == callerId) {
+        if (result.handoff == DirectCallHandoff.rejected &&
+            protocolType == CallProtocolType.reject) {
+          return '已在其它设备拒绝';
+        }
+        if (result.handoff == DirectCallHandoff.accepted &&
+            protocolType != CallProtocolType.reject) {
+          return directAcceptedLabel;
+        }
+      }
+    }
     final attempt = attemptId;
+    // 临时多人的每个单聊共用请求标识，主叫只更新 SDK 确认过的对应被叫。
+    if (participantRole == CallParticipantRole.caller &&
+        participantType == CallParticipantType.c2c &&
+        isCallStart) {
+      final accepted = deviceState?.outgoingMultiAcceptance;
+      return attempt != null &&
+              accepted != null &&
+              accepted.accountId == _viewerId &&
+              accepted.attemptId == attempt &&
+              accepted.peerIds.contains(_callStart?.peerId)
+          ? '已接听'
+          : content;
+    }
     if (attempt != null &&
         (attempt == acceptedAttempt ||
             attempt == deviceState?.connectedAttempt)) {
       return '已接听';
     }
     final record = _personalRecord;
-    // 定向参会消息证明该账号正在通话，本机同场接通才显示「已接听」。
+    final local = deviceState?.localGroupBanner;
+    // 旧群消息可能仍带跨端结果；本机 SDK 确认同账号、同群、同场在席时显示本人接听。
+    if (record != null &&
+        record.outcome == GroupCallRecordOutcome.otherDeviceAccepted &&
+        local != null &&
+        local.joined &&
+        record.callId == local.callId &&
+        record.groupId == local.groupId &&
+        _viewerId == local.accountId) {
+      return '已接听';
+    }
+    // 定向参会消息只证明账号已接听。本机接通状态可能稍后到达，离场时也会清除。
     if (deviceState != null &&
         ((attempt != null &&
                 deviceState.acceptedElsewhereAttempts.contains(attempt)) ||
             (record != null &&
                 record.outcome == GroupCallRecordOutcome.joined &&
-                record.callId != deviceState.connectedCallId))) {
+                record.callId != deviceState.connectedCallId &&
+                deviceState.groupAcceptedElsewhere[record.callId] ==
+                    _viewerId))) {
       return '已在其它设备接听';
     }
     return content;
@@ -166,8 +327,14 @@ class CallingMessageDataProvider {
     final text =
         contentForAcceptedAttempt(acceptedAttempt, deviceState: deviceState);
     if (text.isEmpty || participantType != CallParticipantType.c2c) return text;
-    final video = streamMediaType == CallStreamMediaType.video;
-    final label = atomicLocale.resolve(
+    return directConversationPreview(atomicLocale, text,
+        video: streamMediaType == CallStreamMediaType.video);
+  }
+
+  /// 单聊状态摘要始终保留原媒体类型，供实时和历史消息共用。
+  static String directConversationPreview(AppLocalizedText locale, String text,
+      {required bool video}) {
+    final label = locale.resolve(
         video ? 'chat.uikit.callVideoPrefix' : 'chat.uikit.callAudioPrefix',
         video ? '[视频通话]' : '[语音通话]');
     return '$label $text';
@@ -290,6 +457,21 @@ class CallingMessageDataProvider {
         message.to.isEmpty) {
       return null;
     }
+    // 临时多人主叫的终态替换来电气泡；只有 SDK 排除原生未读时才进入本地补计。
+    if (excludedFromUnread &&
+        !message.isSentBySelf &&
+        message.from.userID == message.to) {
+      final record = GroupCallRecordMessage.fromMessage(message, viewerId);
+      if (record != null &&
+          !record.isStarted &&
+          record.reporterId == record.callerId &&
+          record.calleeId == viewerId) {
+        final attempt = record.attemptId;
+        return attempt == null
+            ? record.conversationRecordKey
+            : jsonEncode(['attempt', record.callerId, attempt]);
+      }
+    }
     // 安卓 SDK 会在被叫端本地写入超时记录，原发起人仍是单聊对端。
     // 其他单聊气泡仅在 SDK 明确排除未读时补计，取消等正常来信由 SDK 计数。
     final signal = CallingMessageDataProvider._(message);
@@ -326,6 +508,7 @@ class CallingMessageDataProvider {
         AppUserAvatarScope.maybeOf(context)?.accountId ??
         LoginStore.shared.loginState.loginUserInfo?.userID ??
         '';
+    _viewerId = account;
     // 升级前的发起气泡继续用受邀范围校验，兼容没有请求标识的历史消息。
     if (GroupCallStartData.isStart(payload.customData)) {
       _readCallStart(account);
@@ -340,7 +523,10 @@ class CallingMessageDataProvider {
       }
       // 发起人就是 SDK 发送者，发起阶段沿用其头像和昵称。
       if (record.isStarted) {
-        _callStart = (attemptId: record.attemptId);
+        _callStart = (
+          attemptId: record.attemptId,
+          peerId: record.groupId.isEmpty ? record.calleeId : null,
+        );
       } else {
         _personalRecord = record;
       }
@@ -392,7 +578,10 @@ class CallingMessageDataProvider {
       _excludeFromHistory = true;
       return;
     }
-    _callStart = (attemptId: start.attemptId);
+    _callStart = (
+      attemptId: start.attemptId,
+      peerId: start.groupId.isEmpty ? start.inviteeIds.single : null,
+    );
     _groupID = start.groupId;
     _callerId = start.callerId;
     _participantType = start.groupId.isEmpty

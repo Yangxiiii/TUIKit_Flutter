@@ -117,6 +117,9 @@ class CallManager {
   /// 跨发起和加入共用准入锁；不同入口不能把对方的成功结果误当作自己的成功。
   bool _admissionRunning = false;
 
+  /// 同一登录及场次代次的邀请按保存顺序提交，新的选人流程无需等待。
+  ({int epoch, Future<void> done})? _pendingInvite;
+
   /// join 先进入房间再获得媒体类型，仅为当前加入过程补齐设备准备。
   String? _joiningCallId;
 
@@ -258,10 +261,12 @@ class CallManager {
         _lastGroupRequest =
             previousResult?.canRetry == true ? previousRequest : null;
       }
-      if (result.errorCode == -1204) {
+      if (result.errorCode == -1203) return result;
+      // 本端空闲时也要识别 SDK 确认的账号占用，单聊没有可用于复核的群属性。
+      if (ErrorParser.isCallStartBusy(result.errorCode, result.errorMessage)) {
         return _failure(-1203, 'Call already in progress');
       }
-      if (result.errorCode != -1203 && groupId.isNotEmpty) {
+      if (groupId.isNotEmpty) {
         // SDK 可能只返回信令失败，复核提交期间是否出现同群通话。
         final active = await queryHasActiveGroupCall(groupId);
         if (accountId != _accountId) return _failure(-1201, 'Login changed');
@@ -292,58 +297,103 @@ class CallManager {
       _store.state.activeCall.value.mediaType != null ||
       _store.state.selfInfo.value.status != CallParticipantStatus.none;
 
-  /// 返回当前已加入或邀请中的占位成员，始终包含本人。
-  Set<String> get occupiedUserIds => {
-        if (_accountId.isNotEmpty) _accountId,
-        for (final member in _store.state.allParticipants.value)
-          if (member.id.isNotEmpty &&
-              member.status != CallParticipantStatus.none)
-            member.id,
-        // 成员资料异步补齐期间，已知的真实邀请仍占用人数，避免短暂少算容量。
-        if (GlobalState.instance.groupCall.value case final snapshot?
-            when !snapshot.ended &&
-                snapshot.callId == _store.state.activeCall.value.callId)
-          for (final member in snapshot.members)
-            if (member.status == GroupCallMemberStatus.waiting ||
-                member.status == GroupCallMemberStatus.joined)
-              member.id,
-      };
+  /// SDK 尚未下发场次 ID 时，仅本场多人主叫可在等待接听阶段继续邀请。
+  bool get canInviteInActiveCall {
+    final call = _store.state.activeCall.value;
+    final self = _store.state.selfInfo.value;
+    final snapshot = GlobalState.instance.groupCall.value;
+    if (call.mediaType == null ||
+        self.id.isEmpty ||
+        self.id != _accountId ||
+        snapshot?.ended == true) {
+      return false;
+    }
+    if (self.status == CallParticipantStatus.accept) {
+      return call.callId.isNotEmpty;
+    }
+    return self.status == CallParticipantStatus.waiting &&
+        call.inviterId == self.id &&
+        (call.chatGroupId.isNotEmpty ||
+            call.inviteeIds.length > 1 ||
+            (snapshot != null && snapshot.callId == call.callId));
+  }
 
-  /// 追加邀请只作用于触发选人的原场次；SDK 仍负责最终并发准入。
+  /// 返回包含本人的占位名单，已接通和仍在等待接听的成员各占一个名额。
+  Set<String> get occupiedUserIds {
+    final snapshot = GlobalState.instance.groupCall.value;
+    final members = {
+      if (snapshot != null &&
+          !snapshot.ended &&
+          snapshot.callId == _store.state.activeCall.value.callId)
+        for (final member in snapshot.members) member.id: member.status,
+    };
+    // 资料回调可能落后于超时等终态事件，旧的等待记录不能恢复已释放的名额。
+    return {
+      if (_accountId.isNotEmpty) _accountId,
+      for (final member in _store.state.allParticipants.value)
+        if (member.id.isNotEmpty &&
+            (member.status == CallParticipantStatus.accept ||
+                (member.status == CallParticipantStatus.waiting &&
+                    !members.containsKey(member.id))))
+          member.id,
+      for (final entry in members.entries)
+        if (entry.value == GroupCallMemberStatus.waiting ||
+            entry.value == GroupCallMemberStatus.joined)
+          entry.key,
+    };
+  }
+
+  /// 追加邀请只作用于原场次。空 ID 只用于 SDK 尚未分配标识的主叫等待期。
   Future<CompletionHandler> invite(List<String> userIds,
-          {required String expectedCallId}) =>
-      AppServiceLocator.get<ActionGuard>()
-          .singleFlight(('tim.call.invite', expectedCallId), () async {
-        final accountId = _accountId;
-        final epoch = _deviceEpoch;
-        final current = _store.state.activeCall.value;
-        if (accountId.isEmpty) return _failure(-1201, 'Not logged in');
-        if (expectedCallId.isEmpty ||
-            current.callId != expectedCallId ||
-            current.mediaType == null ||
-            _store.state.selfInfo.value.status !=
-                CallParticipantStatus.accept) {
-          return _failure(101002, 'Call is not active');
-        }
-        if (userIds.any((id) => id.trim().isEmpty || id != id.trim())) {
-          return _failure(101002, 'Invalid participants');
-        }
-        // 选人期间其他成员可能加入，提交前以实时占位重新去重并复核九人上限。
-        final occupied = occupiedUserIds;
-        final ids = userIds.toSet().difference(occupied).toList();
-        if (ids.isEmpty) return _failure(101002, 'No new participants');
-        if (occupied.length + ids.length > maxParticipants) {
-          return _failure(101010, 'Too many participants');
-        }
-        final result = await _sdkResult(() => _store.invite(ids, CallParams()));
-        if (accountId != _accountId ||
-            epoch != _deviceEpoch ||
-            _store.state.activeCall.value.callId != expectedCallId) {
-          return _failure(-1203, 'Call changed');
-        }
-        // Store 不暴露逐用户失败名单；只按后续真实成员事件改变邀请状态。
-        return result;
-      });
+      {required String expectedCallId}) async {
+    final accountId = _accountId;
+    final epoch = _deviceEpoch;
+    if (accountId.isEmpty) return _failure(-1201, 'Not logged in');
+    if (_store.state.activeCall.value.callId != expectedCallId ||
+        !canInviteInActiveCall) {
+      return _failure(101002, 'Call is not active');
+    }
+    if (userIds.any((id) => id.trim().isEmpty || id != id.trim())) {
+      return _failure(101002, 'Invalid participants');
+    }
+    final requestedIds = userIds.toSet();
+    // 排队期间可能补齐初始信令 ID，空 ID 的请求继续由登录账号和场次代次约束。
+    bool isCurrent() =>
+        accountId == _accountId &&
+        epoch == _deviceEpoch &&
+        canInviteInActiveCall &&
+        (expectedCallId.isEmpty ||
+            _store.state.activeCall.value.callId == expectedCallId);
+    final pending = _pendingInvite;
+    final result = pending?.epoch == epoch
+        ? pending!.done.then((_) => _submitInvite(requestedIds, isCurrent))
+        : _submitInvite(requestedIds, isCurrent);
+    final done = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    _pendingInvite = (epoch: epoch, done: done);
+    // 只清理本请求登记的尾部，后续批次仍需按顺序提交。
+    unawaited(done.then((_) {
+      if (identical(_pendingInvite?.done, done)) _pendingInvite = null;
+    }));
+    return result;
+  }
+
+  /// 按送达 SDK 时的占位与场次校验名单，真实成员状态由后续 SDK 事件更新。
+  Future<CompletionHandler> _submitInvite(
+    Set<String> requestedIds,
+    bool Function() isCurrent,
+  ) async {
+    if (!isCurrent()) return _failure(-1203, 'Call changed');
+    // 前一批邀请和其他端可能已占用名额，提交前按最新名单去重并检查上限。
+    final occupied = occupiedUserIds;
+    final ids = requestedIds.difference(occupied).toList();
+    if (ids.isEmpty) return _failure(101002, 'No new participants');
+    if (occupied.length + ids.length > maxParticipants) {
+      return _failure(101010, 'Too many participants');
+    }
+    // SDK 按当前会话发送邀请，只接收账号列表和参数。
+    final result = await _sdkResult(() => _store.invite(ids, CallParams()));
+    return isCurrent() ? result : _failure(-1203, 'Call changed');
+  }
 
   /// 加入已有有效 callId，身份、忙线和权限等待沿用发起入口的边界。
   Future<CompletionHandler> join(String callId) =>
@@ -452,24 +502,24 @@ class CallManager {
     return Set.unmodifiable({request.accountId, ...request.ids});
   }
 
-  /// 超时后选中的人只补入下次重呼的名单，历史结果仍保留原参与者。
-  bool addGroupRetryInvitees(String resultCallId, List<String> userIds) {
-    final occupied = groupRetryParticipantIds(resultCallId);
+  /// 有新增时保存编辑后的重呼名单，原场次的历史结果继续保留。
+  bool saveGroupRetryInvitees(String resultCallId, List<String> userIds) {
+    final previousIds = groupRetryParticipantIds(resultCallId);
     final request = _lastGroupRequest;
-    if (occupied == null ||
+    if (previousIds == null ||
         request == null ||
-        userIds.any((id) => id.isEmpty || id != id.trim())) {
+        userIds.any((id) => id.isEmpty || id != id.trim() || id == request.accountId)) {
       return false;
     }
-    // 选人期间可能已换场或用掉名额，写入前重新按包含主叫的总人数校验。
-    final additions = userIds.toSet().difference(occupied);
-    if (additions.isEmpty ||
-        occupied.length + additions.length > maxParticipants) {
+    // 原来的人可以移出重呼草稿，最终名单仍要包含至少一位新增并为本人留位。
+    final nextIds = userIds.toSet();
+    if (nextIds.difference(previousIds).isEmpty ||
+        nextIds.length + 1 > maxParticipants) {
       return false;
     }
     _lastGroupRequest = (
       accountId: request.accountId,
-      ids: List.unmodifiable([...request.ids, ...additions]),
+      ids: List.unmodifiable(nextIds),
       mediaType: request.mediaType,
       params: request.params,
     );

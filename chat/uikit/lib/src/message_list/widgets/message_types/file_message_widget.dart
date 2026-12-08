@@ -184,7 +184,8 @@ class _FileMessageWidgetState extends State<FileMessageWidget> {
         : transfer?.interrupted == true
             ? AppLocalization.of(context).appFileInterrupted
             : failed
-                ? AppLocalization.of(context).appFileFailed
+                ? transfer?.failureMessage ??
+                    AppLocalization.of(context).appFileFailed
                 : preparing
                     ? AppLocalization.of(context)
                         .resolve(LocaleKeys.common_loading, '加载中…')
@@ -193,14 +194,6 @@ class _FileMessageWidgetState extends State<FileMessageWidget> {
         (sending && transfer == null && widget.attachment == null
             ? widget.message.uploadMediaProgress / 100
             : null);
-    final nameColor = _expired ? colors.textTertiary : colors.textPrimary;
-    final icon = widget.config.fileIconBuilder?.call(context, _name) ??
-        SizedBox(
-            width: 44,
-            height: 44,
-            child: Center(
-                child: Text(_name.split('.').last.toUpperCase(), maxLines: 1)));
-
     return Semantics(
       identifier: widget.attachment?.semanticsIdentifier ??
           'tim.fileMessage.open.${widget.message.msgID}',
@@ -209,120 +202,198 @@ class _FileMessageWidgetState extends State<FileMessageWidget> {
       child: GestureDetector(
         onTap: canOpen ? _open : null,
         onLongPress: widget.onLongPress,
-        child: Container(
-          key: widget.bubbleKey, width: math.min(284, widget.maxWidth),
-          clipBehavior: Clip.antiAlias,
-          decoration: BoxDecoration(
-              color: widget.bubbleColor ?? colors.surface,
-              border: Border.all(color: colors.outline),
-              borderRadius: BorderRadius.circular(8)),
-          // 进度条附着卡片底边，文件图标和名称始终保留。
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Stack(children: [
-                Padding(
-                    // Container将1px边框计入内边距，总留白保持设计的12px。
-                    padding: const EdgeInsets.all(11),
-                    child: Row(children: [
-                      if (_expired)
-                        // 失效状态保留原资产轮廓并去色，不能只降低彩色图标透明度。
-                        Opacity(
-                            opacity: .4,
-                            child: ColorFiltered(
-                                colorFilter: const ColorFilter.matrix([
-                                  .2126,
-                                  .7152,
-                                  .0722,
-                                  0,
-                                  0,
-                                  .2126,
-                                  .7152,
-                                  .0722,
-                                  0,
-                                  0,
-                                  .2126,
-                                  .7152,
-                                  .0722,
-                                  0,
-                                  0,
-                                  0,
-                                  0,
-                                  0,
-                                  1,
-                                  0,
-                                ]),
-                                child: icon))
-                      else
-                        icon,
-                      const SizedBox(width: 8),
-                      Expanded(
-                          child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                            Text(_name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                    fontSize: 14,
-                                    height: 20 / 14,
-                                    color: nameColor)),
-                            const SizedBox(height: 4),
-                            // 已知大小独立显示，状态文案使用剩余空间。
-                            Row(children: [
-                              if (showSize)
-                                Text(formatChatFileSize(_size),
-                                    style: TextStyle(
-                                        fontSize: 14,
-                                        height: 20 / 14,
-                                        color: _expired
-                                            ? colors.textTertiary
-                                            : colors.textSecondary)),
-                              if (status != null) ...[
-                                if (showSize) const SizedBox(width: 4),
-                                Flexible(
-                                    child: Text(status,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                            fontSize: 14,
-                                            height: 20 / 14,
-                                            color: _expired
-                                                ? colors.textTertiary
-                                                : preparing
-                                                    ? colors.textSecondary
-                                                    : colors.danger))),
-                              ],
-                            ]),
-                          ])),
-                    ])),
-                if (sending || _opening)
-                  Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 0,
-                      child: LinearProgressIndicator(
-                          value: _opening || preparing
-                              ? null
-                              : progress?.clamp(0, 1),
-                          minHeight: 2,
-                          color: colors.primary,
-                          backgroundColor: Colors.transparent)),
-              ]),
-              if (widget.reactionBar case final bar?) ...[
-                // 文件主体与表情回复用细线分隔，共享外层描边和圆角。
-                Divider(height: 1, thickness: 1, color: colors.outline),
-                const SizedBox(height: 10),
-                bar,
-              ],
-            ],
-          ),
+        child: ChatFileCard(
+          key: widget.bubbleKey,
+          name: _name,
+          size: showSize ? _size : null,
+          maxWidth: widget.maxWidth,
+          fileIconBuilder: widget.config.fileIconBuilder,
+          backgroundColor: widget.bubbleColor,
+          expired: _expired,
+          status: status,
+          statusColor: _expired
+              ? colors.textTertiary
+              : preparing
+                  ? colors.textSecondary
+                  : colors.danger,
+          // 上传及下载进度共用卡片底边，打开文件期间用不定进度提示。
+          progressIndicator: sending || _opening
+              ? LinearProgressIndicator(
+                  value: _opening || preparing ? null : progress?.clamp(0, 1),
+                  minHeight: 2,
+                  color: colors.primary,
+                  backgroundColor: Colors.transparent,
+                )
+              : null,
+          reactionBar: widget.reactionBar,
         ),
       ),
     );
   }
+}
+
+/// 共用气泡和输入框的文件卡片外观，打开、上传与删除由使用方管理。
+final class ChatFileCard extends StatelessWidget {
+  /// 原始文件名，用于文案及选择相应的文件图标。
+  final String name;
+
+  /// 文件大小，单位为字节；导出阶段未知时不展示。
+  final int? size;
+
+  /// 由消息行或输入正文提供的可用逻辑宽度。
+  final double maxWidth;
+
+  /// 宿主的文件类型图标；未提供时展示文件扩展名。
+  final ChatFileIconBuilder? fileIconBuilder;
+
+  /// 调用方可沿用自身气泡底色；默认读取主题的表面颜色。
+  final Color? backgroundColor;
+
+  /// 已确认资源失效时，保留文件信息并弱化图标。
+  final bool expired;
+
+  /// 消息气泡的短状态文案；编辑预览只显示文件名和大小。
+  final String? status;
+
+  /// 由调用方按下载或上传状态选择的语义色。
+  final Color? statusColor;
+
+  /// 贴在文件信息底边的传输进度，空值时不占位。
+  final Widget? progressIndicator;
+
+  /// 消息气泡中的表情回应，与卡片共用外框。
+  final Widget? reactionBar;
+
+  const ChatFileCard({
+    super.key,
+    required this.name,
+    required this.size,
+    required this.maxWidth,
+    this.fileIconBuilder,
+    this.backgroundColor,
+    this.expired = false,
+    this.status,
+    this.statusColor,
+    this.progressIndicator,
+    this.reactionBar,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.appColors;
+    final icon = fileIconBuilder?.call(context, name) ??
+        SizedBox(
+          width: 44,
+          height: 44,
+          child: Center(
+            child: Text(name.split('.').last.toUpperCase(), maxLines: 1),
+          ),
+        );
+    return Container(
+      width: math.min(284, maxWidth),
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        color: backgroundColor ?? colors.surface,
+        border: Border.all(color: colors.outline),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Stack(children: [
+            Padding(
+              // 卡片边框计入内边距，文件信息距外缘共 12 像素。
+              padding: const EdgeInsets.all(11),
+              child: Row(children: [
+                if (expired) _expiredIcon(icon) else icon,
+                const SizedBox(width: 8),
+                Expanded(child: _buildFileDetails(colors)),
+              ]),
+            ),
+            if (progressIndicator case final progress?)
+              Positioned(left: 0, right: 0, bottom: 0, child: progress),
+          ]),
+          if (reactionBar case final bar?) ...[
+            // 文件主体与表情回应分行，二者共用卡片外框。
+            Divider(height: 1, thickness: 1, color: colors.outline),
+            const SizedBox(height: 10),
+            bar,
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// 固定文件大小的显示位置，较长的文件名和状态在各自的剩余宽度内省略。
+  Widget _buildFileDetails(AppColorScheme colors) {
+    final size = this.size;
+    final status = this.status;
+    final infoStyle = TextStyle(
+      fontSize: 14,
+      height: 20 / 14,
+      color: expired ? colors.textTertiary : colors.textSecondary,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          name,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: infoStyle.copyWith(
+            color: expired ? colors.textTertiary : colors.textPrimary,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Row(children: [
+          if (size != null) Text(formatChatFileSize(size), style: infoStyle),
+          if (status != null) ...[
+            if (size != null) const SizedBox(width: 4),
+            Flexible(
+              child: Text(
+                status,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: infoStyle.copyWith(color: statusColor),
+              ),
+            ),
+          ],
+        ]),
+      ],
+    );
+  }
+
+  /// 文件失效时去色并降低图标对比度，保留原有类型轮廓。
+  Widget _expiredIcon(Widget icon) => Opacity(
+        opacity: .4,
+        child: ColorFiltered(
+          colorFilter: const ColorFilter.matrix([
+            .2126,
+            .7152,
+            .0722,
+            0,
+            0,
+            .2126,
+            .7152,
+            .0722,
+            0,
+            0,
+            .2126,
+            .7152,
+            .0722,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+          ]),
+          child: icon,
+        ),
+      );
 }
 
 /// 文件卡片保留一位小数；分流始终使用原始字节数。

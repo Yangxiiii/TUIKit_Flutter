@@ -84,7 +84,12 @@ struct HarmonyCallTexture {
   /** 原生节点就绪后才绑定 SDK 视频，保留用户当前选择的镜头方向。 */
   private bindVideo(): void {
     const state = CallStore.shared().state;
-    if (state.activeCall.mediaType !== CallMediaType.video ||
+    const call = state.activeCall;
+    const groupAudio = call.mediaType === CallMediaType.audio &&
+      state.selfInfo.status === CallParticipantStatus.accept &&
+      (call.chatGroupId.length > 0 || call.inviteeIds.length > 1 || ViewState().temporaryMulti);
+    // 多人语音手动开镜头后仍保留原信令媒体类型，已接通且有画面的成员可绑定纹理。
+    if ((call.mediaType !== CallMediaType.video && !groupAudio) ||
       state.selfInfo.status === CallParticipantStatus.none) return;
     if (this.isLocal) {
       if (state.selfInfo.id !== this.participant.id || this.deviceState.cameraStatus !== DeviceStatus.on) return;

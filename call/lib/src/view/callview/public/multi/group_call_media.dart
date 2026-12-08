@@ -12,8 +12,7 @@ class GroupCallMedia extends StatefulWidget {
       required this.members,
       required this.videoBuilder,
       this.showOrganizationFor,
-      this.initialFocusedId,
-      this.onRetry});
+      this.initialFocusedId});
 
   /// 按当前场次顺序排列的成员，最多显示9人。
   final List<GroupCallMember> members;
@@ -26,9 +25,6 @@ class GroupCallMedia extends StatefulWidget {
 
   /// 主叫等待期间由上层指定哪些成员展示组织，切换大小画面沿用相同规则。
   final bool Function(String userId)? showOrganizationFor;
-
-  /// 拒绝、超时等成员在有效场次内的追加邀请入口。
-  final ValueChanged<String>? onRetry;
 
   @override
   State<GroupCallMedia> createState() => _GroupCallMediaState();
@@ -43,6 +39,16 @@ class _GroupCallMediaState extends State<GroupCallMedia> {
   void initState() {
     super.initState();
     _focusedId = widget.initialFocusedId;
+  }
+
+  @override
+  void didUpdateWidget(covariant GroupCallMedia oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 已移出宫格的成员即使再次响铃，也应先回到宫格，不自动切回大画面。
+    if (_focusedId != null &&
+        !widget.members.take(9).any((member) => member.id == _focusedId)) {
+      _focusedId = null;
+    }
   }
 
   @override
@@ -163,7 +169,5 @@ class _GroupCallMediaState extends State<GroupCallMedia> {
             (member.status == GroupCallMemberStatus.unansweredCaller
                 ? null
                 : () => setState(() => _focusedId = member.id)),
-        onRetry:
-            widget.onRetry == null ? null : () => widget.onRetry!(member.id),
       );
 }

@@ -53,7 +53,7 @@ final class RichContentLocalAttachment {
   /// 相册提供的视频首帧封面本地路径；图片和普通文件不设置。
   final String? thumbnailPath;
 
-  /// 相册返回的视频时长，单位为毫秒；旧草稿及非视频附件可以缺省。
+  /// 视频源或原消息提供的时长，单位为毫秒；未知时可以缺省。
   final int? durationMs;
 
   /// 视频沿用文件协议，通过 MIME 区分，不新增消息块类型。
@@ -63,11 +63,14 @@ final class RichContentLocalAttachment {
   /// 图片和视频均作为正文中的原子元素编辑；旧普通文件仍使用附件卡片。
   bool get isInlineMedia => type == RichContentAttachmentType.image || isVideo;
 
-  /// 图片或视频封面宽度，单位为像素；普通文件附件为 null。
+  /// 图片或视频预览宽度，单位为像素；远端视频校正后记录实际横竖方向的宽度。
   final int? width;
 
-  /// 图片或视频封面高度，单位为像素；普通文件附件为 null。
+  /// 图片或视频预览高度，单位为像素；普通文件附件为 null。
   final int? height;
+
+  /// 校正尺寸与时长前的附件，用于识别发送期间同一文件的预览更新。
+  final RichContentLocalAttachment? _beforeMetadataRefresh;
 
   /// 图片及视频须在本地处理完成后取得正整数宽高，普通文件不要求尺寸。
   bool get hasRequiredDimensions =>
@@ -83,7 +86,25 @@ final class RichContentLocalAttachment {
     this.durationMs,
     this.width,
     this.height,
-  });
+  }) : _beforeMetadataRefresh = null;
+
+  /// 更新视频信息，同时保留原附件的身份及上传数据。
+  RichContentLocalAttachment.withVideoMetadata(
+    RichContentLocalAttachment original, {
+    required this.width,
+    required this.height,
+    required this.durationMs,
+  })  : type = original.type,
+        localPath = original.localPath,
+        fileName = original.fileName,
+        fileSize = original.fileSize,
+        mimeType = original.mimeType,
+        thumbnailPath = original.thumbnailPath,
+        _beforeMetadataRefresh = original._beforeMetadataRefresh ?? original;
+
+  /// 只有同一附件的元数据校正才视为同一文件，用户重新选择的文件仍独立。
+  bool hasSameIdentityAs(RichContentLocalAttachment other) => identical(
+      _beforeMetadataRefresh ?? this, other._beforeMetadataRefresh ?? other);
 }
 
 /// 宿主业务上传附件并返回可公开访问的 HTTP(S) URL。

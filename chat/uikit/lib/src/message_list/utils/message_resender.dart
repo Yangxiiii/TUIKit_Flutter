@@ -22,10 +22,13 @@ class MessageResender {
       await pending.send();
       return;
     }
-    // 转发失败行已持有 SDK 副本，直接复用该副本重试可保留远端附件引用。
+    // 转发文件和 COS 已登记文件都有真实 SDK 消息，复用原消息及远端引用。
     // ignore: invalid_use_of_internal_member
-    if (message.rawMessage?.isForwardMessage == true &&
-        _isFile(message.messagePayload)) {
+    final rawMessage = message.rawMessage;
+    if (rawMessage != null &&
+        (_isBigFile(message.messagePayload) ||
+            rawMessage.isForwardMessage == true &&
+                message.messagePayload is FileMessagePayload)) {
       final input = MessageInputStore.create(conversationID: conversationID)
           as MessageInputStoreImpl;
       try {
@@ -58,9 +61,8 @@ class MessageResender {
         });
   }
 
-  /// 除普通文件外，只有业务大文件自定义消息沿用转发文件重试。
-  static bool _isFile(MessagePayload? payload) =>
-      payload is FileMessagePayload ||
+  /// 只让 OA 的大文件自定义消息复用真实 SDK 发送记录。
+  static bool _isBigFile(MessagePayload? payload) =>
       payload is CustomMessagePayload &&
           BigFileMessage.tryParse(payload.customData) != null;
 

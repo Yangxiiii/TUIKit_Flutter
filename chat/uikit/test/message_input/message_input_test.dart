@@ -7,6 +7,7 @@ import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/impl/message/message_action_store_impl.dart';
 import 'package:atomic_x_core/impl/message/message_input_store_impl.dart';
 import 'package:atomic_x_core/impl/message/message_list_store_impl.dart';
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/cupertino.dart' show CupertinoPageRoute;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -14,6 +15,8 @@ import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart' hide IconButton;
 import 'package:tencent_chat_uikit/src/message_input/mention/mention_text_editing_controller.dart';
+import 'package:tencent_chat_uikit/src/message_input/chat_media_sender.dart'
+    show ChatFileIconBuilder;
 import 'package:tencent_chat_uikit/src/third_party/extended_text_field/extended_text_field.dart';
 import 'package:tencent_chat_uikit/src/message_input/rich_content_draft.dart';
 import 'package:tencent_chat_uikit/src/message_input/message_clipboard.dart';
@@ -90,6 +93,7 @@ void main() {
           ChatMessageReplyConfig? replyConfig,
           ChatMentionPicker? mentionPicker,
           ChatFileSelector? fileSelector,
+          ChatFileIconBuilder? fileIconBuilder,
           ChatMediaSender? mediaSender,
           String conversationID = 'c2c_test',
           Widget? message,
@@ -108,6 +112,7 @@ void main() {
               const Spacer(),
               MessageInput(
                 conversationID: conversationID,
+                fileIconBuilder: fileIconBuilder,
                 sendMuted: sendMuted,
                 replyConfig: replyConfig,
                 config: ChatMessageInputConfig(
@@ -407,15 +412,75 @@ void main() {
   for (final route in [
     '输入框菜单',
     '系统键盘剪贴板',
+    '系统键盘视频封面可用',
+    '系统键盘视频首帧不可用',
+    '读取视频信息期间删除',
+    '读取视频信息期间展开',
+    '读取视频信息期间发送',
+    '展开编辑器粘贴视频',
     '系统键盘图片',
     '系统键盘纯富文本',
     '外部同名剪贴板',
   ]) {
     testWidgets('$route 在原选区恢复已验证的消息内容', (tester) async {
       const channel = MethodChannel('tencent_chat_uikit');
+      const frameChannel = MethodChannel('tencent_chat_uikit/video_frame');
+      const videoUrl = 'https://example.com/a.mp4?signature=test';
+      const coverUrl = 'https://example.com/a.jpg';
       final messenger = tester.binding.defaultBinaryMessenger;
       final isImage = route == '系统键盘图片';
       final isRichTextOnly = route == '系统键盘纯富文本';
+      final coverWorks = route == '系统键盘视频封面可用';
+      final frameUnavailable = route == '系统键盘视频首帧不可用';
+      final hasCover = coverWorks || route == '系统键盘剪贴板';
+      final missingMetadata = route == '输入框菜单';
+      final deleteDuringMetadata = route == '读取视频信息期间删除';
+      final expandDuringMetadata = route == '读取视频信息期间展开';
+      final sendDuringMetadata = route == '读取视频信息期间发送';
+      final pasteInEditor = route == '展开编辑器粘贴视频';
+      final hasVideoMetadata = missingMetadata ||
+          route == '系统键盘剪贴板' ||
+          deleteDuringMetadata ||
+          expandDuringMetadata ||
+          sendDuringMetadata ||
+          pasteInEditor;
+      final frameRequests = <MethodCall>[];
+      final metadataRequests = <MethodCall>[];
+      final videoMetadata = Completer<Map<String, int>?>();
+      final cache = PaintingBinding.instance.imageCache;
+      Future<void> cacheCover(Size size, Future<ImageInfo> result) async {
+        final scale = tester.view.devicePixelRatio * 1.5;
+        final cover = ResizeImage(const CachedNetworkImageProvider(coverUrl),
+            width: (size.width * scale).ceil(),
+            height: (size.height * scale).ceil(),
+            policy: ResizeImagePolicy.fit);
+        cache.putIfAbsent(await cover.obtainKey(ImageConfiguration.empty),
+            () => OneFrameImageStreamCompleter(result));
+      }
+
+      // 通过缓存模拟可用和过期封面，首帧则从原生通道替身返回。
+      final brokenCover = Completer<ImageInfo>();
+      if (hasCover) {
+        final coverImage = coverWorks
+            ? await tester
+                .runAsync(() => createTestImage(width: 32, height: 16))
+            : null;
+        await cacheCover(
+            const Size(120, 60),
+            coverWorks
+                ? Future.value(ImageInfo(image: coverImage!))
+                : brokenCover.future);
+      }
+      final frameBytes = base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOQcHnxHwAEAAJEfJjuTwAAAABJRU5ErkJggg==');
+      messenger.setMockMethodCallHandler(frameChannel, (call) async {
+        if (call.method == 'readVideoMetadata') {
+          metadataRequests.add(call);
+          return hasVideoMetadata ? videoMetadata.future : null;
+        }
+        frameRequests.add(call);
+        return frameUnavailable ? null : frameBytes;
+      });
       String? token;
       var reads = 0;
       messenger.setMockMethodCallHandler(channel, (call) async {
@@ -432,14 +497,23 @@ void main() {
         reads++;
         return token;
       });
-      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(channel, null);
+        messenger.setMockMethodCallHandler(frameChannel, null);
+        cache.clear();
+        cache.clearLiveImages();
+      });
 
       await mount(tester);
       sdk.conversations.completeDraft('');
       await tester.pump();
       await enter(tester, '前删后');
-      final field = tester.widget<ExtendedTextField>(
-          find.byKey(const Key('message_input_text_field')));
+      if (pasteInEditor) {
+        await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+        await tester.pumpAndSettle();
+      }
+      final field = tester.widget<ExtendedTextField>(find.byKey(Key(
+          pasteInEditor ? 'rich_content_text_1' : 'message_input_text_field')));
       field.focusNode!.requestFocus();
       field.controller!.selection =
           const TextSelection(baseOffset: 1, extentOffset: 2);
@@ -455,13 +529,15 @@ void main() {
                 customData: RichContentMessage([
                   if (isRichTextOnly)
                     const RichTextBlock('**加粗**、*斜体*')
-                  else ...const [
-                    RichTextBlock('**加粗**'),
-                    RichFileBlock(
-                        'https://example.com/a.mp4', 'a.mp4', 10, 'video/mp4',
-                        width: 120, height: 60, videoDuration: 232),
+                  else ...[
+                    const RichTextBlock('**加粗**'),
+                    RichFileBlock(videoUrl, 'a.mp4', 10, 'video/mp4',
+                        thumbnailUrl: hasCover ? coverUrl : null,
+                        width: missingMetadata ? null : 120,
+                        height: missingMetadata ? null : 60,
+                        videoDuration: missingMetadata ? null : 232),
                   ],
-                ]).toCustomData(),
+                ]).toCustomData(preserveLegacyDimensions: true),
               ),
       ))!;
       await MessageClipboard.copy(copied, 'c2c_test');
@@ -516,12 +592,212 @@ void main() {
         expect(find.byKey(const Key('rich_content_inline_image_1')),
             findsOneWidget);
       } else {
-        expect(
-            field.controller!.text, '前**加粗**${richContentAttachmentToken(1)}后');
+        final attachmentId = pasteInEditor ? 2 : 1;
+        expect(field.controller!.text,
+            '前**加粗**${richContentAttachmentToken(attachmentId)}后');
         expect(videoDurationIcon, findsOneWidget);
-        expect(find.text('3:52'), findsOneWidget);
+        expect(find.text(missingMetadata ? '--:--' : '3:52'), findsOneWidget);
+        final frame = find.descendant(
+          of: find.byType(RichContentVideoPreview),
+          matching: find.byWidgetPredicate(
+              (widget) => widget is RawImage && widget.image != null),
+        );
+        if (hasCover) expect(frameRequests, isEmpty);
+        if (hasCover && !coverWorks) {
+          brokenCover.completeError(StateError('封面已过期'));
+          await tester.pump();
+        }
+        if (!frameUnavailable) {
+          // 等待 Flutter 引擎解码，确保输入框确实绘出静态图。
+          for (var attempt = 0;
+              attempt < 50 && frame.evaluate().isEmpty;
+              attempt++) {
+            await tester.runAsync(
+                () => Future<void>.delayed(const Duration(milliseconds: 10)));
+            await tester.pump();
+          }
+        }
+        expect(frameRequests.map((call) => (call.method, call.arguments)),
+            coverWorks ? isEmpty : [('readFirstFrame', videoUrl)]);
+        expect(frame, frameUnavailable ? findsNothing : findsOneWidget);
+        expect(metadataRequests.map((call) => (call.method, call.arguments)),
+            [('readVideoMetadata', videoUrl)]);
+        if (deleteDuringMetadata) {
+          field.controller!.text = '留下新内容';
+          await tester.pump();
+        }
+        if (expandDuringMetadata) {
+          await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+          await tester.pumpAndSettle();
+        }
+        if (sendDuringMetadata) {
+          sendButton(tester).onPressed!();
+          await tester.pump();
+          expect(sdk.messages.pending, hasLength(1));
+        }
+        if (hasVideoMetadata) {
+          // 卡片按真实尺寸更新后会使用新的解码尺寸，仍模拟同一封面过期。
+          final resizedCover =
+              hasCover && !coverWorks ? Completer<ImageInfo>() : null;
+          if (resizedCover != null) {
+            await cacheCover(const Size(90, 160), resizedCover.future);
+          }
+          // 取回已旋转的竖屏尺寸和毫秒时长，覆盖历史空值或错误的快照信息。
+          videoMetadata
+              .complete({'width': 1080, 'height': 1920, 'durationMs': 65000});
+          await tester.pumpAndSettle();
+          final video = expandDuringMetadata || pasteInEditor
+              ? find.descendant(
+                  of: find.byType(RichContentEditorSheet),
+                  matching: find.byType(RichContentVideoPreview))
+              : find.byType(RichContentVideoPreview);
+          if (deleteDuringMetadata) {
+            expect(video, findsNothing);
+            expect(field.controller!.text, '留下新内容');
+          } else {
+            expect(find.text('1:05'), findsOneWidget);
+            expect(tester.getSize(video), const Size(90, 160));
+          }
+          if (resizedCover != null) {
+            resizedCover.completeError(StateError('封面已过期'));
+            await tester.pump();
+            // 等待新尺寸的首帧完成，避免测试退出时仍有解码回调。
+            for (var attempt = 0;
+                attempt < 50 && frame.evaluate().isEmpty;
+                attempt++) {
+              await tester.runAsync(
+                  () => Future<void>.delayed(const Duration(milliseconds: 10)));
+              await tester.pump();
+            }
+            expect(frame, findsOneWidget);
+          }
+        }
+        if (sendDuringMetadata) {
+          // 尺寸和时长的更新不是一次新的用户编辑，旧发送成功后应清空草稿。
+          sdk.messages.completeSend();
+          await tester.pumpAndSettle();
+          expect(field.controller!.text, isEmpty);
+        }
       }
-      if (!isImage) expect(sendButton(tester).onPressed, isNotNull);
+      if (isImage || isRichTextOnly || route == '外部同名剪贴板') {
+        expect(frameRequests, isEmpty);
+        expect(metadataRequests, isEmpty);
+      }
+      if (!isImage && !sendDuringMetadata) {
+        expect(sendButton(tester).onPressed, isNotNull);
+      }
+    });
+  }
+
+  for (final expanded in [false, true]) {
+    testWidgets('${expanded ? '展开' : '普通'}输入粘贴远端文件后显示卡片并保留原地址', (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      const channel = MethodChannel('tencent_chat_uikit');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      String? token;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'writeMessageClipboard') {
+          token = call.arguments['token'] as String;
+          return null;
+        }
+        return token;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      var uploads = 0;
+      await mount(
+        tester,
+        fileIconBuilder: (_, __) => const Icon(Icons.picture_as_pdf),
+        uploader: (_) async {
+          uploads++;
+          return 'https://example.com/reupload.pdf';
+        },
+      );
+      sdk.conversations.completeDraft('');
+      await tester.pump();
+      await enter(tester, '开头');
+      if (expanded) {
+        await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+        await tester.pumpAndSettle();
+      }
+      final input = tester.widget<ExtendedTextField>(find.byKey(
+          Key(expanded ? 'rich_content_text_1' : 'message_input_text_field')));
+      input.focusNode!.requestFocus();
+      await tester.pump();
+      const url = 'https://example.com/report.pdf?signature=test';
+      final message = CopiedChatMessage.fromMessage(MessageInfo(
+        messagePayload: CustomMessagePayload(
+          customData: const RichContentMessage([
+            RichTextBlock('资料'),
+            RichFileBlock(url, '报告.pdf', 1024, 'application/pdf'),
+            RichTextBlock('请查收'),
+          ]).toCustomData(),
+        ),
+      ))!;
+      await MessageClipboard.copy(message, 'c2c_test');
+      final submitted = '开头${message.preview}';
+      tester.testTextInput.updateEditingValue(TextEditingValue(
+        text: submitted,
+        selection: TextSelection.collapsed(offset: submitted.length),
+      ));
+      await tester.pumpAndSettle();
+      expect(find.text('报告.pdf'), findsOneWidget);
+      expect(find.text('1.0 KB'), findsOneWidget);
+      expect(find.byIcon(Icons.picture_as_pdf), findsOneWidget);
+      expect(find.text(url), findsNothing);
+      if (!expanded) {
+        final controller = input.controller!;
+        final fileToken =
+            richContentAttachmentTokenPattern.firstMatch(controller.text)!;
+        controller.selection = TextSelection.collapsed(offset: fileToken.end);
+        await tester.pump();
+        // 退格触及文件令牌时整块移除，位置两侧的正文应完整保留。
+        tester.testTextInput.updateEditingValue(TextEditingValue(
+          text: controller.text
+              .replaceRange(fileToken.end - 1, fileToken.end, ''),
+          selection: TextSelection.collapsed(offset: fileToken.end - 1),
+        ));
+        await tester.pumpAndSettle();
+        expect(controller.text, '开头资料请查收');
+        expect(find.text('报告.pdf'), findsNothing);
+        controller.selection =
+            TextSelection(baseOffset: 2, extentOffset: controller.text.length);
+        await tester.pump();
+        tester.testTextInput.updateEditingValue(TextEditingValue(
+          text: submitted,
+          selection: TextSelection.collapsed(offset: submitted.length),
+        ));
+        await tester.pumpAndSettle();
+        expect(find.text('报告.pdf'), findsOneWidget);
+      }
+      // 同一文件块应在编辑器切换后继续显示为卡片。
+      if (expanded) {
+        await tester.tap(find.byTooltip('收起富文本编辑器'));
+      } else {
+        await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('报告.pdf'), findsOneWidget);
+      expect(find.text('1.0 KB'), findsOneWidget);
+      expect(find.byIcon(Icons.picture_as_pdf), findsOneWidget);
+
+      sendButton(tester).onPressed!();
+      await tester.pump();
+      final blocks =
+          RichContentMessage.tryParse(sdk.messages.customData.single)!.blocks;
+      expect(blocks.map((block) => block.runtimeType),
+          [RichTextBlock, RichFileBlock, RichTextBlock]);
+      expect((blocks.first as RichTextBlock).text, '开头资料');
+      expect((blocks.last as RichTextBlock).text, '请查收');
+      final file = blocks[1] as RichFileBlock;
+      expect((file.url, file.name, file.size, file.mimeType),
+          (url, '报告.pdf', 1024, 'application/pdf'));
+      expect(uploads, 0);
+      sdk.messages.completeSend();
+      await tester.pumpAndSettle();
+      expect(find.text('报告.pdf'), findsNothing);
     });
   }
 
@@ -635,8 +911,7 @@ void main() {
   });
 
   for (final expanded in [true, false]) {
-    testWidgets('${expanded ? '展开' : '收起'}富文本发送只过滤首尾空白行',
-        (tester) async {
+    testWidgets('${expanded ? '展开' : '收起'}富文本发送只过滤首尾空白行', (tester) async {
       await mount(tester);
       sdk.conversations.completeDraft('');
       await tester.pumpAndSettle();
@@ -673,7 +948,8 @@ void main() {
         sendButton(tester).onPressed!();
       }
       await tester.pump();
-      final content = RichContentMessage.tryParse(sdk.messages.customData.single)!;
+      final content =
+          RichContentMessage.tryParse(sdk.messages.customData.single)!;
       expect(content.title, '  通知 *原文*  ');
       expect((content.blocks.single as RichTextBlock).leadingTitle!.body,
           '  **正文**  \n　\n 第二行 ');
@@ -782,7 +1058,8 @@ void main() {
       final args = call.arguments as Map;
       limits.add(args['maxCount'] as int);
       expect(args['pickMode'], 2);
-      Future<void> emit(String type, [Map<String, Object?> fields = const {}]) =>
+      Future<void> emit(String type,
+              [Map<String, Object?> fields = const {}]) =>
           messenger.handlePlatformMessage(
             events.name,
             codec.encodeSuccessEnvelope({
@@ -797,8 +1074,7 @@ void main() {
         // 模拟原生错误地多返回一项，图片和视频仍只能追加四项。
         await emit('onPickConfirm', {
           'pickedAlbumMedias': [
-            for (var id = 10; id <= 14; id++)
-              {'id': id, 'mediaType': id % 2},
+            for (var id = 10; id <= 14; id++) {'id': id, 'mediaType': id % 2},
           ],
         });
         await emit('onMediaProcessed');
@@ -817,19 +1093,23 @@ void main() {
       find.byType(RichContentEditorSheet),
     );
     for (var id = 1; id <= 5; id++) {
-      expect(editor.beginMediaPreparation(AlbumMedia(
-        id: id,
-        mediaType: id.isEven ? AlbumMediaType.video : AlbumMediaType.image,
-      )), isNotNull);
+      expect(
+          editor.beginMediaPreparation(AlbumMedia(
+            id: id,
+            mediaType: id.isEven ? AlbumMediaType.video : AlbumMediaType.image,
+          )),
+          isNotNull);
     }
     await tester.pump();
     await tester.tap(find.byTooltip('收起富文本编辑器'));
     await tester.pump();
 
     final album = find.bySemanticsIdentifier('tim.message_input_toolbar.album');
-    final controller = tester.widget<ExtendedTextField>(
-      find.byKey(const Key('message_input_text_field')),
-    ).controller!;
+    final controller = tester
+        .widget<ExtendedTextField>(
+          find.byKey(const Key('message_input_text_field')),
+        )
+        .controller!;
     Iterable<RegExpMatch> tokens() =>
         richContentAttachmentTokenPattern.allMatches(controller.text);
     expect(tokens(), hasLength(5));
@@ -1199,7 +1479,8 @@ void main() {
     await tester.pump();
     expect(sdk.messages.created, 1);
     expect(uploads, hasLength(3));
-    expect(sdk.messages.customDescriptions.single, 'oarichimage oarichvideo 正文');
+    expect(
+        sdk.messages.customDescriptions.single, 'oarichimage oarichvideo 正文');
     expect(sdk.messages.pushDescriptions.single, isNotEmpty);
     expect(sdk.messages.pushDescriptions.single, isNot(contains('oarich')));
     final customData = sdk.messages.customData.single;
@@ -1339,6 +1620,73 @@ void main() {
     expect(input.controller!.text, '正在输入\n再次回填');
     await tester.pumpWidget(const SizedBox.shrink());
     expect(sdk.conversations.saved.last, '正在输入\n再次回填');
+  });
+
+  testWidgets('撤回重编时高亮原有和恢复的提及，再次发送保留两位成员', (tester) async {
+    await mount(tester, conversationID: 'group_test');
+    sdk.conversations.completeDraft('');
+    await tester.pump();
+    final state = tester.state<MessageInputState>(find.byType(MessageInput));
+    state.insertMention(userID: 'wang', displayName: '小王');
+    state.restoreRecalledDraft(const ChatMessageRecallDraft(
+      text: '@小张 请确认 @小李',
+      cloudCustomData: '''
+{"messageMentions":{"version":1,"items":[
+{"kind":"user","userID":"zhang","displayName":"小张","blockIndex":0,"start":0,"length":3},
+{"kind":"user","userID":"li","displayName":"小李","blockIndex":0,"start":0,"length":3}]}}
+''',
+    ));
+    await tester.pump();
+    final input = find.byKey(const Key('message_input_text_field'));
+    final field = tester.widget<ExtendedTextField>(input);
+    final text = field.controller!.text;
+    expect(text, '@小王 \n@小张 请确认 @小李');
+    final linkColor =
+        SemanticColorScheme.of(tester.element(input)).textColorLink;
+    final highlights = <String>[];
+    field.specialTextSpanBuilder!.build(text).visitChildren((span) {
+      if (span is TextSpan &&
+          span.style?.color == linkColor &&
+          span.text != null) {
+        highlights.add(span.text!.trim());
+      }
+      return true;
+    });
+    expect(highlights, ['@小王', '@小张']);
+
+    sendButton(tester).onPressed!();
+    await tester.pump();
+    final resent = sdk.messages.mentionMessages.single;
+    expect(resent.text, text);
+    expect(resent.targets, ['wang', 'zhang']);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpWidget(const SizedBox.shrink());
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
+
+  testWidgets('撤回图文回填保留现有草稿和原文的提及', (tester) async {
+    await mount(tester, conversationID: 'group_test');
+    sdk.conversations.completeDraft('');
+    await tester.pump();
+    final state = tester.state<MessageInputState>(find.byType(MessageInput));
+    state.insertMention(userID: 'wang', displayName: '小王');
+    state.restoreRecalledDraft(ChatMessageRecallDraft(
+      richContent: const RichContentMessage([
+        RichTextBlock('**标题**\n\n@小张 请确认', title: true),
+      ]).toCustomData(),
+      cloudCustomData: '''
+{"messageMentions":{"version":1,"items":[
+{"kind":"user","userID":"zhang","displayName":"小张","blockIndex":0,"start":8,"length":3}]}}
+''',
+    ));
+    await tester.pump();
+    await tester.pumpWidget(const SizedBox.shrink());
+    final saved =
+        RichContentDraft.tryParsePersisted(sdk.conversations.saved.last!)!;
+    expect(saved.title, '标题');
+    expect(
+        saved.messageMentions.map((item) => item['userID']), ['wang', 'zhang']);
   });
 
   testWidgets('富文本撤回回填后保存完整远端文件，原有文字草稿不丢失', (tester) async {

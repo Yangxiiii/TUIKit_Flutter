@@ -1,12 +1,15 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:app_core/app_core.dart';
+import 'package:app_ui/app_ui.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_calls_uikit/src/common/platform/harmony_call_bridge.dart';
 import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
 import 'package:tencent_calls_uikit/tencent_calls_uikit.dart';
+import 'package:tencent_chat_uikit/tencent_chat_uikit.dart'
+    show DirectCallHandoff;
 import 'package:tuikit_atomic_x/base_component/utils/tui_event_bus.dart';
 
 import 'support/call_fakes.dart';
@@ -15,6 +18,113 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late FakeCallGroupAttributes groupAttributes;
   setUp(() => groupAttributes = FakeCallGroupAttributes());
+
+  test('鸿蒙等待状态晚于来电时仍能立即显示跨设备接听，且状态仅属于当前账号', () async {
+    const channel = MethodChannel('harmony_ringing_test');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final bridge = HarmonyCallBridge(
+      _TestLogger(),
+      guard: ActionGuard(),
+      channel: channel,
+    );
+    final kit = TUICallKitImpl(harmonyBridge: bridge);
+    expect((await kit.loginCallOnly(123, 'me', 'fixture')).isSuccess, isTrue);
+
+    // 尚无场次 ID 的原生群横幅只归属当前主叫，旧账号通知不能改变它。
+    for (final account in ['old-account', 'me']) {
+      kit.handleHarmonyCallMessageState(
+        account: account,
+        callId: '',
+        status: 'groupBanner',
+        userData: '',
+        details: {'group': 'group', 'caller': account, 'video': true, 'joined': false},
+      );
+      expect(kit.callMessageDeviceState.value.localGroupBanner?.accountId,
+          account == 'me' ? 'me' : isNull);
+    }
+    kit.handleHarmonyCallMessageState(
+      account: 'me',
+      callId: '',
+      status: 'groupBannerIdle',
+      userData: '',
+    );
+    expect(kit.callMessageDeviceState.value.localGroupBanner, isNull);
+
+    void ring(String account, String callId, bool caller) {
+      kit.handleHarmonyCallMessageState(
+        account: account,
+        callId: callId,
+        status: 'directRinging',
+        userData: '',
+        details: {'peerId': 'peer', 'caller': caller, 'video': !caller},
+      );
+    }
+
+    ring('old-account', 'old-call', false);
+    expect(kit.callMessageDeviceState.value.directRinging, isNull);
+    ring('me', '', true);
+    expect(kit.callMessageDeviceState.value.directRinging?.isCaller, isTrue);
+    kit.handleHarmonyCallMessageState(
+      account: 'me',
+      callId: 'outgoing-call',
+      status: 'connected',
+      userData: '',
+    );
+    expect(kit.callMessageDeviceState.value.directRinging, isNull);
+
+    ring('me', 'incoming-call', false);
+    expect(kit.callMessageDeviceState.value.directRinging?.isVideo, isTrue);
+    kit.handleHarmonyCallMessageState(
+      account: 'me',
+      callId: 'incoming-call',
+      status: 'ended',
+      userData: '',
+    );
+    expect(kit.callMessageDeviceState.value.directRinging, isNull);
+    // 原生先关闭本端来电时，迟到的同场拒绝仍能更新聊天记录。
+    kit.handleHarmonyCallMessageState(
+      account: 'old-account',
+      callId: 'incoming-call',
+      status: 'rejectedElsewhere',
+      userData: '',
+    );
+    expect(kit.callMessageDeviceState.value.directResults, isEmpty);
+    kit.handleHarmonyCallMessageState(
+      account: 'me',
+      callId: 'incoming-call',
+      status: 'rejectedElsewhere',
+      userData: '',
+    );
+    expect(
+      kit.callMessageDeviceState.value.directResults['incoming-call']?.handoff,
+      DirectCallHandoff.rejected,
+    );
+
+    // 原生可能先通知来电，等同场等待状态到达才绑定原始主叫。
+    kit.handleHarmonyCallMessageState(
+      account: 'me',
+      callId: 'accepted-call',
+      status: 'invited',
+      userData: '',
+    );
+    expect(kit.callMessageDeviceState.value.directPreviewFor(), isNull);
+    ring('me', 'accepted-call', false);
+    kit.handleHarmonyCallMessageState(
+      account: 'me',
+      callId: 'accepted-call',
+      status: 'acceptedElsewhere',
+      userData: '',
+    );
+    final preview = kit.callMessageDeviceState.value.directPreviewFor('peer');
+    expect(preview?.acceptedElsewhere, isTrue);
+    expect(preview?.call.callId, 'accepted-call');
+
+    await kit.logoutCallOnly();
+    expect(kit.callMessageDeviceState.value.directResults, isEmpty);
+  });
 
   test('鸿蒙来电使用当前登录者查询对端，登出后丢弃迟到资料', () async {
     const channel = MethodChannel('harmony_call_organization_login_test');
@@ -168,15 +278,25 @@ void main() {
     final nativeKit = kit as TUICallKitImpl;
     void receive(String status, Map<String, Object> details) {
       nativeKit.handleHarmonyCallMessageState(
-        account: 'self', callId: 'room', status: status,
-        userData: outgoing['userData'] as String, details: details,
+        account: 'self',
+        callId: 'room',
+        status: status,
+        userData: outgoing['userData'] as String,
+        details: details,
       );
     }
+
     receive('groupBegin', {
-      'group': 'group', 'caller': 'self', 'invitees': ['peer'], 'video': true,
+      'group': 'group',
+      'caller': 'self',
+      'invitees': ['peer'],
+      'video': true,
     });
     receive('groupProgress', {
-      'atMs': 1000, 'connected': true, 'joined': ['peer'], 'waiting': [],
+      'atMs': 1000,
+      'connected': true,
+      'joined': ['peer'],
+      'waiting': [],
     });
     expect(kit.acceptedCallAttempt.value, attempt);
     expect(kit.callMessageDeviceState.value.connectedCallId, 'room');
@@ -320,11 +440,13 @@ void main() {
     void publish() => TUIEventBus.shared.publish(
       'call.startJoin',
       null,
-      PublishParams(data: {
-        'callId': 'call',
-        'mediaType': CallMediaType.audio,
-        'activeParticipantAccount': 'self',
-      }),
+      PublishParams(
+        data: {
+          'callId': 'call',
+          'mediaType': CallMediaType.audio,
+          'activeParticipantAccount': 'self',
+        },
+      ),
     );
     publish();
     await Future<void>.delayed(Duration.zero);
@@ -488,11 +610,11 @@ void main() {
     await bridge.retryGroupCall(
       'group',
       CallMediaType.audio,
-      extraUserIds: ['b', 'c'],
+      selectedUserIds: ['b', 'c'],
     );
     expect(requests.last, {
       ...requests[1],
-      'userIds': ['a', 'b', 'c'],
+      'userIds': ['b', 'c'],
     });
     await bridge.logout();
     await expectLater(
@@ -500,6 +622,70 @@ void main() {
       throwsStateError,
     );
     await expectLater(call(), throwsStateError);
+  });
+
+  testWidgets('鸿蒙单聊收到账号占用回包时显示统一提示，结束后可重新拨号', (tester) async {
+    const channel = MethodChannel('harmony_direct_call_busy_test');
+    const busyText = '当前正在通话中，无法发起新通话';
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final requests = <Map<Object?, Object?>>[];
+    String? failure = 'can not start call, already in call';
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'harmonyCalls') {
+        requests.add(call.arguments as Map<Object?, Object?>);
+        if (failure != null) {
+          throw PlatformException(code: 'CALL_FAILED', message: failure);
+        }
+      }
+      return null;
+    });
+    final bridge = HarmonyCallBridge(
+      _TestLogger(),
+      guard: ActionGuard(),
+      channel: channel,
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (_, child) => AppToast.host(child!),
+        home: const Scaffold(),
+      ),
+    );
+    await bridge.login(
+      sdkAppId: 123,
+      userId: 'self',
+      userSig: 'sig',
+      includeChat: false,
+    );
+    void dial() => TUIEventBus.shared.publish(
+      'call.startCall',
+      null,
+      PublishParams(data: {
+        'participantIds': ['peer'],
+        'mediaType': CallMediaType.video,
+      }),
+    );
+
+    try {
+      dial();
+      await tester.pumpAndSettle();
+      expect(find.text(busyText), findsOneWidget);
+      AppToast.dismiss();
+      await tester.pumpAndSettle();
+
+      for (final message in ['network connection lost', null]) {
+        failure = message;
+        dial();
+        await tester.pumpAndSettle();
+        expect(find.text(busyText), findsNothing);
+      }
+      expect(requests, hasLength(3));
+      expect(requests.last['userIds'], ['peer']);
+      expect(requests.last['mediaType'], 'video');
+    } finally {
+      await bridge.logout(includeChat: false);
+    }
   });
 
   test('鸿蒙桥接复用登录凭证并转发聊天群视频呼叫', () async {

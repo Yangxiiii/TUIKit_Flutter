@@ -17,13 +17,13 @@ class GroupCallScene extends StatelessWidget {
       required this.selfId,
       required this.incoming,
       this.connecting = false,
+      this.ended = false,
       required this.video,
       required this.controls,
       required this.videoBuilder,
       this.showMemberOrganizations = false,
       this.initialFocusedId,
-      this.onManage,
-      this.onRetry});
+      this.onManage});
 
   /// 群名由宿主提供，临时多人使用明确的通话形态名称。
   final String title;
@@ -31,7 +31,7 @@ class GroupCallScene extends StatelessWidget {
   /// 真实等待状态、结束状态或 SDK 已接通时长。
   final Widget status;
 
-  /// 当前场次的只读成员投影，最多绘制九人。
+  /// 当前场次的只读成员投影，包含结束结果所需的历史状态。
   final List<GroupCallMember> members;
 
   /// 用于来电资料与成员预览过滤，不推导主持权限。
@@ -42,6 +42,9 @@ class GroupCallScene extends StatelessWidget {
 
   /// 系统接听后在原邀请布局中显示接通过渡。
   final bool connecting;
+
+  /// 已结束场次继续展示历史邀请结果，供用户查看本次呼叫结果。
+  final bool ended;
 
   /// 主叫等待接听时在受邀成员姓名下展示组织岗位。
   final bool showMemberOrganizations;
@@ -61,14 +64,18 @@ class GroupCallScene extends StatelessWidget {
   /// 展开当前真实成员管理面板。
   final VoidCallback? onManage;
 
-  /// 有效场次内的重新邀请；已结束时为空。
-  final ValueChanged<String>? onRetry;
-
   @override
   Widget build(BuildContext context) {
+    // 呼叫和接通期间只画呼叫中、已加入的成员；结束态需要完整名单展示结果。
+    final visibleMembers = ended
+        ? members
+        : members
+            .where((member) =>
+                member.joined || member.status == GroupCallMemberStatus.waiting)
+            .toList(growable: false);
     final inviter =
-        members.where((member) => member.id == inviterId).firstOrNull;
-    final background = inviter ?? members.firstOrNull;
+        visibleMembers.where((member) => member.id == inviterId).firstOrNull;
+    final background = inviter ?? visibleMembers.firstOrNull;
     // 背景铺满屏幕，内容单独遵循安全区；来电与接通共用底部操作位置。
     return Stack(fit: StackFit.expand, children: [
       if (incoming)
@@ -85,6 +92,7 @@ class GroupCallScene extends StatelessWidget {
           // 源稿底部安全区为34像素；设备需要更大留白时继续采用实际系统边距。
           minimum: const EdgeInsets.only(bottom: 34),
           child: Column(children: [
+            // 被叫来电将邀请资料放在媒体区，主叫及接通页在顶部保留通话状态。
             if (incoming) const SizedBox(height: 48) else _header(context),
             // 媒体区吸收屏幕余高，底部操作区保持设计尺寸。
             Expanded(
@@ -93,19 +101,19 @@ class GroupCallScene extends StatelessWidget {
                         inviter: inviter,
                         video: video,
                         connecting: connecting,
-                        members: members
+                        members: visibleMembers
                             .where((member) => member.id != selfId)
                             .toList())
                     : Padding(
                         padding: const EdgeInsets.only(top: 16, bottom: 20),
                         child: GroupCallMedia(
                             initialFocusedId: initialFocusedId,
-                            members: members,
+                            members: visibleMembers,
                             videoBuilder: videoBuilder,
                             showOrganizationFor: showMemberOrganizations
                                 ? (id) => id != selfId
-                                : null,
-                            onRetry: onRetry))),
+                                : null))),
+            // 操作区随通话阶段切换，成员退出后仍维持底部操作位置。
             Padding(
                 padding: EdgeInsets.only(top: 12, bottom: incoming ? 50 : 16),
                 child: controls),

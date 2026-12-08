@@ -3,6 +3,8 @@ import 'package:app_ui/app_ui.dart' show AppChatLocalizedText, AppLocalization;
 import 'package:flutter/widgets.dart';
 import '../chat_display_name.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
+import '../message_input/mention/mention_info.dart';
+import '../message_input/mention/message_mentions.dart';
 import '../message_input/rich_content_draft.dart';
 import 'utils/big_file_message.dart';
 import 'utils/oa_announcement_message.dart';
@@ -63,9 +65,10 @@ String chatMessageRecallText(MessageInfo message,
   );
 }
 
-/// 撤回原文回填普通输入框所需的内容；富文本保留完整有序块，不使用纯文本摘要。
+/// 仅为原设备保留可回填的撤回原文及群提及定位，富文本保留完整有序块。
 class ChatMessageRecallDraft {
-  const ChatMessageRecallDraft({this.text, this.richContent});
+  const ChatMessageRecallDraft(
+      {this.text, this.richContent, this.cloudCustomData});
 
   /// 普通文本原文；只有非富文本消息使用，保留换行与格式标记。
   final String? text;
@@ -73,10 +76,21 @@ class ChatMessageRecallDraft {
   /// 已校验的oa_rich_content v1原文；回填时恢复图片、文件和文字顺序。
   final String? richContent;
 
+  /// 撤回前的群消息云端扩展，仅用于按原文验证提及的位置与成员身份。
+  final String? cloudCustomData;
+
+  /// 普通正文只恢复已校验的提及，纯文字中的 @ 保持普通文字。
+  List<MentionInfo> get textMentions => text == null
+      ? const []
+      : MessageMentions.readCloudData(cloudCustomData, text!, 0);
+
   /// 将原文转换为现有输入草稿；未知业务协议返回null，不能覆盖用户草稿。
   RichContentDraft? toRichDraft() {
     final content = RichContentMessage.tryParse(richContent);
-    return content == null ? null : RichContentDraft.fromMessage(content);
+    return content == null
+        ? null
+        : RichContentDraft.fromMessage(content,
+            cloudCustomData: cloudCustomData);
   }
 }
 

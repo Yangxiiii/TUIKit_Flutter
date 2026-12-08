@@ -31,6 +31,8 @@ export class FlutterCallPresentation {
   private connectedAt: number = 0;
   /** 无人接听前的主叫群快照，SDK 清空成员后仍可还原头像。 */
   private outgoingGroup: Map<string, Object> | null = null;
+  /** 本场已经进入 SDK 成员列表的账号；离开后不能再用初始邀请名单补回。 */
+  private readonly observedGroupParticipants: Set<string> = new Set<string>();
   /** SDK 已终结的只读结果，新通话、换号或取消后丢弃。 */
   private unanswered: Map<string, Object> | null = null;
 
@@ -118,6 +120,7 @@ export class FlutterCallPresentation {
     this.initializedId = '';
     this.connectedAt = 0;
     this.outgoingGroup = null;
+    this.observedGroupParticipants.clear();
     this.unanswered = result;
     this.audioPicker = null;
     this.audioOutputSelected = false;
@@ -198,11 +201,15 @@ export class FlutterCallPresentation {
       data.set('inviterId', call.inviterId);
       // 主叫只为初始邀请范围之外的实际参会成员单独创建记录。
       data.set('inviteeIds', call.inviteeIds);
-      data.set('members', this.groupMembers(state, accepted));
+      const occupied = this.occupiedGroupIds(state);
+      data.set('members', this.groupMembers(state, occupied));
       // 只缓存仍在等候的本组主叫，接通后不能恢复无人接听的结果页。
       if (!accepted && self.id.length > 0 && self.id === call.inviterId &&
         call.callId.length > 0 && self.status === CallParticipantStatus.waiting) {
-        this.outgoingGroup = data;
+        // 结果页仍显示原来呼叫过的成员，历史名单只用于展示和显式重呼。
+        this.outgoingGroup = new Map<string, Object>(data);
+        this.outgoingGroup.set('members', this.groupMembers(
+          state, new Set<string>([self.id, ...call.inviteeIds, ...Array.from(occupied)])));
       }
     }
     return data;
@@ -214,24 +221,35 @@ export class FlutterCallPresentation {
     return call.chatGroupId.length > 0 || call.inviteeIds.length > 1 || ViewState().temporaryMulti;
   }
 
-  /** 只投影当前在场或仍等待的成员，邀请终态以 SDK 状态为准。 */
-  private groupMembers(state: CallState, accepted: boolean): Array<Map<string, Object>> {
+  /** 选人和提交共用实际占位；振铃时仅为尚未收到 SDK 成员状态的初始邀请补位。 */
+  private occupiedGroupIds(state: CallState): Set<string> {
+    const occupied = new Set<string>([state.selfInfo.id]);
+    state.allParticipants.forEach((member: CallParticipantInfo): void => {
+      if (member.id.length === 0) return;
+      this.observedGroupParticipants.add(member.id);
+      if (member.status !== CallParticipantStatus.none) occupied.add(member.id);
+    });
+    if (state.selfInfo.status === CallParticipantStatus.waiting) {
+      // SDK 有时先给信令名单。已经出现又被移除的成员以实际终态为准。
+      const call = state.activeCall;
+      [call.inviterId, ...call.inviteeIds].forEach((id: string): void => {
+        if (id.length > 0 && !this.observedGroupParticipants.has(id)) occupied.add(id);
+      });
+    }
+    return occupied;
+  }
+
+  /** 按信令名单顺序投影需要展示的人员，媒体状态取自 SDK 实时成员。 */
+  private groupMembers(state: CallState, visible: Set<string>): Array<Map<string, Object>> {
     const call = state.activeCall;
     const self = state.selfInfo;
     const device = DeviceStore.shared().state;
-    const live = new Map<string, CallParticipantInfo>();
-    state.allParticipants.forEach((member: CallParticipantInfo): void => {
-      if (member.id.length > 0 && member.status !== CallParticipantStatus.none) live.set(member.id, member);
-    });
-    if (self.id.length > 0 && self.status !== CallParticipantStatus.none) live.set(self.id, self);
-    // 振铃期间软件可能先给邀请名单、再给成员对象。接通后以 SDK 实时成员为准。
-    const ids = new Set<string>([call.inviterId, ...call.inviteeIds, ...Array.from(live.keys())]);
+    const ids = new Set<string>([call.inviterId, ...call.inviteeIds, ...Array.from(visible)]);
     const members: Array<Map<string, Object>> = [];
     ids.forEach((id: string): void => {
-      if (id.length === 0 || members.length >= FlutterCallPresentation.maxParticipants) return;
-      const member = live.get(id);
-      if (member === undefined && accepted) return;
+      if (id.length === 0 || !visible.has(id) || members.length >= FlutterCallPresentation.maxParticipants) return;
       const local = id === self.id;
+      const member = local ? self : state.allParticipants.find((row: CallParticipantInfo): boolean => row.id === id);
       const joined = member?.status === CallParticipantStatus.accept;
       const data = this.user(member, id, joined &&
         (local ? device.cameraStatus === DeviceStatus.on : member?.isCameraOpened === true));
@@ -245,21 +263,22 @@ export class FlutterCallPresentation {
     return members;
   }
 
-  /** 只向仍接通的原多人场次发邀请，以 SDK 实时占位校验选人期间的变化。 */
+  /** 向原多人场次发邀请，等待中的主叫也可提交；人数以原生最新状态复核。 */
   async invite(presentationId: string, callId: string, accountId: string, userIds: string[]): Promise<number> {
     const store = CallStore.shared();
     const state = store.state;
     const self = state.selfInfo;
-    if (!this.isCurrent(presentationId) || callId.length === 0 || state.activeCall.callId !== callId ||
-      state.activeCall.mediaType === undefined || self.status !== CallParticipantStatus.accept ||
+    const call = state.activeCall;
+    // 等待阶段 SDK 可能尚未回填信令 ID，展示序号仍可校验场次。
+    const outgoingWaiting = self.status === CallParticipantStatus.waiting && call.inviterId === self.id;
+    const connected = self.status === CallParticipantStatus.accept && call.callId.length > 0;
+    if (!this.isCurrent(presentationId) || (callId.length > 0 && call.callId !== callId) ||
+      call.mediaType === undefined || (!outgoingWaiting && !connected) ||
       accountId.length === 0 || self.id !== accountId || LoginStore.shared().state.loginUserInfo?.userID !== accountId ||
       !this.isGroupCall(state)) {
       return 101002;
     }
-    const occupied = new Set<string>([accountId]);
-    state.allParticipants.forEach((member: CallParticipantInfo): void => {
-      if (member.id.length > 0 && member.status !== CallParticipantStatus.none) occupied.add(member.id);
-    });
+    const occupied = this.occupiedGroupIds(state);
     const targets = Array.from(new Set<string>(userIds)).filter((id: string): boolean => !occupied.has(id));
     if (targets.length === 0) return 101002;
     if (occupied.size + targets.length > FlutterCallPresentation.maxParticipants) return 101010;
@@ -491,12 +510,12 @@ export class FlutterCallPresentation {
     return this.isGroupDeviceCurrent(presentationId, callId, device);
   }
 
-  /** 信令 ID、展示序号及媒体能力必须同时对应本次接通。 */
+  /** 信令 ID 和展示序号必须对应本次接通；多人的两种邀请类型都可操作本机摄像头。 */
   private isGroupDeviceCurrent(presentationId: string, callId: string, device: string): boolean {
     const state = CallStore.shared().state;
     return this.isCurrent(presentationId) && callId.length > 0 && state.activeCall.callId === callId &&
       state.selfInfo.status === CallParticipantStatus.accept && this.isGroupCall(state) &&
-      (device === 'microphone' || (device === 'camera' && state.activeCall.mediaType === CallMediaType.video));
+      (device === 'microphone' || device === 'camera');
   }
 
   /** 只允许原页面会话操作当前通话，已结束或被替换的页面请求立即失效。 */

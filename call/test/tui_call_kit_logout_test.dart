@@ -1,9 +1,16 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
+import 'package:app_core/app_core.dart';
+import 'package:app_service/app_service.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rtc_room_engine/rtc_room_engine.dart';
+import 'package:tencent_calls_uikit/src/bridge/bootloader/bootloader.dart';
+import 'package:tencent_calls_uikit/src/manager/call_page_router.dart';
+import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
+import 'package:tencent_calls_uikit/src/view/component/incoming_banner/incoming_banner_widget.dart';
 import 'package:tencent_cloud_chat_sdk/enum/V2TimSDKListener.dart';
 import 'package:tencent_cloud_chat_sdk/enum/log_level_enum.dart';
 import 'package:tencent_cloud_chat_sdk/enum/v2_tim_plugins.dart';
@@ -18,6 +25,36 @@ import 'support/call_fakes.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  testWidgets('单聊主叫和被叫从 SDK 等待状态发布振铃，接通和切号后清除', (tester) async {
+    final (kit, _, _) = await _startCallee(
+      CallMediaType.video,
+      status: CallParticipantStatus.waiting,
+    );
+    await tester.pump();
+    final ringing = kit.callMessageDeviceState.value.directRinging;
+    expect(ringing?.peerId, 'caller');
+    expect(ringing?.accountId, 'callee');
+    expect(ringing?.isCaller, isFalse);
+    expect(ringing?.isVideo, isTrue);
+
+    final state = CallStore.shared.state;
+    final active = state.activeCall as ValueNotifier<CallInfo>;
+    final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+    self.value = _Callee(CallParticipantStatus.accept);
+    expect(kit.callMessageDeviceState.value.directRinging, isNull);
+    active.value = _IncomingCall(CallMediaType.audio, outgoing: true);
+    self.value = _Callee(CallParticipantStatus.waiting);
+    await tester.pump();
+    expect(kit.callMessageDeviceState.value.directRinging?.isCaller, isTrue);
+    expect(kit.callMessageDeviceState.value.directRinging?.callId, isEmpty);
+
+    await kit.logoutCallOnly();
+    expect(kit.callMessageDeviceState.value.directRinging, isNull);
+  }, variant: const TargetPlatformVariant({
+    TargetPlatform.android,
+    TargetPlatform.iOS,
+  }));
 
   test('通话登录成功后开启多端接听，能力不可用时仍完成登录', () async {
     final engine = _MultiDeviceCallEngine();
@@ -101,6 +138,142 @@ void main() {
     expect(kit.acceptedCallAttempt.value, attempt);
     await kit.logoutCallOnly();
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('群聊横幅使用本机等待状态，点击接听同场 SDK 邀请', (tester) async {
+    await AppServiceLocator.registerOrReplace(ActionGuard());
+    const permissions = MethodChannel('atomic_x/permission');
+    const platform = MethodChannel('tencent_calls_uikit');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var microphonePermission = 'denied';
+    messenger.setMockMethodCallHandler(permissions, (method) async {
+      if (method.method == 'checkPermissionStatus') return microphonePermission;
+      return {'microphone': microphonePermission};
+    });
+    messenger.setMockMethodCallHandler(platform, (_) async => null);
+    addTearDown(() => messenger.setMockMethodCallHandler(permissions, null));
+    addTearDown(() => messenger.setMockMethodCallHandler(platform, null));
+    final (kit, engine, _) = await _startCallee(
+      CallMediaType.audio,
+      status: CallParticipantStatus.waiting,
+    );
+    final state = CallStore.shared.state;
+    final active = state.activeCall as ValueNotifier<CallInfo>;
+    final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+    kit.setGroupCallTitle('group', '测试群');
+    active.value = _IncomingCall(CallMediaType.audio, group: 'group', outgoing: true);
+    final dialing = kit.callMessageDeviceState.value.localGroupBanner;
+    expect((dialing?.callId, dialing?.callerId), ('', 'callee'));
+    active.value = _IncomingCall(CallMediaType.audio, group: 'group');
+    final ringing = kit.callMessageDeviceState.value.localGroupBanner;
+    expect((ringing?.callId, ringing?.joined), ('incoming-call', false));
+    await tester.pumpWidget(MaterialApp(
+      navigatorObservers: [Bootloader.instance],
+      home: const Scaffold(body: Text('群聊')),
+    ));
+    kit.pageRouter.showIncomingBanner();
+    await tester.pump();
+    expect(find.byType(IncomingBannerContent), findsOneWidget);
+
+    // 拒绝媒体权限时不提交信令，来电保留可重试。
+    final denied = kit.join('incoming-call');
+    await tester.pump();
+    await denied;
+    expect(engine.operations, isNot(contains('accept')));
+    expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.banner);
+    microphonePermission = 'granted';
+
+    // SDK 接听成功回包可以早于本人状态更新，横幅在同一次操作内应已被全屏替换。
+    final answering = kit.join('incoming-call');
+    await tester.pump();
+    await answering;
+    expect(engine.operations.where((action) => action == 'accept'), hasLength(1));
+    final routeAfterAnswer = kit.pageRouter.getCurrentPageRoute();
+    await tester.pump();
+    final bannerAfterAnswer = find.byType(IncomingBannerContent).evaluate().length;
+    self.value = _Callee(CallParticipantStatus.accept);
+    expect(kit.callMessageDeviceState.value.localGroupBanner?.joined, isTrue);
+    await kit.logoutCallOnly();
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(routeAfterAnswer, CallPageType.calling);
+    expect(bannerAfterAnswer, 0);
+    expect(kit.callMessageDeviceState.value.localGroupBanner, isNull);
+  }, variant: const TargetPlatformVariant({
+    TargetPlatform.android,
+    TargetPlatform.iOS,
+  }));
+
+  for (final group in ['', 'group']) {
+    testWidgets(
+      '${group.isEmpty ? '临时多人' : '群通话'}的主叫从 SDK 状态确认首位被叫接听',
+      (tester) async {
+        final (kit, engine, _) = await _startCallee(
+          CallMediaType.audio,
+          status: CallParticipantStatus.waiting,
+        );
+        const attempt = '0123456789abcdef0123456789abcdef';
+        const id = 'outgoing-group';
+        const invitees = ['first', 'second'];
+        final state = CallStore.shared.state;
+        final active = state.activeCall as ValueNotifier<CallInfo>;
+        final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+        final participants =
+            state.allParticipants as ValueNotifier<List<CallParticipantInfo>>;
+        kit.setGroupCallTitle('group', '测试群');
+        // 复用发起流程在 SDK 分配场次前保存的请求标识。
+        GlobalState.instance.groupCallSession.begin(
+          attemptId: attempt,
+          callId: '',
+          groupId: group,
+          groupName: '',
+          inviterId: 'callee',
+          mediaType: CallMediaType.audio,
+          memberIds: ['callee', ...invitees],
+        );
+        active.value = _OutgoingGroupCall(id, group, invitees);
+        // 主叫可先入房，只有首位被叫接通才刷新原气泡。
+        self.value = _Callee(CallParticipantStatus.accept);
+        participants.value = [_Callee(CallParticipantStatus.accept)];
+        expect(kit.acceptedCallAttempt.value, isNull);
+        // 群通话验证引擎成员事件先于列表更新，临时多人验证仅有列表更新。
+        if (group.isNotEmpty) {
+          final observer = engine.lastObserver!;
+          observer.onCallBegin!(
+            id,
+            TUICallMediaType.audio,
+            CallObserverExtraInfo(),
+          );
+          expect(kit.acceptedCallAttempt.value, isNull);
+          observer.onUserJoin!('first');
+        } else {
+          participants.value = [
+            _Callee(CallParticipantStatus.accept),
+            FakeParticipant('first', status: CallParticipantStatus.accept),
+            FakeParticipant('second'),
+          ];
+          final first = kit.callMessageDeviceState.value.outgoingMultiAcceptance;
+          expect((first?.accountId, first?.attemptId), ('callee', attempt));
+          expect(first?.peerIds, {'first'});
+          // 第二人的引擎事件可先于名单刷新，同场结束前保留各人的接听事实。
+          engine.lastObserver!.onUserJoin!('second');
+          expect(
+            kit.callMessageDeviceState.value.outgoingMultiAcceptance?.peerIds,
+            {'first', 'second'},
+          );
+        }
+        final accepted = kit.acceptedCallAttempt.value;
+        final connected = kit.callMessageDeviceState.value.connectedCallId;
+        await kit.logoutCallOnly();
+        expect(accepted, attempt);
+        expect(connected, id);
+        expect(kit.acceptedCallAttempt.value, isNull);
+        expect(kit.callMessageDeviceState.value.outgoingMultiAcceptance, isNull);
+      },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      }),
+    );
+  }
 
   testWidgets('会话退出先挂断，SDK 无回包时三秒后仍注销', (tester) async {
     final (kit, engine, _) = await _startCallee(CallMediaType.video);
@@ -195,13 +368,13 @@ _startCallee(
 }
 
 final class _IncomingCall extends FakeCallInfo {
-  _IncomingCall(CallMediaType media, {String group = ''})
+  _IncomingCall(CallMediaType media, {String group = '', bool outgoing = false})
     : super(
-        callId: 'incoming-call',
+        callId: outgoing ? '' : 'incoming-call',
         chatGroupId: group,
         mediaType: media,
-        inviterId: 'caller',
-        inviteeIds: const ['callee'],
+        inviterId: outgoing ? 'callee' : 'caller',
+        inviteeIds: outgoing ? const ['caller'] : const ['callee'],
       );
 
   @override
@@ -216,6 +389,24 @@ final class _Callee extends FakeParticipant {
 
   @override
   String get remark => '';
+}
+
+final class _OutgoingGroupCall extends FakeCallInfo {
+  _OutgoingGroupCall(String id, String group, List<String> invitees)
+    : super(
+        callId: id,
+        chatGroupId: group,
+        inviterId: 'callee',
+        inviteeIds: invitees,
+        mediaType: CallMediaType.audio,
+        startTime: 1,
+      );
+
+  @override
+  int get duration => 0;
+
+  @override
+  String get roomId => 'test-room';
 }
 
 final class _EngineWithoutShutdownCallback extends Fake
@@ -246,6 +437,9 @@ final class _MultiDeviceCallEngine extends Fake implements TUICallEngine {
   /// 可模拟挂断或拒接超时，也可返回任意 SDK 错误码。
   Future<TUIActionCallback>? hangupReply;
 
+  /// 保留 UIKit 注册的观察者，模拟独立于 Store 快照的引擎回调。
+  TUICallObserver? lastObserver;
+
   @override
   Future<TUIActionCallback> init(int sdkAppID, String userId, String userSig) {
     operations.add('init');
@@ -254,6 +448,7 @@ final class _MultiDeviceCallEngine extends Fake implements TUICallEngine {
 
   @override
   Future<void> addObserver(TUICallObserver observer) async {
+    lastObserver = observer;
     operations.add('addObserver');
   }
 
@@ -286,6 +481,12 @@ final class _MultiDeviceCallEngine extends Fake implements TUICallEngine {
   @override
   Future<void> closeMicrophone() async {
     operations.add('closeMicrophone');
+  }
+
+  @override
+  Future<TUIActionCallback> accept() async {
+    operations.add('accept');
+    return TUIActionCallback(code: TUIError.success, message: null);
   }
 
   @override
@@ -333,6 +534,12 @@ final class _SessionImManager extends V2TIMManager {
     desc: '',
     data: [V2TimUserFullInfo(userID: userIDList.single)],
   );
+
+  @override
+  Future<V2TimValueCallback<Object>> callExperimentalAPI({
+    required String api,
+    Object? param,
+  }) async => V2TimValueCallback(code: 0, desc: '');
 
   @override
   Future<V2TimCallback> logout() async => V2TimCallback(code: 0, desc: '');

@@ -1,6 +1,7 @@
 import 'dart:convert';
 
-import 'package:app_ui/app_ui.dart' show AppColorBuildContext, AppThemeFactory;
+import 'package:app_ui/app_ui.dart'
+    show AppColorBuildContext, AppThemeFactory, AppUserAvatarScope;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -836,7 +837,7 @@ void main() {
         MessageUtil.groupInfoNotice(mixed, context)?.text, '张三 将群名称修改为 “产品群”');
   });
 
-  testWidgets('欢迎语居中并强调群名，摘要省略投递账号，系统行不响应多选', (tester) async {
+  testWidgets('聊天展示欢迎语，会话摘要按加入者身份显示入群状态', (tester) async {
     final message = _custom(
       'welcome',
       _encode('group.welcome', {
@@ -863,15 +864,21 @@ void main() {
               isMultiSelectMode: true,
               onToggleSelection: () => selections++,
             ),
-            ConversationItem(
-              conversation: ConversationInfo(
-                conversationID: 'group_test',
-                type: ConversationType.group,
-                lastMessage: message,
+            for (final accountId in ['u002', 'u001', null])
+              AppUserAvatarScope(
+                accountId: accountId,
+                requestUsers: null,
+                child: ConversationItem(
+                  key: ValueKey(accountId),
+                  conversation: ConversationInfo(
+                    conversationID: 'group_test',
+                    type: ConversationType.group,
+                    lastMessage: message,
+                  ),
+                  contentBuilder: (_, subtitle) => subtitle,
+                  config: const ChatConversationActionConfig(),
+                ),
               ),
-              contentBuilder: (_, subtitle) => subtitle,
-              config: const ChatConversationActionConfig(),
-            ),
           ],
         ),
       ),
@@ -897,16 +904,27 @@ void main() {
     expect(spans[1].style!.color, colors.chatMention);
     expect(spans[1].recognizer, isNull);
     expect(find.byType(SystemMessageWidget), findsNothing);
-    expect(
-      MessageUtil.getMessageAbstract(message, tester.element(welcome)),
-      welcomeText,
-    );
+    for (final (accountId, summary) in [
+      ('u002', '你已加入群组'),
+      ('u001', '有新成员加入群组'),
+      (null, '有新成员加入群组'),
+    ]) {
+      final row = find.byKey(ValueKey(accountId));
+      expect(
+        find.descendant(of: row, matching: find.text(summary)),
+        findsOneWidget,
+      );
+      expect(
+        MessageUtil.getMessageAbstract(message, tester.element(row)),
+        summary,
+      );
+    }
     expect(
       find.descendant(
         of: find.byType(ConversationItem),
         matching: find.text(welcomeText),
       ),
-      findsOneWidget,
+      findsNothing,
     );
     await tester.tap(welcome, warnIfMissed: false);
     expect(selections, 0);

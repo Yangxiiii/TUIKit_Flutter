@@ -9,6 +9,7 @@ import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:tencent_chat_uikit/src/message_input/message_clipboard.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_action_sheet.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_actions_scope.dart';
@@ -417,6 +418,20 @@ void main() {
           (tester) async {
         SharedPreferences.setMockInitialValues({});
         String? copied;
+        const chatClipboard = MethodChannel('tencent_chat_uikit');
+        final messenger = tester.binding.defaultBinaryMessenger;
+        String? token;
+        messenger.setMockMethodCallHandler(chatClipboard, (call) async {
+          if (call.method == 'writeMessageClipboard') {
+            final arguments = call.arguments as Map;
+            copied = arguments['text'] as String;
+            token = arguments['token'] as String;
+            return null;
+          }
+          return token;
+        });
+        addTearDown(() =>
+            messenger.setMockMethodCallHandler(chatClipboard, null));
         tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
           SystemChannels.platform,
           (call) async {
@@ -568,6 +583,31 @@ void main() {
         await tester.pumpAndSettle();
         expect(copied, offline ? '开头\n \n 重点\n结尾 后记' : '开头 重点\n结尾 后记');
         expect(find.byType(AdaptiveTextSelectionToolbar), findsNothing);
+
+        if (find.byType(MessageActionSheet).evaluate().isNotEmpty) {
+          tester.state<NavigatorState>(find.byType(Navigator).first).pop();
+          await tester.pumpAndSettle();
+        }
+        // 长按文件卡片使用整条消息的复制入口，系统只接收可见文件名。
+        await tester.longPressAt(tester.getCenter(find.byType(FileMessageWidget)));
+        await tester.pumpAndSettle();
+        final whole = find.bySemanticsIdentifier('tim.message.action.copy');
+        expect(whole, findsOneWidget);
+        await tester.tap(whole);
+        await tester.pumpAndSettle();
+        expect(copied, contains('附件.pdf\n结尾 后记'));
+        expect(copied, isNot(contains('demo.pdf')));
+        final paste = await MessageClipboard.read(conversation);
+        final blocks = paste!.message.richDraft!.toMessage()!.blocks;
+        expect(blocks.map((block) => block.runtimeType),
+            [RichTextBlock, RichFileBlock, RichTextBlock]);
+        final file = blocks[1] as RichFileBlock;
+        expect((file.url, file.name, file.size, file.mimeType), (
+          'https://example.test/demo.pdf',
+          '附件.pdf',
+          1024,
+          'application/pdf',
+        ));
       }, variant: mobilePlatforms);
     }
   }

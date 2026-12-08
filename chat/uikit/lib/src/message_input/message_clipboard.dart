@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 
 import 'package:atomic_x_core/atomicxcore.dart';
@@ -155,6 +156,83 @@ final class CopiedChatMessage {
         RichFileBlock() =>
           block.mimeType.startsWith('video/') ? '[视频]' : block.name,
       };
+}
+
+/// 粘贴完成后校正已插入远端视频的尺寸与时长，草稿仍可继续编辑。
+void refreshPastedVideoMetadata(
+  String insertion,
+  Map<int, RichContentDraftAttachmentBlock> attachments,
+  void Function(
+    RichContentDraftAttachmentBlock original,
+    RichContentDraftAttachmentBlock result,
+  ) publish,
+) {
+  final requests = <String, Future<Map<String, Object?>?>>{};
+  final ids = richContentAttachmentTokenPattern
+      .allMatches(insertion)
+      .map((match) => int.parse(match.group(1)!))
+      .toSet();
+  for (final id in ids) {
+    final block = attachments[id];
+    if (block == null || !block.attachment.isVideo) continue;
+    final url = block.remoteUrl;
+    if (url == null || !isValidRichContentUrl(url)) continue;
+    // 同一次粘贴中重复出现的视频共用一次读取，写回时仍逐块核对原附件身份。
+    final metadata = requests.putIfAbsent(url, () => _readVideoMetadata(url));
+    unawaited(metadata.then((data) {
+      if (data == null) return;
+      final original = block.attachment;
+      final videoWidth = data['width'];
+      final videoHeight = data['height'];
+      final validSize = videoWidth is int &&
+          videoWidth > 0 &&
+          videoHeight is int &&
+          videoHeight > 0;
+      final width = validSize ? videoWidth : original.width;
+      final height = validSize ? videoHeight : original.height;
+      final videoDuration = data['durationMs'];
+      final durationMs = videoDuration is int && videoDuration > 0
+          ? videoDuration
+          : original.durationMs;
+      // 只有成对的有效尺寸才替换原尺寸，部分读取成功时保留其余原消息字段。
+      if (width == original.width &&
+          height == original.height &&
+          durationMs == original.durationMs) {
+        return;
+      }
+      publish(
+        block,
+        RichContentDraftAttachmentBlock(
+          block.id,
+          attachment: RichContentLocalAttachment.withVideoMetadata(
+            original,
+            width: width,
+            height: height,
+            durationMs: durationMs,
+          ),
+          remoteUrl: block.remoteUrl,
+          thumbnailUrl: block.thumbnailUrl,
+          status: block.status,
+        ),
+      );
+    }));
+  }
+}
+
+/// 仅读取媒体头，平台失败或超时后沿用原消息中的预览信息。
+Future<Map<String, Object?>?> _readVideoMetadata(String url) async {
+  const channel = MethodChannel('tencent_chat_uikit/video_frame');
+  try {
+    return await channel
+        .invokeMapMethod<String, Object?>('readVideoMetadata', url)
+        .timeout(const Duration(seconds: 8));
+  } on PlatformException {
+    return null;
+  } on MissingPluginException {
+    return null;
+  } on TimeoutException {
+    return null;
+  }
 }
 
 /// 将系统剪贴板的条目身份与当前登录账号内的结构化消息快照绑定。

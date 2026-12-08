@@ -19,8 +19,8 @@ class RichContentMarkdown extends StatelessWidget {
   /// 继承当前气泡的字号与前景色。
   final TextStyle textStyle;
 
-  /// 气泡链接使用设计蓝且不自动加下划线，独立正文沿用原链接样式。
-  final bool useChatLinkColor;
+  /// 聊天和消息详情启用气泡的链接、引用与列表样式，独立正文沿用 Markdown 样式。
+  final bool useChatBubbleStyle;
 
   /// 聊天段落保留编辑时的空格、软换行和段落之间的空白行。
   final bool preserveParagraphWhitespace;
@@ -47,7 +47,7 @@ class RichContentMarkdown extends StatelessWidget {
     super.key,
     required this.data,
     required this.textStyle,
-    this.useChatLinkColor = false,
+    this.useChatBubbleStyle = false,
     this.preserveParagraphWhitespace = false,
     this.hasLeadingTitle = false,
     this.enableLinkTap = true,
@@ -59,17 +59,36 @@ class RichContentMarkdown extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final linkColor = useChatLinkColor ? context.appColors.chatLink : null;
-    final style = MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
+    final colors = context.appColors;
+    final direction = Directionality.of(context);
+    final linkColor = useChatBubbleStyle ? colors.chatLink : null;
+    final markdownTheme = MarkdownStyleSheet.fromTheme(Theme.of(context));
+    final style = markdownTheme.copyWith(
       p: textStyle,
       pPadding: EdgeInsets.zero,
       blockquote: textStyle,
+      // 引用沿用提示线到文字的距离，末端由气泡统一留白。
+      blockquoteDecoration: useChatBubbleStyle
+          ? BoxDecoration(
+              border: BorderDirectional(
+                start: BorderSide(color: colors.textTertiary, width: 3),
+              ),
+            )
+          : null,
+      blockquotePadding: useChatBubbleStyle
+          ? const EdgeInsetsDirectional.fromSTEB(12, 4, 0, 4).resolve(direction)
+          : null,
+      // 任务列表沿用 Markdown 的复选框列，普通标记按实际文字宽度布局。
+      listBullet: markdownTheme.listBullet?.copyWith(color: linkColor),
+      listBulletPadding: useChatBubbleStyle
+          ? const EdgeInsetsDirectional.only(end: 4).resolve(direction)
+          : null,
       // 代码块保留背景与排版，字体与消息正文一致。
       code: textStyle,
       a: textStyle.copyWith(
         color: linkColor,
         decoration:
-            useChatLinkColor ? TextDecoration.none : TextDecoration.underline,
+            useChatBubbleStyle ? TextDecoration.none : TextDecoration.underline,
       ),
       blockSpacing: 4,
     );
@@ -107,7 +126,7 @@ class RichContentMarkdown extends StatelessWidget {
       data: MediaQuery.of(context).copyWith(
         textScaler: MediaQueryData.fromView(View.of(context)).textScaler,
       ),
-      child: MarkdownBody(
+      child: _ChatMarkdownBody(
         // Markdown 会缓存相同正文的节点，排版模式、权限或接收者变化时重建。
         key: ValueKey((
           mentionsByToken.isEmpty ? null : highlightedMentionUserId,
@@ -120,8 +139,18 @@ class RichContentMarkdown extends StatelessWidget {
         softLineBreak: true,
         extensionSet: richContentMarkdownExtensionSet,
         blockSyntaxes: [
+          if (useChatBubbleStyle) const _ChatBlockquoteSyntax(),
           if (preserveWhitespace) _ChatParagraphSyntax(hasLeadingTitle),
         ],
+        // 列表标记和正文之间只放一个普通空格，保持标记在气泡正文前缘。
+        bulletBuilder: useChatBubbleStyle
+            ? (bullet) => _ChatListMarker(
+                  bullet.style == BulletStyle.orderedList
+                      ? '${bullet.index + 1}. '
+                      : '• ',
+                  style: style.listBullet,
+                )
+            : null,
         inlineSyntaxes: [
           if (mentionsByToken.isNotEmpty) _MentionSyntax(prefix),
           if (hasEmoji) _EmojiSyntax(),
@@ -140,6 +169,104 @@ class RichContentMarkdown extends StatelessWidget {
         imageBuilder: (uri, title, alt) => Text(alt ?? '', style: textStyle),
       ),
     );
+  }
+}
+
+/// 保留 Markdown 的列表内容和换行布局，将气泡的普通列表标记改为按文字占宽。
+final class _ChatMarkdownBody extends MarkdownBody {
+  const _ChatMarkdownBody({
+    super.key,
+    required super.data,
+    super.styleSheet,
+    super.softLineBreak,
+    super.extensionSet,
+    super.blockSyntaxes,
+    super.bulletBuilder,
+    super.inlineSyntaxes,
+    super.builders,
+    super.imageBuilder,
+  });
+
+  @override
+  Widget build(BuildContext context, List<Widget>? children) => super.build(
+        context,
+        bulletBuilder == null
+            ? children
+            : children?.map(_fitListMarkers).toList(),
+      );
+
+  /// 仅遍历 Markdown 的块级容器，让嵌套列表和引用中的列表也使用自然宽度。
+  Widget _fitListMarkers(Widget block) {
+    // Markdown 为列表行生成固定宽度的标记列，保留正文的弹性布局及基线设置。
+    if (block case Row(children: [final SizedBox gutter, final Flexible body])) {
+      final marker = gutter.child;
+      return Row(
+        mainAxisSize: block.mainAxisSize,
+        crossAxisAlignment: block.crossAxisAlignment,
+        textBaseline: block.textBaseline,
+        children: [
+          if (marker case Padding(child: final _ChatListMarker text))
+            text
+          else
+            gutter,
+          Flexible(
+            flex: body.flex,
+            fit: body.fit,
+            child: _fitListMarkers(body.child),
+          ),
+        ],
+      );
+    }
+
+    // 沿用引用的装饰与留白，行内组件和其他块直接复用 Markdown 的渲染结果。
+    return switch (block) {
+      Column() => Column(
+          mainAxisSize: block.mainAxisSize,
+          crossAxisAlignment: block.crossAxisAlignment,
+          children: block.children.map(_fitListMarkers).toList(),
+        ),
+      DecoratedBox(child: final child?) => DecoratedBox(
+          decoration: block.decoration,
+          position: block.position,
+          child: _fitListMarkers(child),
+        ),
+      Padding(child: final child?) =>
+        Padding(padding: block.padding, child: _fitListMarkers(child)),
+      _ => block,
+    };
+  }
+}
+
+/// 标识可按实际文字宽度布局的编号和圆点，复选框继续使用 Markdown 的默认列。
+final class _ChatListMarker extends Text {
+  const _ChatListMarker(super.data, {super.style})
+      : super(textAlign: TextAlign.start);
+}
+
+/// 将只以空行隔开的同级引用绘成一组，引用内部仍由标准 Markdown 解析。
+final class _ChatBlockquoteSyntax extends md.BlockquoteSyntax {
+  const _ChatBlockquoteSyntax();
+
+  @override
+  md.Element parse(md.BlockParser parser) {
+    final quote = super.parse(parser) as md.Element;
+    while (!parser.isDone && parser.current.isBlankLine) {
+      // 仅在空行之后仍是同级引用时消费空行，普通段落和其他块交回解析器。
+      var gap = 1;
+      while (parser.peek(gap)?.isBlankLine == true) {
+        gap++;
+      }
+      final next = parser.peek(gap);
+      if (next == null || !pattern.hasMatch(next.content)) break;
+      for (var i = 0; i < gap; i++) {
+        parser.advance();
+      }
+      // 外层列表仍能识别空行，继续沿用 Markdown 的宽松列表排版。
+      parser.encounteredBlankLine = true;
+      final followingQuote = super.parse(parser) as md.Element;
+      quote.children!.addAll(followingQuote.children!);
+    }
+    return quote;
   }
 }
 

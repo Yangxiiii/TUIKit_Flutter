@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -61,6 +63,47 @@ void main() {
     final copiedVideo =
         video.richDraft!.toMessage()!.blocks.single as RichFileBlock;
     expect(copiedVideo.videoDuration, 232);
+  });
+
+  testWidgets('视频信息超时后可重新粘贴，尺寸缺一项时保留原比例', (tester) async {
+    const channel = MethodChannel('tencent_chat_uikit/video_frame');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final timedOut = Completer<Map<String, int>>();
+    var requests = 0;
+    messenger.setMockMethodCallHandler(channel, (_) async {
+      requests++;
+      if (requests == 1) return timedOut.future;
+      return {'width': 1080, 'durationMs': 65000};
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    const content = RichContentMessage([
+      RichFileBlock('https://example.com/a.mp4', 'a.mp4', 10, 'video/mp4',
+          width: 320, height: 240, videoDuration: 20),
+    ]);
+    final draft = RichContentDraft.fromMessage(content);
+    final attachments = <int, RichContentDraftAttachmentBlock>{};
+    final results = <RichContentDraftAttachmentBlock>[];
+    var nextId = 0;
+    void paste() {
+      final text = richContentClipboardFragment(
+          draft, () => ++nextId, attachments);
+      refreshPastedVideoMetadata(text, attachments, (_, result) {
+        results.add(result);
+      });
+    }
+
+    paste();
+    await tester.pump(const Duration(seconds: 9));
+    // 第一次读取超时后才返回，迟到的数据不能写入草稿。
+    timedOut.complete({'width': 1080, 'height': 1920, 'durationMs': 5000});
+    await tester.pump();
+    expect(results, isEmpty);
+
+    paste();
+    await tester.pump();
+    expect(requests, 2);
+    final video = results.single.attachment;
+    expect((video.width, video.height, video.durationMs), (320, 240, 65000));
   });
 
   test('只匹配完整的纯富文本预览，并替换格式工具条新增的标签', () async {

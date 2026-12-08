@@ -122,14 +122,16 @@ final class RichContentBody extends StatelessWidget {
                     index == receiptIndex ? receipt : null, selectText,
                     hasLeadingTitle: title),
             RichImageBlock(:final url, :final width, :final height) =>
-              media(_buildImage(
-                context,
-                url,
-                width,
-                height,
-                colors,
-                localPreview ? null : () => _openMedia(context, index),
-                localPreview: localPreview,
+              media(Builder(
+                builder: (tile) => _buildImage(
+                  tile,
+                  url,
+                  width,
+                  height,
+                  colors,
+                  localPreview ? null : () => _openMedia(tile, index),
+                  localPreview: localPreview,
+                ),
               )),
             RichFileBlock(
               :final url,
@@ -140,15 +142,17 @@ final class RichContentBody extends StatelessWidget {
               :final videoDuration,
             )
                 when mimeType.startsWith('video/') =>
-              media(_buildVideo(
-                context,
-                url,
-                thumbnailUrl,
-                width,
-                height,
-                localPreview ? null : () => _openMedia(context, index),
-                localPreview: localPreview,
-                videoDuration: videoDuration,
+              media(Builder(
+                builder: (tile) => _buildVideo(
+                  tile,
+                  url,
+                  thumbnailUrl,
+                  width,
+                  height,
+                  localPreview ? null : () => _openMedia(tile, index),
+                  localPreview: localPreview,
+                  videoDuration: videoDuration,
+                ),
               )),
             RichFileBlock file =>
               media(_buildFile(file, foreground, colors, fileOccurrences)),
@@ -162,7 +166,7 @@ final class RichContentBody extends StatelessWidget {
         : body;
   }
 
-  /// 从点中的块打开会话媒体并绑定工具栏，独立正文保留自己的附件范围。
+  /// 从点中的块打开预览并绑定退场位置，会话工具栏继续对应正在浏览的附件。
   Future<void> _openMedia(BuildContext context, int index) async {
     final media = _conversationMedia;
     final source = message;
@@ -210,15 +214,16 @@ final class RichContentBody extends StatelessWidget {
     );
   }
 
-  /// 气泡中的链接使用设计蓝。回执附在正文末尾，后续图片继续独立占行。
-  Widget _buildRichText(String text, TextStyle style, int index,
-      Widget? receipt, bool selectText, {required bool hasLeadingTitle}) {
+  /// 聊天正文启用气泡排版。回执附在正文末尾，后续图片继续独立占行。
+  Widget _buildRichText(
+      String text, TextStyle style, int index, Widget? receipt, bool selectText,
+      {required bool hasLeadingTitle}) {
     final source = message;
     final mentionReceiptBuilder = config.mentionReceiptBuilder;
     final markdown = RichContentMarkdown(
       data: text,
       textStyle: style,
-      useChatLinkColor: !standalone,
+      useChatBubbleStyle: !standalone,
       preserveParagraphWhitespace: !standalone,
       hasLeadingTitle: hasLeadingTitle,
       mentions: message == null

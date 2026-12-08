@@ -11,7 +11,6 @@ class GroupCallMemberTile extends StatelessWidget {
     required this.member,
     required this.video,
     this.onTap,
-    this.onRetry,
     this.selected = false,
     this.thumbnail = false,
     this.mainView = false,
@@ -27,9 +26,6 @@ class GroupCallMemberTile extends StatelessWidget {
 
   /// 切换大画面或回到宫格。
   final VoidCallback? onTap;
-
-  /// 当前有效场次允许重新邀请时提供。
-  final VoidCallback? onRetry;
 
   /// 当前大画面对应的缩略卡使用绿色边框。
   final bool selected;
@@ -105,7 +101,11 @@ class GroupCallMemberTile extends StatelessWidget {
               duration: const Duration(milliseconds: 200),
               child: member.status == GroupCallMemberStatus.waiting
                   ? const GroupCallDots(key: ValueKey('waiting'))
-                  : _invitationResult(context),
+                  : Text(
+                      member.statusLabel,
+                      key: ValueKey(member.status),
+                      style: TextStyle(color: colors.onScrim, fontSize: 12),
+                    ),
             )),
           Positioned(
               left: 0,
@@ -155,32 +155,6 @@ class GroupCallMemberTile extends StatelessWidget {
                       height: 14 / 10)),
           ],
         ),
-      );
-
-  /// 终态与重呼动作分别呈现，重呼的标识、读屏名称和操作保持在同一节点。
-  Widget _invitationResult(BuildContext context) => Column(
-        key: ValueKey(member.status),
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(member.statusLabel,
-              style: TextStyle(color: context.appColors.onScrim, fontSize: 12)),
-          if (member.canRetry && onRetry != null)
-            Semantics(
-              identifier: 'call.group.reinvite.${member.id}',
-              label: '重新呼叫${member.name}',
-              container: true,
-              button: true,
-              onTap: onRetry,
-              excludeSemantics: true,
-              child: IconButton(
-                tooltip: '重新呼叫',
-                visualDensity: VisualDensity.compact,
-                iconSize: 24,
-                onPressed: onRetry,
-                icon: Icon(AppIcons.phone3, color: context.appColors.onScrim),
-              ),
-            ),
-        ],
       );
 
   /// 麦克风绿色填充以50%为起点，只有实际采集音量大于0时才运动。

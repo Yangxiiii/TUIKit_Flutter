@@ -69,8 +69,12 @@ abstract final class MessageMentions {
 
   /// 读取指定块内合法且不重叠的定位。无协议的历史文本保持原样。
   static List<MentionInfo> read(MessageInfo message, String text, int block) =>
-      decodeItems(
-          _readItems(ChatMessageReplyConfig.cloudDataOf(message)), text, block);
+      readCloudData(ChatMessageReplyConfig.cloudDataOf(message), text, block);
+
+  /// 用原始云端扩展恢复指定正文块的提及；缺少定位时保留纯文本。
+  static List<MentionInfo> readCloudData(
+          String? cloudCustomData, String text, int block) =>
+      decodeItems(_readItems(cloudCustomData), text, block);
 
   /// 仅接受当前版本的云端定位，回执或其他云端扩展不作为提及。
   static Object? _readItems(String? raw) {

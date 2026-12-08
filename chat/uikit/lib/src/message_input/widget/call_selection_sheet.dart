@@ -4,13 +4,23 @@ import 'package:flutter/material.dart';
 
 /// 通话菜单只返回媒体类型，关闭浮层后由原入口执行权限与呼叫流程。
 class CallSelectionSheet extends StatelessWidget {
-  const CallSelectionSheet({super.key, required this.name, this.title});
+  const CallSelectionSheet({super.key, required this.name, this.title})
+      : _groupLayout = false;
+
+  /// 按群聊设计展示加高的媒体选项，群名已在聊天导航栏展示。
+  const CallSelectionSheet.group({super.key})
+      : name = '',
+        title = '',
+        _groupLayout = true;
 
   /// 当前单聊的独立展示名称，不拼接机构字段。
   final String name;
 
-  /// 群聊或多人入口的独立标题；null 沿用单聊名称，空字符串隐藏标题区。
+  /// 独立标题；null 沿用单聊名称，空字符串隐藏标题区。
   final String? title;
+
+  /// 群聊的媒体选项使用独立行高及图标间距，取消行仍与其他入口等高。
+  final bool _groupLayout;
 
   @override
   Widget build(BuildContext context) {
@@ -19,7 +29,7 @@ class CallSelectionSheet extends StatelessWidget {
     return Material(
       color: colors.surface,
       child: Column(mainAxisSize: MainAxisSize.min, children: [
-        // 临时多人没有固定呼叫对象，空标题同时移除辅助说明及其分隔线。
+        // 群聊和临时多人都省略标题及其分隔线，单聊保留呼叫对象。
         if (title != '') ...[
           SizedBox(
             height: 44,
@@ -61,6 +71,7 @@ class CallSelectionSheet extends StatelessWidget {
     );
   }
 
+  /// 媒体选项关闭浮板并返回媒体类型，由呼叫入口继续后续流程。
   Widget _option(BuildContext context, String id, String label, IconData icon,
           CallMediaType type) =>
       DecoratedBox(
@@ -73,12 +84,12 @@ class CallSelectionSheet extends StatelessWidget {
             icon: icon),
       );
 
-  /// 标识合并到实际按钮语义；整行48高可点击，图标和文字使用设计中的8像素间距。
+  /// 标识合并到实际按钮语义，媒体行与取消行都可整行点击。
   Widget _action(
           BuildContext context, String id, String label, VoidCallback onTap,
           {IconData? icon}) =>
       SizedBox(
-        height: 48,
+        height: _groupLayout && icon != null ? 56 : 48,
         width: double.infinity,
         child: TextButton(
           style: TextButton.styleFrom(
@@ -92,8 +103,10 @@ class CallSelectionSheet extends StatelessWidget {
             identifier: 'call.select.$id',
             child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
               if (icon != null) ...[
-                Icon(icon, size: 20, color: context.appColors.dialogForeground),
-                const SizedBox(width: 8),
+                Icon(icon,
+                    size: _groupLayout ? 24 : 20,
+                    color: context.appColors.dialogForeground),
+                SizedBox(width: _groupLayout ? 12 : 8),
               ],
               Text(label,
                   style: TextStyle(
