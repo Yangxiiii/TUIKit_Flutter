@@ -531,6 +531,9 @@ class TUICallKitImpl implements TUICallKit {
         },
     onCallEnded: (callId, mediaType, reason, userId) {
       if (_sessionCall?.callId == callId) _sessionCall = null;
+      final groupEndConfirmation = CallManager.instance.takeGroupEndConfirmation(
+        callId,
+      );
       // 同场 SDK 原因区分其它设备操作和对端的一般接听或拒绝。
       final handoff = switch (reason) {
         CallEndReason.otherDeviceAccepted => DirectCallHandoff.accepted,
@@ -585,7 +588,11 @@ class TUICallKitImpl implements TUICallKit {
       // 个人记录发送失败不能阻断 SDK 清理；迟到异常不显示到另一个登录账号。
       final reporter = LoginStore.shared.loginState.loginUserInfo?.userID;
       unawaited(
-        _groupCallResultTracker.onEnded(callId, reason).catchError((
+        _groupCallResultTracker.onEnded(
+          callId,
+          reason,
+          groupEndConfirmation: groupEndConfirmation,
+        ).catchError((
           Object error,
           StackTrace stack,
         ) {
@@ -671,6 +678,7 @@ class TUICallKitImpl implements TUICallKit {
     _groupCallResultTracker = GroupCallResultTracker(
       session: GlobalState.instance.groupCallSession,
       accountId: () => LoginStore.shared.loginState.loginUserInfo?.userID ?? '',
+      measureGroupOverlap: true,
     );
     _memberSubtitleCache = GroupMemberSubtitleCache(
       session: GlobalState.instance.groupCallSession,
@@ -1066,6 +1074,13 @@ class TUICallKitImpl implements TUICallKit {
   }
 
   @override
+  void setEndGroupCallIfLastConnected(EndGroupCallIfLastConnected? handler) {
+    if (_harmonyBridge == null) {
+      CallManager.instance.onEndGroupCallIfLastConnected = handler;
+    }
+  }
+
+  @override
   void setGroupCallRecordingHandler(GroupCallRecordingHandler? handler) {
     GlobalState.instance.groupCallRecording.setHandler(handler);
   }
@@ -1349,6 +1364,7 @@ class TUICallKitImpl implements TUICallKit {
     _callMessageDeviceTracker.clear();
     _otherDeviceAcceptance = null;
     setGroupCallRecordingHandler(null);
+    setEndGroupCallIfLastConnected(null);
     _groupControlLifecycle.clear(clearAuthority: true);
     _groupCallResultTracker.clear();
     groupCallAttendance.clear();

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_calls_uikit/src/manager/group_call_attendance_tracker.dart';
@@ -139,6 +141,79 @@ void main() {
     tracker.dispose();
     session.dispose();
   });
+
+  test('群通话时长只累计本人和其他成员同场的时间', () async {
+    final session = GroupCallSession();
+    var now = DateTime.utc(2026);
+    final reports = <GroupCallResultReport>[];
+    final tracker = GroupCallResultTracker(
+      session: session,
+      accountId: () => 'caller',
+      now: () => now,
+      measureGroupOverlap: true,
+    )..setHandler((report) async => reports.add(report));
+    addTearDown(session.dispose);
+    addTearDown(tracker.dispose);
+    session.begin(
+      callId: 'call',
+      groupId: 'group',
+      groupName: '',
+      inviterId: 'caller',
+      mediaType: CallMediaType.audio,
+      memberIds: ['caller', 'peer', 'other'],
+    );
+    session.updateMember('caller', GroupCallMemberStatus.joined);
+    now = now.add(const Duration(seconds: 5));
+    session.updateMember('peer', GroupCallMemberStatus.joined);
+    now = now.add(const Duration(seconds: 12));
+    session.updateMember('peer', GroupCallMemberStatus.left);
+    now = now.add(const Duration(seconds: 20));
+    session.updateMember('peer', GroupCallMemberStatus.joined);
+    now = now.add(const Duration(seconds: 7));
+    session.end('call', CallEndReason.hangup, isCaller: true);
+    await tracker.onEnded('call', CallEndReason.hangup);
+
+    expect(reports.single.durationSeconds, 19);
+    expect(reports.single.outcome, GroupCallResultOutcome.completed);
+  });
+
+  for (final confirmed in [true, false]) {
+    test('服务端结束先回调，按本人请求确认决定通话结果（$confirmed）', () async {
+      final session = GroupCallSession();
+      final confirmation = Completer<bool>();
+      final reports = <GroupCallResultReport>[];
+      final tracker = GroupCallResultTracker(
+        session: session,
+        accountId: () => 'caller',
+      )..setHandler((report) async => reports.add(report));
+      addTearDown(session.dispose);
+      addTearDown(tracker.dispose);
+      session.begin(
+        callId: 'old-call',
+        groupId: 'group',
+        groupName: '',
+        inviterId: 'caller',
+        mediaType: CallMediaType.audio,
+        memberIds: ['caller', 'peer'],
+      );
+      session.updateMember('peer', GroupCallMemberStatus.joined);
+      session.end('old-call', CallEndReason.endByServer, isCaller: true);
+      final publish = tracker.onEnded(
+        'old-call',
+        CallEndReason.endByServer,
+        groupEndConfirmation: confirmation.future,
+      );
+      expect(reports, isEmpty);
+      confirmation.complete(confirmed);
+      await publish;
+      expect(
+        reports.single.outcome,
+        confirmed
+            ? GroupCallResultOutcome.completed
+            : GroupCallResultOutcome.interrupted,
+      );
+    });
+  }
 
   test('未接通按SDK原因记录，切号后旧场次不能以新账号发布', () async {
     final session = GroupCallSession();

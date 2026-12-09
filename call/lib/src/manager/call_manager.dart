@@ -109,6 +109,20 @@ class CallManager {
   /// 主叫发起有效群通话或独立多人后通知宿主，入会和追加邀请不经过此回调。
   GroupCallStartedHandler? onGroupCallStarted;
 
+  /// 当前登录会话提供的结束群通话接口，退出会话时解绑。
+  EndGroupCallIfLastConnected? onEndGroupCallIfLastConnected;
+
+  /// 本人主动结束原群场次的在途确认，SDK 可能先于 HTTP 返回结束原因。
+  ({String account, String callId, Future<bool> confirmation})? _groupEndRequest;
+
+  /// 仅让当前账号对应的 SDK 结束事件消费本场请求确认。
+  Future<bool>? takeGroupEndConfirmation(String callId) {
+    final request = _groupEndRequest;
+    if (request == null || request.callId != callId) return null;
+    _groupEndRequest = null;
+    return request.account == _accountId ? request.confirmation : null;
+  }
+
   /// 重新发起的参数副本，超时后可补选受邀者；不保存已结束的 SDK callId。
   ({
     String accountId,
@@ -834,7 +848,12 @@ class CallManager {
           transferHost ? 'tim.call.end' : 'tim.call.deadline.end', () async {
         final account = _accountId;
         final epoch = _deviceEpoch;
-        final callId = _store.state.activeCall.value.callId;
+        final state = _store.state;
+        final callId = state.activeCall.value.callId;
+        bool isSameCall() =>
+            account == _accountId &&
+            epoch == _deviceEpoch &&
+            callId == state.activeCall.value.callId;
         final reservationKey =
             GlobalState.instance.groupCallSession.recordingReservationKey;
         final controller = groupControl;
@@ -850,10 +869,14 @@ class CallManager {
           transfer = await controller!.prepareLeave();
         }
         // 交接可能等待网络；期间结束、换账号或新来电时不得挂断新的场次。
-        if (account != _accountId ||
-            epoch != _deviceEpoch ||
-            callId != _store.state.activeCall.value.callId) {
-          return false;
+        if (!isSameCall()) return false;
+        if (transferHost) {
+          await _endGroupIfLastConnected(account, callId);
+          if (!isSameCall()) {
+            // 原生结束事件可能在 HTTP 回包前到达，已结束的原场次无需再次挂断。
+            return account == _accountId &&
+                state.activeCall.value.mediaType == null;
+          }
         }
         // 主持交接未确认不能困住用户，SDK 挂断始终优先释放本端媒体。
         final success = _checkResult(await _sdkResult(_store.hangup));
@@ -866,6 +889,65 @@ class CallManager {
         }
         return success;
       });
+
+  /// 本机只筛选还有待接邀请的真实群通话，是否结束由腾讯实时名单裁决。
+  Future<void> _endGroupIfLastConnected(String account, String callId) async {
+    final end = onEndGroupCallIfLastConnected;
+    final state = _store.state;
+    final groupId = state.activeCall.value.chatGroupId;
+    final self = state.selfInfo.value;
+    if (end == null ||
+        callId.isEmpty ||
+        groupId.isEmpty ||
+        account.isEmpty ||
+        self.id != account ||
+        self.status != CallParticipantStatus.accept) {
+      return;
+    }
+    final others =
+        state.allParticipants.value.where((member) => member.id != account);
+    if (others.isEmpty ||
+        others.any((member) => member.status != CallParticipantStatus.waiting)) {
+      return;
+    }
+    final confirmation = Future<bool>.sync(() => end(groupId, callId))
+        .timeout(const Duration(seconds: 5))
+        .onError((Object error, StackTrace stack) {
+      // 旧服务或请求超时时，仍交由原生 SDK 退出本机。
+      AppServiceLocator.maybeGet<AppLogger>()
+          ?.warning('群通话结束请求未确认（${error.runtimeType}）');
+      return false;
+    });
+    _groupEndRequest = (
+      account: account,
+      callId: callId,
+      confirmation: confirmation,
+    );
+    if (await confirmation && account == _accountId) {
+      await _waitForGroupCallRelease(callId);
+    } else if (_groupEndRequest?.confirmation == confirmation) {
+      _groupEndRequest = null;
+    }
+  }
+
+  /// 服务端可能先返回，短暂等待 SDK 清理原场次；超时后原挂断流程兜底。
+  Future<void> _waitForGroupCallRelease(String callId) async {
+    final active = _store.state.activeCall;
+    if (active.value.callId != callId) return;
+    final released = Completer<void>();
+    void check() {
+      if (active.value.callId != callId && !released.isCompleted) {
+        released.complete();
+      }
+    }
+
+    active.addListener(check);
+    try {
+      await released.future.timeout(const Duration(seconds: 1), onTimeout: () {});
+    } finally {
+      active.removeListener(check);
+    }
+  }
 
   /// 接通事件可从全屏或浮窗发起预约录制，失败提示只归仍存续的原场次。
   void startScheduledGroupRecording({

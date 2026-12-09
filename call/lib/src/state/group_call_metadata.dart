@@ -3,6 +3,12 @@ import 'dart:math';
 
 import 'package:atomic_x_core/atomicxcore.dart' show CallMediaType;
 
+/// 请宿主结束指定群的原场次，只有服务端确认结束才返回 true。
+typedef EndGroupCallIfLastConnected = Future<bool> Function(
+  String groupId,
+  String callId,
+);
+
 /// 通知宿主 SDK 已成功提交一次多人呼叫，振铃阶段用请求标识关联气泡。
 typedef GroupCallStartedHandler = Future<void> Function(
   String groupId,
