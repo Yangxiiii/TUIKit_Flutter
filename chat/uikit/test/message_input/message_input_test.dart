@@ -2084,6 +2084,101 @@ void main() {
       await tester.pumpAndSettle();
       if (expanded) {
         await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+  testWidgets('普通输入与富文本的光标垂直居中于当前视觉行', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(320, 700));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await mount(tester);
+    sdk.conversations.completeDraft('');
+    final expand = find.byKey(const Key('open_rich_content_editor'));
+    final inline = find.byKey(const Key('message_input_text_field'));
+    final semantics = tester.ensureSemantics();
+    try {
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsIdentifier('tim.input.text'));
+    } finally {
+      semantics.dispose();
+    }
+    await tester.pumpAndSettle();
+
+    ExtendedRenderEditable renderer(Finder field) => tester
+        .state<ExtendedEditableTextState>(
+          find.descendant(
+              of: field, matching: find.byType(ExtendedEditableText)),
+        )
+        .renderEditable as ExtendedRenderEditable;
+
+    double caretCenter(ExtendedRenderEditable render, TextPosition position) =>
+        render.localToGlobal(render.getLocalRectForCaret(position).center).dy;
+
+    final misaligned = <String>[];
+    void checkCenter(String target, double actual, double expected) {
+      if ((actual - expected).abs() > 0.5) {
+        misaligned.add('$target：实际 $actual，预期 $expected');
+      }
+    }
+
+    // 单行空输入的光标与输入区右侧同一行的展开按钮对齐。
+    checkCenter(
+        '空白输入框',
+        caretCenter(renderer(inline), const TextPosition(offset: 0)),
+        tester.getCenter(expand).dy);
+
+    Future<void> checkLines(Finder field, String text) async {
+      await tester.tap(field);
+      await tester.pump();
+      tester.testTextInput.updateEditingValue(TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      ));
+      await tester.pump();
+      final render = renderer(field);
+      expect(render.text!.toPlainText(), text);
+      final painter = TextPainter(
+        text: render.text,
+        textDirection: render.textDirection,
+        textScaler: render.textScaler,
+        strutStyle: render.strutStyle,
+      )..layout(maxWidth: render.size.width - render.cursorWidth - 1);
+      try {
+        final lines = painter.computeLineMetrics();
+        expect(lines, isNotEmpty);
+        for (final (position, line) in [
+          (const TextPosition(offset: 0), lines.first),
+          (TextPosition(offset: text.length), lines.last),
+        ]) {
+          final center = line.baseline + (line.descent - line.ascent) / 2;
+          checkCenter(
+              '${field.description}，第 ${line.lineNumber + 1} 行，偏移 ${position.offset}',
+              caretCenter(render, position),
+              render.localToGlobal(Offset(0, center)).dy);
+        }
+      } finally {
+        painter.dispose();
+      }
+    }
+
+    final wrapped = List.filled(5, '你好 Aa').join(' ');
+    await checkLines(inline, '你好 Aa\n第二行');
+    await checkLines(inline, wrapped);
+    await tester.tap(expand);
+    await tester.pumpAndSettle();
+    final title = find.byKey(const Key('rich_content_title'));
+    final body = find.byKey(const Key('rich_content_text_1'));
+    await checkLines(title, '你好 Aa');
+    await checkLines(body, '你好 Aa\n第二行\n');
+    await checkLines(body, wrapped);
+    await tester.tap(find.byTooltip('收起富文本编辑器'));
+    await tester.pumpAndSettle();
+    final collapsed = tester.widget<ExtendedTextField>(inline).controller!;
+    expect(collapsed.text, wrapped);
+    expect(collapsed.selection, TextSelection.collapsed(offset: wrapped.length));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 1));
+    expect(misaligned, isEmpty);
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
+
         await tester.pumpAndSettle();
       } else {
         await tester.tap(find.byTooltip('文字格式'));

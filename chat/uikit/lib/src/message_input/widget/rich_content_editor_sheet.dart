@@ -1594,6 +1594,7 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
               // 标题与正文共用焦点交接机制，收起时都能保留系统键盘。
               child: ExtendedTextField(
                 key: const Key('rich_content_title'),
+                centerCaretOnTextLine: true,
                 controller: _titleController,
                 focusNode: _titleFocusNode,
                 groupId: _keyboardFocusGroup,
@@ -1667,6 +1668,7 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
                   identifier: 'tim.rich.text.${block.id}',
                   child: ExtendedTextField(
                     key: Key('rich_content_text_${block.id}'),
+                    centerCaretOnTextLine: true,
                     controller: block.controller,
                     extendedContextMenuBuilder: (context, editor) =>
                         buildMessageClipboardMenu(

@@ -14,6 +14,9 @@ typedef ExtendedEditableTextContextMenuBuilder = Widget Function(
 
 /// 为特殊文本编辑保留原文映射，并按当前实例的键盘模式控制平台输入行为。
 class ExtendedEditableText extends _EditableText {
+  /// 将光标的纵向中心对齐实际排版后的文字行。
+  final bool centerCaretOnTextLine;
+
   /// 当前实例如何处理系统键盘请求与平台输入连接关闭事件。
   final ExtendedKeyboardMode keyboardMode;
 
@@ -23,6 +26,7 @@ class ExtendedEditableText extends _EditableText {
 
   ExtendedEditableText({
     super.key,
+    this.centerCaretOnTextLine = false,
     this.keyboardMode = ExtendedKeyboardMode.system,
     this.onPlatformTextChanged,
     required super.controller,
@@ -480,6 +484,8 @@ class ExtendedEditableTextState extends _EditableTextState {
                                     widget.rendererIgnoresPointer,
                                 cursorWidth: widget.cursorWidth,
                                 cursorHeight: widget.cursorHeight,
+                                centerCaretOnTextLine:
+                                    extendedEditableText.centerCaretOnTextLine,
                                 cursorRadius: widget.cursorRadius,
                                 cursorOffset:
                                     widget.cursorOffset ?? Offset.zero,
@@ -1138,6 +1144,7 @@ class ExtendedEditableTextState extends _EditableTextState {
   }
 }
 
+/// 将特殊文本映射及输入框的光标对齐策略传递到渲染层。
 class _ExtendedEditable extends _Editable {
   _ExtendedEditable({
     super.key,
@@ -1179,8 +1186,12 @@ class _ExtendedEditable extends _Editable {
     super.promptRectRange,
     super.promptRectColor,
     required super.clipBehavior,
+    required this.centerCaretOnTextLine,
     this.supportSpecialText = false,
   });
+
+  /// 是否使用可见文字行的中心定位光标。
+  final bool centerCaretOnTextLine;
 
   final bool supportSpecialText;
 
@@ -1225,6 +1236,7 @@ class _ExtendedEditable extends _Editable {
       promptRectRange: promptRectRange,
       promptRectColor: promptRectColor,
       clipBehavior: clipBehavior,
+      centerCaretOnTextLine: centerCaretOnTextLine,
       supportSpecialText: supportSpecialText,
     );
   }
@@ -1233,7 +1245,8 @@ class _ExtendedEditable extends _Editable {
   @override
   void updateRenderObject(BuildContext context, _RenderEditable renderObject) {
     super.updateRenderObject(context, renderObject);
-    (renderObject as ExtendedRenderEditable).supportSpecialText =
-        supportSpecialText;
+    (renderObject as ExtendedRenderEditable)
+      ..supportSpecialText = supportSpecialText
+      ..centerCaretOnTextLine = centerCaretOnTextLine;
   }
 }

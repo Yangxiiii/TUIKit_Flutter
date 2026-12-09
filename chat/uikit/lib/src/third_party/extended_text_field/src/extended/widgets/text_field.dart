@@ -43,6 +43,9 @@ final class ExtendedKeyboardFocusGroup {}
 
 /// 渲染带原文映射的特殊文本，并提供实例级键盘切换策略。
 class ExtendedTextField extends _TextField {
+  /// 启用后按排版后的可见文字行居中光标，默认沿用平台定位。
+  final bool centerCaretOnTextLine;
+
   /// 未指定时沿用标准输入行为，聊天面板仅对自己的输入框切换此模式。
   final ExtendedKeyboardMode keyboardMode;
 
@@ -52,6 +55,7 @@ class ExtendedTextField extends _TextField {
 
   const ExtendedTextField({
     super.key,
+    this.centerCaretOnTextLine = false,
     this.keyboardMode = ExtendedKeyboardMode.system,
     this.onPlatformTextChanged,
     super.groupId = EditableText,
@@ -551,6 +555,7 @@ class ExtendedTextFieldState extends _TextFieldState {
           mouseCursor: MouseCursor.defer, // TextField will handle the cursor
           cursorWidth: widget.cursorWidth,
           cursorHeight: widget.cursorHeight,
+          centerCaretOnTextLine: extenedTextField.centerCaretOnTextLine,
           cursorRadius: cursorRadius,
           cursorColor: cursorColor,
           selectionHeightStyle: widget.selectionHeightStyle,

@@ -3707,6 +3707,7 @@ class MessageInputState extends State<MessageInput>
         child: ExtendedTextField(
           controller: _titleController,
           focusNode: _titleFocusNode,
+          centerCaretOnTextLine: true,
           groupId: _keyboardFocusGroup,
           keyboardMode: _inlineKeyboardMode,
           textInputAction: TextInputAction.next,
@@ -4269,6 +4270,7 @@ class _MentionTextFieldState extends State<_MentionTextField> {
                             key: const Key('message_input_text_field'),
                             onTap: widget.onTap,
                             focusNode: widget.focusNode,
+                            centerCaretOnTextLine: true,
                             groupId: widget.keyboardFocusGroup,
                             keyboardMode: widget.keyboardMode,
                             controller: widget.controller,

@@ -45,8 +45,9 @@ class ExtendedRenderEditable extends _RenderEditable {
     super.painter,
     super.foregroundPainter,
     super.children,
+    bool centerCaretOnTextLine = false,
     this.supportSpecialText = false,
-  }) {
+  }) : _centerCaretOnTextLine = centerCaretOnTextLine {
     _findSpecialInlineSpanBase(text);
   }
 
@@ -54,6 +55,15 @@ class ExtendedRenderEditable extends _RenderEditable {
   bool _hasSpecialInlineSpanBase = false;
   bool get hasSpecialInlineSpanBase =>
       supportSpecialText && _hasSpecialInlineSpanBase;
+
+  /// 是否用实际文字行校准光标，只有聊天编辑入口启用。
+  bool _centerCaretOnTextLine;
+
+  set centerCaretOnTextLine(bool value) {
+    if (value == _centerCaretOnTextLine) return;
+    _centerCaretOnTextLine = value;
+    markNeedsPaint();
+  }
 
   void _findSpecialInlineSpanBase(InlineSpan? span) {
     _hasSpecialInlineSpanBase = false;
@@ -90,7 +100,7 @@ class ExtendedRenderEditable extends _RenderEditable {
         .toDouble();
   }
 
-  /// 按实际视觉行校准光标：图片行居中到最高占位元素，其余折行恢复普通文字高度。
+  /// 按视觉行校准光标，图片行以占位元素为准，文字行沿用平台光标高度。
   @override
   Rect getLocalRectForCaret(TextPosition caretPosition) {
     final caretRect = super.getLocalRectForCaret(caretPosition);
@@ -125,7 +135,12 @@ class ExtendedRenderEditable extends _RenderEditable {
         );
       }
     }
-    if (cursorHeight <= preferredLineHeight) return caretRect;
+    if (cursorHeight <= preferredLineHeight) {
+      return _centerCaretOnTextLine
+          ? _centerTextCaret(caretPosition, caretRect)
+          : caretRect;
+    }
+    // 含媒体的逻辑行可能已经折行，按当前位置判断实际视觉行是否仍有图片。
     final line = _textPainter.getLineBoundary(caretPosition);
     if (line.isCollapsed) {
       final defaultPrototype = Rect.fromLTWH(
@@ -165,6 +180,21 @@ class ExtendedRenderEditable extends _RenderEditable {
       caretRect.width,
       targetHeight,
     );
+  }
+
+  /// 空正文用首行高度兜底，已有内容以实际行高和滚动偏移定位。
+  Rect _centerTextCaret(TextPosition position, Rect caretRect) {
+    final lines = _textPainter.computeLineMetrics();
+    var center = preferredLineHeight / 2;
+    if (lines.isNotEmpty) {
+      final line = lines[_lineNumberFor(position, lines).key];
+      center = line.baseline + (line.descent - line.ascent) / 2;
+    }
+    final aligned = caretRect.shift(
+      Offset(
+          0, center + _paintOffset.dy + cursorOffset.dy - caretRect.center.dy),
+    );
+    return aligned.shift(_snapToPhysicalPixel(aligned.topLeft));
   }
 
   /// Move the selection to the beginning or end of a word.
