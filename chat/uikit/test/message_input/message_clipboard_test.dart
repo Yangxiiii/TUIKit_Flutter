@@ -3,7 +3,10 @@ import 'dart:async';
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tencent_chat_uikit/tencent_chat_uikit.dart'
+    show EmojiManager, EmojiPickerModelItem;
 import 'package:tencent_chat_uikit/src/message_input/message_clipboard.dart';
+import 'package:tencent_chat_uikit/src/message_input/message_input_config.dart';
 import 'package:tencent_chat_uikit/src/message_input/rich_content_draft.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
 
@@ -63,6 +66,65 @@ void main() {
     final copiedVideo =
         video.richDraft!.toMessage()!.blocks.single as RichFileBlock;
     expect(copiedVideo.videoDuration, 232);
+  });
+
+  test('编辑器选区只向系统写入可见文字和标签，应用内按顺序重建图片与视频', () {
+    EmojiManager.configure(assetPackage: 'tuikit_atomic_x', emojis: const [
+      EmojiPickerModelItem(
+          name: '[ZDEmoji_Like]',
+          label: '点赞',
+          path: 'call_assets/handsfree_on.png'),
+    ]);
+    addTearDown(() =>
+        EmojiManager.configure(assetPackage: 'tuikit_atomic_x', emojis: []));
+    const source = RichContentMessage([
+      RichTextBlock('**前**[ZDEmoji_Like]'),
+      RichImageBlock('https://example.com/image.png', 160, 100),
+      RichTextBlock('[官网](https://example.com)'),
+      RichFileBlock('https://example.com/video.mp4', 'a.mp4', 10, 'video/mp4',
+          thumbnailUrl: 'https://example.com/cover.jpg', videoDuration: 42),
+    ]);
+    final draft = RichContentDraft.fromMessage(source);
+    final original = <int, RichContentDraftAttachmentBlock>{};
+    var id = 1;
+    final selection = richContentClipboardFragment(draft, () => ++id, original);
+    final copied = CopiedChatMessage.fromEditorSelection(selection, original)!;
+    expect(copied.preview, '前[点赞]\n[图片]\n官网\n[视频]');
+    final pasted = <int, RichContentDraftAttachmentBlock>{};
+    id = 20;
+    final restored =
+        richContentClipboardFragment(copied.richDraft!, () => ++id, pasted);
+    expect(
+        restored,
+        '**前**[ZDEmoji_Like]${richContentAttachmentToken(21)}'
+        '[官网](https://example.com)${richContentAttachmentToken(22)}');
+    expect(pasted[21]!.remoteUrl, 'https://example.com/image.png');
+    expect(pasted[22]!.thumbnailUrl, 'https://example.com/cover.jpg');
+    expect(pasted[22]!.attachment.durationMs, 42000);
+    expect(
+      CopiedChatMessage.fromEditorSelection(selection, {
+        ...original,
+        2: original[2]!.copyWith(status: RichContentAttachmentStatus.preparing),
+      }),
+      isNull,
+    );
+
+    const localImage = RichContentDraftAttachmentBlock(5,
+        attachment: RichContentLocalAttachment(
+          type: RichContentAttachmentType.image,
+          localPath: '/draft/image.png',
+          fileName: 'image.png',
+          fileSize: 10,
+          mimeType: 'image/png',
+          width: 160,
+          height: 100,
+        ));
+    final local = CopiedChatMessage.fromEditorSelection(
+        richContentAttachmentToken(5), {5: localImage})!;
+    expect(local.preview, '[图片]');
+    expect(local.richDraft!.blocks.single, same(localImage));
+    expect(CopiedChatMessage.fromEditorSelection(' 前后  ', {})!.preview,
+        ' 前后  ');
   });
 
   testWidgets('视频信息超时后可重新粘贴，尺寸缺一项时保留原比例', (tester) async {

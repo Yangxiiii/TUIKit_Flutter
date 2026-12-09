@@ -59,8 +59,7 @@ final class CopiedChatMessage {
     };
     if (preview.isEmpty) return null;
     return CopiedChatMessage._(
-      preview.replaceAllMapped(EmojiManager.tokenPattern,
-          (match) => '[${EmojiManager.getEmoji(match[0]!)!.label}]'),
+      _previewWithEmojiLabels(preview),
       text,
       rich == null
           ? _localMediaDraft(payload)
@@ -68,6 +67,72 @@ final class CopiedChatMessage {
       List.unmodifiable(message.atUserList),
     );
   }
+
+  /// 把编辑器选区快照为可见文字和有序附件；尚不能恢复的媒体会使本次操作失败。
+  static CopiedChatMessage? fromEditorSelection(
+    String source,
+    Map<int, RichContentDraftAttachmentBlock> attachments,
+  ) {
+    final blocks = <RichContentDraftBlock>[];
+    var offset = 0;
+    var textBlockId = attachments.keys.fold(0, max) + 1;
+    var hasAttachment = false;
+    // 编辑器原文中的媒体令牌只在当前草稿有效，粘贴时需要真实附件和新令牌。
+    for (final match in richContentAttachmentTokenPattern.allMatches(source)) {
+      final attachment = attachments[int.parse(match.group(1)!)];
+      if (attachment == null ||
+          attachment.status == RichContentAttachmentStatus.preparing ||
+          attachment.status == RichContentAttachmentStatus.preparationFailed) {
+        return null;
+      }
+      if (offset < match.start) {
+        blocks.add(RichContentDraftTextBlock(
+            textBlockId++, source.substring(offset, match.start)));
+      }
+      hasAttachment = true;
+      // 粘贴会创建独立附件，原草稿的上传回调不会结束新附件的上传状态。
+      blocks.add(attachment.status == RichContentAttachmentStatus.uploading
+          ? attachment.copyWith(status: RichContentAttachmentStatus.pending)
+          : attachment);
+      offset = match.end;
+    }
+    if (offset < source.length) {
+      blocks.add(
+          RichContentDraftTextBlock(textBlockId, source.substring(offset)));
+    }
+
+    // 外部应用只读文字和媒体标签，应用内粘贴从快照恢复格式与附件。
+    final preview = blocks
+        .map((block) => switch (block) {
+              RichContentDraftTextBlock(:final text) => text.trim().isEmpty ||
+                      (!hasAttachment &&
+                          richContentMarkdownToPlainText(text) == text)
+                  ? text
+                  : richContentMarkdownPlainText(text,
+                      preserveEdgeWhitespace: true),
+              RichContentDraftAttachmentBlock(:final attachment) =>
+                attachment.type == RichContentAttachmentType.image
+                    ? '[图片]'
+                    : attachment.isVideo
+                        ? '[视频]'
+                        : attachment.fileName,
+            })
+        .join('\n');
+    if (preview.isEmpty) return null;
+    return CopiedChatMessage._(
+      _previewWithEmojiLabels(preview),
+      hasAttachment ? '' : source,
+      hasAttachment
+          ? RichContentDraft(blocks: List.unmodifiable(blocks))
+          : null,
+      const [],
+    );
+  }
+
+  /// 系统只显示已注册表情的名称，聊天内仍使用可还原为图片的令牌。
+  static String _previewWithEmojiLabels(String preview) =>
+      preview.replaceAllMapped(EmojiManager.tokenPattern,
+          (match) => '[${EmojiManager.getEmoji(match[0]!)!.label}]');
 
   /// 提取支持复用的远端媒体；未知自定义消息和缺少地址的媒体仅可复制其占位。
   static RichContentMessage? _richMessage(MessagePayload? payload) {

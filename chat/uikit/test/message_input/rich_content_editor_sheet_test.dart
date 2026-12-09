@@ -29,6 +29,111 @@ void main() {
     matching: find.byIcon(AppIcons.cameraOn),
   );
 
+  testWidgets('长按菜单复制和剪切局部格式时静默写入，聊天内粘贴恢复原样', (tester) async {
+    const channel = MethodChannel('tencent_chat_uikit');
+    const source = '前**甲乙**和[官网](https://example.com)后';
+    const fragment = '**乙**和[官](https://example.com)';
+    const remainder = '前**甲**[网](https://example.com)后';
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final writes = <String>[];
+    String? token;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'writeMessageClipboard') {
+        writes.add(call.arguments['text'] as String);
+        token = call.arguments['token'] as String;
+        return null;
+      }
+      expect(call.method, 'readMessageClipboardToken');
+      return token;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    await tester.pumpWidget(_testApp(
+      const RichContentDraft(blocks: [RichContentDraftTextBlock(1, source)]),
+      onSend: (_) async => true,
+    ));
+    await tester.pumpAndSettle();
+    final body = _richBodyFields().first;
+    final controller = tester.widget<ExtendedTextField>(body).controller!;
+    final editor = tester.state<ExtendedEditableTextState>(
+      find.descendant(of: body, matching: find.byType(ExtendedEditableText)),
+    );
+
+    // 选区从加粗正文内部跨到链接文字内部，平台菜单依据真实选区显示动作。
+    final selection = TextSelection(
+      baseOffset: source.indexOf('乙'),
+      extentOffset: source.indexOf('网'),
+    );
+    Future<void> tapMenu(String action) async {
+      expect(editor.showToolbar(), isTrue);
+      await tester.pumpAndSettle();
+      await tester
+          .tap(find.bySemanticsIdentifier('tim.input.clipboard.$action'));
+      await tester.pumpAndSettle();
+    }
+
+    controller.selection = selection;
+    await tester.pump();
+    await tapMenu('copy');
+    expect(controller.text, source);
+    expect(writes, ['乙和官']);
+    expect(find.text('已复制到剪贴板'), findsNothing);
+
+    controller.selection = selection;
+    await tester.pump();
+    await tapMenu('cut');
+    expect(controller.text, remainder);
+    expect(writes, ['乙和官', '乙和官']);
+    expect(find.text('已复制到剪贴板'), findsNothing);
+    expect(find.text('已剪切到剪贴板'), findsNothing);
+
+    controller.selection = TextSelection.collapsed(offset: remainder.length);
+    editor.clipboardStatus.value = ClipboardStatus.pasteable;
+    await tester.pump();
+    await tapMenu('paste');
+    expect(controller.text, '$remainder$fragment');
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 500));
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
+
+  testWidgets('剪切富文本时系统只接收纯文本则保留原草稿和选区', (tester) async {
+    const channel = MethodChannel('tencent_chat_uikit');
+    const source = '前**正文**后';
+    const selection = TextSelection(baseOffset: 3, extentOffset: 5);
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'writeMessageClipboard') {
+        expect(call.arguments['text'], '正文');
+      }
+      // 模拟系统没有保存剪贴板身份，原始格式无法还原。
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.pumpWidget(_testApp(
+      const RichContentDraft(blocks: [RichContentDraftTextBlock(1, source)]),
+      onSend: (_) async => true,
+    ));
+    await tester.pumpAndSettle();
+    final body = _richBodyFields().first;
+    final controller = tester.widget<ExtendedTextField>(body).controller!;
+    final editor = tester.state<ExtendedEditableTextState>(
+      find.descendant(of: body, matching: find.byType(ExtendedEditableText)),
+    );
+    controller.selection = selection;
+    await tester.pump();
+    expect(editor.showToolbar(), isTrue);
+    await tester.pumpAndSettle();
+    await tester.tap(find.bySemanticsIdentifier('tim.input.clipboard.cut'));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(controller.text, source);
+    expect(controller.selection, selection);
+    expect(find.text('剪切失败，请稍后重试'), findsOneWidget);
+    AppToast.dismiss();
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('iOS 单聊展开页使用接收昵称，隐藏快捷图标后相册和格式依次前移', (tester) async {
     await tester.binding.setSurfaceSize(const Size(390, 844));
     addTearDown(() => tester.binding.setSurfaceSize(null));

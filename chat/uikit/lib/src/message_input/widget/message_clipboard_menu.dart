@@ -2,18 +2,22 @@ import 'package:flutter/material.dart';
 
 import '../../third_party/extended_text_field/extended_text_field.dart';
 
-/// 保留平台风格的选区菜单，仅把显式点击粘贴交给聊天输入区处理。
+/// 保留平台风格和默认可用动作，并将聊天输入区接管的剪贴板操作绑定到当前输入区。
 Widget buildMessageClipboardMenu(
   BuildContext context,
   ExtendedEditableTextState editor,
-  VoidCallback onPaste,
-) {
+  VoidCallback onPaste, {
+  VoidCallback? onCopy,
+  VoidCallback? onCut,
+}) {
+  final actions = {
+    ContextMenuButtonType.paste: onPaste,
+    if (onCopy != null) ContextMenuButtonType.copy: onCopy,
+    if (onCut != null) ContextMenuButtonType.cut: onCut,
+  };
   final items = [
     for (final item in editor.contextMenuButtonItems)
-      if (item.type == ContextMenuButtonType.paste)
-        ContextMenuButtonItem(type: item.type, onPressed: onPaste)
-      else
-        item,
+      item.copyWith(onPressed: actions[item.type]),
   ];
   final buttons =
       AdaptiveTextSelectionToolbar.getAdaptiveButtons(context, items).toList();
@@ -21,13 +25,13 @@ Widget buildMessageClipboardMenu(
     anchors: editor.contextMenuAnchors,
     children: [
       for (var i = 0; i < buttons.length; i++)
-        if (items[i].type == ContextMenuButtonType.paste)
-          // 浮层位于输入框外，粘贴点击属于同一输入区，不能先丢失焦点。
+        if (actions.containsKey(items[i].type))
+          // 浮层位于输入框外，剪贴板动作仍属于原输入区，点击不能先清掉焦点和选区。
           TextFieldTapRegion(
             groupId: editor.widget.groupId,
             child: Semantics(
               container: true,
-              identifier: 'tim.input.clipboard.paste',
+              identifier: 'tim.input.clipboard.${items[i].type.name}',
               child: buttons[i],
             ),
           )

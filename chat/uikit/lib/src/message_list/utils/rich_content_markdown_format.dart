@@ -70,6 +70,77 @@ final richContentMarkdownPattern = RegExp(
   r'(\*\*([^*\n]+)\*\*)|(~~([^~\n]+)~~)|(\*([^*\n]+)\*)|(~([^~\n]+)~)|(\[([^\]\n]+)\]\((https?://[^)\s]+)\))|(```([\s\S]*?)```)',
 );
 
+/// 按可见选区拆分 Markdown，给剪贴板片段和剪切后的正文分别补齐格式边界。
+({String selected, String remaining}) splitRichContentMarkdownSelection(
+    String source, int start, int end) {
+  assert(start >= 0 && start <= end && end <= source.length);
+  final selected = StringBuffer();
+  final remaining = StringBuffer();
+
+  // 普通文字保留原文，只有跨过选区端点的格式、链接和代码块需要重组。
+  void splitText(int from, int to) {
+    final selectedStart = start.clamp(from, to);
+    final selectedEnd = end.clamp(from, to);
+    selected.write(source.substring(selectedStart, selectedEnd));
+    remaining
+      ..write(source.substring(from, selectedStart))
+      ..write(source.substring(selectedEnd, to));
+  }
+
+  var cursor = 0;
+  var search = 0;
+  while (search < end) {
+    final open = source.indexOf(_markdownCursorBoundaryPattern, search);
+    if (open < 0 || open >= end) break;
+    search = open + 1;
+    if (source[open] == '\\') {
+      search++;
+      continue;
+    }
+    final format = parseRichContentMarkdownFormatAt(source, open);
+    final match = format == null
+        ? richContentMarkdownPattern.matchAsPrefix(source, open)
+        : null;
+    final isLink = match?.group(10) != null;
+    final isCode = match?.group(13) != null;
+    if (format == null && !isLink && !isCode) continue;
+    final close = format?.closeEnd ?? match!.end;
+    search = close;
+    if (close <= start) continue;
+
+    splitText(cursor, open);
+    cursor = close;
+    if (start <= open && end >= close) {
+      selected.write(source.substring(open, close));
+      continue;
+    }
+
+    // 只截取边界内的可见字符，链接地址和格式标记随各自保留的正文成对写回。
+    final contentStart = format?.contentStart ?? open + (isLink ? 1 : 3);
+    final contentEnd = format?.contentEnd ??
+        (isLink ? contentStart + match!.group(10)!.length : close - 3);
+    final body = source.substring(contentStart, contentEnd);
+    final left = start.clamp(contentStart, contentEnd) - contentStart;
+    final right = end.clamp(contentStart, contentEnd) - contentStart;
+    final parts = isCode
+        ? (
+            selected: body.substring(left, right),
+            remaining: body.replaceRange(left, right, ''),
+          )
+        : splitRichContentMarkdownSelection(body, left, right);
+    final opening = source.substring(open, contentStart);
+    final closing = source.substring(contentEnd, close);
+    if (parts.selected.isNotEmpty) {
+      selected.write('$opening${parts.selected}$closing');
+    }
+    if (parts.remaining.isNotEmpty) {
+      remaining.write('$opening${parts.remaining}$closing');
+    }
+  }
+  splitText(cursor, source.length);
+  return (selected: selected.toString(), remaining: remaining.toString());
+}
+
 /// 从指定位置识别任意顺序的多层 Markdown 格式标签。
 ///
 /// 打开标签不能重复，关闭标签必须与打开顺序相反，正文不能跨行。
