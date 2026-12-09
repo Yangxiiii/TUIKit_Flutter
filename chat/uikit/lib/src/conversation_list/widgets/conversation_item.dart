@@ -26,8 +26,8 @@ class ConversationItem extends StatefulWidget {
   /// 自定义行布局并复用SDK摘要，点击及长按继续由UIKit管理。
   final Widget Function(BuildContext context, Widget subtitle)? contentBuilder;
 
-  /// 宿主传入的未读提及原消息。已指定但消息暂缺时，提醒后沿用常规会话摘要。
-  final ({MessageInfo? message})? mentionPreview;
+  /// 宿主显示会话提醒时直接展示末条消息，默认保留有效草稿的优先级。
+  final bool preferLastMessage;
 
   /// 宿主提供群通话摘要及发起人，仍由列表统一处理草稿、提及和省略。
   final ({String sender, String content})? Function(MessageInfo message)?
@@ -69,7 +69,7 @@ class ConversationItem extends StatefulWidget {
     required this.conversation,
     this.backgroundColor,
     this.contentBuilder,
-    this.mentionPreview,
+    this.preferLastMessage = false,
     this.groupCallPreview,
     this.messagePreviewBuilder,
     this.groupSenderNameBuilder,
@@ -184,19 +184,14 @@ class _ConversationItemState extends State<ConversationItem> {
     );
   }
 
-  /// 优先展示有效草稿，空草稿回退到末条消息摘要。
+  /// 按宿主的会话提醒和草稿优先级选择当前摘要。
   Widget _buildSubtitle(BuildContext context, SemanticColorScheme colorsTheme) {
-    final draft = widget.conversation.draft;
-
-    // Build @ mention prefix
-    //
-    // 构建 @ 提及前缀。
-    String atPrefix = _buildAtMentionPrefix();
-    // 宿主的未读提及指向真实消息，不能用草稿占据提醒后的摘要位置。
-    if (atPrefix.isNotEmpty && widget.mentionPreview != null) {
+    // 提醒只提供前缀，正文和发送者来自当前会话的末条消息。
+    if (widget.preferLastMessage) {
       return _buildLastMessageSubtitle(context, colorsTheme);
     }
 
+    final draft = widget.conversation.draft;
     // 仅有效草稿占用摘要位置，空白文本和无内容的富文本仍显示末条消息。
     if (draft != null && draft.isNotEmpty) {
       final richDraft = RichContentDraft.tryParsePersisted(draft);
@@ -225,7 +220,7 @@ class _ConversationItemState extends State<ConversationItem> {
         overflow: TextOverflow.ellipsis,
         text: TextSpan(
           children: [
-            ..._mentionSpans(context, atPrefix),
+            ..._mentionSpans(context, _buildAtMentionPrefix()),
             if (unreadPrefix.isNotEmpty)
               TextSpan(
                 text: unreadPrefix,
@@ -269,15 +264,13 @@ class _ConversationItemState extends State<ConversationItem> {
         : '';
   }
 
-  /// 优先展示提及原消息的摘要，与富文本及提醒共用单行省略。
+  /// 解析当前末条消息的正文和发送者，与提醒前缀共用单行省略。
   Widget _buildLastMessageSubtitle(
     BuildContext context,
     SemanticColorScheme colorsTheme,
   ) {
     final atPrefix = _buildAtMentionPrefix();
-    final mention = atPrefix.isNotEmpty ? widget.mentionPreview : null;
-    // 提及详情加载中、失败或离线缺失时，仍保留可用的常规摘要。
-    final lastMessage = mention?.message ?? widget.conversation.lastMessage;
+    final lastMessage = widget.conversation.lastMessage;
     final customPreview = lastMessage == null
         ? null
         : widget.messagePreviewBuilder?.call(context, lastMessage);
@@ -304,9 +297,7 @@ class _ConversationItemState extends State<ConversationItem> {
     final notice = lastMessage == null
         ? null
         : ConversationNotice.fromMessage(lastMessage);
-    final groupInfo = mention == null
-        ? MessageUtil.groupInfoNotice(lastMessage, context)
-        : null;
+    final groupInfo = MessageUtil.groupInfoNotice(lastMessage, context);
     final adminNotice = notice?.isGroupAdminChange == true
         ? _adminNoticeText(context, notice!)
         : null;
@@ -331,16 +322,14 @@ class _ConversationItemState extends State<ConversationItem> {
       replaceText = voiceConversationPreview(replaceText, audio.audioDuration);
     }
     final unreadPrefix = _unreadPrefix();
-    // 回退的摘要可能来自其他人，只有原消息能提供提及操作者。
-    final senderMessage = mention == null ? lastMessage : mention.message;
     // 通知正文自带主体时省略 IM 投递账号，抖一抖只显示一次发送人的姓名。
     final omitSender = notice?.groupWelcomeMemberId != null ||
         groupInfo != null ||
         notice?.isGroupAdminChange == true ||
         notice?.isWindowShake == true;
-    final sender = omitSender || senderMessage?.status == MessageStatus.revoked
+    final sender = omitSender || lastMessage?.status == MessageStatus.revoked
         ? null
-        : senderMessage?.from;
+        : lastMessage?.from;
     // 群摘要和宿主卡片可以显示发送者，通知与撤回消息维持自己的署名。
     final isGroupMessage = widget.conversation.type == ConversationType.group &&
         lastMessage?.messageType != MessageType.tips;
@@ -355,12 +344,12 @@ class _ConversationItemState extends State<ConversationItem> {
             ? widget.groupSenderNameBuilder
             : null;
     final senderName = messagePreview?.sender ??
-        (sender == null || senderMessage == null || !showSender
+        (sender == null || lastMessage == null || !showSender
             ? ''
-            : groupSenderNameBuilder?.call(context, senderMessage) ??
+            : groupSenderNameBuilder?.call(context, lastMessage) ??
                 chatSenderDisplayName(
                   context,
-                  senderMessage,
+                  lastMessage,
                   showUserId: false,
                   groupId:
                       widget.conversation.conversationID.startsWith('group_')
