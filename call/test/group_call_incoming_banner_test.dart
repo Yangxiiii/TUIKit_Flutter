@@ -292,6 +292,7 @@ void main() {
     expect(find.descendant(of: invitee, matching: dots), findsOneWidget);
 
     session.end('ended', CallEndReason.noResponse, isCaller: true);
+    CallManager.instance.retainGroupCallResult('ended');
     await tester.pump();
     final caller = find.bySemanticsIdentifier('call.group.member.self');
     final avatar = find.descendant(
@@ -338,7 +339,82 @@ void main() {
     expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.banner);
     expect(find.byType(IncomingBannerContent), findsOneWidget);
     expect(find.text('呼叫超时'), findsNothing);
+    await tester.pump(const Duration(seconds: 10));
+    expect(find.byType(IncomingBannerContent), findsOneWidget);
   }, variant: TargetPlatformVariant({TargetPlatform.iOS, TargetPlatform.android}));
+
+  testWidgets('群聊和临时多人全员未接十秒后关闭全屏和小窗', (tester) async {
+    TUICallEngine.instance = _Engine();
+    await AppServiceLocator.registerOrReplace(ActionGuard());
+    final kit = TUICallKitImpl.instance;
+    final im = TencentImSDKPlugin.v2TIMManager;
+    TencentImSDKPlugin.v2TIMManager = _IMMetrics();
+    final login = LoginStore.shared;
+    final originalAccount = login.loginState.loginUserInfo;
+    kit.enableFloatWindow(true);
+    addTearDown(() async {
+      CallManager.instance.clearGroupRequest();
+      kit.pageRouter.closeAllPage();
+      kit.enableFloatWindow(false);
+      await login.setSelfInfo(
+          userInfo: originalAccount ?? const UserProfile(userID: ''));
+      TencentImSDKPlugin.v2TIMManager = im;
+    });
+    await login.setSelfInfo(userInfo: const UserProfile(userID: 'self'));
+    expect(login.loginState.loginUserInfo?.userID, 'self');
+    await tester.pumpWidget(MaterialApp(
+      navigatorObservers: [Bootloader.instance],
+      home: const Scaffold(body: Text('原聊天页')),
+    ));
+
+    for (final (groupId, compact) in [
+      ('group', false),
+      ('group', true),
+      ('', false),
+      ('', true),
+    ]) {
+      final callId = 'ended-$groupId-$compact';
+      final session = GlobalState.instance.groupCallSession;
+      session.begin(
+        callId: callId,
+        groupId: groupId,
+        groupName: groupId.isEmpty ? '' : '群通话',
+        inviterId: 'self',
+        mediaType: CallMediaType.audio,
+        memberIds: ['self', 'a'],
+      );
+      kit.pageRouter.showCallingPage();
+      session.end(callId, CallEndReason.noResponse, isCaller: true);
+      CallManager.instance.retainGroupCallResult(callId);
+      await tester.pump();
+      expect(find.bySemanticsIdentifier('call.group.retry'), findsOneWidget);
+      if (compact) {
+        await tester.tap(find.bySemanticsIdentifier('call.minimize'));
+        await tester.pump();
+      }
+
+      // 缩放与重复结束通知都沿用第一次进入结果态的截止时间。
+      await tester.pump(const Duration(seconds: 9));
+      final result = compact
+          ? find.bySemanticsIdentifier('call.restore')
+          : find.bySemanticsIdentifier('call.group.retry');
+      expect(result, findsOneWidget);
+      if (!compact) {
+        session.end(callId, CallEndReason.noResponse, isCaller: true);
+        CallManager.instance.retainGroupCallResult(callId);
+      }
+      await tester.pump(const Duration(milliseconds: 999));
+      expect(result, findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(result, findsNothing);
+      expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.none);
+      expect(GlobalState.instance.groupCall.value, isNull);
+      expect(find.text('原聊天页'), findsOneWidget);
+    }
+  }, variant: const TargetPlatformVariant({
+    TargetPlatform.iOS,
+    TargetPlatform.android,
+  }));
 
   testWidgets('群来电及两人临时多人均保留横幅，补充场景不会强制展开', (tester) async {
     // Store 仍用真实状态通知，仅替换原生观察者注册，测试无需加载音视频动态库。

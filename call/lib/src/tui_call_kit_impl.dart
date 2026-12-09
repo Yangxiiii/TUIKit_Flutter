@@ -606,7 +606,8 @@ class TUICallKitImpl implements TUICallKit {
           '通话 SDK 已收到其他设备接听事件并清理本端来电',
         );
       } else if (_sessionCallEnd == null && session.value?.canRetry == true) {
-        // 只留下结果页；SDK 继续执行结束及设备回收，重呼会生成新场次。
+        // 结果页可以限时重呼，原场次仍由 SDK 执行结束和设备回收。
+        CallManager.instance.retainGroupCallResult(callId);
         pageRouter.showCallingPage();
       } else {
         _closePage();

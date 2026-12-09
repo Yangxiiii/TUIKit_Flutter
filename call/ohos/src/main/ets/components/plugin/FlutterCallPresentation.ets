@@ -8,6 +8,7 @@ import {
 } from '@tencentcloud/atomicxcore';
 import { Permission } from '../../common/utils/Permission';
 import { Logger } from '../../common/utils/Logger';
+import { TimerUtil } from '../../common/utils/TimerUtil';
 import { CallingBellFeature } from '../../feature/CallingBellFeature';
 import { CallingVibratorFeature } from '../../feature/CallingVibratorFeature';
 import { CallStatusObserver } from '../../feature/CallStatusObserver';
@@ -20,6 +21,8 @@ import { CallRoute, ViewState } from '../../state/ViewState';
 export class FlutterCallPresentation {
   /** 主叫和等待中的受邀者均计入腾讯群通话人数上限。 */
   private static readonly maxParticipants: number = 9;
+  /** 群聊或临时多人主叫的未接结果展示时长，单位为毫秒。 */
+  private static readonly unansweredDurationMs: number = 10000;
   /** 页面会话序号只随通话开始和结束变化，SDK 更新信令 ID 时沿用原序号。 */
   private presentationSequence: number = 0;
   private presentationId: string = '';
@@ -33,8 +36,10 @@ export class FlutterCallPresentation {
   private outgoingGroup: Map<string, Object> | null = null;
   /** 本场已经进入 SDK 成员列表的账号；离开后不能再用初始邀请名单补回。 */
   private readonly observedGroupParticipants: Set<string> = new Set<string>();
-  /** SDK 已终结的只读结果，新通话、换号或取消后丢弃。 */
+  /** SDK 已终结的多人通话只读结果，到期或离开后丢弃。 */
   private unanswered: Map<string, Object> | null = null;
+  /** 由原生结果持有计时，Flutter 全屏、小窗和快照回读共用原截止时间。 */
+  private unansweredTimer: number | undefined = undefined;
 
   private readonly channel: MethodChannel;
   private readonly context: common.UIAbilityContext;
@@ -87,6 +92,7 @@ export class FlutterCallPresentation {
     if (call.callId.length === 0 && !outgoingWaiting) {
       return false;
     }
+    this.cancelUnansweredTimer();
     this.unanswered = null;
     if (this.presentationId.length === 0) {
       // 原生路由在结束时清空；同一通话的横幅与全屏沿用同一页面会话。
@@ -115,6 +121,7 @@ export class FlutterCallPresentation {
 
   /** 使旧浮层操作失效并通知 Flutter 移除界面。跨到原生窗口时保持同一通话。 */
   private clearPresentation(result: Map<string, Object> | null = null): void {
+    this.cancelUnansweredTimer();
     this.presentationId = '';
     this.observedSdkCallId = '';
     this.initializedId = '';
@@ -125,7 +132,26 @@ export class FlutterCallPresentation {
     this.audioPicker = null;
     this.audioOutputSelected = false;
     this.audioOutputTransition = this.audioOutputTransition.then((): Promise<void> => this.restoreAudioOutput());
+    // 冻结结果时只启动一次，旧计时到期时不能撤掉新的来电或重呼页面。
+    if (result !== null) {
+      this.unansweredTimer = TimerUtil.delay(FlutterCallPresentation.unansweredDurationMs, (): void => {
+        if (this.unanswered === result) this.dismissUnanswered();
+      });
+    }
     this.channel.invokeMethod('harmonyPresentationChanged', result !== null);
+  }
+
+  /** 切换展示或卸载宿主时撤销旧计时，避免向已解绑的通道发送通知。 */
+  private cancelUnansweredTimer(): void {
+    if (this.unansweredTimer === undefined) return;
+    TimerUtil.cancelDelay(this.unansweredTimer);
+    this.unansweredTimer = undefined;
+  }
+
+  /** 卸载宿主只清除本实例的结果和计时，通话状态仍归原生 SDK。 */
+  dispose(): void {
+    this.cancelUnansweredTimer();
+    this.unanswered = null;
   }
 
   /** 切号或关闭旧结果只清理结果页，当前通话仍由 SDK 负责回收。 */

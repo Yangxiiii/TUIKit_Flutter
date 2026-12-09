@@ -897,6 +897,43 @@ void main() {
     expect(GlobalState.instance.groupCall.value!.ended, isFalse);
   });
 
+  for (final (groupId, code) in [('g', 0), ('g', -1203), ('', 0), ('', -1203)]) {
+    final scene = groupId.isEmpty ? '临时多人' : '群聊';
+    testWidgets('$scene重呼跨过旧结果截止后按 SDK 回包收尾（$code）', (tester) async {
+      final params = groupId.isEmpty
+          ? CallParams(userData: GroupCallMetadata.temporaryMultiUserData)
+          : CallParams(chatGroupId: groupId);
+      await manager.calls(['a'], CallMediaType.audio, params);
+      final session = GlobalState.instance.groupCallSession;
+      session.end('ended', CallEndReason.noResponse, isCaller: true);
+      manager.retainGroupCallResult('ended');
+      addTearDown(manager.clearGroupRequest);
+
+      await tester.pump(const Duration(seconds: 5));
+      store.operation = () async => CompletionHandler()..errorCode = -1203;
+      expect((await manager.retryGroupCall()).errorCode, -1203);
+      expect(session.value?.canRetry, isTrue);
+
+      // 本次提交在截止前开始，SDK 成功仍进入新场次，迟到失败不能恢复旧结果。
+      await tester.pump(const Duration(seconds: 4));
+      final submitted = Completer<CompletionHandler>();
+      store.operation = () => submitted.future;
+      final retry = manager.retryGroupCall();
+      await tester.pump();
+      expect(store.starts, hasLength(3));
+      await tester.pump(const Duration(seconds: 1));
+      expect(session.value?.ended, isFalse);
+      submitted.complete(CompletionHandler()..errorCode = code);
+      expect((await retry).errorCode, code);
+      if (code == 0) {
+        expect(session.value?.ended, isFalse);
+      } else {
+        expect(session.value, isNull);
+        expect((await manager.retryGroupCall()).errorCode, 101002);
+      }
+    });
+  }
+
   test('超时选人暂存到重呼名单，确认新呼叫后才提交 SDK', () async {
     await manager.calls(['a', 'b'], CallMediaType.audio);
     final history = GlobalState.instance.groupCallSession;

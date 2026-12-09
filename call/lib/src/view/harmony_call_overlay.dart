@@ -243,7 +243,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
                   next.sdkCallId != previous.sdkCallId))) {
         _finishRecording(previous);
       }
-      // 结束结果已经冻结，保留页面直到取消、重呼或收到新场次通知。
+      // 原生持有冻结的结果并通知关闭，结果页停止轮询活跃通话。
       if (next.unanswered) {
         _poll?.cancel();
         _poll = null;

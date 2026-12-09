@@ -103,6 +103,9 @@ class CallManager {
   /// 本地选人与提交共用的总人数上限，含本人及等待接听的成员。
   static const maxParticipants = 9;
 
+  /// SDK 已结束后，群聊或临时多人主叫可以重新发起的展示时长。
+  static const _groupResultDuration = Duration(seconds: 10);
+
   /// 主叫发起有效群通话或独立多人后通知宿主，入会和追加邀请不经过此回调。
   GroupCallStartedHandler? onGroupCallStarted;
 
@@ -113,6 +116,9 @@ class CallManager {
     CallMediaType mediaType,
     CallParams params,
   })? _lastGroupRequest;
+
+  /// 同场结果页和重呼请求共用截止时间，缩放或请求失败时沿用原计时器。
+  ({String callId, Timer timer})? _groupResultExpiration;
 
   /// 跨发起和加入共用准入锁；不同入口不能把对方的成功结果误当作自己的成功。
   bool _admissionRunning = false;
@@ -230,6 +236,7 @@ class CallManager {
     final history = GlobalState.instance.groupCallSession;
     final previousResult = history.value;
     final previousRequest = _lastGroupRequest;
+    final previousExpiration = _groupResultExpiration;
     if (isGroup) {
       _lastGroupRequest = (
         accountId: accountId,
@@ -256,10 +263,16 @@ class CallManager {
     }
     if (result.errorCode != 0) {
       if (isGroup) {
-        // 先撤掉失败场次，重呼只恢复上次的结果和重试参数。
-        history.value = previousResult?.ended == true ? previousResult : null;
-        _lastGroupRequest =
-            previousResult?.canRetry == true ? previousRequest : null;
+        // 重呼失败可以恢复原结果，已经越过原截止时间的结果不能重新出现。
+        final resultExpired = previousExpiration != null &&
+            previousExpiration.callId == previousResult?.callId &&
+            !previousExpiration.timer.isActive;
+        final restoredResult = previousResult?.ended == true && !resultExpired
+            ? previousResult
+            : null;
+        history.value = restoredResult;
+        _lastGroupRequest = restoredResult?.canRetry == true ? previousRequest : null;
+        if (resultExpired) _pageManager?.closeAllPage();
       }
       if (result.errorCode == -1203) return result;
       // 本端空闲时也要识别 SDK 确认的账号占用，单聊没有可用于复核的群属性。
@@ -278,6 +291,12 @@ class CallManager {
         }
       }
       return result;
+    }
+    // 新通话已发起，只释放此前的计时器，避免同步到达的新结束事件被误清理。
+    if (previousExpiration != null &&
+        identical(previousExpiration.timer, _groupResultExpiration?.timer)) {
+      previousExpiration.timer.cancel();
+      _groupResultExpiration = null;
     }
     if (attemptId != null && onStarted != null) {
       // 只有 SDK 接受首次呼叫后才生成气泡，IM 发送失败不影响通话生命周期。
@@ -538,6 +557,30 @@ class CallManager {
         _copyParams(request.params)..roomId = '');
   }
 
+  /// 多人通话全员未接时开始结果页计时，重复结束事件不顺延同一场次。
+  void retainGroupCallResult(String callId) {
+    final result = GlobalState.instance.groupCall.value;
+    if (result == null ||
+        !result.canRetry ||
+        result.callId != callId ||
+        _groupResultExpiration?.callId == callId) {
+      return;
+    }
+    _groupResultExpiration?.timer.cancel();
+    final timer = Timer(_groupResultDuration, () {
+      _groupResultExpiration = null;
+      final current = GlobalState.instance.groupCall.value;
+      // 计时期间可能已重呼或收到新邀请，只能关闭原账号的原结果。
+      if (current?.canRetry == true &&
+          current?.callId == callId &&
+          current?.inviterId == result.inviterId &&
+          _accountId == result.inviterId) {
+        dismissGroupCallResult();
+      }
+    });
+    _groupResultExpiration = (callId: callId, timer: timer);
+  }
+
   /// 结果页关闭只清理展示快照，已经结束的 SDK 会话无需再次挂断。
   void dismissGroupCallResult() {
     if (GlobalState.instance.groupCall.value?.ended != true) return;
@@ -545,8 +588,10 @@ class CallManager {
     _pageManager?.closeAllPage();
   }
 
-  /// 新账号或新来电不能沿用上一场的重呼参数。
+  /// 离开结果页、新账号或新来电都废弃原重呼参数及计时器。
   void clearGroupRequest() {
+    _groupResultExpiration?.timer.cancel();
+    _groupResultExpiration = null;
     _lastGroupRequest = null;
     GlobalState.instance.groupCallSession.clear();
   }

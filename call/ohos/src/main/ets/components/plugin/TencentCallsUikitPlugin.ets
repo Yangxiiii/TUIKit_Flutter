@@ -229,6 +229,7 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
       if (context !== null) TUICallKit.createInstance(context).setChatCallStatusListener(null);
       RouterManager.bindFlutterPresenter(null);
       Toast.bindPresenter(null);
+      this.presentation.dispose();
       this.presentation = null;
     }
   }

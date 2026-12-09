@@ -15,6 +15,60 @@ function load(file, modules) {
   return exports;
 }
 
+test('鸿蒙群聊和临时多人重呼结果到期关闭，重复结束与新来电不会重置或串用计时', async () => {
+  const events = [];
+  const timers = [];
+  const state = { activeCall: { callId: 'incoming', mediaType: 0 }, selfInfo: { id: 'self' } };
+  const { FlutterCallPresentation } = load('components/plugin/FlutterCallPresentation.ets', {
+    atomicxcore: { CallStore: { shared: () => ({ state }) } },
+    NetworkQualityToastManager: { NetworkQualityToastManager: { stop() {} } },
+    ViewState: { CallRoute: { none: 'none', banner: 'banner', fullView: 'full' } },
+    TimerUtil: { TimerUtil: {
+      delay(ms, fire) {
+        timers.push({ ms, fire, canceled: false });
+        return timers.length - 1;
+      },
+      cancelDelay(id) { timers[id].canceled = true; },
+    } },
+  });
+  const presentation = new FlutterCallPresentation({
+    invokeMethod(name, active) { events.push([name, active]); },
+  }, {}, false);
+  function timeout(callId, chatGroup = true) {
+    presentation.outgoingGroup = new Map([['id', callId], ['callId', callId], ['chatGroup', chatGroup]]);
+    presentation.present('none', callId);
+  }
+
+  timeout('first');
+  presentation.present('none', 'first');
+  assert.equal(presentation.snapshot().get('unanswered'), true);
+  assert.deepEqual(timers.map(timer => timer.ms), [10000]);
+  timers[0].fire();
+  assert.equal(presentation.snapshot(), null);
+  assert.deepEqual(events, [['harmonyPresentationChanged', true], ['harmonyPresentationChanged', false]]);
+
+  timeout('manual-close');
+  await presentation.action('manual-close', 'end');
+  assert.equal(timers[1].canceled, true);
+  assert.equal(presentation.snapshot(), null);
+
+  timeout('before-incoming');
+  assert.equal(presentation.present('banner'), true);
+  assert.equal(timers[2].canceled, true);
+  const incomingPresentation = presentation.presentationId;
+  timers[2].fire();
+  assert.equal(presentation.presentationId, incomingPresentation);
+  assert.deepEqual(events.at(-1), ['harmonyPresentationChanged', true]);
+
+  timeout('temporary', false);
+  assert.equal(timers.length, 4);
+  assert.equal(presentation.snapshot().get('unanswered'), true);
+  assert.equal(timers[3].ms, 10000);
+  timers[3].fire();
+  assert.equal(presentation.snapshot(), null);
+  assert.deepEqual(events.at(-1), ['harmonyPresentationChanged', false]);
+});
+
 test('鸿蒙视频接听打开权限设置时不发送信令，授权后可重试同一个邀请', async () => {
   const actions = [];
   let cameraGranted = false;
