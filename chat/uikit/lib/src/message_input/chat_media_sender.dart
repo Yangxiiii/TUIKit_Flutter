@@ -240,6 +240,7 @@ final class ChatFileTransferView {
 /// queuedMediaPlaceholder 在取得发送名额前显示，之后交给 SDK 或宿主。
 /// 历史附件传入 forward 代替本机 payload，仍使用相同的气泡和批量发送名额。
 /// canStart 在批量任务取得名额后复核仍可发送，离开页面时可由宿主允许后台继续。
+/// beforeSubmit 返回 false 时表示原消息已处理，当前任务直接结束。
 Future<CompletionHandler> sendChatMedia(
     {required MessageInfo message,
     required SendMessagePayload? payload,
@@ -252,7 +253,7 @@ Future<CompletionHandler> sendChatMedia(
     Future<CompletionHandler> Function()? forward,
     bool Function()? canStart,
     Future<void> Function()? beforeSend,
-    Future<void> Function()? beforeSubmit,
+    Future<bool> Function()? beforeSubmit,
     void Function(MessageInfo message)? onMessageCreated,
     VoidCallback? onRetryFailure}) {
   assert((payload == null) == (forward != null));
@@ -338,7 +339,9 @@ Future<CompletionHandler> sendChatMedia(
       void Function(MessageInfo message)? onCreated) async {
     if (beforeSend != null) await beforeSend();
     return sendToSdk(next, () async {
-      if (beforeSubmit != null) await beforeSubmit();
+      if (beforeSubmit != null && !await beforeSubmit()) {
+        return CompletionHandler();
+      }
       if (onCreated == null && onMessageCreated == null) {
         return input.sendMessage(payload: next, option: option);
       }

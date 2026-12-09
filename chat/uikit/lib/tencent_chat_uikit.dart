@@ -36,6 +36,7 @@ export 'src/message_input/widget/call_selection_sheet.dart';
 export 'src/message_input/message_text.dart'
     show messageTextByteCount, messageTextByteLimit;
 export 'src/message_input/chat_media_sender.dart';
+export 'src/message_input/chat_send_timeout.dart';
 export 'src/message_input/mention/message_mentions.dart'
     show hasDirectCloudMention;
 export 'src/message_list/utils/announcement_html.dart'

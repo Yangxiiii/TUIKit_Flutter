@@ -3,6 +3,10 @@ import 'dart:ui' show FlutterView;
 import 'package:flutter/foundation.dart';
 import '../message_input/widget/message_edit_limit_dialog.dart';
 import 'package:app_ui/app_ui.dart';
+import 'package:atomic_x_core/impl/message/message_input_store_impl.dart'
+    show MessageSendNotifyKey;
+import 'package:atomic_x_core/impl/message/message_list_store_impl.dart'
+    show MessageSendEventData;
 import '../message_input/widget/message_edit_composer.dart';
 import '../message_list/widgets/message_action_sheet.dart';
 import '../message_list/widgets/message_actions_scope.dart';
@@ -121,12 +125,12 @@ class ChatPage extends AppBaseStatefulPage {
   /// 宿主提供单聊唯一置顶、横幅及状态变化；群聊不传此配置。
   final ChatMessageStickyConfig? messageStickyConfig;
 
+  /// 固定在消息视口顶部的宿主提示，有置顶消息时排在置顶横幅上方。
+  final Widget? topStatusBanner;
+
   /// 宿主提供右下角的业务入口，返回空时不占空间，点击可请求原窗口定位。
   final Widget? Function(BuildContext, ValueChanged<MessageInfo>)?
       floatingMessageActionBuilder;
-
-  /// 固定在消息视口顶部的宿主提示，有置顶消息时排在置顶横幅上方。
-  final Widget? topStatusBanner;
 
   /// 是否显示现有会话设置入口，不改变设置页面权限。
   final bool isShowAppBarActions;
@@ -175,11 +179,11 @@ class ChatPage extends AppBaseStatefulPage {
     this.messageRecallConfig,
     this.messageReplyConfig,
     this.messageStickyConfig,
+    this.topStatusBanner,
     this.floatingMessageActionBuilder,
     this.isShowAppBarActions = true,
     this.onOpenSettings,
   });
-    this.topStatusBanner,
 
   @override
   ConsumerState<ChatPage> createState() => _ChatPageState();
@@ -188,6 +192,9 @@ class ChatPage extends AppBaseStatefulPage {
 /// 协调会话页的消息展示、输入交互和键盘收起期间的帧请求。
 class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  /// 发送和点击重发都使用同一失败事件，当前会话只弹出一次超时提示。
+  late final StreamSubscription<MessageSendEventData> _sendTimeouts;
+
   /// 覆盖实测约 400 毫秒的收起过程，遮挡未归零时也能及时释放帧请求。
   static const _keyboardDismissFrameLimit = Duration(milliseconds: 600);
 
@@ -277,6 +284,7 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    unawaited(_sendTimeouts.cancel());
     _pageInteractions.dispose();
     _keyboardDismissTicker?.dispose();
     _editRevision++;
@@ -547,6 +555,22 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _sendTimeouts = notificationCenter.addListener<MessageSendEventData>(
+      MessageSendNotifyKey.messageSendFailed,
+      (event) {
+        if (!mounted ||
+            !ChatSendTimeout.contains(event.code) ||
+            event.conversationID != widget.conversation.conversationID ||
+            ModalRoute.isCurrentOf(context) == false) {
+          return;
+        }
+        AppToast.show(
+          ChatSendTimeout.description(context, event.code),
+          semanticsIdentifier: 'tim.message.sendTimeout',
+          context: context,
+        );
+      },
+    );
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
       // 键盘高度和页面位置仍来自系统；Ticker 只让下一个 VSync 有待处理的帧请求。
       _keyboardDismissTicker = createTicker((elapsed) {
@@ -1140,6 +1164,14 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
 
   @override
   Widget buildBody(BuildContext context, WidgetRef ref, Locale locale) {
+    final selectBelow =
+        _multiSelectState?.isActive == true ? _buildSelectBelow() : null;
+    final stickyBanner = widget.messageStickyConfig?.bannerBuilder(
+      context,
+      (target) {
+        if (mounted) setState(() => _locateMessage = target);
+      },
+    );
     final page = Stack(
       children: [
         _buildConversation(context),
@@ -1173,14 +1205,6 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
               right: 0,
               bottom: MediaQuery.viewInsetsOf(context).bottom,
               child: MessageEditComposer(
-    final selectBelow =
-        _multiSelectState?.isActive == true ? _buildSelectBelow() : null;
-    final stickyBanner = widget.messageStickyConfig?.bannerBuilder(
-      context,
-      (target) {
-        if (mounted) setState(() => _locateMessage = target);
-      },
-    );
                 key: ValueKey(_editingMessage!.msgID),
                 text: _editingText,
                 onCancel: _cancelEditing,

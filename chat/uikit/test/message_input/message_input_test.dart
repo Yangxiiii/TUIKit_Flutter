@@ -57,7 +57,10 @@ void main() {
       option: SendMessageOption(),
       conversationID: 'c2c_queue',
       store: store,
-      beforeSubmit: () async => events.add('remove failed row'),
+      beforeSubmit: () async {
+        events.add('remove failed row');
+        return true;
+      },
     );
     await sendChatMedia(
       message: MessageInfo(messageType: MessageType.text),
@@ -73,6 +76,18 @@ void main() {
     expect(events, ['text', 'remove failed row', 'file']);
     second.complete();
     await Future.wait(running);
+
+    final confirmed = await sendChatMedia(
+      message: MessageInfo(messageType: MessageType.file),
+      payload: const FileSendMessagePayload(
+          filePath: '/test/confirmed.txt', fileName: 'confirmed.txt'),
+      option: SendMessageOption(),
+      conversationID: 'c2c_queue',
+      store: store,
+      beforeSubmit: () async => false,
+    );
+    expect(confirmed.isSuccess, isTrue);
+    expect(events, ['text', 'remove failed row', 'file']);
   });
 
   final videoDurationIcon = find.descendant(
@@ -2069,21 +2084,6 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('普通输入和展开编辑器退格时立即同步光标格式', (tester) async {
-    const source = '**甲**乙';
-    await mount(tester);
-    sdk.conversations.completeDraft('');
-    await tester.pump();
-    final input = tester.state<MessageInputState>(find.byType(MessageInput));
-    const inlineField = Key('message_input_text_field');
-    const richField = Key('rich_content_text_1');
-    for (final expanded in [false, true]) {
-      input.restoreRecalledDraft(ChatMessageRecallDraft(
-          richContent: const RichContentMessage([RichTextBlock(source)])
-              .toCustomData()));
-      await tester.pumpAndSettle();
-      if (expanded) {
-        await tester.tap(find.byKey(const Key('open_rich_content_editor')));
   testWidgets('普通输入与富文本的光标垂直居中于当前视觉行', (tester) async {
     await tester.binding.setSurfaceSize(const Size(320, 700));
     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -2179,6 +2179,21 @@ void main() {
       variant: const TargetPlatformVariant(
           {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
 
+  testWidgets('普通输入和展开编辑器退格时立即同步光标格式', (tester) async {
+    const source = '**甲**乙';
+    await mount(tester);
+    sdk.conversations.completeDraft('');
+    await tester.pump();
+    final input = tester.state<MessageInputState>(find.byType(MessageInput));
+    const inlineField = Key('message_input_text_field');
+    const richField = Key('rich_content_text_1');
+    for (final expanded in [false, true]) {
+      input.restoreRecalledDraft(ChatMessageRecallDraft(
+          richContent: const RichContentMessage([RichTextBlock(source)])
+              .toCustomData()));
+      await tester.pumpAndSettle();
+      if (expanded) {
+        await tester.tap(find.byKey(const Key('open_rich_content_editor')));
         await tester.pumpAndSettle();
       } else {
         await tester.tap(find.byTooltip('文字格式'));

@@ -1,6 +1,14 @@
 import 'package:atomic_x_core/atomicxcore.dart';
+import 'package:atomic_x_core/impl/message/message_action_store_impl.dart'
+    show MessageActionNotifyKey;
 import 'package:atomic_x_core/impl/message/message_input_store_impl.dart';
+import 'package:atomic_x_core/impl/message/message_list_store_impl.dart'
+    show MessageEditEventData;
+import 'package:tencent_cloud_chat_sdk/enum/message_status.dart' as sdk_status;
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
+import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import '../../message_input/chat_media_sender.dart';
+import '../../message_input/chat_send_timeout.dart';
 import '../../message_input/pending_rich_content_message.dart';
 import 'big_file_message.dart';
 
@@ -25,10 +33,15 @@ class MessageResender {
     // 转发文件和 COS 已登记文件都有真实 SDK 消息，复用原消息及远端引用。
     // ignore: invalid_use_of_internal_member
     final rawMessage = message.rawMessage;
+    Future<bool> canRetry() async =>
+        !ChatSendTimeout.wasConfirmed(rawMessage) &&
+        (!ChatSendTimeout.needsReconciliation(rawMessage) ||
+            await _canRetryAfterTimeout(message.msgID, rawMessage!));
     if (rawMessage != null &&
         (_isBigFile(message.messagePayload) ||
             rawMessage.isForwardMessage == true &&
                 message.messagePayload is FileMessagePayload)) {
+      if (!await canRetry()) return;
       final input = MessageInputStore.create(conversationID: conversationID)
           as MessageInputStoreImpl;
       try {
@@ -56,9 +69,48 @@ class MessageResender {
         conversationID: conversationID,
         sender: mediaSender,
         beforeSubmit: () async {
+          if (!await canRetry()) return false;
           final result = await MessageActionStore.create(message).delete();
           if (!result.isSuccess) throw StateError('重发前删除失败消息失败');
+          return true;
         });
+  }
+
+  /// 回包丢失不代表投递失败，重发前核对同一条消息并恢复已送达的原气泡。
+  static Future<bool> _canRetryAfterTimeout(
+    String id,
+    V2TimMessage timedOut,
+  ) async {
+    final account = LoginStore.shared.loginState.loginUserInfo?.userID;
+    try {
+      final result = await TencentImSDKPlugin.v2TIMManager
+          .getMessageManager()
+          .findMessages(
+              messageIDList: [id]).timeout(const Duration(seconds: 3));
+      if (account != LoginStore.shared.loginState.loginUserInfo?.userID) {
+        return false;
+      }
+      final confirmed = result.code == 0
+          ? result.data
+              ?.where((message) =>
+                  message.msgID == id &&
+                  message.status ==
+                      sdk_status.MessageStatus.V2TIM_MSG_STATUS_SEND_SUCC)
+              .firstOrNull
+          : null;
+      if (confirmed != null) {
+        ChatSendTimeout.markConfirmed(timedOut);
+        notificationCenter.post(
+          MessageActionNotifyKey.messageEdit,
+          MessageEditEventData(message: confirmed),
+        );
+        return false;
+      }
+    } on Object {
+      // 查询超时仍保留用户的手动重发入口，继续前复核登录。
+    }
+    return !ChatSendTimeout.wasConfirmed(timedOut) &&
+        account == LoginStore.shared.loginState.loginUserInfo?.userID;
   }
 
   /// 只让 OA 的大文件自定义消息复用真实 SDK 发送记录。

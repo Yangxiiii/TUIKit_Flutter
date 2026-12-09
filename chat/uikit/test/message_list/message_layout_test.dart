@@ -2490,6 +2490,59 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('发送超时提示和原有重发入口可用，已送达不重复发送', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/single');
+    final failed = ChatSendTimeout.markUnconfirmed(
+      _Message('timedout', statusOverride: 3, isSelfOverride: true),
+    );
+    sdk.messages.chronologicalHistory = [failed];
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    MessageList.clearViewportSnapshots();
+    addTearDown(MessageList.clearViewportSnapshots);
+    await tester.pumpWidget(ProviderScope(
+      child: MaterialApp(
+        navigatorObservers: [AppDialog.observer],
+        builder: AppDialog.init(),
+        home: ChatPage(
+          conversation: ConversationInfo(
+            conversationID: 'c2c_visual',
+            type: ConversationType.c2c,
+          ),
+          messageInputConfig: ChatMessageInputConfig(actionGuard: ActionGuard()),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    notificationCenter.post(
+      MessageSendNotifyKey.messageSendFailed,
+      MessageSendEventData(
+        conversationID: 'c2c_visual',
+        message: ChatUtil.convertToUIMessage(failed),
+        code: ChatSendTimeout.message,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('消息发送超时，请重试'), findsOneWidget);
+    await tester.pump(AppToast.defaultDuration);
+    await tester.pumpAndSettle();
+
+    final retry = find.bySemanticsIdentifier('tim.message.retry.timedout');
+    await tester.tap(retry);
+    await tester.pumpAndSettle();
+    sdk.messages.confirmedSend = _Message('timedout', isSelfOverride: true);
+    await tester.tap(
+      find.bySemanticsIdentifier('tim.message.retry.confirm.confirm'),
+    );
+    await tester.pumpAndSettle();
+    expect(sdk.messages.deleteCalls, 0);
+    expect(retry, findsNothing);
+    expect(find.text('timedout'), findsOneWidget);
+  });
+
   testWidgets('本机首屏先过滤已删除消息，SDK迟到时保留仍有效的本地多选', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final original = TencentImSDKPlugin.v2TIMManager;
@@ -3209,6 +3262,12 @@ void main() {
             home: ChatPage(
               conversation: ConversationInfo(
                   conversationID: 'c2c_visual', type: ConversationType.c2c),
+              topStatusBanner: showNetworkBanner
+                  ? const AppNetworkStatusBanner(
+                      mode: AppNetworkBannerMode.offline,
+                      semanticsIdentifier: 'tim.chat.networkStatus',
+                    )
+                  : null,
               messageStickyConfig: ChatMessageStickyConfig(
                 pin: (message) async {
                   pinned = message;
@@ -3257,6 +3316,9 @@ void main() {
     final row = tester.widget<MessageItem>(find.byType(MessageItem));
     expect(row.message.msgID, 'merged');
     expect(row.isHighlighted, isTrue);
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    expect(network, findsNothing);
     await selectAction('取消置顶消息');
     expect(pinned, isNull);
   }, variant: stickyPlatforms);
@@ -3267,12 +3329,6 @@ void main() {
     final sdk = _Sdk('/sticky-menu');
     sdk.messages.chronologicalHistory = [
       _Message('older', isMerged: true, groupId: 'visual'),
-              topStatusBanner: showNetworkBanner
-                  ? const AppNetworkStatusBanner(
-                      mode: AppNetworkBannerMode.offline,
-                      semanticsIdentifier: 'tim.chat.networkStatus',
-                    )
-                  : null,
     ];
     TencentImSDKPlugin.v2TIMManager = sdk;
     addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
@@ -3316,9 +3372,6 @@ void main() {
     // 菜单已经打开，授权和收回权限时都应同步更新这一行。
     await tester.pumpWidget(host(true));
     await tester.pumpAndSettle();
-    await tester.pumpWidget(page());
-    await tester.pumpAndSettle();
-    expect(network, findsNothing);
     expect(find.text('取消置顶消息'), findsOneWidget);
     await tester.pumpWidget(host(false));
     await tester.pumpAndSettle();
@@ -5155,6 +5208,9 @@ final class _Messages implements V2TIMMessageManager {
   List<V2TimMessage>? mergedContents;
   int deleteCalls = 0;
 
+  /// 模拟超时后按真实消息 ID 找到已经成功的旧消息。
+  V2TimMessage? confirmedSend;
+
   /// 记录首屏可见消息已实际发出的回执批次。
   int receiptCalls = 0;
 
@@ -5232,6 +5288,14 @@ final class _Messages implements V2TIMMessageManager {
             return V2TimCallback(code: 0, desc: '');
           }),
         #getHistoryMessageList => _loadHistory(call),
+        #findMessages => Future.value(
+            V2TimValueCallback<List<V2TimMessage>>(code: 0, desc: '', data: [
+              if (confirmedSend case final message?
+                  when (call.namedArguments[#messageIDList] as List<String>)
+                      .contains(message.msgID))
+                message,
+            ]),
+          ),
         #getMessageReadReceipts => Future.value(
             V2TimValueCallback<List<V2TimMessageReceipt>>(
                 code: 0, desc: '', data: [])),

@@ -4,6 +4,7 @@ import 'package:tencent_cloud_chat_sdk/enum/message_status.dart' as sdk_status;
 import 'mention/message_mentions.dart';
 import 'mention/mention_text_editing_controller.dart';
 import 'chat_media_sender.dart';
+import 'chat_send_timeout.dart';
 import 'rich_content_album_picker.dart';
 import 'rich_content_attachment_upload.dart';
 import 'rich_content_media_preparation.dart';
@@ -2102,7 +2103,8 @@ class MessageInputState extends State<MessageInput>
       );
     }
     if (!result.isSuccess) {
-      if (mounted) {
+      // 聊天页从失败事件统一展示超时提示，首发和重发都只弹一次。
+      if (mounted && !ChatSendTimeout.contains(result.errorCode)) {
         final failure = quotedMsg == null
             ? null
             : widget.replyConfig?.sendError(result.errorCode);
@@ -3705,9 +3707,9 @@ class MessageInputState extends State<MessageInput>
         identifier: 'tim.input.title',
         label: '标题',
         child: ExtendedTextField(
+          centerCaretOnTextLine: true,
           controller: _titleController,
           focusNode: _titleFocusNode,
-          centerCaretOnTextLine: true,
           groupId: _keyboardFocusGroup,
           keyboardMode: _inlineKeyboardMode,
           textInputAction: TextInputAction.next,
@@ -4268,9 +4270,9 @@ class _MentionTextFieldState extends State<_MentionTextField> {
                           identifier: 'tim.input.text',
                           child: ExtendedTextField(
                             key: const Key('message_input_text_field'),
+                            centerCaretOnTextLine: true,
                             onTap: widget.onTap,
                             focusNode: widget.focusNode,
-                            centerCaretOnTextLine: true,
                             groupId: widget.keyboardFocusGroup,
                             keyboardMode: widget.keyboardMode,
                             controller: widget.controller,
