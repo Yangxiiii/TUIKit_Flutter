@@ -6,13 +6,29 @@ import 'package:atomic_x_core/atomicxcore.dart';
 /// 统一系统通知，为聊天正文和会话摘要保留事件身份与姓名。
 final class ConversationNotice {
   const ConversationNotice._(
-      this.eventId, this.type, this.occurredAt, this._data);
+      this.eventId, this.type, this.occurredAt, this._data,
+      [this._part]);
+
+  /// 只为跨多条消息投递的事件保存片序和片数。
+  final ({int index, int count})? _part;
 
   /// 按会话去重的标识，只有原始载荷或 SDK 消息 ID 可用时才设置。
   final String eventId;
 
   /// 已验证的事件类型，用于选择后端通知文案。
   final String type;
+
+  /// 会话列表只有末条消息时，摘要只展示操作名称，避免截取分片名单。
+  String? get multipartPreview => _part == null
+      ? null
+      : switch (type) {
+          'group.created' => '创建群聊',
+          'group.members_invited' => '邀请成员入群',
+          'group.members_removed' => '移出群成员',
+          _adminAdded => '添加群管理员',
+          _adminRemoved => '移除群管理员',
+          _ => null,
+        };
 
   /// 群描述的修改和清空共用同一个事件类型。
   static const _descriptionChanged = 'group.description_changed';
@@ -146,15 +162,18 @@ final class ConversationNotice {
       _ => null,
     };
     if (ending == null) return const [];
-    // 操作人已在句首展示，避免同一用户在行内出现重复名片入口。
-    final seen = <Object?>{(_data['operator'] as Map)['userId']};
+    // 自动入群没有操作人。有操作人时避免在正文重复展示同一名片。
+    final operator = _data['operator'];
+    final seen = <Object?>{if (operator is Map) operator['userId']};
     final people = (_data['members'] as List)
         .cast<Map>()
         .where((member) => seen.add(member['userId']))
         .toList();
     return [
-      person(_data['operator'] as Map),
-      (text: isGroupInvitation ? ' 邀请 ' : ' 将 ', userId: null),
+      if (operator is Map) ...[
+        person(operator),
+        (text: isGroupInvitation ? ' 邀请 ' : ' 将 ', userId: null),
+      ],
       for (var index = 0; index < people.length; index++) ...[
         if (index > 0) (text: '、', userId: null),
         person(people[index]),
@@ -259,20 +278,39 @@ final class ConversationNotice {
         );
   }
 
-  /// 过滤聊天窗口隐藏的提示，同一事件保留最早收到的可见通知，缺少标识时各自保留。
+  /// 过滤聊天窗口隐藏的提示，把同一群事件已收到的分片合成一行。
   static List<MessageInfo> visibleMessages(List<MessageInfo> messages) {
     final seen = <String>{};
     final visible = <MessageInfo>[];
+    final operations = <(String, String), _GroupNoticeParts>{};
+    final anchors = <MessageInfo, _GroupNoticeParts>{};
     for (final message in messages.reversed) {
       if (hidesMessage(message, inChatWindow: true)) continue;
       final notice = fromMessage(message);
+      if (notice != null &&
+          notice._part != null &&
+          message.conversationType == ConversationType.group &&
+          message.to.isNotEmpty) {
+        final key = (message.to, notice.eventId);
+        final parts = operations.putIfAbsent(key, () {
+          final opened = _GroupNoticeParts(notice);
+          anchors[message] = opened;
+          visible.add(message);
+          return opened;
+        });
+        parts.add(message);
+        continue;
+      }
       if (notice == null ||
           (!notice.usesOriginalMessage &&
               (notice.eventId.isEmpty || seen.add(notice.eventId)))) {
         visible.add(message);
       }
     }
-    return visible.reversed.toList();
+    return [
+      for (final message in visible.reversed)
+        anchors[message]?.present(message) ?? message,
+    ];
   }
 
   /// 聊天历史和实时消息均从自定义元素正文解析，独立业务协议补充 SDK 元数据。
@@ -281,6 +319,7 @@ final class ConversationNotice {
         message.status == MessageStatus.deleted) {
       return null;
     }
+    if (message is _GroupNoticeMessage) return message.notice;
     final payload = message.messagePayload;
     return payload is CustomMessagePayload
         ? _tryParse(payload.customData, message)
@@ -350,7 +389,9 @@ final class ConversationNotice {
       'group.created' => _person(data['operator']) &&
           _named(data['group'], 'groupId') &&
           _members(data['initialMembers'], allowEmpty: true),
-      'group.members_invited' ||
+      'group.members_invited' =>
+        (data['operator'] == null || _person(data['operator'])) &&
+            _members(data['members']),
       'group.members_removed' ||
       _adminAdded ||
       _adminRemoved =>
@@ -365,10 +406,29 @@ final class ConversationNotice {
         _person(data['operator']) && data['newDescription'] is String,
       _ => false,
     };
-    return valid
-        ? ConversationNotice._(id as String, type, occurredAt, data)
+    if (!valid) return null;
+    final index = decoded['partIndex'];
+    final count = decoded['partCount'];
+    final part = _fragmentMembersField(type) != null &&
+            index is int &&
+            count is int &&
+            count > 1 &&
+            index >= 1 &&
+            index <= count
+        ? (index: index, count: count)
         : null;
+    return ConversationNotice._(id as String, type, occurredAt, data, part);
   }
+
+  static String? _fragmentMembersField(String type) => switch (type) {
+        'group.created' => 'initialMembers',
+        'group.members_invited' ||
+        'group.members_removed' ||
+        _adminAdded ||
+        _adminRemoved =>
+          'members',
+        _ => null,
+      };
 
   /// 仅从载荷读取名片身份，通知顺序和唯一性仍来自 SDK 消息。
   static ConversationNotice? _parseViewPhone(
@@ -467,18 +527,17 @@ final class ConversationNotice {
       _viewPhoneBusinessId => joinParts(phoneViewParts()),
       _windowShakeBusinessId =>
         '${resolve(_data['senderId'] as String?, _data['senderName'] as String)} 抖了 '
-        '${resolve(_data['targetId'] as String?, _data['targetName'] as String)} 一下',
+            '${resolve(_data['targetId'] as String?, _data['targetName'] as String)} 一下',
       'member.phone_viewed' => '${person('viewer')}查看了${person('target')}的手机号',
       'group.created' => joinParts(groupCreationParts()),
-      'group.members_invited' =>
-        '${person('operator')} 邀请 ${people('members')} 加入了群组',
+      'group.members_invited' => _data['operator'] == null
+          ? '${people('members')} 加入了群组'
+          : '${person('operator')} 邀请 ${people('members')} 加入了群组',
       'group.members_joined' => '${people('members')} 加入了群组',
       'group.member_left' => '${person('member')} 退出了群组',
       'group.members_removed' =>
         '${person('operator')} 将 ${people('members')} 移出了群组',
-      _adminAdded ||
-      _adminRemoved =>
-        joinParts(groupMemberParts()),
+      _adminAdded || _adminRemoved => joinParts(groupMemberParts()),
       _descriptionChanged => groupDescriptionText(
           descriptionOperator()!.name,
           _data['newDescription'] as String,
@@ -486,4 +545,76 @@ final class ConversationNotice {
       _ => '',
     };
   }
+}
+
+/// 按服务端片序合并同一群事件已收到的名单。
+final class _GroupNoticeParts {
+  _GroupNoticeParts(this._original);
+
+  final ConversationNotice _original;
+  final _parts = <int, (MessageInfo, ConversationNotice)>{};
+
+  void add(MessageInfo message) {
+    // 已投影的行在窗口重算时还原成各原片，避免把合并名单误当成某一片。
+    final fragments =
+        message is _GroupNoticeMessage ? message.fragments : [message];
+    for (final fragment in fragments) {
+      final notice = ConversationNotice.fromMessage(fragment);
+      final part = notice?._part;
+      if (notice == null ||
+          part == null ||
+          notice.type != _original.type ||
+          notice.occurredAt != _original.occurredAt ||
+          part.count != _original._part?.count) {
+        continue;
+      }
+      _parts.putIfAbsent(part.index, () => (fragment, notice));
+    }
+  }
+
+  MessageInfo present(MessageInfo anchor) {
+    final ordered = _parts.entries.toList()
+      ..sort((a, b) => a.key.compareTo(b.key));
+    final field = ConversationNotice._fragmentMembersField(_original.type)!;
+    final members = <String, Map>{};
+    for (final entry in ordered) {
+      final data = entry.value.$2._data;
+      for (final member in (data[field] as List).cast<Map>()) {
+        members.putIfAbsent(member['userId'] as String, () => member);
+      }
+    }
+    return _GroupNoticeMessage(
+      anchor,
+      ConversationNotice._(
+        _original.eventId,
+        _original.type,
+        _original.occurredAt,
+        {..._original._data, field: members.values.toList()},
+        _original._part,
+      ),
+      [for (final entry in ordered) entry.value.$1],
+    );
+  }
+}
+
+/// 聊天列表使用的合并行，沿用原 SDK 消息标识和内容，原分片仍供窗口重算。
+final class _GroupNoticeMessage extends MessageInfo {
+  _GroupNoticeMessage(MessageInfo anchor, this.notice, this.fragments)
+      : super(
+          msgID: anchor.msgID,
+          status: anchor.status,
+          timestamp: anchor.timestamp,
+          sequence: anchor.sequence,
+          from: anchor.from,
+          to: anchor.to,
+          isSentBySelf: anchor.isSentBySelf,
+          conversationType: anchor.conversationType,
+          messageType: anchor.messageType,
+          messagePayload: anchor.messagePayload,
+          needReadReceipt: anchor.needReadReceipt,
+          readReceiptInfo: anchor.readReceiptInfo,
+        );
+
+  final ConversationNotice notice;
+  final List<MessageInfo> fragments;
 }

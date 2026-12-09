@@ -301,8 +301,10 @@ class _ConversationItemState extends State<ConversationItem> {
     final adminNotice = notice?.isGroupAdminChange == true
         ? _adminNoticeText(context, notice!)
         : null;
+    final multipartPreview = notice?.multipartPreview;
     String replaceText = messagePreview?.content ??
         announcement?.preview ??
+        multipartPreview ??
         groupInfo?.text ??
         adminNotice ??
         (richPreview != null
@@ -323,7 +325,8 @@ class _ConversationItemState extends State<ConversationItem> {
     }
     final unreadPrefix = _unreadPrefix();
     // 通知正文自带主体时省略 IM 投递账号，抖一抖只显示一次发送人的姓名。
-    final omitSender = notice?.groupWelcomeMemberId != null ||
+    final omitSender = multipartPreview != null ||
+        notice?.groupWelcomeMemberId != null ||
         groupInfo != null ||
         notice?.isGroupAdminChange == true ||
         notice?.isWindowShake == true;

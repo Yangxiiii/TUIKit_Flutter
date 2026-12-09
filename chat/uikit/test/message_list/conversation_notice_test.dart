@@ -38,6 +38,67 @@ MessageInfo _custom(String id, String data, {MessageSenderInfo? from}) =>
     );
 
 void main() {
+  const multipartPreviews = {
+    'group.created': '创建群聊',
+    'group.members_invited': '邀请成员入群',
+    'group.members_removed': '移出群成员',
+    'group.add_manager': '添加群管理员',
+    'group.remove_manager': '移除群管理员',
+  };
+  for (final type in multipartPreviews.keys) {
+    test('$type 首片即显示，乱序补片在原行按片序更新', () {
+      final field = type == 'group.created' ? 'initialMembers' : 'members';
+      MessageInfo part(int index, String name) {
+        final data = jsonDecode(_encode(type, {
+          if (type != 'group.members_invited') 'operator': _operator,
+          if (type == 'group.created')
+            'group': {'groupId': 'group', 'nameSnapshot': '测试群'},
+          field: [
+            {'userId': 'member-$index', 'nameSnapshot': name},
+          ],
+        })) as Map<String, dynamic>;
+        final message = _custom(
+            'part-$index',
+            jsonEncode({
+              ...data,
+              'partIndex': index,
+              'partCount': 3,
+              'totalMemberCount': 3,
+            }));
+        return message
+          ..to = 'group'
+          ..conversationType = ConversationType.group;
+      }
+
+      final first = part(1, '甲');
+      final second = part(2, '乙');
+      final third = part(3, '丙');
+      expect(ConversationNotice.fromMessage(third)!.multipartPreview,
+          multipartPreviews[type]);
+      final retry = part(2, '重复')..msgID = 'retry';
+      final firstRows = ConversationNotice.visibleMessages([first]);
+      expect(firstRows, hasLength(1));
+      expect(firstRows.single.msgID, first.msgID);
+      final firstText =
+          ConversationNotice.fromMessage(firstRows.single)!.textFor('viewer');
+      expect(firstText, contains('甲'));
+      expect(firstText, isNot(contains('乙')));
+      final initial = ConversationNotice.visibleMessages([third, first]);
+      expect(initial.single.msgID, first.msgID);
+      expect(ConversationNotice.fromMessage(initial.single)!.textFor('viewer'),
+          contains('甲、丙'));
+      final rows =
+          ConversationNotice.visibleMessages([retry, second, ...initial]);
+      expect(rows, hasLength(1));
+      expect(rows.single.msgID, first.msgID);
+      final notice = ConversationNotice.fromMessage(rows.single)!;
+      expect(notice.textFor('viewer'), contains('甲、乙、丙'));
+      expect(notice.textFor('viewer'), isNot(contains('重复')));
+      expect(ConversationNotice.fromMessage(third)!.textFor('viewer'),
+          isNot(contains('甲')));
+    });
+  }
+
   testWidgets('群系统提示解析双方身份，缺少用户标识的旧通知保留快照', (tester) async {
     MessageInfo notice(String id, String data) => MessageInfo(
           msgID: id,
@@ -49,36 +110,44 @@ void main() {
         );
     final cases = [
       (
-        notice('creation', _encode('group.created', {
-          'operator': _operator,
-          'group': {'groupId': 'group', 'nameSnapshot': '群名'},
-          'initialMembers': [_member],
-        })),
+        notice(
+            'creation',
+            _encode('group.created', {
+              'operator': _operator,
+              'group': {'groupId': 'group', 'nameSnapshot': '群名'},
+              'initialMembers': [_member],
+            })),
         '管理员昵称 发起群聊，并邀请 无昵称 加入此群',
       ),
       (
-        notice('join', _encode('group.members_joined', {
-          'members': [_operator, _member],
-        })),
+        notice(
+            'join',
+            _encode('group.members_joined', {
+              'members': [_operator, _member],
+            })),
         '管理员昵称、无昵称 加入了群组',
       ),
       (
-        notice('pin', _encode('message.pinned', {
-          'operator': _operator,
-          'messageId': 'pinned',
-        })),
+        notice(
+            'pin',
+            _encode('message.pinned', {
+              'operator': _operator,
+              'messageId': 'pinned',
+            })),
         '管理员昵称 置顶了内容',
       ),
       (
-        notice('shake', jsonEncode({
-          'businessID': 'oa_window_shake',
-          'version': 1,
-          'payload': {
-            'senderId': 'u001',
-            'senderName': '旧发起人姓名',
-            'targetName': '旧对端姓名',
-          },
-        })),
+        notice(
+            'shake',
+            jsonEncode({
+              'businessID': 'oa_window_shake',
+              'version': 1,
+              'payload': {
+                'senderId': 'u001',
+                'senderName': '旧发起人姓名',
+                'targetName': '旧对端姓名',
+              },
+            })),
         '管理员昵称 抖了 旧对端姓名 一下',
       ),
       (

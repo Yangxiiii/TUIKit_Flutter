@@ -379,6 +379,7 @@ class MessageUtil {
           return localizations.messageTypeCustom;
         }
         final notice = ConversationNotice.fromMessage(messageInfo);
+        if (notice?.multipartPreview case final preview?) return preview;
         if (notice?.groupWelcomeMemberId case final memberId?) {
           // 离线时优先使用宿主账号；身份未知时只提示有成员入群。
           final scope = AppUserAvatarScope.maybeOf(context);
