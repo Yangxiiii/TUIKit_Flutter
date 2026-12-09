@@ -3204,7 +3204,7 @@ void main() {
     MessageList.clearViewportSnapshots();
     addTearDown(MessageList.clearViewportSnapshots);
     MessageInfo? pinned;
-    Widget page() => ProviderScope(
+    Widget page({bool showNetworkBanner = false}) => ProviderScope(
           child: MaterialApp(
             home: ChatPage(
               conversation: ConversationInfo(
@@ -3245,9 +3245,14 @@ void main() {
     await tester.pumpAndSettle();
     await selectAction('置顶消息');
     expect(pinned?.msgID, 'merged');
-    await tester.pumpWidget(page());
+    await tester.pumpWidget(page(showNetworkBanner: true));
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(TextButton, '测试合并记录'));
+    final network = find.bySemanticsIdentifier('tim.chat.networkStatus');
+    final pin = find.widgetWithText(TextButton, '测试合并记录');
+    expect(find.text('当前网络不可用，请检查你的网络设置'), findsOneWidget);
+    expect(tester.getBottomLeft(network).dy,
+        lessThanOrEqualTo(tester.getTopLeft(pin).dy));
+    await tester.tap(pin);
     await tester.pumpAndSettle();
     final row = tester.widget<MessageItem>(find.byType(MessageItem));
     expect(row.message.msgID, 'merged');
@@ -3262,6 +3267,12 @@ void main() {
     final sdk = _Sdk('/sticky-menu');
     sdk.messages.chronologicalHistory = [
       _Message('older', isMerged: true, groupId: 'visual'),
+              topStatusBanner: showNetworkBanner
+                  ? const AppNetworkStatusBanner(
+                      mode: AppNetworkBannerMode.offline,
+                      semanticsIdentifier: 'tim.chat.networkStatus',
+                    )
+                  : null,
     ];
     TencentImSDKPlugin.v2TIMManager = sdk;
     addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
@@ -3305,6 +3316,9 @@ void main() {
     // 菜单已经打开，授权和收回权限时都应同步更新这一行。
     await tester.pumpWidget(host(true));
     await tester.pumpAndSettle();
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    expect(network, findsNothing);
     expect(find.text('取消置顶消息'), findsOneWidget);
     await tester.pumpWidget(host(false));
     await tester.pumpAndSettle();

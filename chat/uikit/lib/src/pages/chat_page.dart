@@ -125,6 +125,9 @@ class ChatPage extends AppBaseStatefulPage {
   final Widget? Function(BuildContext, ValueChanged<MessageInfo>)?
       floatingMessageActionBuilder;
 
+  /// 固定在消息视口顶部的宿主提示，有置顶消息时排在置顶横幅上方。
+  final Widget? topStatusBanner;
+
   /// 是否显示现有会话设置入口，不改变设置页面权限。
   final bool isShowAppBarActions;
 
@@ -176,6 +179,7 @@ class ChatPage extends AppBaseStatefulPage {
     this.isShowAppBarActions = true,
     this.onOpenSettings,
   });
+    this.topStatusBanner,
 
   @override
   ConsumerState<ChatPage> createState() => _ChatPageState();
@@ -1141,18 +1145,27 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
         _buildConversation(context),
         // 聆听浮层保持原有全屏收起手势；编辑区随后绘制，优先接收编辑交互。
         const Positioned.fill(child: ListenPlaybackBar()),
-        // 快选入口不占用消息窗口高度，仅按钮和分隔线覆盖消息。
-        if (_multiSelectState?.isActive == true)
-          Positioned(top: 0, left: 0, right: 0, child: _buildSelectBelow()),
-        // 置顶横幅覆盖消息列表上部，不挤压原消息窗口和输入区。
-        if (widget.messageStickyConfig case final sticky?)
+        // 顶部提示、置顶和快选依次排列，消息视口保持原高度。
+        if (widget.topStatusBanner case final banner?)
           Positioned(
-              left: 8,
-              right: 8,
-              top: 8,
-              child: sticky.bannerBuilder(context, (target) {
-                if (mounted) setState(() => _locateMessage = target);
-              })),
+            left: 8,
+            right: 8,
+            top: 8,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                banner,
+                if (stickyBanner != null) stickyBanner,
+                if (selectBelow != null) selectBelow,
+              ],
+            ),
+          )
+        else ...[
+          if (selectBelow != null)
+            Positioned(top: 0, left: 0, right: 0, child: selectBelow),
+          if (stickyBanner != null)
+            Positioned(top: 8, left: 8, right: 8, child: stickyBanner),
+        ],
         // 编辑区独立浮在键盘上方，列表原始布局尺寸不因打开编辑而变化。
         if (_editingMessage != null)
           Positioned(
@@ -1160,6 +1173,14 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
               right: 0,
               bottom: MediaQuery.viewInsetsOf(context).bottom,
               child: MessageEditComposer(
+    final selectBelow =
+        _multiSelectState?.isActive == true ? _buildSelectBelow() : null;
+    final stickyBanner = widget.messageStickyConfig?.bannerBuilder(
+      context,
+      (target) {
+        if (mounted) setState(() => _locateMessage = target);
+      },
+    );
                 key: ValueKey(_editingMessage!.msgID),
                 text: _editingText,
                 onCancel: _cancelEditing,
