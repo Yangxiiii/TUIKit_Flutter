@@ -345,7 +345,7 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('鸿蒙群呼叫从原生快照按受邀者展示组织岗位', (tester) async {
+  testWidgets('鸿蒙群通话和多人通话仅在放大的成员画面展示组织岗位', (tester) async {
     const channel = MethodChannel('tencent_calls_uikit/harmony_presentation');
     final messenger = tester.binding.defaultBinaryMessenger;
     final members = [
@@ -356,7 +356,6 @@ void main() {
     ];
     final snapshot = <String, Object?>{
       'id': 'outgoing-group',
-      'chatGroup': true,
       'inviterId': 'self',
       'duration': 0,
       'self': members.first,
@@ -372,24 +371,60 @@ void main() {
         home: const Scaffold(body: Text('聊天页')),
       ),
     );
-    for (final video in [false, true]) {
-      snapshot['video'] = video;
+    const cases = [
+      (chatGroup: true, video: false, accepted: false),
+      (chatGroup: true, video: true, accepted: true),
+      (chatGroup: false, video: true, accepted: false),
+      (chatGroup: false, video: false, accepted: true),
+    ];
+    final firstSubtitle = find.text('研发部 I 工程师');
+    final secondSubtitle = find.text('产品部 I 产品经理');
+    final selfSubtitle = find.text('本人部门');
+    for (final scenario in cases) {
+      snapshot['chatGroup'] = scenario.chatGroup;
+      snapshot['video'] = scenario.video;
+      snapshot['accepted'] = scenario.accepted;
       await tester.pump(const Duration(milliseconds: 300));
       await tester.pump();
       expect(tester.takeException(), isNull);
-      expect(find.bySemanticsIdentifier('call.group.microphone'), findsOneWidget);
+      expect(
+        find.bySemanticsIdentifier('call.group.microphone'),
+        findsOneWidget,
+      );
       final scene = tester.widget<GroupCallScene>(find.byType(GroupCallScene));
-      expect(scene.video, video);
-      expect(find.text('本人部门'), findsNothing);
-      for (final (id, subtitle) in [('a', '研发部 I 工程师'), ('b', '产品部 I 产品经理')]) {
-        expect(
-          find.descendant(
-            of: find.bySemanticsIdentifier('call.group.member.$id'),
-            matching: find.text(subtitle),
-          ),
-          findsOneWidget,
-        );
-      }
+      expect(scene.title, scenario.chatGroup ? '群通话' : '多人通话');
+      expect(scene.video, scenario.video);
+      expect(firstSubtitle, findsNothing);
+      expect(secondSubtitle, findsNothing);
+      expect(selfSubtitle, findsNothing);
+
+      await tester.tap(find.bySemanticsIdentifier('call.group.member.a'));
+      await tester.pump();
+      expect(firstSubtitle, findsOneWidget);
+      expect(secondSubtitle, findsNothing);
+
+      await tester.tap(find.bySemanticsIdentifier('call.group.thumbnail.b'));
+      await tester.pump();
+      expect(firstSubtitle, findsNothing);
+      expect(secondSubtitle, findsOneWidget);
+
+      // 无资料成员和本人的大画面都没有任职行。
+      await tester.tap(find.bySemanticsIdentifier('call.group.thumbnail.c'));
+      await tester.pump();
+      expect(secondSubtitle, findsNothing);
+      expect(find.bySemanticsIdentifier('call.group.member.c'), findsOneWidget);
+      await tester.tap(find.bySemanticsIdentifier('call.group.thumbnail.self'));
+      await tester.pump();
+      expect(selfSubtitle, findsNothing);
+
+      await tester.tap(find.bySemanticsIdentifier('call.group.member.self'));
+      await tester.pump();
+      expect(
+        find.bySemanticsIdentifier('call.group.thumbnail.self'),
+        findsNothing,
+      );
+      expect(firstSubtitle, findsNothing);
+      expect(secondSubtitle, findsNothing);
     }
   });
 

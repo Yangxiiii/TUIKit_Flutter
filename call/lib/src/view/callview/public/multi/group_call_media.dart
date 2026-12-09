@@ -23,7 +23,7 @@ class GroupCallMedia extends StatefulWidget {
   /// 外层为每个用户持有稳定视频Key，移动画面不会创建第二路订阅。
   final Widget Function(String userId) videoBuilder;
 
-  /// 主叫等待期间由上层指定哪些成员展示组织，切换大小画面沿用相同规则。
+  /// 上层限定哪些成员的大画面可展示任职资料，宫格和缩略图不占用副标题行。
   final bool Function(String userId)? showOrganizationFor;
 
   @override
@@ -143,8 +143,6 @@ class _GroupCallMediaState extends State<GroupCallMedia> {
               width: 94,
               child: GroupCallMemberTile(
                 member: member,
-                showOrganization:
-                    widget.showOrganizationFor?.call(member.id) == true,
                 thumbnail: true,
                 selected: selected,
                 showVideo: !selected,
@@ -156,12 +154,14 @@ class _GroupCallMediaState extends State<GroupCallMedia> {
         },
       );
 
+  /// 大画面切换时按当前成员取任职资料，宫格只保留姓名和状态。
   Widget _tile(GroupCallMember member,
           {VoidCallback? onTap, bool mainView = false}) =>
       GroupCallMemberTile(
         key: ValueKey(member.id),
         member: member,
-        showOrganization: widget.showOrganizationFor?.call(member.id) == true,
+        showOrganization:
+            mainView && widget.showOrganizationFor?.call(member.id) == true,
         mainView: mainView,
         video: widget.videoBuilder(member.id),
         // 未加入的被叫也可查看大图；全员未接时的主叫卡仅用于展示结果。

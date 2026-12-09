@@ -232,10 +232,6 @@ class _HarmonyGroupCallViewState extends State<HarmonyGroupCallView> {
       incoming: widget.incoming,
       ended: widget.unanswered,
       onManage: widget.onManage,
-      showMemberOrganizations:
-          !widget.unanswered &&
-          !widget.accepted &&
-          widget.group.inviterId == widget.selfId,
       video: widget.video,
       // 视频场次保留预置画面；语音场次只在已接通成员实际开镜头后挂载画面。
       videoBuilder: (id) =>

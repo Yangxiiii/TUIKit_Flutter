@@ -39,7 +39,7 @@ class GroupCallMemberTile extends StatelessWidget {
   /// 大画面的同人缩略卡只绘头像，避免争抢同一原生纹理。
   final bool showVideo;
 
-  /// 主叫等待时，当前成员有真实组织资料才追加一行副标题。
+  /// 大画面可在姓名下加一行任职资料，空资料不占位。
   final bool showOrganization;
 
   @override

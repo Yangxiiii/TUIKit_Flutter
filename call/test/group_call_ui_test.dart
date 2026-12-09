@@ -701,10 +701,17 @@ void main() {
     final invitee = find.bySemanticsIdentifier('call.group.member.user1');
     final name = find.descendant(of: invitee, matching: find.text('测试成员1'));
     final subtitle = find.descendant(of: invitee, matching: find.text('开发部'));
-    expect(find.text('开发部'), findsNWidgets(6));
+    expect(name, findsOneWidget);
+    expect(find.text('开发部'), findsNothing);
+    await tester.tap(invitee);
+    await tester.pump();
+    expect(find.text('开发部'), findsOneWidget);
     expect(tester.getTopLeft(subtitle).dy,
         greaterThanOrEqualTo(tester.getBottomLeft(name).dy));
     expect(tester.widget<Text>(subtitle).style?.color, const Color(0xFFAEAEB2));
+    await tester.tap(invitee);
+    await tester.pump();
+    expect(find.text('开发部'), findsNothing);
     expect(find.text('已拒绝'), findsNothing);
     expect(find.bySemanticsIdentifier('call.group.member.user4'), findsNothing);
     expect(find.bySemanticsIdentifier('call.group.member.user5'), findsNothing);
@@ -715,8 +722,12 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
     expect(find.text('开发部'), findsNothing);
-    expect(find.bySemanticsIdentifier('call.group.thumbnail.user1'),
-        findsOneWidget);
+    final thumbnail = find.bySemanticsIdentifier('call.group.thumbnail.user1');
+    expect(thumbnail, findsOneWidget);
+    await tester.tap(thumbnail);
+    await tester.pump();
+    expect(subtitle, findsOneWidget);
+    expect(find.text('开发部'), findsOneWidget);
     expect(find.text('摄像头已开'), findsOneWidget);
     expect(find.text('麦克风已关'), findsOneWidget);
     final flip = tester

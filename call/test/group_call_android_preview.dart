@@ -128,7 +128,6 @@ class _PreviewPageState extends State<_PreviewPage> {
           selfId: 'self',
           incoming: incoming,
           ended: ended,
-          showMemberOrganizations: _preview == _Preview.nineWaiting,
           video: !incoming,
           initialFocusedId: focused ? 'self' : null,
           videoBuilder: (id) => _offlineVideo(members, id),

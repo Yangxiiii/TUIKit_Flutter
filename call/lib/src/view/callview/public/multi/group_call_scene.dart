@@ -21,7 +21,6 @@ class GroupCallScene extends StatelessWidget {
       required this.video,
       required this.controls,
       required this.videoBuilder,
-      this.showMemberOrganizations = false,
       this.initialFocusedId,
       this.onManage});
 
@@ -45,9 +44,6 @@ class GroupCallScene extends StatelessWidget {
 
   /// 已结束场次继续展示历史邀请结果，供用户查看本次呼叫结果。
   final bool ended;
-
-  /// 主叫等待接听时在受邀成员姓名下展示组织岗位。
-  final bool showMemberOrganizations;
 
   /// 邀请显示语音或视频类型。
   final bool video;
@@ -110,9 +106,9 @@ class GroupCallScene extends StatelessWidget {
                             initialFocusedId: initialFocusedId,
                             members: visibleMembers,
                             videoBuilder: videoBuilder,
-                            showOrganizationFor: showMemberOrganizations
-                                ? (id) => id != selfId
-                                : null))),
+                            // 任职资料仅供当前通话中其他成员的大画面使用。
+                            showOrganizationFor:
+                                ended ? null : (id) => id != selfId))),
             // 操作区随通话阶段切换，成员退出后仍维持底部操作位置。
             Padding(
                 padding: EdgeInsets.only(top: 12, bottom: incoming ? 50 : 16),
