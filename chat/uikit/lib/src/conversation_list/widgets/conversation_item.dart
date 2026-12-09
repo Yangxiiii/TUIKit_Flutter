@@ -29,6 +29,9 @@ class ConversationItem extends StatefulWidget {
   /// 宿主显示会话提醒时直接展示末条消息，默认保留有效草稿的优先级。
   final bool preferLastMessage;
 
+  /// 宿主在摘要外展示提及时可关闭文字前缀，摘要仍按原规则选取发送者。
+  final bool showMentionPrefix;
+
   /// 宿主提供群通话摘要及发起人，仍由列表统一处理草稿、提及和省略。
   final ({String sender, String content})? Function(MessageInfo message)?
       groupCallPreview;
@@ -70,6 +73,7 @@ class ConversationItem extends StatefulWidget {
     this.backgroundColor,
     this.contentBuilder,
     this.preferLastMessage = false,
+    this.showMentionPrefix = true,
     this.groupCallPreview,
     this.messagePreviewBuilder,
     this.groupSenderNameBuilder,
@@ -186,7 +190,7 @@ class _ConversationItemState extends State<ConversationItem> {
 
   /// 按宿主的会话提醒和草稿优先级选择当前摘要。
   Widget _buildSubtitle(BuildContext context, SemanticColorScheme colorsTheme) {
-    // 提醒只提供前缀，正文和发送者来自当前会话的末条消息。
+    // 宿主提醒需要显示当前末条消息时，暂时让草稿让出摘要位置。
     if (widget.preferLastMessage) {
       return _buildLastMessageSubtitle(context, colorsTheme);
     }
@@ -208,7 +212,7 @@ class _ConversationItemState extends State<ConversationItem> {
       // 草稿和末条消息共用换行规则，CRLF不会产生两个空格。
       final singleLineDraft = singleLineConversationPreview(localizedDraft);
 
-      // 复用业务精确计数，草稿和@提醒仍由原有摘要解析处理。
+      // 草稿复用精确未读计数，提及前缀由宿主布局决定。
       final unreadPrefix = _unreadPrefix();
       final draftIndicator = widget.draftIndicator;
       final style = _subtitleStyle.copyWith(
@@ -220,7 +224,8 @@ class _ConversationItemState extends State<ConversationItem> {
         overflow: TextOverflow.ellipsis,
         text: TextSpan(
           children: [
-            ..._mentionSpans(context, _buildAtMentionPrefix()),
+            if (widget.showMentionPrefix)
+              ..._mentionSpans(context, _buildAtMentionPrefix()),
             if (unreadPrefix.isNotEmpty)
               TextSpan(
                 text: unreadPrefix,
@@ -365,14 +370,16 @@ class _ConversationItemState extends State<ConversationItem> {
         ? '$senderName：'
         : '';
 
-    // 富文本与提醒前缀合并到同一个文字段落，统一按剩余宽度省略。
-    if (atPrefix.isNotEmpty || richPreview != null) {
+    // 提及移到摘要外时，只有富文本仍需要按多个文字片段布局。
+    final showMentionPrefix = widget.showMentionPrefix && atPrefix.isNotEmpty;
+    if (showMentionPrefix || richPreview != null) {
       return RichText(
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         text: TextSpan(
           children: [
-            ..._mentionSpans(context, atPrefix.trimRight()),
+            if (showMentionPrefix)
+              ..._mentionSpans(context, atPrefix.trimRight()),
             if (unreadPrefix.isNotEmpty)
               TextSpan(
                 text: unreadPrefix,
