@@ -395,7 +395,7 @@ void main() {
         GroupCallRecordMessage.visibleMessages([ordinary], 'peer'), [ordinary]);
   });
 
-  testWidgets('两人临时多人记录仍禁止单聊回拨，旧群广播不向未邀请者显示', (tester) async {
+  testWidgets('两人临时多人记录保留多人身份，旧群广播不向未邀请者显示', (tester) async {
     late BuildContext context;
     await tester.pumpWidget(MaterialApp(home: Builder(builder: (value) {
       context = value;
@@ -659,28 +659,35 @@ void main() {
 
   testWidgets('群个人结果复用左右气泡，不变成系统提示也不误拨单人', (tester) async {
     var dialed = 0;
+    final pickerTypes = <CallMediaType?>[];
     final accepted = ValueNotifier<String?>('current');
     addTearDown(accepted.dispose);
-    await tester.pumpWidget(MaterialApp(
-      theme: AppThemeFactory.create(
-          const AppNormalColorScheme(), Brightness.light),
-      home: Scaffold(
+    for (final allowCallActions in [false, true]) {
+      await tester.pumpWidget(MaterialApp(
+        theme: AppThemeFactory.create(
+            const AppNormalColorScheme(), Brightness.light),
+        home: Scaffold(
           body: CallMessageWidget(
-        message:
-            _message('group-own', 'peer', group: 'group', attemptId: 'current'),
-        viewerId: 'peer',
-        isSelf: false,
-        maxWidth: 390,
-        config: ChatMessageListConfig(acceptedCallAttempt: accepted),
-        onCallMessageClick: (_, __) {
-          dialed++;
-        },
-      )),
-    ));
-    expect(find.text('通话时长 00:12'), findsOneWidget);
-    expect(find.byType(TextMessageWidget), findsOneWidget);
-    expect(find.byType(SystemMessageWidget), findsNothing);
-    await tester.tap(find.bySemanticsIdentifier('tim.message.call.group-own'));
-    expect(dialed, 0);
+            message: _message('group-own', 'peer',
+                group: 'group', attemptId: 'current'),
+            viewerId: 'peer',
+            isSelf: false,
+            maxWidth: 390,
+            allowCallActions: allowCallActions,
+            config: ChatMessageListConfig(
+              acceptedCallAttempt: accepted,
+              onGroupCallBubbleTap: (_, media) => pickerTypes.add(media),
+            ),
+            onCallMessageClick: (_, __) => dialed++,
+          ),
+        ),
+      ));
+      expect(find.text('通话时长 00:12'), findsOneWidget);
+      expect(find.byType(TextMessageWidget), findsOneWidget);
+      expect(find.byType(SystemMessageWidget), findsNothing);
+      await tester.tap(find.bySemanticsIdentifier('tim.message.call.group-own'));
+      expect(dialed, 0);
+      expect(pickerTypes, allowCallActions ? [CallMediaType.video] : isEmpty);
+    }
   });
 }

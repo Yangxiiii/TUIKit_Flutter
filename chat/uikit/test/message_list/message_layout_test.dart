@@ -89,7 +89,7 @@ void main() {
           Completer<V2TimValueCallback<List<V2TimMessage>>>();
       final windowMessages = <MessageInfo>[];
       MultiSelectState? selection;
-      var redials = 0;
+      final redials = <(String, bool)>[];
       await tester.pumpWidget(MaterialApp(
         home: AppUserAvatarScope(
           accountId: 'me',
@@ -105,7 +105,7 @@ void main() {
                 ),
                 onMessagesChanged: windowMessages.addAll,
                 onMultiSelectStateChanged: (value) => selection = value,
-                onCallMessageClick: (_, __) => redials++,
+                onCallMessageClick: (peer, video) => redials.add((peer, video)),
               ),
             ]),
           ),
@@ -178,8 +178,12 @@ void main() {
       expect(find.byType(MessageCheckbox).hitTestable(), findsNWidgets(2));
       await tester.tap(bubble);
       expect(selection!.selectedCount, 0);
+      expect(redials, isEmpty);
       selection!.onCancel();
       await tester.pumpAndSettle();
+      await tester.tap(bubble);
+      expect(redials, [('history_visual', video)]);
+      redials.clear();
       if (!caller && video) {
         // 通话仍在另一设备继续，本机只有接听回调，没有接通或挂断消息。
         device.value = CallMessageDeviceState(
@@ -207,8 +211,12 @@ void main() {
         await tester.pumpAndSettle();
         expect(accepted, findsOneWidget);
         expectAligned(accepted, 'history-31');
+        await tester.tap(accepted);
+        expect(redials, isEmpty);
         selection!.onCancel();
         await tester.pumpAndSettle();
+        await tester.tap(accepted);
+        expect(redials, [('history_visual', true)]);
 
         sdk.messages.listener!.onRecvNewMessage(_Message(
           'history-35',
@@ -255,7 +263,7 @@ void main() {
             contains('history-35'));
         final call = messageBubble('history-35');
         await tester.tap(call);
-        expect(redials, 1);
+        expect(redials, [('history_visual', false)]);
         tester
             .widget<MessageItem>(item('history-31'))
             .onEnterMultiSelectMode!();
@@ -269,7 +277,7 @@ void main() {
         await tester.tap(call);
         await tester.pumpAndSettle();
         expect(selection!.selectedCount, 1);
-        expect(redials, 1);
+        expect(redials, [('history_visual', false)]);
         selection!.onCancel();
         await tester.pumpAndSettle();
       }

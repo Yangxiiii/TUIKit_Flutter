@@ -580,8 +580,9 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
         onAsrBubbleLongPress: onAsrBubbleLongPress,
         translationDisplayManager: translationDisplayManager,
         onTranslationBubbleLongPress: onTranslationBubbleLongPress,
-        // 多选点通话气泡时由消息行切换勾选，退出后恢复回拨。
-        onCallMessageClick: isMultiSelectMode ? null : onCallMessageClick,
+        // 多选点通话气泡时由消息行切换勾选，退出后恢复呼叫入口。
+        allowCallActions: !isMultiSelectMode,
+        onCallMessageClick: onCallMessageClick,
         onQuotePreviewTap: onQuotePreviewTap,
         replyQuote: replyQuote,
         mergedMediaMessages: mergedMediaMessages,

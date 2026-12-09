@@ -38,7 +38,7 @@ void main() {
     final accepted = ValueNotifier<String?>(null);
     addTearDown(accepted.dispose);
     for (final viewer in ['caller', 'callee', 'other']) {
-      var tapped = 0;
+      final tapped = <CallMediaType?>[];
       accepted.value = 'previous';
       await tester.pumpWidget(MaterialApp(
         theme: AppThemeFactory.create(
@@ -49,7 +49,7 @@ void main() {
           maxWidth: 390,
           config: ChatMessageListConfig(
             acceptedCallAttempt: accepted,
-            onGroupCallBubbleTap: (_) => tapped++,
+            onGroupCallBubbleTap: (_, media) => tapped.add(media),
           ),
           viewerId: viewer,
         ),
@@ -66,13 +66,13 @@ void main() {
       expect(find.text('发起通话'), expected);
       if (viewer != 'other') {
         await tester.tap(find.bySemanticsIdentifier('tim.message.call.start'));
-        expect(tapped, 1);
+        expect(tapped, [CallMediaType.video]);
       }
     }
   });
 
-  testWidgets('多人记录不能误回拨单一收发方', (tester) async {
-    var callbacks = 0;
+  testWidgets('单聊的临时多人记录只回拨当前会话对端', (tester) async {
+    final calls = <(String, bool)>[];
     final message = MessageInfo(
       msgID: 'multi',
       from: MessageSenderInfo(userID: 'peer'),
@@ -86,20 +86,94 @@ void main() {
         'data': jsonEncode({'businessID': 'av_call', 'call_type': 1}),
       })),
     );
-    await tester.pumpWidget(MaterialApp(
-      theme: AppThemeFactory.create(
-          const AppNormalColorScheme(), Brightness.light),
-      home: CallMessageWidget(
+    for (final peer in [null, 'current-peer']) {
+      await tester.pumpWidget(MaterialApp(
+        theme: AppThemeFactory.create(
+            const AppNormalColorScheme(), Brightness.light),
+        home: CallMessageWidget(
           message: message,
           isSelf: false,
           maxWidth: 390,
           config: const ChatMessageListConfig(),
-          onCallMessageClick: (_, __) {
-            callbacks++;
+          directPeerId: peer,
+          onCallMessageClick: (user, video) => calls.add((user, video)),
+        ),
+      ));
+      await tester.tap(find.bySemanticsIdentifier('tim.message.call.multi'));
+      expect(calls, peer == null ? isEmpty : [('current-peer', false)]);
+    }
+  });
+
+  testWidgets('单聊各通话状态按原媒体回拨，缺失媒体时提示', (tester) async {
+    for (final (action, detail, label) in [
+      (1, {'data': {'cmd': 'videoCall'}}, '发起通话'),
+      (2, <String, Object?>{}, '对方已取消'),
+      (3, <String, Object?>{}, '已接听'),
+      (4, <String, Object?>{}, '已拒绝'),
+      (4, {'line_busy': ''}, '未接听'),
+      (5, <String, Object?>{}, '未接听'),
+    ]) {
+      final calls = <(String, bool)>[];
+      final message = MessageInfo(
+        msgID: 'status',
+        from: MessageSenderInfo(userID: 'caller'),
+        to: 'self',
+        messageType: MessageType.custom,
+        messagePayload: CustomMessagePayload(
+          customData: jsonEncode({
+            'actionType': action,
+            'data': {'businessID': 'rtc_call', 'call_type': 2, ...detail},
           }),
+        ),
+      );
+      await tester.pumpWidget(MaterialApp(
+        theme: AppThemeFactory.create(
+            const AppNormalColorScheme(), Brightness.light),
+        home: CallMessageWidget(
+          message: message,
+          isSelf: false,
+          maxWidth: 390,
+          viewerId: 'self',
+          directPeerId: 'caller',
+          config: const ChatMessageListConfig(),
+          onCallMessageClick: (user, video) => calls.add((user, video)),
+        ),
+      ));
+      expect(find.text(label), findsOneWidget);
+      await tester.tap(find.bySemanticsIdentifier('tim.message.call.status'));
+      expect(calls, [('caller', true)]);
+    }
+
+    final unknown = MessageInfo(
+      msgID: 'unknown-media',
+      from: MessageSenderInfo(userID: 'caller'),
+      to: 'self',
+      messageType: MessageType.custom,
+      messagePayload: CustomMessagePayload(
+        customData: jsonEncode({
+          'actionType': 2,
+          'data': {'businessID': 'av_call'},
+        }),
+      ),
+    );
+    await tester.pumpWidget(MaterialApp(
+      theme:
+          AppThemeFactory.create(const AppNormalColorScheme(), Brightness.light),
+      home: CallMessageWidget(
+        message: unknown,
+        isSelf: false,
+        maxWidth: 390,
+        viewerId: 'self',
+        directPeerId: 'caller',
+        config: const ChatMessageListConfig(),
+        onCallMessageClick: (_, __) => fail('缺少媒体时不应猜测类型并呼叫'),
+      ),
     ));
-    await tester.tap(find.bySemanticsIdentifier('tim.message.call.multi'));
-    expect(callbacks, 0);
+    await tester
+        .tap(find.bySemanticsIdentifier('tim.message.call.unknown-media'));
+    await tester.pump();
+    expect(find.text('无法识别这条通话记录的类型'), findsOneWidget);
+    await tester.pumpAndSettle(const Duration(seconds: 3));
   });
   testWidgets('语音和视频记录复用普通气泡，离线消息仍按原媒体回拨', (tester) async {
     for (final self in [false, true]) {

@@ -1010,8 +1010,10 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
                         displayName: displayName,
                       );
                     },
-              // 旧通话记录与输入区共用通话入口配置，隐藏入口时不能从气泡回拨。
+              // 选历史消息时只操作消息，单聊输入区开放通话才允许气泡回拨。
               onCallMessageClick: widget.offlineMessages == null &&
+                      widget.historySelection == null &&
+                      widget.conversation.type == ConversationType.c2c &&
                       widget.showMessageInput &&
                       (widget.messageInputConfig.isShowAudioCall ||
                           widget.messageInputConfig.isShowVideoCall)

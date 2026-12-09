@@ -240,6 +240,9 @@ class MessageBubble extends StatefulWidget {
   //
   // 在C2C对话中点击通话消息时的回调
   final void Function(String userID, bool isVideoCall)? onCallMessageClick;
+
+  /// 多选期间由外部消息行处理点击，单聊和群聊通话操作同时禁用。
+  final bool allowCallActions;
   // Callback when quote preview is tapped (for navigation to quoted message)
   //
   // 点击引用预览时的回调（用于导航到被引用的消息）
@@ -279,6 +282,7 @@ class MessageBubble extends StatefulWidget {
     this.onAsrBubbleLongPress,
     this.translationDisplayManager,
     this.onTranslationBubbleLongPress,
+    this.allowCallActions = true,
     this.onCallMessageClick,
     this.onQuotePreviewTap,
     this.replyQuote,
@@ -632,6 +636,10 @@ class _MessageBubbleState extends State<MessageBubble> {
                 quoteInfo != null ? (child) => child : bodyBackground,
             isInMergedDetailView: widget.isInMergedDetailView,
             config: widget.config,
+            allowCallActions: widget.allowCallActions,
+            directPeerId: widget.conversationID.startsWith('c2c_')
+                ? widget.conversationID.substring(4)
+                : null,
             onCallMessageClick: widget.onCallMessageClick,
           );
         } else {

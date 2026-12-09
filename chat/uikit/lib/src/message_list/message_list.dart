@@ -2406,7 +2406,7 @@ class _MessageListState extends State<MessageList>
     );
   }
 
-  /// 正式消息未到达时，沿用原发起位置和当前多选列展示只读气泡。
+  /// 正式消息未到达时，沿用原发起位置和当前多选列展示通话状态。
   ({Widget row, int index, bool before})? _buildDirectCallPreview(
       DirectCallPreview? preview) {
     final ringing = preview?.call;
@@ -2463,6 +2463,7 @@ class _MessageListState extends State<MessageList>
       isSentBySelf: ringing.isCaller,
     );
     final maxWidth = MediaQuery.sizeOf(context).width - 32;
+    final redial = _isMultiSelectMode ? null : widget.onCallMessageClick;
     final row = MessageItem(
       message: message,
       conversationID: widget.conversationID,
@@ -2481,6 +2482,9 @@ class _MessageListState extends State<MessageList>
           isSelf: ringing.isCaller,
           maxWidth: maxWidth,
           config: widget.config,
+          onTap: redial == null
+              ? null
+              : () => redial(ringing.peerId, ringing.isVideo),
           contentBuilder: (style) => Row(
             mainAxisSize: MainAxisSize.min,
             textDirection: ringing.isCaller

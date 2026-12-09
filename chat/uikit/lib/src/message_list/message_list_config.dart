@@ -121,8 +121,8 @@ abstract class MessageListConfigProtocol {
   /// 当前设备的通话接听事实，供跨设备状态和中途参会记录刷新正文。
   ValueListenable<CallMessageDeviceState>? get callMessageDeviceState;
 
-  /// 点击已校验的群通话气泡时打开原群的媒体选择。
-  void Function(BuildContext)? get onGroupCallBubbleTap;
+  /// 点击已校验的群通话气泡时传递原媒体类型；旧记录缺少媒体时传空值。
+  void Function(BuildContext, CallMediaType?)? get onGroupCallBubbleTap;
 
   /// 宿主提供的视频播放图标；缺省时使用 UIKit 字体图标。
   ImageProvider? get videoPlayIcon;
@@ -317,9 +317,9 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   @override
   final ValueListenable<CallMessageDeviceState>? callMessageDeviceState;
 
-  /// 旧消息详情没有宿主入口时保持只读。
+  /// 宿主使用气泡的媒体类型打开群选人；未配置回调时气泡只展示状态。
   @override
-  final void Function(BuildContext)? onGroupCallBubbleTap;
+  final void Function(BuildContext, CallMediaType?)? onGroupCallBubbleTap;
   @override
   final ImageProvider? videoPlayIcon;
   @override

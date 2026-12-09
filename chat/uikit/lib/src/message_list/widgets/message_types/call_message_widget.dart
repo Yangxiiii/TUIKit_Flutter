@@ -7,7 +7,7 @@ import 'package:tencent_chat_uikit/src/message_list/utils/calling_message_data_p
 import 'system_message_widget.dart';
 import 'text_message_widget.dart';
 
-/// 用气泡展示群通话发起和个人通话记录，单聊旧记录可按原媒体类型回拨。
+/// 展示通话记录，按原媒体类型回拨单聊或交给宿主打开群选人页。
 class CallMessageWidget extends StatelessWidget {
   const CallMessageWidget({
     super.key,
@@ -19,11 +19,13 @@ class CallMessageWidget extends StatelessWidget {
     this.backgroundBuilder,
     this.onResendTap,
     this.isInMergedDetailView = false,
+    this.allowCallActions = true,
+    this.directPeerId,
     this.onCallMessageClick,
     this.viewerId,
   });
 
-  /// 已有通话记录，回拨时从公开收发方字段读取对端。
+  /// 已有通话记录，当前会话缺省时只允许从普通单聊收发方解析对端。
   final MessageInfo message;
 
   /// 展示方向由外层提供，可与通话信令的实际发送方不同。
@@ -47,6 +49,12 @@ class CallMessageWidget extends StatelessWidget {
   /// 合并详情中使用只读消息展示配置。
   final bool isInMergedDetailView;
 
+  /// 消息多选时关闭回拨和群选人，点击由外部消息行处理。
+  final bool allowCallActions;
+
+  /// 当前单聊的对端账号，临时多人记录需要此身份才能直接呼叫。
+  final String? directPeerId;
+
   /// 点击单聊记录时传递对端用户标识及原媒体类型，缺省时仅展示记录。
   final void Function(String userID, bool isVideoCall)? onCallMessageClick;
 
@@ -61,25 +69,36 @@ class CallMessageWidget extends StatelessWidget {
       return Container();
     }
 
-    // 腾讯原生群提示沿用系统样式，业务发起与个人结果使用普通气泡。
     final group = provider.participantType == CallParticipantType.group;
+    final media = switch (provider.streamMediaType) {
+      CallStreamMediaType.audio => CallMediaType.audio,
+      CallStreamMediaType.video => CallMediaType.video,
+      CallStreamMediaType.unknown => null,
+    };
+    final onTap = _callAction(context, provider, media);
+    final identifier = 'tim.message.call.${message.msgID}';
+    // 腾讯原生群提示沿用系统样式，业务发起与个人结果使用普通气泡。
     if (group && provider.personalRecord == null && !provider.isCallStart) {
-      return SystemMessageWidget(customContent: provider.content);
+      return Semantics(
+        identifier: identifier,
+        child: InkWell(
+          onTap: onTap,
+          child: SystemMessageWidget(customContent: provider.content),
+        ),
+      );
     }
 
-    final isVideo = provider.streamMediaType == CallStreamMediaType.video;
+    final isVideo = media == CallMediaType.video;
     final invitationEnded = const [
       CallProtocolType.cancel,
       CallProtocolType.reject,
       CallProtocolType.timeout,
       CallProtocolType.lineBusy
     ].contains(provider.protocolType);
-    final openGroupCall = config.onGroupCallBubbleTap;
-    final redial = onCallMessageClick;
     final accepted = config.acceptedCallAttempt;
     final device = config.callMessageDeviceState;
     return Semantics(
-      identifier: 'tim.message.call.${message.msgID}',
+      identifier: identifier,
       child: TextMessageWidget(
         message: message,
         isSelf: isSelf,
@@ -89,16 +108,7 @@ class CallMessageWidget extends StatelessWidget {
         backgroundBuilder: backgroundBuilder,
         onResendTap: onResendTap,
         isInMergedDetailView: isInMergedDetailView,
-        onTap: group
-            ? (openGroupCall == null ? null : () => openGroupCall(context))
-            : provider.isTemporaryMultiParty || redial == null
-                ? null
-                : () {
-                    // 单聊旧记录继续向实际对端回拨。
-                    final userId =
-                        message.isSentBySelf ? message.to : message.from.userID;
-                    if (userId.isNotEmpty) redial(userId, isVideo);
-                  },
+        onTap: onTap,
         contentBuilder: (style) => Row(
           mainAxisSize: MainAxisSize.min,
           textDirection:
@@ -131,5 +141,32 @@ class CallMessageWidget extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  /// 只在会话允许操作时路由通话；临时多人气泡以当前单聊对端为准。
+  VoidCallback? _callAction(BuildContext context,
+      CallingMessageDataProvider provider, CallMediaType? mediaType) {
+    if (!allowCallActions || isInMergedDetailView) return null;
+    if (provider.participantType == CallParticipantType.group) {
+      final open = config.onGroupCallBubbleTap;
+      return open == null ? null : () => open(context, mediaType);
+    }
+
+    final redial = onCallMessageClick;
+    if (redial == null ||
+        (provider.isTemporaryMultiParty && directPeerId == null)) {
+      return null;
+    }
+    final peerId = directPeerId ??
+        (message.isSentBySelf ? message.to : message.from.userID);
+    if (peerId.isEmpty) return null;
+    return () {
+      // 旧记录缺少媒体时不能把视频误拨成语音。
+      if (mediaType == null) {
+        AppToast.show('无法识别这条通话记录的类型', context: context);
+        return;
+      }
+      redial(peerId, mediaType == CallMediaType.video);
+    };
   }
 }
