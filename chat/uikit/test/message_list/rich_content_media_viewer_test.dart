@@ -188,8 +188,6 @@ void main() {
     await tester.tap(
         find.bySemanticsIdentifier('tim.rich.rich.video.${second.hashCode}'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byIcon(Icons.download).hitTestable());
-    await tester.pumpAndSettle();
     expect(requested, [second]);
     expect(find.text('视频下载失败，请重试'), findsOneWidget);
     Toast.hide();
@@ -304,7 +302,8 @@ void main() {
     );
     final before = tester.getRect(picture);
     final left = await tester.startGesture(before.center - const Offset(40, 0));
-    final right = await tester.startGesture(before.center + const Offset(40, 0));
+    final right =
+        await tester.startGesture(before.center + const Offset(40, 0));
     await left.moveBy(const Offset(-8, 0));
     await tester.pump();
     expect(tester.getRect(picture).width, greaterThan(before.width * 1.04));
@@ -345,7 +344,8 @@ void main() {
       await left.moveBy(const Offset(-20, 0));
       await tester.pumpAndSettle();
       expect(tester.getRect(picture).width, greaterThan(before.width * 1.25));
-      final controller = tester.widget<PageView>(find.byType(PageView)).controller;
+      final controller =
+          tester.widget<PageView>(find.byType(PageView)).controller;
       expect(controller!.page, controller.initialPage.toDouble());
       await left.up();
       await right.up();
@@ -428,7 +428,7 @@ void main() {
     semantics.dispose();
   });
 
-  testWidgets('点击富文本视频进入同一预览器，下载成功交给单独视频消息的播放器', (tester) async {
+  testWidgets('点击富文本视频自动下载，成功后交给同一预览器播放', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.linux;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
     final directory = Directory.systemTemp.createTempSync('rich-video-test-');
@@ -446,16 +446,16 @@ void main() {
     });
     await tester.tap(
         find.bySemanticsIdentifier('tim.rich.rich.video.${video.hashCode}'));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
     expect(
         tester
             .widget<ImageViewerWidget>(find.byType(ImageViewerWidget))
             .initialIndex,
         1);
     expect(find.text('rich:2:1'), findsOneWidget);
-    await tester.tap(find.byIcon(Icons.download));
-    await tester.pump();
     expect(find.byType(AppVideoLoadingIndicator), findsOneWidget);
+    expect(find.byIcon(Icons.download), findsNothing);
     expect((requested!.url, requested!.name, requested!.size),
         (video, 'movie.mp4', 123));
     pending.complete(local.path);
@@ -464,6 +464,8 @@ void main() {
         tester.widget<VideoPlayerWidget>(find.byType(VideoPlayerWidget));
     expect(player.video.localPath, local.path);
     expect(player.video.snapshotUrl, cover);
+    expect(player.autoPlay, isTrue);
+    expect(player.isActive, isTrue);
     await tester.drag(find.byType(PageView), const Offset(550, 0));
     await tester.pumpAndSettle();
     expect(find.text('rich:1:0'), findsOneWidget);
@@ -504,6 +506,122 @@ void main() {
     expect(find.byIcon(Icons.download), findsNothing);
     expect(downloads, 0);
   }, variant: const TargetPlatformVariant({TargetPlatform.linux}));
+
+  testWidgets('普通视频切页只准备可见项，迟到视频不播放且返回时复用', (tester) async {
+    final directory = Directory.systemTemp.createTempSync('sdk-video-preview-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final firstFile = File('${directory.path}/first.mp4')
+      ..writeAsBytesSync([1]);
+    final secondFile = File('${directory.path}/second.mp4')
+      ..writeAsBytesSync([2]);
+    final pending = <String, void Function(dynamic)>{};
+    final requests = <String>[];
+    await tester.pumpWidget(MaterialApp(
+      home: ImageViewerWidget(
+        imageElements: const [
+          ImageElement(type: 1, imagePath: '', mediaId: 'sdk-first'),
+          ImageElement(type: 1, imagePath: '', mediaId: 'sdk-second'),
+        ],
+        onEventTriggered: (event, complete) {
+          if (event['event'] != 'onDownloadVideo') {
+            complete(null);
+            return;
+          }
+          final id = (event['param'] as Map)['mediaId'] as String;
+          requests.add(id);
+          pending[id] = complete;
+        },
+      ),
+    ));
+    await tester.pump();
+    expect(requests, ['sdk-first']);
+    await tester.drag(find.byType(PageView), const Offset(-700, 0));
+    // 加载动画会持续转动，只推进翻页动画，不等待全局空闲。
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+    expect(requests, ['sdk-first', 'sdk-second']);
+    pending['sdk-first']!([firstFile.path]);
+    await tester.pump();
+    final activePlayer = find.byWidgetPredicate(
+        (widget) => widget is VideoPlayerWidget && widget.isActive);
+    expect(activePlayer, findsNothing);
+    pending['sdk-second']!([secondFile.path]);
+    await tester.pumpAndSettle();
+    expect(tester.widget<VideoPlayerWidget>(activePlayer).video.localPath,
+        secondFile.path);
+
+    await tester.drag(find.byType(PageView), const Offset(700, 0));
+    await tester.pumpAndSettle();
+    expect(tester.widget<VideoPlayerWidget>(activePlayer).video.localPath,
+        firstFile.path);
+    expect(requests, ['sdk-first', 'sdk-second']);
+  }, variant: const TargetPlatformVariant({TargetPlatform.linux}));
+
+  for (final compact in [false, true]) {
+    testWidgets('视频封面和播放器共用随屏幕变化的画面区（紧凑控件 $compact）', (tester) async {
+      final directory = Directory.systemTemp.createTempSync('video-viewport-');
+      addTearDown(() => directory.deleteSync(recursive: true));
+      final local = File('${directory.path}/video.mp4')..writeAsBytesSync([1]);
+      final image = (await tester
+          .runAsync(() => createTestImage(width: 90, height: 160)))!;
+      final cache = PaintingBinding.instance.imageCache;
+      addTearDown(cache.clear);
+      cache.putIfAbsent(
+        const CachedNetworkImageProvider(cover),
+        () => OneFrameImageStreamCompleter(
+          Future.value(ImageInfo(image: image)),
+        ),
+      );
+      late void Function(dynamic) download;
+      const toolbar = ValueKey('video-toolbar');
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.padding = const FakeViewPadding(top: 48, bottom: 34);
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(MaterialApp(
+        home: ImageViewerWidget(
+          reserveActionBar: compact,
+          imageElements: const [
+            ImageElement(type: 1, imagePath: cover, mediaId: 'viewport'),
+          ],
+          onEventTriggered: (_, complete) => download = complete,
+          actionBarBuilder: (_, __) =>
+              const SizedBox(key: toolbar, height: 36, width: 130),
+        ),
+      ));
+      await tester.pump();
+      final thumbnail = find.byWidgetPredicate((widget) =>
+          widget is Image &&
+          widget.image == const CachedNetworkImageProvider(cover));
+      final portrait = tester.getRect(thumbnail);
+      expect(portrait, const Rect.fromLTWH(0, 0, 390, 844));
+      expect(tester.widget<Image>(thumbnail).fit, BoxFit.cover);
+      download([local.path]);
+      await tester.pumpAndSettle();
+      final player = find.byType(InlineVideoPlayer);
+      expect(tester.getRect(player), portrait);
+      expect(tester.getRect(thumbnail), portrait);
+
+      // 横屏画面也铺满上下边缘，工具按钮仍避开开孔和系统手势区。
+      tester.view.physicalSize = const Size(844, 390);
+      tester.view.padding =
+          const FakeViewPadding(left: 48, right: 48, bottom: 21);
+      await tester.pumpAndSettle();
+      final landscape = tester.getRect(player);
+      expect(landscape, const Rect.fromLTWH(0, 0, 844, 390));
+      expect(tester.getRect(thumbnail), landscape);
+      expect(tester.getTopRight(find.byKey(toolbar)).dx, 844 - 48 - 16);
+      final progress = find.bySemanticsIdentifier(compact
+          ? 'tim.history.preview.progress'
+          : 'tim.mediaViewer.progress');
+      final gap = tester.getTopLeft(find.byKey(toolbar)).dy -
+          tester.getBottomLeft(progress).dy;
+      expect(gap, inInclusiveRange(8, 20));
+      expect(landscape.contains(tester.getCenter(progress)), isTrue);
+      expect(tester.getBottomLeft(find.byKey(toolbar)).dy, 390 - 21 - 16);
+    }, variant: const TargetPlatformVariant({TargetPlatform.linux}));
+  }
 
   testWidgets('预览补齐前面的历史媒体后，当前视频继续使用同一个播放器', (tester) async {
     final updates = StreamController<List<ImageElement>>();
@@ -598,10 +716,17 @@ void main() {
       return null;
     });
     final rewind = Completer<void>();
+    var created = 0;
     late MethodChannel player;
     messenger.setMockMethodCallHandler(SystemChannels.platform_views,
         (call) async {
+      if (call.method == 'resize') {
+        // Android 纹理调整视口后会回报实际缓冲区尺寸。
+        final args = call.arguments as Map;
+        return {'width': args['width'], 'height': args['height']};
+      }
       if (call.method != 'create') return null;
+      created++;
       final id = (call.arguments as Map)['id'];
       player = MethodChannel('tencent_chat_uikit/inline_video_player_$id');
       messenger.setMockMethodCallHandler(player, (call) async {
@@ -629,8 +754,8 @@ void main() {
 
     await tester.pumpWidget(MaterialApp(
       builder: (context, child) => MediaQuery(
-        data: MediaQuery.of(context).copyWith(
-            padding: const EdgeInsets.only(top: 44, bottom: 34)),
+        data: MediaQuery.of(context)
+            .copyWith(padding: const EdgeInsets.only(top: 44, bottom: 34)),
         child: child!,
       ),
       home: Scaffold(
@@ -658,11 +783,37 @@ void main() {
     await tester.tap(openVideo);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 220));
-    await emit('onReady', {'duration': 5000});
-    await emit('onPlayingChanged', true);
+    await emit('onReady', {
+      'duration': 5000,
+      'videoWidth': 1080,
+      'videoHeight': 1920,
+    });
     final centerButton =
         find.bySemanticsIdentifier('tim.mediaViewer.playPause');
     final picture = find.byType(InlineVideoPlayer);
+    final platformPicture = find.descendant(
+      of: picture,
+      matching: defaultTargetPlatform == TargetPlatform.android
+          ? find.byType(AndroidView)
+          : find.byType(UiKitView),
+    );
+    final viewport = tester.getRect(picture);
+    final portraitVideo = tester.getRect(platformPicture);
+    expect(portraitVideo.width, viewport.width);
+    expect(portraitVideo.height, closeTo(viewport.width * 1920 / 1080, .01));
+    expect(portraitVideo.center, viewport.center);
+    expect(
+      find.ancestor(of: platformPicture, matching: find.byType(ClipRect)),
+      findsWidgets,
+    );
+    // 横视频等比铺满高度并居中裁去两侧，原生播放器不用重新创建。
+    await emit('onVideoSizeChanged', {'width': 1920, 'height': 1080});
+    final landscapeVideo = tester.getRect(platformPicture);
+    expect(landscapeVideo.height, viewport.height);
+    expect(landscapeVideo.width, closeTo(viewport.height * 1920 / 1080, .01));
+    expect(landscapeVideo.center, viewport.center);
+    expect(created, 1);
+    await emit('onPlayingChanged', true);
     final pauseCenter = tester.getCenter(centerButton);
     await emit('onPositionChanged', 3000);
     await tester.tap(centerButton);
@@ -671,6 +822,13 @@ void main() {
     expect(find.text('00:03'), findsOneWidget);
     expect(find.byIcon(Icons.videocam), findsNothing);
     expect(frameCalls, isEmpty);
+
+    // 播放条覆盖在视频上时仍接收横向拖动，不触发退场手势。
+    final progress = find.bySemanticsIdentifier('tim.mediaViewer.progress');
+    await tester.drag(progress, const Offset(45, 0));
+    await tester.pump();
+    expect(calls.last.method, 'seekTo');
+    expect(find.byType(VideoPlayerWidget), findsOneWidget);
 
     await tester.tap(centerButton);
     await emit('onPlayingChanged', true);
@@ -725,18 +883,24 @@ void main() {
           {TargetPlatform.android, TargetPlatform.iOS}));
 
   testWidgets('下载过程中关闭预览，迟到结果不得触发已销毁页面更新', (tester) async {
+    final directory = Directory.systemTemp.createTempSync('closing-video-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final local = File('${directory.path}/video.mp4')
+      ..writeAsBytesSync(List.filled(123, 1));
     final pending = Completer<String>();
     await mount(tester, download: (_) => pending.future);
     await tester.tap(
         find.bySemanticsIdentifier('tim.rich.rich.video.${video.hashCode}'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byIcon(Icons.download));
     await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.byType(AppVideoLoadingIndicator), findsOneWidget);
     Navigator.of(tester.element(find.byType(ImageViewerWidget))).pop();
-    await tester.pumpAndSettle();
-    pending.complete('/tmp/late.mp4');
+    // 模拟退出动画尚未结束时下载成功，不能挂载播放器或启动播放。
+    pending.complete(local.path);
     await tester.pump();
+    expect(find.byType(VideoPlayerWidget, skipOffstage: false), findsNothing);
+    await tester.pumpAndSettle();
     expect(find.byType(ImageViewerWidget), findsNothing);
     expect(tester.takeException(), isNull);
-  });
+  }, variant: const TargetPlatformVariant({TargetPlatform.linux}));
 }
