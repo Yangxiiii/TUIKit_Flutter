@@ -104,9 +104,6 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
   /// 当前展示代次和 SDK 信令标识共同绑定本机设备适配。
   HarmonyGroupControlMedia? _groupMedia;
 
-  /// 被接通会控接管前，按本次原生展示保留本人主动关闭的设备。
-  ({String id, Set<GroupControlDevice> devices})? _disabledRingingDevices;
-
   /// 当前通话中仅显示一个开启确认，超时或换场自动拒绝。
   ({GroupControlDevice device, Completer<bool> response})? _deviceRequest;
 
@@ -195,7 +192,6 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
     _generation++;
     _poll?.cancel();
     _poll = null;
-    _disabledRingingDevices = null;
     _clearGroupControl();
     _finishRecording(_call);
     if (mounted && _call != null) {
@@ -443,6 +439,12 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
       _clearGroupControl();
       return;
     }
+    // 等原生回读本次开关结果后再初始化接通策略，避免把未完成的动作作为默认值。
+    if (_groupMedia?.presentationId != call.id &&
+        (_pending.contains('${call.id}:microphone') ||
+            _pending.contains('${call.id}:camera'))) {
+      return;
+    }
     var media = _groupMedia;
     if (media == null ||
         media.presentationId != call.id ||
@@ -469,9 +471,12 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
       ],
       media: media,
       confirm: _confirmDeviceOpen,
-      disabledWhileRinging: _disabledRingingDevices?.id == call.id
-          ? _disabledRingingDevices!.devices
-          : const {},
+      ringingDeviceChoices: {
+        if (call.waitingMicrophoneChoice case final choice?)
+          GroupControlDevice.microphone: choice,
+        if (call.waitingCameraChoice case final choice?)
+          GroupControlDevice.camera: choice,
+      },
     );
   }
 
@@ -528,21 +533,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
     final controller = _groupControl?.controller;
     final isDevice = action == 'microphone' || action == 'camera';
     if (controller == null || !isDevice) {
-      final call = _call;
-      if (isDevice && call != null && !call.accepted) {
-        final microphone = action == 'microphone';
-        final device = microphone ? GroupControlDevice.microphone : GroupControlDevice.camera;
-        final devices = _disabledRingingDevices?.id == call.id
-            ? _disabledRingingDevices!.devices
-            : <GroupControlDevice>{};
-        // 发起方点按时用真实开关推导目标，接通后的默认值保留关闭选择。
-        if (microphone ? call.microphone : call.self.cameraOn) {
-          devices.add(device);
-        } else {
-          devices.remove(device);
-        }
-        _disabledRingingDevices = (id: call.id, devices: devices);
-      }
+      // 等待阶段由原生设备处理，接通且会控可用时改走会控。
       await _act(action);
       return;
     }
@@ -590,21 +581,21 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
         'id': id,
         'action': action,
       });
-      if (mounted) await _read();
     } on PlatformException catch (error) {
       debugPrint('Harmony call action $action: ${error.code}');
       if (mounted && _call?.id == id) {
-        // 音频菜单操作失败时，在原通话内提示并回读真实设备状态。
+        // 只有仍在原通话时才报告设备操作失败，展示随后回读实际状态。
         final message = switch (action) {
           'selectExternalAudio' => '暂时无法打开系统音频设备选择',
           'selectEarpiece' => '暂时无法切换至听筒',
           'selectSpeaker' => '暂时无法切换至扬声器',
           'speaker' => '暂时无法切换音频输出',
+          'camera' => '摄像头切换失败，请重试',
+          'microphone' => '麦克风切换失败，请重试',
           _ => null,
         };
         if (message != null) AppToast.show(message, context: context);
       }
-      if (mounted) await _read();
     } on MissingPluginException {
       debugPrint(
         'Harmony call action $action: presentation channel unavailable',
@@ -612,6 +603,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
     } finally {
       _pending.remove('$id:$action');
     }
+    if (mounted) await _read();
   }
 
   /// 先打开听筒和扬声器选项，再按原生设备查询结果补充外设入口。
@@ -1197,11 +1189,9 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
     return _participantVideo(call, call.self.id);
   }
 
-  /// 单聊视频在接通前只预览本机；多人语音可显示成员手动开启的画面。
+  /// 接通前只预览本机；语音和视频均可渲染实际开启的摄像头。
   Widget _participantVideo(_HarmonyCallSnapshot call, String id) {
-    if ((!call.video && call.group == null) ||
-        id.isEmpty ||
-        (!call.accepted && id != call.self.id)) {
+    if (id.isEmpty || (!call.accepted && id != call.self.id)) {
       return const SizedBox.shrink();
     }
     return IgnorePointer(
@@ -1223,7 +1213,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
       );
 
   bool _usesVideoPreview(_HarmonyCallSnapshot call) =>
-      call.video && !call.accepted && call.self.cameraOn;
+      !call.accepted && call.self.cameraOn;
 
   Widget _buildHint(BuildContext context, _HarmonyCallSnapshot call) {
     final text = AppLocalization.of(context);
@@ -1291,6 +1281,8 @@ typedef _HarmonyCallSnapshot = ({
   bool unanswered,
   bool incoming,
   bool microphone,
+  bool? waitingMicrophoneChoice,
+  bool? waitingCameraChoice,
   bool speaker,
   int duration,
   bool selfPoor,
@@ -1327,6 +1319,9 @@ extension _HarmonyCallSnapshotCodec on _HarmonyCallSnapshot {
     unanswered: map['unanswered'] == true,
     incoming: map['incoming'] == true,
     microphone: map['microphone'] == true,
+    // 旧原生插件可能不返回主动选择，缺失时继续使用接通默认值。
+    waitingMicrophoneChoice: map['waitingMicrophoneChoice'] as bool?,
+    waitingCameraChoice: map['waitingCameraChoice'] as bool?,
     speaker: map['speaker'] == true,
     duration: (map['duration'] as num).toInt(),
     selfPoor: map['selfPoor'] == true,

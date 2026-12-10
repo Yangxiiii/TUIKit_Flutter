@@ -1,6 +1,7 @@
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
 
+import '../../../../manager/call_manager.dart';
 import '../../../../manager/call_peer_organization.dart';
 import '../../../../state/global_state.dart';
 import '../controls/single_call_controls_widget.dart';
@@ -43,6 +44,7 @@ class _CallFloatWidgetState extends State<CallFloatWidget> {
       CallStore.shared.state.selfInfo,
       CallStore.shared.state.allParticipants,
       DeviceStore.shared.state.cameraStatus,
+      CallManager.instance.localCameraSelectionChanges,
       GlobalState.instance.callPeerOrganization,
     ]),
     builder: (context, _) {
@@ -60,19 +62,13 @@ class _CallFloatWidgetState extends State<CallFloatWidget> {
       final remoteId = remote?.id ?? targetId;
       final video = call.mediaType == CallMediaType.video;
       final accepted = self.status == CallParticipantStatus.accept;
-      // 腾讯单聊模板通过邀请资料查找远端，等参与者标识齐全后再挂载。
+      // 本机画面只需要本人标识；接通快照暂缺邀请名单也可以重新绑定。
       final canRenderVideo =
-          video &&
-          self.id.isNotEmpty &&
-          call.inviterId.isNotEmpty &&
-          call.inviteeIds.isNotEmpty &&
-          self.status != CallParticipantStatus.none;
+          self.id.isNotEmpty && self.status != CallParticipantStatus.none;
       final selfUser = _user(
         self.id,
         self,
-        cameraOn:
-            canRenderVideo &&
-            DeviceStore.shared.state.cameraStatus.value == DeviceStatus.on,
+        cameraOn: canRenderVideo && CallManager.instance.localCameraOn,
       );
       // 主叫可先从邀请里得到对端标识，列表稍后补齐昵称和头像。
       final remoteUser = remoteId.isEmpty
@@ -95,13 +91,19 @@ class _CallFloatWidgetState extends State<CallFloatWidget> {
         localInMainView: _localInMainView,
         onSwap: () => setState(() => _localInMainView = !_localInMainView),
         // 接通后固定使用双槽布局。开关摄像头时由画面组件切换头像和视频。
-        combinedVideo: !accepted && selfUser.cameraOn
+        combinedVideo:
+            video &&
+                !accepted &&
+                selfUser.cameraOn &&
+                call.inviterId.isNotEmpty &&
+                call.inviteeIds.isNotEmpty
             ? CallCoreView(
                 key: ValueKey(call.callId),
                 controller: widget.controller,
               )
             : null,
-        videoBuilder: (id) => accepted && canRenderVideo
+        videoBuilder: (id) =>
+            canRenderVideo && (accepted || (id == self.id && selfUser.cameraOn))
             ? CallVideoView(
                 key: id == self.id ? _localVideoKey : _remoteVideoKey,
                 userId: id,

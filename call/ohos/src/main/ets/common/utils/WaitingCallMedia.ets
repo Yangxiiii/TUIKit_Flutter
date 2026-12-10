@@ -3,16 +3,18 @@ import { CallMediaType, DeviceStatus, DeviceStore } from '@tencentcloud/atomicxc
 import { Logger } from './Logger';
 import { Permission } from './Permission';
 
+/** 等待页的默认采集和手动开启都要求应用处于前台。 */
+export async function isWaitingCallForeground(context: common.UIAbilityContext): Promise<boolean> {
+  const processes = await context.getApplicationContext().getRunningProcessInformation();
+  return processes.some(process => process.state === appManager.ProcessState.STATE_FOREGROUND ||
+    process.state === appManager.ProcessState.STATE_ACTIVE);
+}
+
 /** 只在前台等待页启动已有授权的本机设备，通话接听和会控由各自入口处理。 */
 export async function prepareWaitingCallMedia(context: common.UIAbilityContext, media: CallMediaType,
   isFront: boolean, isCurrent: () => boolean, isIdle: () => boolean): Promise<boolean> {
-  const foreground = async (): Promise<boolean> => {
-    const processes = await context.getApplicationContext().getRunningProcessInformation();
-    return processes.some(process => process.state === appManager.ProcessState.STATE_FOREGROUND ||
-      process.state === appManager.ProcessState.STATE_ACTIVE);
-  };
   try {
-    if (!isCurrent() || !await foreground() || !isCurrent()) return false;
+    if (!isCurrent() || !await isWaitingCallForeground(context) || !isCurrent()) return false;
     const devices = DeviceStore.shared();
     if (media === CallMediaType.audio && devices.state.cameraStatus === DeviceStatus.on) {
       devices.closeLocalCamera();
@@ -20,7 +22,7 @@ export async function prepareWaitingCallMedia(context: common.UIAbilityContext, 
     // 每个设备单独检查权限，拒绝摄像头不会阻止已授权的麦克风。
     const prepare = async (camera: boolean): Promise<void> => {
       if (!await Permission.canUseWaitingDevice(camera) || !isCurrent() ||
-        !await foreground() || !isCurrent()) return;
+        !await isWaitingCallForeground(context) || !isCurrent()) return;
       if ((camera ? devices.state.cameraStatus : devices.state.microphoneStatus) === DeviceStatus.on) return;
       try {
         if (camera) await devices.openLocalCamera(isFront);

@@ -647,17 +647,20 @@ void main() {
       };
       final self = member('self');
       final peer = member('peer');
+      final inviter = chatGroup ? self : peer;
+      final selfRow = {...self, 'joined': false};
       final snapshot = <String, Object?>{
         'id': 'audio-view',
         'callId': 'audio-call',
         'chatGroup': chatGroup,
-        'inviterId': 'self',
+        'inviterId': inviter['id'],
+        'incoming': !chatGroup,
         'accepted': false,
         'video': false,
         'duration': 0,
         'self': self,
         'peer': peer,
-        'members': [self, peer, if (!chatGroup) member('other')],
+        'members': [selfRow, peer, if (!chatGroup) member('other')],
       };
       final actions = <Object?>[];
       messenger.setMockMethodCallHandler(channel, (call) async {
@@ -667,6 +670,7 @@ void main() {
         actions.add(action['action']);
         if (action['action'] == 'camera') {
           self['camera'] = self['camera'] != true;
+          if (snapshot['accepted'] == true) selfRow['camera'] = self['camera'];
         }
         return null;
       });
@@ -694,17 +698,36 @@ void main() {
       Finder video(String id) => find.byWidgetPredicate(
         (widget) => widget is AndroidView && widget.creationParams == id,
       );
-      await tester.tap(button);
-      expect(actions, isEmpty);
+      final waitingActions = chatGroup ? ['camera', 'camera'] : <String>[];
+      if (chatGroup) {
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+        expect(actions, ['camera']);
+        expect(video('self'), findsOneWidget);
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+      } else {
+        expect(button, findsNothing);
+        expect(find.bySemanticsIdentifier('call.group.microphone'), findsNothing);
+        expect(find.bySemanticsIdentifier('call.group.accept'), findsOneWidget);
+        expect(find.bySemanticsIdentifier('call.group.reject'), findsOneWidget);
+      }
+      expect(actions, waitingActions);
       expect(video('self'), findsNothing);
 
       // 接通与媒体来源分别来自快照，打开相机不会把场次改为视频邀请。
       snapshot['accepted'] = true;
+      snapshot['incoming'] = false;
+      selfRow['joined'] = true;
       await tester.pump(const Duration(milliseconds: 600));
       await tester.tap(button);
       await tester.pumpAndSettle();
-      expect(actions, ['camera']);
+      expect(actions, [...waitingActions, 'camera']);
       expect(find.text('摄像头已开'), findsOneWidget);
+      expect(video('self'), findsOneWidget);
+      // 成员投影可能晚一帧，本机画面与开关仍读同一设备快照。
+      selfRow['camera'] = false;
+      await tester.pump(const Duration(milliseconds: 600));
       expect(video('self'), findsOneWidget);
       expect(
         tester.widget<GroupCallScene>(find.byType(GroupCallScene)).video,
@@ -712,14 +735,14 @@ void main() {
       );
       await tester.tap(find.bySemanticsIdentifier('call.group.flip'));
       await tester.pumpAndSettle();
-      expect(actions, ['camera', 'flip']);
+      expect(actions, [...waitingActions, 'camera', 'flip']);
       peer['camera'] = true;
       await tester.pump(const Duration(milliseconds: 600));
       expect(video('peer'), findsOneWidget);
 
       await tester.tap(button);
       await tester.pumpAndSettle();
-      expect(actions, ['camera', 'flip', 'camera']);
+      expect(actions, [...waitingActions, 'camera', 'flip', 'camera']);
       expect(video('self'), findsNothing);
       expect(video('peer'), findsOneWidget);
     });
@@ -1164,8 +1187,8 @@ void main() {
       'banner': false,
       'incoming': false,
       'video': false,
-      'accepted': true,
-      'duration': 8,
+      'accepted': false,
+      'duration': 0,
       'microphone': true,
       'speaker': false,
       'self': {'id': 'self', 'name': '本人', 'avatar': '', 'camera': false},
@@ -1193,6 +1216,28 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    final camera = find.bySemanticsIdentifier('call.camera');
+    expect(camera, findsNothing);
+    expect(find.bySemanticsIdentifier('call.microphone'), findsOneWidget);
+    expect(find.bySemanticsIdentifier('call.speaker'), findsOneWidget);
+    expect(find.bySemanticsIdentifier('call.end'), findsOneWidget);
+
+    // 接通仍使用语音布局，原生媒体状态不能改变按钮或画面类型。
+    snapshot['accepted'] = true;
+    snapshot['duration'] = 8;
+    (snapshot['self'] as Map<String, Object?>)['camera'] = true;
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pumpAndSettle();
+    expect(camera, findsNothing);
+    expect(find.bySemanticsIdentifier('call.flip'), findsNothing);
+    expect(find.bySemanticsIdentifier('call.swap'), findsNothing);
+    expect(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is Text && widget.data == '对端' && widget.style?.fontSize == 20,
+      ),
+      findsOneWidget,
+    );
 
     for (final (control, action) in [
       ('microphone', 'microphone'),

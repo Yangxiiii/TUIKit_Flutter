@@ -17,6 +17,7 @@ class SingleCallControlsWidget extends StatelessWidget {
           DeviceStore.shared.state.microphoneStatus,
           DeviceStore.shared.state.currentAudioRoute,
           DeviceStore.shared.state.cameraStatus,
+          CallManager.instance.localCameraSelectionChanges,
         ]),
         builder: (context, _) {
           final call = CallStore.shared.state.activeCall.value;
@@ -38,8 +39,7 @@ class SingleCallControlsWidget extends StatelessWidget {
                 DeviceStatus.on,
             speakerOn: DeviceStore.shared.state.currentAudioRoute.value ==
                 AudioRoute.speakerphone,
-            cameraOn:
-                DeviceStore.shared.state.cameraStatus.value == DeviceStatus.on,
+            cameraOn: CallManager.instance.localCameraOn,
             onEnd: incoming
                 ? CallManager.instance.reject
                 : CallManager.instance.hangup,

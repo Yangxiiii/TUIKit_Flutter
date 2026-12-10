@@ -235,7 +235,7 @@ class TUICallKitImpl implements TUICallKit {
       if (Platform.isAndroid) unawaited(_finishCallIfPeerLeft(id));
     },
     onCallBegin: (callId, mediaType, info) {
-      unawaited(CallManager.instance.prepareConnectedCallerDevices(callId));
+      unawaited(CallManager.instance.prepareConnectedCallDevices(callId));
       _callMessageDeviceTracker.connected(callId);
       if (_otherDeviceAcceptance?.callId == callId) {
         _otherDeviceAcceptance = null;
@@ -486,7 +486,7 @@ class TUICallKitImpl implements TUICallKit {
   late CallEventListener callEventListener = CallEventListener(
     onCallStarted: (callId, mediaType) async {
       pageRouter.prepareVisibleWaitingMedia();
-      await CallManager.instance.prepareConnectedCallerDevices(callId);
+      await CallManager.instance.prepareConnectedCallDevices(callId);
       if (GlobalState.instance.enableAITranscriber) {
         aiTranscriberConfigManager.start();
       }
@@ -1503,6 +1503,8 @@ class TUICallKitImpl implements TUICallKit {
         _showPage();
       } else if (callStatus == CallParticipantStatus.accept) {
         voIPDataSyncHandler.clearConnectingCall(activeCall.callId);
+        // 引擎接通事件可能先于 Store，确认本人接通后再补登记设备交接。
+        unawaited(CallManager.instance.prepareConnectedCallDevices(activeCall.callId));
         _showPage();
       }
     });

@@ -109,28 +109,38 @@ class GroupCallControls extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final l10n = AppLocalization.of(context);
-    // 收到邀请时先展示接听操作，系统已提交接听时只保留取消。
+    // 多人来电沿用原位置和操作；系统已提交接听时仅提供取消。
     if (incoming && !ended) {
       if (onAccept == null) {
         return Center(
-            child: _button(context, 'reject', l10n.callCancel, onEnd,
-                imagePath: 'call_assets/hangup.png'));
+          child: _button(
+            context,
+            'reject',
+            AppLocalization.of(context).callCancel,
+            onEnd,
+            imagePath: 'call_assets/hangup.png',
+          ),
+        );
       }
       return Padding(
-          padding: const EdgeInsets.only(left: 60, right: 72),
-          child:
-              Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+        padding: const EdgeInsets.only(left: 60, right: 72),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
             _button(context, 'reject', '拒绝', onEnd,
                 imagePath: 'call_assets/hangup.png'),
             _button(context, 'accept', '接听', onAccept,
                 imagePath: 'call_assets/dialing.png'),
-          ]));
+          ],
+        ),
+      );
     }
-    return Column(mainAxisSize: MainAxisSize.min, children: [
-      // 上排集中本机设备，音频按钮按通话类型显示当前输出或设备入口。
-      _row([
-        _button(
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // 上排集中本机设备，音频按钮按通话类型显示当前输出或设备入口。
+        _row([
+          _button(
             context,
             'microphone',
             microphoneOn ? '麦克风已开' : '麦克风已关',
@@ -141,9 +151,10 @@ class GroupCallControls extends StatelessWidget {
                 ? 'call_assets/mute.png'
                 : 'call_assets/mute_on.png',
             pending: microphonePending,
-            hint: microphoneHint),
-        _speakerButton(context),
-        _button(
+            hint: microphoneHint,
+          ),
+          _speakerButton(context),
+          _button(
             context,
             'camera',
             cameraOn ? '摄像头已开' : '摄像头已关',
@@ -154,61 +165,70 @@ class GroupCallControls extends StatelessWidget {
                 ? 'call_assets/camera_on.png'
                 : 'call_assets/camera_off.png',
             pending: cameraPending,
-            hint: cameraHint),
-      ]),
-      const SizedBox(height: 40),
-      // 下排中间始终保留退出操作，超时后在右侧提供重新呼叫。
-      _row([
-        if (showRecording)
-          _button(
-            context,
-            'record',
-            recording
-                ? '结束录制'
-                : recordingScheduled
-                    ? '取消录制'
-                    : '录制通话',
-            !ended && !recordingPending ? onRecord : null,
-            icon: Icons.adjust,
-            background: recording ? context.appColors.danger : null,
-            pending: recordingPending,
-            pendingLabel: '正在保存录制',
-          )
-        else
-          const SizedBox(width: 60),
-        _button(
-          context,
-          'end',
-          retryable || (!connected && !ended)
-              ? '取消'
-              : connected
-                  ? '挂断'
-                  : '关闭',
-          onEnd,
-          imagePath: 'call_assets/hangup.png',
-        ),
-        if (retryable)
-          _button(context, 'retry', '重新呼叫', onRetry,
-              imagePath: 'call_assets/dialing.png')
-        else if (canFlip && connected && cameraOn && !ended)
-          ControlsButton(
-            dimension: 60,
-            labelSpacing: 8,
-            labelMaxLines: 1,
-            semanticsIdentifier: 'call.group.flip',
-            // 字体库缺少双循环翻转字形，复用 SDK 既有同语义资源。
-            imgUrl: 'call_assets/switch_camera_group.png',
-            tips: '翻转摄像头',
-            textColor: context.appColors.onScrim,
-            backgroundColor: context.appColors.groupCallControlBackground,
-            // 摄像头开关尚未确认时不能同时切换镜头。
-            onTap: cameraPending ? null : onFlip,
-          )
-        else
-          const SizedBox(width: 60),
-      ]),
-    ]);
+            hint: cameraHint,
+          ),
+        ]),
+        const SizedBox(height: 40),
+        _outgoingActions(context),
+      ],
+    );
   }
+
+  /// 主叫和接通页的下排保留录制、退出及重呼操作。
+  Widget _outgoingActions(BuildContext context) => _row([
+    if (showRecording)
+      _button(
+        context,
+        'record',
+        recording
+            ? '结束录制'
+            : recordingScheduled
+            ? '取消录制'
+            : '录制通话',
+        !ended && !recordingPending ? onRecord : null,
+        icon: Icons.adjust,
+        background: recording ? context.appColors.danger : null,
+        pending: recordingPending,
+        pendingLabel: '正在保存录制',
+      )
+    else
+      const SizedBox(width: 60),
+    _button(
+      context,
+      'end',
+      retryable || (!connected && !ended)
+          ? '取消'
+          : connected
+          ? '挂断'
+          : '关闭',
+      onEnd,
+      imagePath: 'call_assets/hangup.png',
+    ),
+    if (retryable)
+      _button(
+        context,
+        'retry',
+        '重新呼叫',
+        onRetry,
+        imagePath: 'call_assets/dialing.png',
+      )
+    else if (canFlip && connected && cameraOn && !ended)
+      ControlsButton(
+        dimension: 60,
+        labelSpacing: 8,
+        labelMaxLines: 1,
+        semanticsIdentifier: 'call.group.flip',
+        // 字体库缺少双循环翻转字形，复用 SDK 既有同语义资源。
+        imgUrl: 'call_assets/switch_camera_group.png',
+        tips: '翻转摄像头',
+        textColor: context.appColors.onScrim,
+        backgroundColor: context.appColors.groupCallControlBackground,
+        // 摄像头开关尚未确认时不能同时切换镜头。
+        onTap: cameraPending ? null : onFlip,
+      )
+    else
+      const SizedBox(width: 60),
+  ]);
 
   /// 已结束的场次只显示禁用按钮，避免原生选择器继续修改音频输出。
   Widget _speakerButton(BuildContext context) {

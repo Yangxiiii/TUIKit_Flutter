@@ -35,7 +35,7 @@ class CallScene extends StatelessWidget {
   /// 对端资料尚未返回时不伪造姓名或机构。
   final CallSceneUser? remote;
 
-  /// 当前通话媒体类型。
+  /// 是否由视频邀请发起，会中摄像头状态不改变单聊布局。
   final bool video;
 
   /// 当前是否已经接通。
@@ -50,7 +50,7 @@ class CallScene extends StatelessWidget {
   /// 生产传入腾讯视频视图，预览只传本地画面。
   final Widget Function(String userId) videoBuilder;
 
-  /// 等待接听时可以使用腾讯组合视图显示本端预览。
+  /// 视频等待接听时可以使用腾讯组合视图显示本端预览。
   /// 接通后的大小画面由本组件固定，摄像头切换只改变对应画面的内容。
   final Widget? combinedVideo;
 
@@ -65,6 +65,7 @@ class CallScene extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 原邀请决定布局，摄像头回调只在视频通话中影响对应画面。
     final main = video && (!accepted || localInMainView) ? self : remote;
     final small = localInMainView ? remote : self;
     final padding = MediaQuery.paddingOf(context);
@@ -72,17 +73,16 @@ class CallScene extends StatelessWidget {
     return Stack(
       fit: StackFit.expand,
       children: [
-        if (combinedVideo == null)
+        if (video && combinedVideo != null)
+          combinedVideo!
+        else
           _pane(
             context,
             main,
             remote,
-            video: video,
             main: true,
             showAvatar: accepted && video,
-          )
-        else
-          combinedVideo!,
+          ),
         if (video)
           IgnorePointer(
             child: DecoratedBox(
@@ -110,7 +110,6 @@ class CallScene extends StatelessWidget {
               context,
               small,
               remote,
-              video: true,
               main: false,
               showAvatar: true,
             ),
@@ -157,7 +156,6 @@ class CallScene extends StatelessWidget {
     BuildContext context,
     CallSceneUser? info,
     CallSceneUser? remote, {
-    required bool video,
     required bool main,
     required bool showAvatar,
   }) {

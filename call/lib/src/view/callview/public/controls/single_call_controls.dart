@@ -85,7 +85,7 @@ class SingleCallControls extends StatelessWidget {
       l10n.callAcceptAction,
       onAccept,
     );
-    // 语音被叫只提供接听和拒绝，视频被叫保留上排设备开关。
+    // 单聊语音不提供摄像头，主被叫接通后共用一排麦克风、挂断和扬声器。
     if (!video) {
       return _row(
         incoming
@@ -93,6 +93,7 @@ class SingleCallControls extends StatelessWidget {
             : [_microphone(context), end, _speaker(context)],
       );
     }
+    // 只有视频邀请使用两排按钮，镜头关闭时仍保留翻转按钮的列位。
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [

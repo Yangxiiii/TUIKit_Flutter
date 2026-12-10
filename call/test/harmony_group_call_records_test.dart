@@ -242,6 +242,27 @@ void main() {
     );
   });
 
+  for (final group in ['group', '']) {
+    test('鸿蒙多人场次（群标识「$group」）仅剩主叫时邀请超时正常结算', () async {
+      account = 'caller';
+      final userData = group.isEmpty
+          ? GroupCallMetadata.withAttempt(
+              GroupCallMetadata.temporaryMultiUserData,
+              attempt,
+            )
+          : data;
+      await open(group, userData: userData);
+      await progress(2, joined: ['peer']);
+      await progress(10);
+      await finish(46, 3, user: 'other');
+
+      final report = reports.single;
+      expect(report.outcome, GroupCallResultOutcome.completed);
+      expect(report.invitationResults['peer'], GroupCallMemberStatus.left);
+      expect(report.invitationResults['other'], GroupCallMemberStatus.noResponse);
+    });
+  }
+
   test('唯一被叫忙线时，SDK 返回空操作人仍能确定主叫看到的邀请结果', () async {
     account = 'caller';
     await records.handle(account, 'room-call', 'groupBegin', data, {

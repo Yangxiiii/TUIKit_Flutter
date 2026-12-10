@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:tuikit_atomic_x/atomicx.dart';
-import 'package:rtc_room_engine/rtc_room_engine.dart';
+import 'package:rtc_room_engine/rtc_room_engine.dart' hide DeviceStatus;
 import '../state/group_control_state.dart';
 
 /// 会控只操作本端设备；远端实际状态必须由目标端执行后通过 ACK 返回。
@@ -30,6 +30,7 @@ class SdkGroupControlMedia extends ChangeNotifier implements GroupControlMedia {
     bool Function()? isFrontCamera,
     int? Function()? readLocalVideoView,
     Listenable? localVideoViewChanges,
+    ValueListenable<DeviceStatus>? ringingCameraStatus,
     this.confirmationTimeout = const Duration(seconds: 4),
   })  : _storeOverride = store,
         _engineOverride = engine,
@@ -37,11 +38,16 @@ class SdkGroupControlMedia extends ChangeNotifier implements GroupControlMedia {
         _onPermissionBlocked = onPermissionBlocked,
         _readFrontCamera = isFrontCamera,
         _readLocalVideoView = readLocalVideoView,
-        _localVideoViewChanges = localVideoViewChanges {
+        _localVideoViewChanges = localVideoViewChanges,
+        _ringingCameraStatus = ringingCameraStatus {
     final self = _store.state.selfInfo.value;
     _selfId = self.id;
-    _cameraOn = self.isCameraOpened;
+    // 语音主叫的等待页已在采集，接通时成员的流状态可能尚未同步。
+    _cameraOn = ringingCameraStatus == null
+        ? self.isCameraOpened
+        : ringingCameraStatus.value == DeviceStatus.on;
     _observedMicrophone = _microphoneOn = self.isMicrophoneOpened;
+    ringingCameraStatus?.addListener(_observeRingingCamera);
     _store.state.selfInfo.addListener(_observeStore);
     unawaited(_observeNative());
   }
@@ -73,13 +79,16 @@ class SdkGroupControlMedia extends ChangeNotifier implements GroupControlMedia {
   /// 本端预览句柄变化，开启操作只读取本次入会对应的句柄。
   final Listenable? _localVideoViewChanges;
 
+  /// 等待页本机采集状态，直到会控收到第一次明确的摄像头操作结果。
+  final ValueListenable<DeviceStatus>? _ringingCameraStatus;
+
   /// 媒体事件必须归属本次入会的账号。
   late final String _selfId;
 
   /// 入会销毁后的迟到事件与结果均不再发布。
   bool _disposed = false;
 
-  /// 最近一次成功返回的本机摄像头操作，驱动按钮及下一次切换。
+  /// 等待期实际采集或会控操作结果，驱动预览、按钮及下一次切换。
   late bool _cameraOn;
 
   /// 保存 SDK 最近一次确认的本机麦克风状态。
@@ -121,10 +130,22 @@ class SdkGroupControlMedia extends ChangeNotifier implements GroupControlMedia {
     }
   }
 
+  /// 等待页异步回包和 SDK 接通清理可能晚于会控创建。
+  void _observeRingingCamera() => _confirm(
+        GroupControlDevice.camera,
+        _ringingCameraStatus!.value == DeviceStatus.on,
+        fromRinging: true,
+      );
+
   /// 只在对应设备状态变化时通知控制器，避免两个按钮互相影响。
-  void _confirm(GroupControlDevice device, bool enabled) {
+  void _confirm(GroupControlDevice device, bool enabled,
+      {bool fromRinging = false}) {
     if (_disposed) return;
     if (device == GroupControlDevice.camera) {
+      // 会控走有明确回包的引擎接口，旧等待页的设备位不再覆盖操作结果。
+      if (!fromRinging) {
+        _ringingCameraStatus?.removeListener(_observeRingingCamera);
+      }
       if (_cameraOn == enabled) return;
       _cameraOn = enabled;
     } else {
@@ -137,6 +158,7 @@ class SdkGroupControlMedia extends ChangeNotifier implements GroupControlMedia {
   @override
   void dispose() {
     _disposed = true;
+    _ringingCameraStatus?.removeListener(_observeRingingCamera);
     _store.state.selfInfo.removeListener(_observeStore);
     unawaited(_engine.removeObserver(_observer).catchError((Object error) {
       debugPrint('会控设备监听清理失败：$error');

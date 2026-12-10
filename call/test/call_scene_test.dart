@@ -77,48 +77,53 @@ void main() {
       ]) {
         var end = 0;
         var accept = 0;
-        await tester.pumpWidget(MaterialApp(
-          builder: (_, child) =>
-              DefaultAssetBundle(bundle: RepositoryAssets(), child: child!),
-          theme: AppThemeFactory.create(
-              const AppNormalColorScheme(), Brightness.light),
-          home: CallScene(
-            self: (
-              id: 'self',
-              name: '本人',
-              avatarUrl: '',
-              subtitle: '',
-              cameraOn: false
+        var camera = 0;
+        Future<void> show({bool reportedCameraOn = false}) => tester.pumpWidget(
+          MaterialApp(
+            builder: (_, child) =>
+                DefaultAssetBundle(bundle: RepositoryAssets(), child: child!),
+            theme: AppThemeFactory.create(
+              const AppNormalColorScheme(),
+              Brightness.light,
             ),
-            remote: (
-              id: 'peer',
-              name: '对端',
-              avatarUrl: '',
-              subtitle: '众德家族-众森磊-再遇欢 I 主播',
-              cameraOn: false
-            ),
-            video: video,
-            accepted: accepted,
-            localInMainView: false,
-            onSwap: () {},
-            videoBuilder: (id) => Text('video.$id'),
-            hint: const Text('当前状态'),
-            timer: Text(accepted ? '02:09' : ''),
-            controls: SingleCallControls(
+            home: CallScene(
+              self: (
+                id: 'self',
+                name: '本人',
+                avatarUrl: '',
+                subtitle: '',
+                cameraOn: reportedCameraOn,
+              ),
+              remote: (
+                id: 'peer',
+                name: '对端',
+                avatarUrl: '',
+                subtitle: '众德家族-众森磊-再遇欢 I 主播',
+                cameraOn: reportedCameraOn,
+              ),
+              video: video,
+              accepted: accepted,
+              localInMainView: false,
+              onSwap: () {},
+              videoBuilder: (id) => Text('video.$id'),
+              hint: const Text('当前状态'),
+              timer: Text(accepted ? '02:09' : ''),
+              controls: SingleCallControls(
                 video: video,
                 incoming: incoming,
                 accepted: accepted,
                 microphoneOn: true,
                 speakerOn: false,
-                cameraOn: false,
+                cameraOn: reportedCameraOn,
                 onEnd: () => end++,
                 onAccept: () => accept++,
                 onMicrophone: () {},
                 onSpeaker: () {},
-                onCamera: () {},
+                onCamera: () => camera++,
                 onFlip: () {}),
           ),
         ));
+        await show();
         await tester.pump();
         expect(tester.takeException(), isNull);
         final organization = find.text('众德家族-众森磊-再遇欢 I 主播');
@@ -142,22 +147,33 @@ void main() {
         } else {
           expect(organization, findsNothing);
         }
-        expect(find.bySemanticsIdentifier('call.accept'),
-            incoming ? findsOneWidget : findsNothing);
-        expect(find.bySemanticsIdentifier('call.camera'),
-            video ? findsOneWidget : findsNothing);
-        expect(find.bySemanticsIdentifier('call.microphone'),
-            !video && incoming ? findsNothing : findsOneWidget);
-        expect(find.bySemanticsIdentifier('call.swap'),
-            video && accepted ? findsOneWidget : findsNothing);
+        expect(
+          find.bySemanticsIdentifier('call.accept'),
+          incoming ? findsOneWidget : findsNothing,
+        );
+        final cameraButton = find.bySemanticsIdentifier('call.camera');
+        final devicesVisible = !incoming || video;
+        for (final id in ['microphone', 'speaker']) {
+          expect(
+            find.bySemanticsIdentifier('call.$id'),
+            devicesVisible ? findsOneWidget : findsNothing,
+          );
+        }
+        final cameraVisible = video;
+        expect(cameraButton, cameraVisible ? findsOneWidget : findsNothing);
+        if (cameraVisible) {
+          await tester.tap(cameraButton);
+          expect(camera, 1);
+        }
+        expect(
+          find.bySemanticsIdentifier('call.swap'),
+          video && accepted ? findsOneWidget : findsNothing,
+        );
         final controls = find.byType(SingleCallControls);
         expect(tester.getRect(controls).bottom, 844 - (video ? 50 : 84));
+        final rows = find.descendant(of: controls, matching: find.byType(Row));
+        expect(rows, video ? findsNWidgets(2) : findsOneWidget);
         if (video) {
-          final rows = find.descendant(
-            of: controls,
-            matching: find.byType(Row),
-          );
-          expect(rows, findsNWidgets(2));
           for (final row in [rows.first, rows.last]) {
             final rect = tester.getRect(row);
             expect(rect.left, 34);
@@ -176,10 +192,20 @@ void main() {
         for (final MapEntry(key: id, value: asset) in assets.entries) {
           final button = find.bySemanticsIdentifier('call.$id');
           if (button.evaluate().isNotEmpty) {
-            expect(tester.getSize(button), const Size(60, 60));
-            final ink = tester.widget<Ink>(
-              find.descendant(of: button, matching: find.byType(Ink)),
+            final imageInk = find.descendant(
+              of: button,
+              matching: find.byType(Ink),
             );
+            // 扬声器的系统浮层可能包装语义节点，圆形点击区仍由内层墨水控件决定。
+            expect(
+              tester.getSize(
+                find
+                    .ancestor(of: imageInk, matching: find.byType(InkWell))
+                    .first,
+              ),
+              const Size.square(60),
+            );
+            final ink = tester.widget<Ink>(imageInk);
             final image = (ink.decoration as BoxDecoration).image!.image;
             expect(
               image,
@@ -200,6 +226,32 @@ void main() {
               closeTo(video ? 87.67 : 97.5, 1));
           expect(tester.getCenter(find.bySemanticsIdentifier('call.accept')).dx,
               closeTo(video ? 302.33 : 292.5, 1));
+        } else if (!video) {
+          final microphone = find.bySemanticsIdentifier('call.microphone');
+          final endButton = find.bySemanticsIdentifier('call.end');
+          final speaker = find.bySemanticsIdentifier('call.speaker');
+          expect(
+            tester.getCenter(microphone).dx,
+            lessThan(tester.getCenter(endButton).dx),
+          );
+          expect(
+            tester.getCenter(endButton).dx,
+            lessThan(tester.getCenter(speaker).dx),
+          );
+          expect(find.bySemanticsIdentifier('call.flip'), findsNothing);
+        }
+        if (!video) {
+          // 双方即使收到摄像头开启回调，语音也不能切到视频布局。
+          await show(reportedCameraOn: true);
+          await tester.pump();
+          expect(organization, findsOneWidget);
+          expect(find.text('video.self'), findsNothing);
+          expect(find.text('video.peer'), findsNothing);
+          for (final id in ['camera', 'flip', 'swap']) {
+            expect(find.bySemanticsIdentifier('call.$id'), findsNothing);
+          }
+          await show();
+          await tester.pump();
         }
         await tester.tap(find.bySemanticsIdentifier('call.end'));
         expect(end, 1);

@@ -1,9 +1,10 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:rtc_room_engine/rtc_room_engine.dart';
+import 'package:rtc_room_engine/rtc_room_engine.dart' hide DeviceStatus;
 import 'package:tencent_calls_uikit/src/control/group_control_media.dart';
 import 'package:tencent_calls_uikit/src/state/group_control_state.dart';
+import 'package:tuikit_atomic_x/atomicx.dart' show DeviceStatus;
 import 'support/call_fakes.dart';
 
 void main() {
@@ -34,6 +35,36 @@ void main() {
   });
 
   tearDown(() => media.dispose());
+
+  test('语音主叫接管等待摄像头，后续只按明确的会控操作回包更新', () async {
+    final capture = ValueNotifier(DeviceStatus.on);
+    final joining = SdkGroupControlMedia(
+      store: store,
+      engine: engine,
+      ringingCameraStatus: capture,
+      requestPermission: (_) async => true,
+    );
+    addTearDown(() {
+      joining.dispose();
+      capture.dispose();
+    });
+    expect(store.state.selfInfo.value.isCameraOpened, isFalse);
+    expect(joining.cameraOn, isTrue);
+    capture.value = DeviceStatus.off;
+    expect(joining.cameraOn, isFalse);
+    capture.value = DeviceStatus.on;
+    expect(joining.cameraOn, isTrue);
+
+    final closed = await joining.setDevice(GroupControlDevice.camera, false,
+        isCurrent: () => current);
+    expect(closed.cameraOn, isFalse);
+    capture.value = DeviceStatus.off;
+    capture.value = DeviceStatus.on;
+    expect(joining.cameraOn, isFalse);
+    final reopened = await joining.setDevice(GroupControlDevice.camera, true,
+        isCurrent: () => current);
+    expect(reopened.cameraOn, isTrue);
+  });
 
   test('视频页传递有效预览句柄，原生成功不再等待可能缺失的本端状态事件', () async {
     viewId = 1234;

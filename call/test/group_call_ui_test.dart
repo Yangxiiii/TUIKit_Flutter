@@ -528,10 +528,22 @@ void main() {
           onRetry: () {})));
       await tester.pump();
       expect(find.text('挂断'), incoming ? findsNothing : findsOneWidget);
-      expect(find.bySemanticsIdentifier('call.group.accept'),
-          incoming ? findsOneWidget : findsNothing);
-      expect(find.bySemanticsIdentifier('call.group.microphone'),
-          incoming ? findsNothing : findsOneWidget);
+      expect(
+        find.bySemanticsIdentifier('call.group.accept'),
+        incoming ? findsOneWidget : findsNothing,
+      );
+      for (final id in ['microphone', 'speaker', 'camera']) {
+        expect(
+          find.bySemanticsIdentifier('call.group.$id'),
+          incoming ? findsNothing : findsOneWidget,
+        );
+      }
+      if (incoming) {
+        final reject = find.bySemanticsIdentifier('call.group.reject');
+        final accept = find.bySemanticsIdentifier('call.group.accept');
+        expect(reject, findsOneWidget);
+        expect(tester.getCenter(reject).dy, tester.getCenter(accept).dy);
+      }
       final flip = find.bySemanticsIdentifier('call.group.flip');
       expect(flip, incoming ? findsNothing : findsOneWidget);
       if (!incoming) {

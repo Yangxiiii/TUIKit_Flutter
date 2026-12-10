@@ -61,7 +61,7 @@ HarmonyGroupCall? decodeHarmonyGroup(
   );
 }
 
-/// 将同一份鸿蒙成员快照投影到宫格和管理列表。
+/// 将鸿蒙成员快照投影到宫格或管理列表；全屏宫格可直接使用本机设备快照。
 List<GroupCallMember> projectHarmonyGroupMembers(
   BuildContext context,
   HarmonyGroupCall group, {
@@ -69,6 +69,7 @@ List<GroupCallMember> projectHarmonyGroupMembers(
   required String inviterOrganization,
   required bool incoming,
   required bool unanswered,
+  ({String id, bool microphone, bool camera})? localMedia,
 }) => [
   for (final member in group.members)
     GroupCallMember(
@@ -83,16 +84,20 @@ List<GroupCallMember> projectHarmonyGroupMembers(
       subtitle: member.id == group.inviterId && incoming
           ? inviterOrganization
           : member.organization,
-      // 终态只展示头像和邀请结果；主叫没有待处理的邀请。
+      // 宫格中的主叫可预览本机，管理列表仍以实际入会状态判断操作权限。
       status: unanswered
           ? member.id == group.inviterId
               ? GroupCallMemberStatus.unansweredCaller
               : GroupCallMemberStatus.noResponse
-          : member.joined
+          : member.joined || (!incoming && member.id == localMedia?.id)
               ? GroupCallMemberStatus.joined
               : GroupCallMemberStatus.waiting,
-      microphoneOn: member.microphone,
-      cameraOn: member.camera,
+      microphoneOn: member.id == localMedia?.id
+          ? localMedia!.microphone
+          : member.microphone,
+      cameraOn: member.id == localMedia?.id
+          ? localMedia!.camera
+          : member.camera,
       volume: member.volume,
     ),
 ];
@@ -213,6 +218,14 @@ class _HarmonyGroupCallViewState extends State<HarmonyGroupCallView> {
       inviterOrganization: widget.inviterOrganization,
       incoming: widget.incoming,
       unanswered: widget.unanswered,
+      // 本机宫格与按钮共用设备快照，不受成员侧画面状态迟到影响。
+      localMedia: widget.unanswered
+          ? null
+          : (
+              id: widget.selfId,
+              microphone: widget.microphone,
+              camera: widget.camera,
+            ),
     );
     // 视频布局和设备按钮沿用共享组件，鸿蒙动作走原生场次通道。
     return GroupCallScene(
@@ -237,15 +250,16 @@ class _HarmonyGroupCallViewState extends State<HarmonyGroupCallView> {
       ended: widget.unanswered,
       onManage: widget.onManage,
       video: widget.video,
-      // 视频场次保留预置画面；语音场次只在已接通成员实际开镜头后挂载画面。
+      // 等待可预览本机，接通才渲染其他成员已开启的画面。
       videoBuilder: (id) =>
           !widget.unanswered &&
-              members.any(
-                (member) =>
-                    member.id == id &&
-                    member.joined &&
-                    (widget.video || member.cameraOn),
-              )
+              (id == widget.selfId && widget.camera ||
+                  members.any(
+                    (member) =>
+                        member.id == id &&
+                        member.joined &&
+                        (widget.video || member.cameraOn),
+                  ))
           ? widget.videoBuilder(id)
           : const SizedBox.shrink(),
       controls: GroupCallControls(
@@ -261,9 +275,8 @@ class _HarmonyGroupCallViewState extends State<HarmonyGroupCallView> {
         onRecord: widget.onRecord,
         microphoneOn: !widget.unanswered && widget.microphone,
         canOpenMicrophone: widget.control?.canOpenMicrophone ?? true,
-        // 会控未建立时沿用接通后的默认本机权限，已知的禁止策略仍然有效。
-        canOpenCamera:
-            widget.accepted && (widget.control?.canOpenCamera ?? true),
+        // 等待页设备仅由本人操作，接通后遵守已同步的策略。
+        canOpenCamera: widget.control?.canOpenCamera ?? true,
         microphonePending:
             widget.control?.isDevicePending(
               widget.selfId,

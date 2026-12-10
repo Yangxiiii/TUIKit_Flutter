@@ -133,6 +133,7 @@ class _CallGridWidgetState extends State<CallGridWidget> {
       final (microphoneOn, cameraOn) = _localDeviceStates(self);
       final ended = snapshot?.ended ?? false;
       final connected = !ended && self.status == CallParticipantStatus.accept;
+      final waiting = !ended && self.status == CallParticipantStatus.waiting;
       // 发起人重入后仍按原场次显示录制；主持权交接不会转移录制入口。
       final recording = GlobalState.instance.groupCallRecording;
       final isInitiator = recording.isInitiator(
@@ -200,7 +201,8 @@ class _CallGridWidgetState extends State<CallGridWidget> {
         videoBuilder: (id) =>
             !ended &&
                 self.id.isNotEmpty &&
-                members.any((member) => member.id == id && member.joined)
+                (waiting && id == self.id ||
+                    members.any((member) => member.id == id && member.joined))
             ? CallVideoView(
                 key: _videoKeys.putIfAbsent(id, GlobalKey.new),
                 userId: id,
@@ -219,8 +221,8 @@ class _CallGridWidgetState extends State<CallGridWidget> {
           speakerOn:
               DeviceStore.shared.state.currentAudioRoute.value ==
               AudioRoute.speakerphone,
-          canOpenMicrophone: control?.canOpenMicrophone == true,
-          canOpenCamera: control?.canOpenCamera == true,
+          canOpenMicrophone: waiting || control?.canOpenMicrophone == true,
+          canOpenCamera: waiting || control?.canOpenCamera == true,
           microphonePending:
               control?.isDevicePending(
                 self.id,
@@ -250,16 +252,25 @@ class _CallGridWidgetState extends State<CallGridWidget> {
           canFlip: connected && cameraOn && (_cameraCount ?? 0) > 1,
           onEnd: () => _end(incoming: incoming, connected: connected),
           onAccept: connecting ? null : CallManager.instance.accept,
-          onMicrophone: () => _management().setDevice(
-            self.id,
-            GroupControlDevice.microphone,
-            !microphoneOn,
-          ),
-          onCamera: () => _management().setDevice(
-            self.id,
-            GroupControlDevice.camera,
-            !cameraOn,
-          ),
+          // 本地等待页与入会后会控使用同一组按钮，按当前阶段分发。
+          onMicrophone: () => waiting
+              ? CallManager.instance.toggleRingingDevice(
+                  GroupControlDevice.microphone,
+                )
+              : _management().setDevice(
+                  self.id,
+                  GroupControlDevice.microphone,
+                  !microphoneOn,
+                ),
+          onCamera: () => waiting
+              ? CallManager.instance.toggleRingingDevice(
+                  GroupControlDevice.camera,
+                )
+              : _management().setDevice(
+                  self.id,
+                  GroupControlDevice.camera,
+                  !cameraOn,
+                ),
           onSpeaker: CallManager.instance.toggleSpeaker,
           onFlip: CallManager.instance.flipCamera,
           onRetry: _retry,

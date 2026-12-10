@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
 import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
+import 'package:tencent_calls_uikit/src/state/group_control_state.dart';
 import 'package:tuikit_atomic_x/atomicx.dart';
 
 import 'support/call_fakes.dart';
@@ -18,6 +19,7 @@ void main() {
   late _Devices devices;
   late CallManager manager;
   late Future<String> Function(String) check;
+  late String requestResult;
   late bool visible;
 
   setUp(() {
@@ -31,7 +33,14 @@ void main() {
     );
     visible = true;
     check = (_) async => 'granted';
+    requestResult = 'denied';
     messenger.setMockMethodCallHandler(permissionChannel, (call) async {
+      if (call.method == 'requestPermissions') {
+        return {
+          for (final permission in call.arguments['permissions'] as List)
+            permission: requestResult,
+        };
+      }
       expect(call.method, 'checkPermissionStatus');
       return check(call.arguments['permission'] as String);
     });
@@ -46,20 +55,34 @@ void main() {
       ringingDevices: devices,
       setAudioRoute: (_) {},
     );
+    addTearDown(manager.invalidateDevicePreparation);
   });
 
-  void openCall(CallMediaType media, String inviter) {
+  void openCall(
+    CallMediaType media,
+    String inviter, {
+    String groupId = 'group',
+  }) {
     store.state.activeCall.value = FakeCallInfo(
       callId: 'ringing',
       mediaType: media,
       inviterId: inviter,
-      chatGroupId: 'group',
+      chatGroupId: groupId,
     );
     store.state.selfInfo.value = FakeParticipant('self');
   }
 
   Future<void> prepare() =>
       manager.prepareRingingDevices(isVisible: () => visible);
+
+  void connect({bool sdkCameraOn = false}) {
+    devices.state.cameraStatus.value = DeviceStatus.off;
+    store.state.selfInfo.value = FakeParticipant(
+      'self',
+      status: CallParticipantStatus.accept,
+      isCameraOpened: sdkCameraOn,
+    );
+  }
 
   for (final inviter in ['self', 'peer']) {
     for (final media in CallMediaType.values) {
@@ -77,7 +100,170 @@ void main() {
         expect(store.responses, isEmpty);
       });
     }
+
+    test('语音等待可重开麦克风和手动开关摄像头（$inviter）', () async {
+      openCall(CallMediaType.audio, inviter);
+      await prepare();
+      await manager.toggleMicrophone();
+      await manager.toggleMicrophone();
+      await manager.toggleCamera();
+      await manager.toggleCamera();
+      await manager.toggleCamera();
+      expect(devices.operations, [
+        '开启麦克风',
+        '关闭麦克风',
+        '开启麦克风',
+        '开启前置摄像头',
+        '关闭摄像头',
+        '开启前置摄像头',
+      ]);
+      expect(manager.ringingDeviceChoices('ringing'), {
+        GroupControlDevice.microphone: true,
+        GroupControlDevice.camera: true,
+      });
+      expect(store.state.activeCall.value.mediaType, CallMediaType.audio);
+      expect(store.responses, isEmpty);
+    });
+
+    test('语音接通时恢复已开的本机镜头，按钮下一次可关闭（$inviter）', () async {
+      openCall(CallMediaType.audio, inviter, groupId: '');
+      await prepare();
+      await manager.toggleCamera();
+      // 主叫收到本机流事件，被叫的回调可能尚未到达。
+      connect(sdkCameraOn: inviter == 'self');
+      expect(manager.localCameraOn, inviter == 'self');
+      await Future.wait([
+        manager.prepareConnectedCallDevices('ringing'),
+        manager.prepareConnectedCallDevices('ringing'),
+      ]);
+      expect(devices.state.cameraStatus.value, DeviceStatus.on);
+      expect(devices.operations, ['开启麦克风', '开启前置摄像头', '开启前置摄像头']);
+      await manager.toggleCamera();
+      expect(manager.localCameraOn, isFalse);
+      expect(devices.operations.last, '关闭摄像头');
+    });
   }
+
+  test('被叫接听后晚到的关闭状态仍能恢复主叫的镜头', () async {
+    openCall(CallMediaType.audio, 'self', groupId: '');
+    await prepare();
+    await manager.toggleCamera();
+    store.state.selfInfo.value = FakeParticipant(
+      'self',
+      status: CallParticipantStatus.accept,
+    );
+    await manager.prepareConnectedCallDevices('ringing');
+    expect(devices.operations, ['开启麦克风', '开启前置摄像头']);
+
+    // 接通首个状态仍是开启，随后设备 Store 才回到关闭。
+    devices.state.cameraStatus.value = DeviceStatus.off;
+    expect(manager.localCameraOn, isTrue);
+    await Future<void>.delayed(Duration.zero);
+    expect(devices.state.cameraStatus.value, DeviceStatus.on);
+    expect(devices.operations, ['开启麦克风', '开启前置摄像头', '开启前置摄像头']);
+    await manager.toggleCamera();
+    expect(manager.localCameraOn, isFalse);
+    expect(devices.operations.last, '关闭摄像头');
+  });
+
+  testWidgets('接通交接结束后的设备关闭不会触发自动开启', (tester) async {
+    openCall(CallMediaType.audio, 'self', groupId: '');
+    await prepare();
+    await manager.toggleCamera();
+    store.state.selfInfo.value = FakeParticipant(
+      'self',
+      status: CallParticipantStatus.accept,
+    );
+    await manager.prepareConnectedCallDevices('ringing');
+    await tester.pump(const Duration(seconds: 2));
+    devices.state.cameraStatus.value = DeviceStatus.off;
+    await manager.prepareConnectedCallDevices('ringing');
+    expect(manager.localCameraOn, isFalse);
+    expect(devices.operations, ['开启麦克风', '开启前置摄像头']);
+  });
+
+  test('接通后立即关镜头，迟到的复核权限不会重新开启', () async {
+    openCall(CallMediaType.audio, 'self', groupId: '');
+    await prepare();
+    await manager.toggleCamera();
+    // 接手时设备位已关闭且本机流回调尚未到达，按钮仍应关闭等待页打开的设备。
+    connect();
+    final checking = Completer<void>();
+    final permission = Completer<String>();
+    check = (_) {
+      checking.complete();
+      return permission.future;
+    };
+    final reconciliation = manager.prepareConnectedCallDevices('ringing');
+    await checking.future;
+    final close = manager.toggleCamera();
+    permission.complete('granted');
+    await Future.wait([reconciliation, close]);
+    expect(devices.operations, ['开启麦克风', '开启前置摄像头', '关闭摄像头']);
+    expect(manager.localCameraOn, isFalse);
+  });
+
+  test('语音等待主动关闭摄像头后接通及多人会控不补开', () async {
+    openCall(CallMediaType.audio, 'self', groupId: '');
+    await prepare();
+    await manager.toggleCamera();
+    await manager.toggleCamera();
+    connect(sdkCameraOn: true);
+    await manager.prepareConnectedCallDevices('ringing');
+    expect(manager.localCameraOn, isFalse);
+    expect(devices.operations.last, '关闭摄像头');
+
+    manager.invalidateDevicePreparation();
+    openCall(CallMediaType.audio, 'self');
+    await prepare();
+    await manager.toggleCamera();
+    connect();
+    final operations = devices.operations.toList();
+    await manager.prepareConnectedCallDevices('ringing');
+    expect(devices.operations, operations);
+    expect(devices.state.cameraStatus.value, DeviceStatus.off);
+  });
+
+  test('摄像头复核回包晚于换场时不启动旧镜头', () async {
+    openCall(CallMediaType.audio, 'self', groupId: '');
+    await prepare();
+    await manager.toggleCamera();
+    connect();
+    final checking = Completer<void>();
+    final permission = Completer<String>();
+    check = (_) {
+      checking.complete();
+      return permission.future;
+    };
+    final reconciliation = manager.prepareConnectedCallDevices('ringing');
+    await checking.future;
+    manager.invalidateDevicePreparation();
+    store.state.activeCall.value = FakeCallInfo(callId: 'new-call');
+    permission.complete('granted');
+    await reconciliation;
+    expect(devices.operations, ['开启麦克风', '开启前置摄像头']);
+    expect(manager.localCameraOn, isFalse);
+  });
+
+  test('手动开镜头拒绝后可重试，未确认前不覆盖关闭选择', () async {
+    openCall(CallMediaType.video, 'peer');
+    await prepare();
+    await manager.toggleCamera();
+    check = (name) async => name == 'camera' ? 'denied' : 'granted';
+    await manager.toggleCamera();
+    expect(devices.state.cameraStatus.value, DeviceStatus.off);
+    expect(
+      manager.ringingDeviceChoices('ringing')[GroupControlDevice.camera],
+      false,
+    );
+    requestResult = 'granted';
+    await manager.toggleCamera();
+    expect(devices.state.cameraStatus.value, DeviceStatus.on);
+    expect(
+      manager.ringingDeviceChoices('ringing')[GroupControlDevice.camera],
+      true,
+    );
+  });
 
   test('等待横幅、后台和未授权的摄像头不启动采集', () async {
     openCall(CallMediaType.video, 'peer');
@@ -121,6 +307,45 @@ void main() {
     grant.complete('granted');
     await pending;
     expect(devices.operations, isEmpty);
+  });
+
+  test('手动开启的权限回包迟于接通时不启动旧采集', () async {
+    openCall(CallMediaType.audio, 'peer');
+    await prepare();
+    final grant = Completer<String>();
+    final started = Completer<void>();
+    check = (_) {
+      started.complete();
+      return grant.future;
+    };
+    final pending = manager.toggleCamera();
+    await started.future;
+    store.state.selfInfo.value = FakeParticipant(
+      'self',
+      status: CallParticipantStatus.accept,
+    );
+    grant.complete('granted');
+    await manager.waitForRingingDevices('ringing');
+    await pending;
+    expect(devices.operations, ['开启麦克风']);
+    expect(manager.ringingDeviceChoices('ringing'), isEmpty);
+  });
+
+  test('默认开麦尚未回包时点开启，不会在回包后反向关闭', () async {
+    openCall(CallMediaType.audio, 'self');
+    final acknowledged = Completer<void>();
+    devices.microphoneAcknowledged = acknowledged.future;
+    final preparing = prepare();
+    await Future<void>.delayed(Duration.zero);
+    final pending = manager.toggleMicrophone();
+    acknowledged.complete();
+    await preparing;
+    await pending;
+    expect(devices.operations, ['开启麦克风']);
+    expect(
+      manager.ringingDeviceChoices('ringing')[GroupControlDevice.microphone],
+      true,
+    );
   });
 
   test('取消后到达的麦克风开启成功会清理旧采集', () async {
@@ -180,5 +405,11 @@ final class _Devices extends Fake implements DeviceStore {
   void closeLocalMicrophone() {
     operations.add('关闭麦克风');
     state.microphoneStatus.value = DeviceStatus.off;
+  }
+
+  @override
+  void closeLocalCamera() {
+    operations.add('关闭摄像头');
+    state.cameraStatus.value = DeviceStatus.off;
   }
 }

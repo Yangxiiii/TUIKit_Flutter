@@ -28,6 +28,8 @@ test('鸿蒙前台全屏等待页按媒体准备设备，横幅和后台来电�
     setAudioRoute() {},
     async openLocalMicrophone() { operations.push('开启麦克风'); this.state.microphoneStatus = 1; },
     async openLocalCamera(front) { operations.push(front ? '开启前置摄像头' : '开启后置摄像头'); this.state.cameraStatus = 1; },
+    closeLocalMicrophone() { operations.push('关闭麦克风'); this.state.microphoneStatus = 0; },
+    closeLocalCamera() { operations.push('关闭摄像头'); this.state.cameraStatus = 0; },
   };
   let cameraGranted = true;
   const modules = {
@@ -38,8 +40,12 @@ test('鸿蒙前台全屏等待页按媒体准备设备，横幅和后台来电�
       CallStore: { shared: () => ({ state }) }, DeviceStatus: { on: 1 },
       DeviceStore: { shared: () => devices },
     },
-    Logger: { Logger: { warn() {} } },
-    Permission: { Permission: { canUseWaitingDevice: async camera => !camera || cameraGranted } },
+    Logger: { Logger: { warn() {}, info() {} } },
+    Permission: { Permission: {
+      canUseWaitingDevice: async camera => !camera || cameraGranted,
+      requestCameraInCall: async () => cameraGranted,
+      hasPermission: async () => true,
+    } },
     ViewState: { ViewState: () => view, CallRoute: { none: 'none', banner: 'banner', fullView: 'full' } },
     NetworkQualityToastManager: { NetworkQualityToastManager: { stop() {} } },
   };
@@ -70,6 +76,86 @@ test('鸿蒙前台全屏等待页按媒体准备设备，横幅和后台来电�
   presentation.present('full');
   await presentation.waitingMedia;
   assert.deepEqual(operations, ['开启麦克风']);
+
+  // 语音等待页权限失败后应可再次开启，主动开关保持原语音邀请。
+  const presentationId = presentation.presentationId;
+  await presentation.action(presentationId, 'camera');
+  assert.equal(presentation.selectedWaitingDevices.has('camera'), false);
+  cameraGranted = true;
+  await presentation.action(presentationId, 'camera');
+  await presentation.action(presentationId, 'camera');
+  await presentation.action(presentationId, 'camera');
+  await presentation.action(presentationId, 'microphone');
+  await presentation.action(presentationId, 'microphone');
+  assert.deepEqual(operations, [
+    '开启麦克风', '开启前置摄像头', '关闭摄像头', '开启前置摄像头', '关闭麦克风', '开启麦克风',
+  ]);
+  assert.equal(presentation.selectedWaitingDevices.get('camera'), true);
+  assert.equal(presentation.selectedWaitingDevices.get('microphone'), true);
+  assert.equal(state.activeCall.mediaType, 0);
+});
+
+test('鸿蒙单聊语音接通复核已开启的镜头，且不依赖麦克风授权', async () => {
+  const operations = [];
+  const state = {
+    activeCall: { callId: 'voice', inviterId: 'self', mediaType: 0, chatGroupId: '', inviteeIds: ['peer'], duration: 0 },
+    selfInfo: { id: 'self', status: 1 },
+    allParticipants: [],
+    networkQualities: new Map(),
+  };
+  const view = { router: 'full', isFrontCamera: true, refreshPeerOrganization() {}, organizationFor() { return ''; } };
+  const devices = {
+    state: { cameraStatus: 0, microphoneStatus: 0 },
+    setAudioRoute() {},
+    async openLocalCamera() { operations.push('开镜头'); this.state.cameraStatus = 1; },
+    closeLocalCamera() { operations.push('关镜头'); this.state.cameraStatus = 0; },
+  };
+  const modules = {
+    '@kit.AbilityKit': { appManager: { ProcessState: { STATE_FOREGROUND: 1, STATE_ACTIVE: 2 } } },
+    atomicxcore: {
+      AudioRoute: { earpiece: 0, speakerphone: 1 }, CallMediaType: { audio: 0, video: 1 },
+      CallParticipantStatus: { none: 0, waiting: 1, accept: 2 },
+      NetworkQuality: { bad: 3, veryBad: 4, down: 5 },
+      CallStore: { shared: () => ({ state }) }, DeviceStatus: { on: 1 },
+      DeviceStore: { shared: () => devices },
+    },
+    Logger: { Logger: { warn() {}, info() {} } },
+    Permission: { Permission: {
+      canUseWaitingDevice: async camera => camera,
+      requestCameraInCall: async () => true,
+      hasPermission: async () => false,
+    } },
+    CallStatusObserver: { CallStatusObserver: () => ({ notify() {} }) },
+    ViewState: { ViewState: () => view, CallRoute: { none: 'none', banner: 'banner', fullView: 'full' } },
+    NetworkQualityToastManager: { NetworkQualityToastManager: { stop() {} } },
+  };
+  modules.WaitingCallMedia = load('common/utils/WaitingCallMedia.ets', modules);
+  const { FlutterCallPresentation } = load('components/plugin/FlutterCallPresentation.ets', modules);
+  const context = { getApplicationContext: () => ({
+    getRunningProcessInformation: async () => [{ state: 1 }],
+  }) };
+  const presentation = new FlutterCallPresentation({ invokeMethod() {} }, context, false);
+  presentation.present('full');
+  await presentation.action(presentation.presentationId, 'camera');
+  assert.deepEqual(operations, ['开镜头']);
+
+  // 首次接通仍读到开启，随后的快照才收到设备关闭。
+  state.selfInfo.status = 2;
+  state.selfInfo.isCameraOpened = true;
+  assert.equal(presentation.snapshot().get('self').get('camera'), true);
+  assert.deepEqual(operations, ['开镜头']);
+  devices.state.cameraStatus = 0;
+  assert.equal(presentation.snapshot().get('self').get('camera'), true);
+  presentation.snapshot();
+  await presentation.connectedVoiceCamera;
+  assert.deepEqual(operations, ['开镜头', '开镜头']);
+  assert.equal(devices.state.cameraStatus, 1);
+
+  await presentation.action(presentation.presentationId, 'camera');
+  assert.equal(presentation.snapshot().get('self').get('camera'), false);
+  assert.deepEqual(operations, ['开镜头', '开镜头', '关镜头']);
+  assert.equal(devices.state.cameraStatus, 0);
+  assert.equal(state.activeCall.mediaType, 0);
 });
 
 test('鸿蒙群聊和临时多人重呼结果到期关闭，重复结束与新来电不会重置或串用计时', async () => {

@@ -98,6 +98,7 @@ class CallManager {
   final void Function(AudioRoute)? _setAudioRouteOverride;
 
   CallStore get _store => _storeOverride ?? CallStore.shared;
+  DeviceStore get _devices => _ringingDevicesOverride ?? DeviceStore.shared;
 
   /// 每次读取当前已登录身份，异步操作前后均以此核对账号。
   String get _accountId =>
@@ -160,8 +161,41 @@ class CallManager {
   /// 等待操作带场次，换场后接通流程不会等待旧设备结果。
   String? _ringingDeviceCallId;
 
-  /// 仅记录本次邀请中是否主动操作过设备；开关值始终取 DeviceStore，不复制设备状态。
+  /// 记录本场音频路由和接通后麦克风的主动操作，避免默认准备覆盖。
   final Set<String> _selectedDevices = {};
+
+  /// 接通后手动选择立即撤销等待期回退，即使设备 Store 暂未变化也刷新界面。
+  final _connectedCameraSelected = ValueNotifier(false);
+
+  /// 接通交接期间保留等待页已经开启的画面，避免设备 Store 短暂回到关闭。
+  final _observingConnectedCamera = ValueNotifier(false);
+
+  /// 本机画面与按钮订阅接通交接及手动选择，交接结束后使用 SDK 状态。
+  late final Listenable localCameraSelectionChanges = Listenable.merge([
+    _connectedCameraSelected,
+    _observingConnectedCamera,
+  ]);
+
+  /// 等待页只保留已执行成功的设备选择，接通后供单聊准备和多人会控使用。
+  final Map<GroupControlDevice, bool> _ringingDeviceChoices = {};
+
+  /// 同一设备操作完成前不重复翻转，接听和会控需要等已提交的采集动作收尾。
+  final Map<GroupControlDevice, Future<void>> _ringingDeviceChanges = {};
+
+  /// 接通事件和 Store 状态可能先后到达，同场只登记一次交接观察。
+  Future<void>? _connectedCameraSetup;
+
+  /// 手动关闭只等待已提交的镜头恢复，无须等完整观察窗口。
+  Future<void>? _connectedCameraReconciliation;
+
+  /// 结束、换场和手动操作时撤掉本次设备监听和计时。
+  VoidCallback? _stopConnectedCameraObservation;
+
+  /// 仅在接通后的两秒内处理设备状态乱序，之后由 SDK 和用户决定。
+  static const _connectedCameraHandoff = Duration(seconds: 2);
+
+  /// 系统接听成功后由现有音频激活流程恢复设备。
+  String? _systemAudioCallId;
 
   /// SDK 的镜头状态可跨通话保留，本场的首次开启和后续重开使用自己的方向。
   bool _isFrontCamera = true;
@@ -183,6 +217,13 @@ class CallManager {
       }));
     }
     _selectedDevices.clear();
+    _ringingDeviceChoices.clear();
+    _ringingDeviceChanges.clear();
+    _stopConnectedCameraObservation?.call();
+    _connectedCameraSelected.value = false;
+    _connectedCameraSetup = null;
+    _connectedCameraReconciliation = null;
+    _systemAudioCallId = null;
     _isFrontCamera = true;
     _joiningCallId = null;
   }
@@ -742,16 +783,21 @@ class CallManager {
 
     // 系统会话先确认信令，再等系统音频激活，单聊才能启动采集。
     final epoch = _deviceEpoch;
+    if (usesSystemAudio) _systemAudioCallId = callId;
     final result = usesSystemAudio
         ? await _sdkResult(_store.accept)
         : await _store.accept();
     final accepted = usesSystemAudio
         ? _checkSystemAnswer(result, callId: callId)
         : _checkResult(result);
+    if (!accepted && epoch == _deviceEpoch && _systemAudioCallId == callId) {
+      _systemAudioCallId = null;
+    }
     if (joinedFromApp == true && !accepted) platform.failVoIPAnswer(callId);
     if (accepted && !usesSystemAudio) {
       // 兼容没有系统接听入口的旧原生插件，接通后再按场次清理横幅。
       platform.dismissIncomingVoIP(callId);
+      unawaited(prepareConnectedCallDevices(callId));
     }
     if (accepted && usesSystemAudio) {
       bool isCurrent() =>
@@ -1053,6 +1099,10 @@ class CallManager {
 
   /// 来电等待期间的主动选择在接听时保留，避免默认准备重新开启已关闭设备。
   Future<void> toggleMicrophone() async {
+    if (_store.state.selfInfo.value.status == CallParticipantStatus.waiting) {
+      await toggleRingingDevice(GroupControlDevice.microphone);
+      return;
+    }
     if (_groupPolicyRequired) {
       final control = groupControl;
       if (control != null) {
@@ -1071,8 +1121,27 @@ class CallManager {
     }
   }
 
-  /// 摄像头选择只影响本端，接听不会覆盖等待期间的关闭操作。
+  /// 单聊的本机预览、按钮和点按均读取此状态。
+  bool get localCameraOn {
+    if (_devices.state.cameraStatus.value == DeviceStatus.on) return true;
+    final self = _store.state.selfInfo.value;
+    final call = _store.state.activeCall.value;
+    // 接通交接时保留已开启的本机画面，之后用本机视频回调补齐设备 Store。
+    return call.callId.isNotEmpty &&
+        call.mediaType == CallMediaType.audio &&
+        self.id == _accountId &&
+        self.status == CallParticipantStatus.accept &&
+        (_observingConnectedCamera.value || self.isCameraOpened) &&
+        _ringingDeviceChoices[GroupControlDevice.camera] == true &&
+        !_connectedCameraSelected.value;
+  }
+
+  /// 按与本机预览相同的状态切换，接通复核不能覆盖此后的本人选择。
   Future<void> toggleCamera() async {
+    if (_store.state.selfInfo.value.status == CallParticipantStatus.waiting) {
+      await toggleRingingDevice(GroupControlDevice.camera);
+      return;
+    }
     if (_groupPolicyRequired) {
       final control = groupControl;
       if (control != null) {
@@ -1085,8 +1154,14 @@ class CallManager {
       }
       return;
     }
-    _selectedDevices.add('camera');
-    if (DeviceStore.shared.state.cameraStatus.value == DeviceStatus.on) {
+    final callId = _store.state.activeCall.value.callId;
+    final epoch = _deviceEpoch;
+    final wasOn = localCameraOn;
+    _connectedCameraSelected.value = true;
+    _stopConnectedCameraObservation?.call();
+    await _connectedCameraReconciliation;
+    if (epoch != _deviceEpoch || _activeCallMatching(callId) == null) return;
+    if (wasOn) {
       await closeLocalCamera();
     } else {
       await _openLocalCamera();
@@ -1153,7 +1228,7 @@ class CallManager {
       }
       return;
     }
-    _checkResult(await DeviceStore.shared.openLocalCamera(isFrontCamera));
+    _checkResult(await _devices.openLocalCamera(isFrontCamera));
   }
 
   /// 关闭摄像头始终允许，不以权限开关或当前主持状态阻止资源释放。
@@ -1162,20 +1237,13 @@ class CallManager {
       await TUICallEngine.instance.closeCamera();
       return;
     }
-    DeviceStore.shared.closeLocalCamera();
+    _devices.closeLocalCamera();
   }
 
-  /// 会控建立前记录本人主动关闭，接通后不会把这次选择当作默认开启。
+  /// 会控尚未建立时始终允许停止采集。
   Future<void> closeUnmanagedGroupDevice(GroupControlDevice device) async {
     if (_store.state.selfInfo.value.status == CallParticipantStatus.waiting) {
-      _selectedDevices.add(device.name);
-      // 等待页使用设备 Store 的本地状态，关闭也要同步这份状态。
-      final devices = _ringingDevicesOverride ?? DeviceStore.shared;
-      if (device == GroupControlDevice.microphone) {
-        devices.closeLocalMicrophone();
-      } else {
-        devices.closeLocalCamera();
-      }
+      await _changeRingingDevice(device, enabled: false);
       return;
     }
     await (device == GroupControlDevice.microphone
@@ -1183,12 +1251,104 @@ class CallManager {
         : closeLocalCamera());
   }
 
-  /// 只将本次等待时的用户选择交给接通会控，场次结束或重入会清空选择。
-  Set<GroupControlDevice> disabledRingingDevices(String callId) => {
-    if (callId.isNotEmpty && _store.state.activeCall.value.callId == callId)
-      for (final device in GroupControlDevice.values)
-        if (_selectedDevices.contains(device.name)) device,
-  };
+  /// 等待页由本人操作本机设备，接通后由各通话入口应用相应权限。
+  Future<void> toggleRingingDevice(GroupControlDevice device) =>
+      _changeRingingDevice(device);
+
+  /// 与默认准备顺序执行，采用实际设备值翻转并在授权后再次验证原邀请。
+  Future<void> _changeRingingDevice(
+    GroupControlDevice device, {
+    bool? enabled,
+  }) async {
+    if (_ringingDeviceChanges.containsKey(device)) return;
+    final call = _store.state.activeCall.value;
+    final self = _store.state.selfInfo.value;
+    final epoch = _deviceEpoch;
+    bool current() =>
+        epoch == _deviceEpoch &&
+        _activeCallMatching(call.callId)?.inviterId == call.inviterId &&
+        _store.state.selfInfo.value.id == self.id &&
+        _store.state.selfInfo.value.status != CallParticipantStatus.none;
+    bool waiting() =>
+        current() &&
+        AppLifecycle.instance.isForeground &&
+        _store.state.selfInfo.value.status == CallParticipantStatus.waiting;
+    if (!waiting() || self.id.isEmpty || _accountId != self.id) return;
+
+    final devices = _ringingDevicesOverride ?? DeviceStore.shared;
+    final camera = device == GroupControlDevice.camera;
+    final status = camera
+        ? devices.state.cameraStatus
+        : devices.state.microphoneStatus;
+    final target = enabled ?? (status.value != DeviceStatus.on);
+    void close() =>
+        camera ? devices.closeLocalCamera() : devices.closeLocalMicrophone();
+    final operation =
+        () async {
+          // 先记录点按时的目标；默认采集先完成时只核对结果，避免反向切换。
+          await _ringingDevicePreparation;
+          if (!waiting()) return;
+          if (!target) {
+            close();
+            _ringingDeviceChoices[device] = false;
+            return;
+          }
+          if (status.value == DeviceStatus.on) {
+            _ringingDeviceChoices[device] = true;
+            return;
+          }
+          final kind = camera
+              ? PermissionType.camera
+              : PermissionType.microphone;
+          // 权限确认期间仍可能换场，旧页面不能再申请授权或启动设备。
+          final permission = await Permission.authorize(
+            kind,
+            beforeRequest: () async => waiting(),
+          );
+          if (!waiting()) return;
+          if (!permission.isUsable) {
+            if (permission == PermissionStatus.permanentlyDenied) {
+              await showMediaPermissionAlert(kind);
+            }
+            return;
+          }
+          final result = await (camera
+              ? devices.openLocalCamera(isFrontCamera)
+              : devices.openLocalMicrophone());
+          // 结束后的迟到成功仅回收空闲设备，避免关闭新一场已经接管的采集。
+          if (_store.state.selfInfo.value.status ==
+                  CallParticipantStatus.none &&
+              result.isSuccess) {
+            close();
+          }
+          if (current() &&
+              _checkResult(result) &&
+              status.value == DeviceStatus.on) {
+            _ringingDeviceChoices[device] = true;
+          }
+        }().catchError((Object error, StackTrace stack) {
+          AppServiceLocator.maybeGet<AppLogger>()?.warning(
+            '等待页切换设备失败',
+            error: error,
+            stackTrace: stack,
+          );
+          if (current()) AppToast.show('设备切换失败，请重试');
+        });
+    _ringingDeviceChanges[device] = operation;
+    try {
+      await operation;
+    } finally {
+      if (identical(_ringingDeviceChanges[device], operation)) {
+        _ringingDeviceChanges.remove(device);
+      }
+    }
+  }
+
+  /// 接通会控只读取同一场次已完成的等待页选择。
+  Map<GroupControlDevice, bool> ringingDeviceChoices(String callId) =>
+      callId.isNotEmpty && _store.state.activeCall.value.callId == callId
+      ? Map.unmodifiable(_ringingDeviceChoices)
+      : const {};
 
   /// SDK 不返回切换结果，保留本场已提交的方向供重开使用。
   Future<void> flipCamera() async {
@@ -1248,6 +1408,8 @@ class CallManager {
     // 媒体初始化与会控分开。没有系统授权时保持关闭，接听仍走原授权入口。
     final devices = _ringingDevicesOverride ?? DeviceStore.shared;
     if (mediaType == CallMediaType.audio &&
+        _ringingDeviceChoices[GroupControlDevice.camera] != true &&
+        !_ringingDeviceChanges.containsKey(GroupControlDevice.camera) &&
         devices.state.cameraStatus.value == DeviceStatus.on) {
       devices.closeLocalCamera();
     }
@@ -1280,7 +1442,12 @@ class CallManager {
 
   /// 只等待同场已提交的准备，接通时不主动开启等待页设备。
   Future<void> waitForRingingDevices(String callId) async {
-    if (_hasRingingDevicesFor(callId)) await _ringingDevicePreparation;
+    if (_activeCallMatching(callId) == null) return;
+    await Future.wait([
+      if (_hasRingingDevicesFor(callId) && _ringingDevicePreparation != null)
+        _ringingDevicePreparation!,
+      ..._ringingDeviceChanges.values,
+    ]);
   }
 
   /// SDK 补齐主叫 ID 后仍应复用原代次的设备操作。
@@ -1290,20 +1457,127 @@ class CallManager {
           _store.state.activeCall.value.inviterId == _accountId &&
           _store.state.activeCall.value.callId == callId);
 
-  /// SDK 快速接通可能先于主叫页首帧，单聊沿用已接通后的设备准备。
-  Future<void> prepareConnectedCallerDevices(String callId) async {
+  /// 单聊接通后复核主动开启的镜头；快速接通的主叫仍走既有默认设备准备。
+  Future<void> prepareConnectedCallDevices(String callId) async {
     final call = _activeCallMatching(callId);
     final self = _store.state.selfInfo.value;
     if (call == null ||
+        callId.isEmpty ||
         self.id.isEmpty ||
-        call.inviterId != self.id ||
         self.status != CallParticipantStatus.accept ||
-        _groupPolicyRequired ||
-        _hasRingingDevicesFor(callId)) {
+        _groupPolicyRequired) {
       return;
     }
-    _ringingDeviceCallId = callId;
-    await _openDevices(call.mediaType!);
+    if (call.inviterId == self.id && !_hasRingingDevicesFor(callId)) {
+      _ringingDeviceCallId = callId;
+      await _openDevices(call.mediaType!);
+      return;
+    }
+    if (call.mediaType != CallMediaType.audio || _systemAudioCallId == callId) {
+      return;
+    }
+    await (_connectedCameraSetup ??= _observeConnectedCamera(callId));
+    await _connectedCameraReconciliation;
+  }
+
+  /// 接通首个快照可能仍显示开启，继续观察随后到达的本机设备状态。
+  Future<void> _observeConnectedCamera(String callId) async {
+    final epoch = _deviceEpoch;
+    final account = _accountId;
+    bool current() =>
+        epoch == _deviceEpoch &&
+        account.isNotEmpty &&
+        _accountId == account &&
+        _store.state.selfInfo.value.id == account &&
+        _activeCallMatching(callId)?.mediaType == CallMediaType.audio &&
+        _store.state.selfInfo.value.status == CallParticipantStatus.accept &&
+        !_groupPolicyRequired &&
+        !_connectedCameraSelected.value;
+    // 等待页的权限结果可能晚于接通，只接续已经成功打开的摄像头。
+    await waitForRingingDevices(callId);
+    if (!current() || _ringingDeviceChoices[GroupControlDevice.camera] != true) {
+      return;
+    }
+
+    final camera = _devices.state.cameraStatus;
+    final state = _store.state;
+    late final Timer timer;
+    late final VoidCallback refresh;
+    var attempts = 0;
+    void stop() {
+      timer.cancel();
+      camera.removeListener(refresh);
+      state.activeCall.removeListener(refresh);
+      state.selfInfo.removeListener(refresh);
+      AppLifecycle.instance.currentState.removeListener(refresh);
+      GlobalState.instance.groupCall.removeListener(refresh);
+      _stopConnectedCameraObservation = null;
+      _observingConnectedCamera.value = false;
+    }
+
+    refresh = () {
+      if (!current()) {
+        stop();
+        return;
+      }
+      // 防止 SDK 的重复关闭回包形成循环，只在前台、同场内有限恢复。
+      if (camera.value == DeviceStatus.on ||
+          !AppLifecycle.instance.isForeground ||
+          _connectedCameraReconciliation != null ||
+          attempts >= 2) {
+        return;
+      }
+      attempts++;
+      late final Future<void> operation;
+      operation = _reconcileConnectedCamera(
+        () => current() && _observingConnectedCamera.value,
+      ).whenComplete(() {
+        if (identical(_connectedCameraReconciliation, operation)) {
+          _connectedCameraReconciliation = null;
+        }
+      });
+      _connectedCameraReconciliation = operation;
+    };
+
+    timer = Timer(_connectedCameraHandoff, stop);
+    _stopConnectedCameraObservation = stop;
+    camera.addListener(refresh);
+    state.activeCall.addListener(refresh);
+    state.selfInfo.addListener(refresh);
+    AppLifecycle.instance.currentState.addListener(refresh);
+    GlobalState.instance.groupCall.addListener(refresh);
+    _observingConnectedCamera.value = true;
+    refresh();
+  }
+
+  /// 授权返回后再次核对原场次，防止迟到的恢复盖过用户关闭。
+  Future<void> _reconcileConnectedCamera(bool Function() current) async {
+    try {
+      final permission = await Permission.check(PermissionType.camera);
+      if (!permission.isUsable ||
+          !current() ||
+          !AppLifecycle.instance.isForeground ||
+          _devices.state.cameraStatus.value == DeviceStatus.on) {
+        return;
+      }
+
+      // 新页面的纹理沿用设备 Store 的开启状态，换场后丢弃旧结果。
+      final result = await _devices.openLocalCamera(isFrontCamera);
+      if (result.isSuccess &&
+          _store.state.selfInfo.value.status == CallParticipantStatus.none) {
+        _devices.closeLocalCamera();
+      } else if (current() && !result.isSuccess) {
+        AppServiceLocator.maybeGet<AppLogger>()?.warning(
+          '接通后恢复摄像头失败（SDK ${result.errorCode}）',
+        );
+      }
+    } catch (error, stack) {
+      AppServiceLocator.maybeGet<AppLogger>()?.warning(
+        '接通后复核摄像头失败',
+        error: error,
+        stackTrace: stack,
+      );
+    }
   }
 
   /// 两种设备独立检查授权。晚到的开启回包只能回收本机空闲时的旧采集。
@@ -1314,7 +1588,9 @@ class CallManager {
     bool Function() sameCall,
   ) async {
     final isCamera = type == PermissionType.camera;
-    final choice = isCamera ? 'camera' : 'microphone';
+    final device = isCamera
+        ? GroupControlDevice.camera
+        : GroupControlDevice.microphone;
     final status = isCamera
         ? devices.state.cameraStatus
         : devices.state.microphoneStatus;
@@ -1322,7 +1598,8 @@ class CallManager {
       final permission = await Permission.check(type);
       if (!waiting() ||
           !permission.isUsable ||
-          _selectedDevices.contains(choice) ||
+          _ringingDeviceChoices.containsKey(device) ||
+          _ringingDeviceChanges.containsKey(device) ||
           status.value == DeviceStatus.on) {
         return;
       }
@@ -1337,7 +1614,7 @@ class CallManager {
       }
       final ended =
           _store.state.selfInfo.value.status == CallParticipantStatus.none;
-      if (ended || (sameCall() && _selectedDevices.contains(choice))) {
+      if (ended || (sameCall() && _ringingDeviceChoices[device] == false)) {
         if (isCamera) {
           devices.closeLocalCamera();
         } else {
@@ -1447,7 +1724,10 @@ class CallManager {
     // 系统音频激活后恢复 SDK 采集，App 内接听复用同场已准备的设备。
     final reuseRingingMedia =
         !waitForCameraForeground && _hasRingingDevicesFor(callId);
-    if (!(preserveSelections && _selectedDevices.contains('microphone')) &&
+    if (!(preserveSelections &&
+            (_selectedDevices.contains('microphone') ||
+                _ringingDeviceChoices[GroupControlDevice.microphone] ==
+                    false)) &&
         !(reuseRingingMedia &&
             DeviceStore.shared.state.microphoneStatus.value == DeviceStatus.on) &&
         !await openLocalMicrophone()) {
@@ -1463,7 +1743,10 @@ class CallManager {
             : AudioRoute.speakerphone,
       );
     }
-    if (mediaType == CallMediaType.video) {
+    final cameraChoice = preserveSelections
+        ? _ringingDeviceChoices[GroupControlDevice.camera]
+        : null;
+    if (mediaType == CallMediaType.video || cameraChoice == true) {
       // 系统接听已提交，摄像头等到前台再开，并保留等待期间用户的开关选择。
       if (waitForCameraForeground &&
           !await _waitForCallForeground(() =>
@@ -1473,7 +1756,8 @@ class CallManager {
         return false;
       }
       if (!isCurrent()) return false;
-      if (preserveSelections && _selectedDevices.contains('camera')) {
+      if (preserveSelections &&
+          (_connectedCameraSelected.value || cameraChoice == false)) {
         return true;
       }
       if (reuseRingingMedia &&
@@ -1484,7 +1768,7 @@ class CallManager {
         // 锁屏已接通的通话保持语音，用户可在通话页主动打开尚未授权的摄像头。
         final status = await Permission.check(PermissionType.camera);
         if (!isCurrent()) return false;
-        if (!status.isUsable || _selectedDevices.contains('camera')) return true;
+        if (!status.isUsable || _connectedCameraSelected.value) return true;
       }
       return _checkResult(
         await DeviceStore.shared.openLocalCamera(isFrontCamera),

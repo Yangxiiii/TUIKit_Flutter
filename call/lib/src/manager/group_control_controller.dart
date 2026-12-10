@@ -36,6 +36,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
         _now = now ?? DateTime.now,
         _newId = newId ?? _randomId,
         _random = random ?? Random.secure(),
+        _isInviter = selfId == inviterId,
         _hostId = trustedHostId ?? inviterId,
         _hostEpoch = trustedHostEpoch,
         _connectedAtMs = connectedAtMs,
@@ -62,7 +63,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
         ) {
     _sessions[selfId] = sessionId;
     _subscription = _transport.messages.listen(_received);
-    _media.changes.addListener(_publish);
+    _media.changes.addListener(_onMediaChanged);
     _publish();
   }
 
@@ -148,6 +149,15 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   /// 等待期主动关闭的摄像头不参与接通时的默认开启。
   final bool _startCameraOff;
 
+  /// 语音邀请中主动开启的摄像头在首次可信策略允许后恢复。
+  bool _resumeRingingCamera = false;
+
+  /// 交接只用于原始主叫，继任主持人不会获得等待页恢复资格。
+  final bool _isInviter;
+
+  /// 仅在语音主叫接通后的两秒内复核一次等待页镜头，不跨越本人或会控操作。
+  DateTime? _ringingCameraHandoffUntil;
+
   /// 远端开启同意可能跨多个消息回调，执行中收到同 ID 时等待首个结果。
   final Set<String> _runningCommands = {};
 
@@ -229,9 +239,26 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     _publish();
   }
 
-  /// 接通后初始化设备并同步主持策略，本人在未接通时主动关闭的设备保持关闭。
-  Future<void> start() async {
+  /// 读取等待页最后一次成功选择，再按入会后的主持策略初始化设备。
+  Future<void> start({
+    Map<GroupControlDevice, bool> ringingDeviceChoices = const {},
+  }) async {
     if (_disposed) return;
+    final microphoneOff =
+        ringingDeviceChoices[GroupControlDevice.microphone] == false ||
+        _startMicrophoneOff;
+    final cameraChoice = ringingDeviceChoices[GroupControlDevice.camera];
+    final cameraOff = cameraChoice == false || _startCameraOff;
+    _resumeRingingCamera = cameraChoice == true;
+    _selfCameraSelected = _selfCameraSelected || cameraOff;
+    if (_resumeRingingCamera &&
+        !video &&
+        !_selfCameraSelected &&
+        _isInviter &&
+        selfId == _hostId &&
+        !_cameraAllClosed) {
+      _ringingCameraHandoffUntil = _now().add(const Duration(seconds: 2));
+    }
     if (_hostId == selfId) {
       // 首名被叫接通后初始主持才进入此阶段；SDK 时间缺失才取同一刻本机时间。
       _connectedAtMs ??= _now().millisecondsSinceEpoch;
@@ -243,15 +270,16 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     }
     await Future.wait([
       // 同步版本变化时仍按实际麦克风策略校验，允许快照不取消本次开麦。
-      if (_startMicrophoneOff || !_media.microphoneOn)
+      if (microphoneOff || !_media.microphoneOn)
         _executeDevice(
           GroupControlDevice.microphone,
-          !_startMicrophoneOff,
-          isCommandCurrent: () => _startMicrophoneOff || !_muteAll,
+          !microphoneOff,
+          isCommandCurrent: () => microphoneOff || !_muteAll,
         ),
-      _startCameraOff
-          ? _executeDevice(GroupControlDevice.camera, false)
-          : _applyJoinCamera(),
+      if (cameraOff)
+        _executeDevice(GroupControlDevice.camera, false)
+      else if (!_resumeRingingCamera || !_selfCameraSelected)
+        _applyJoinCamera(),
     ]);
   }
 
@@ -394,6 +422,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   Future<GroupControlResult> setAllCameras(bool enabled) =>
       _hostAction('cameras/$enabled', () async {
         _cameraAllClosed = !enabled;
+        if (!enabled) _ringingCameraHandoffUntil = null;
         return _broadcastDevices({
           GroupControlDevice.camera: (
             enabled ? GroupControlAction.requestOpen : GroupControlAction.close,
@@ -999,11 +1028,47 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     ]);
   }
 
-  /// 只在已知策略下按视频入会默认值自动开摄像头；手动开启单独按设备权限判断。
+  /// 首次入会按邀请和等待页选择准备摄像头，开启仍须可信策略允许。
   Future<GroupControlOutcome> _applyJoinCamera() async {
-    final enabled = video && _known && !_cameraAllClosed && value.canOpenCamera;
+    final enabled =
+        (video || _resumeRingingCamera) &&
+        _known &&
+        !_cameraAllClosed &&
+        value.canOpenCamera;
     if (enabled && _media.cameraOn) return _actual(GroupControlStatus.success);
+    final until = _ringingCameraHandoffUntil;
+    if (enabled && until != null && _canRestoreRingingCamera(until)) {
+      return _restoreRingingCamera(until);
+    }
     return _executeDevice(GroupControlDevice.camera, enabled);
+  }
+
+  /// 首帧可能仍显示开启，只有后续实际关闭才用掉本次交接恢复机会。
+  void _onMediaChanged() {
+    _publish();
+    final until = _ringingCameraHandoffUntil;
+    if (!_media.cameraOn && until != null && _canRestoreRingingCamera(until)) {
+      unawaited(_restoreRingingCamera(until));
+    }
+  }
+
+  /// 只在原主叫仍是可信主持且未产生新的本机选择时恢复。
+  bool _canRestoreRingingCamera(DateTime until) =>
+      !_disposed &&
+      _now().isBefore(until) &&
+      value.canManage &&
+      !_cameraAllClosed &&
+      !_selfCameraSelected;
+
+  /// 恢复也走设备队列，权限返回后必须仍是同一主持代次、策略和交接窗口。
+  Future<GroupControlOutcome> _restoreRingingCamera(DateTime until) {
+    final epoch = _hostEpoch;
+    final version = _version;
+    return _executeDevice(GroupControlDevice.camera, true,
+        isCommandCurrent: () =>
+            epoch == _hostEpoch &&
+            version == _version &&
+            _canRestoreRingingCamera(until));
   }
 
   /// 默认准备、本人操作和远端命令按设备串行，旧版本不能覆盖后发策略。
@@ -1012,6 +1077,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     bool enabled, {
     bool Function()? isCommandCurrent,
   }) {
+    if (device == GroupControlDevice.camera) _ringingCameraHandoffUntil = null;
     final expected = _version;
     final result = (_mediaQueues[device] ?? Future<void>.value())
         .then<GroupControlOutcome>((_) async {
@@ -1221,7 +1287,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     _disposed = true;
     _finishSyncRequest();
     _subscription.cancel();
-    _media.changes.removeListener(_publish);
+    _media.changes.removeListener(_onMediaChanged);
     for (final pending in _pending.values) {
       if (!pending.result.isCompleted) {
         pending.result.complete(

@@ -177,6 +177,108 @@ void main() {
     expect(reports.single.outcome, GroupCallResultOutcome.completed);
   });
 
+  for (final (name, groupId, reporter, peerStatus, reason, expected) in [
+    (
+      '最后留下的主叫',
+      'group',
+      'caller',
+      GroupCallMemberStatus.left,
+      CallEndReason.noResponse,
+      GroupCallResultOutcome.completed,
+    ),
+    (
+      '最后留下的被叫',
+      'group',
+      'peer',
+      GroupCallMemberStatus.left,
+      CallEndReason.noResponse,
+      GroupCallResultOutcome.completed,
+    ),
+    (
+      '仍有对端接通',
+      'group',
+      'caller',
+      GroupCallMemberStatus.joined,
+      CallEndReason.noResponse,
+      GroupCallResultOutcome.interrupted,
+    ),
+    (
+      '缺少对端接通及离场证据',
+      'group',
+      'caller',
+      GroupCallMemberStatus.waiting,
+      CallEndReason.noResponse,
+      GroupCallResultOutcome.interrupted,
+    ),
+    (
+      '收到离线而非邀请超时',
+      'group',
+      'caller',
+      GroupCallMemberStatus.left,
+      CallEndReason.offline,
+      GroupCallResultOutcome.interrupted,
+    ),
+    (
+      '临时多人最后留下的主叫',
+      '',
+      'caller',
+      GroupCallMemberStatus.left,
+      CallEndReason.noResponse,
+      GroupCallResultOutcome.completed,
+    ),
+    (
+      '临时多人最后留下的被叫',
+      '',
+      'peer',
+      GroupCallMemberStatus.left,
+      CallEndReason.noResponse,
+      GroupCallResultOutcome.completed,
+    ),
+  ]) {
+    test('接通后收到结束回调，按同场离场和邀请结果结算（$name）', () async {
+      final session = GroupCallSession();
+      var now = DateTime.utc(2026);
+      final reports = <GroupCallResultReport>[];
+      final tracker = GroupCallResultTracker(
+        session: session,
+        accountId: () => reporter,
+        now: () => now,
+        measureGroupOverlap: true,
+      )..setHandler((report) async => reports.add(report));
+      addTearDown(session.dispose);
+      addTearDown(tracker.dispose);
+      final other = reporter == 'caller' ? 'peer' : 'caller';
+      final hasPeerEvidence = peerStatus != GroupCallMemberStatus.waiting;
+      session.begin(
+        callId: 'call',
+        groupId: groupId,
+        groupName: '',
+        inviterId: 'caller',
+        mediaType: CallMediaType.audio,
+        memberIds: ['caller', 'peer', 'waiting'],
+      );
+      session.updateMember(reporter, GroupCallMemberStatus.joined);
+      if (hasPeerEvidence) {
+        session.updateMember(other, GroupCallMemberStatus.joined);
+      }
+      now = now.add(const Duration(seconds: 8));
+      session.updateMember(other, peerStatus);
+      now = now.add(const Duration(seconds: 30));
+      session.end('call', reason, isCaller: reporter == 'caller');
+      await tracker.onEnded('call', reason);
+
+      expect(reports.single.outcome, expected);
+      if (expected == GroupCallResultOutcome.completed) {
+        // 群聊只记共同通话区间，临时多人维持原有的本人在场计时。
+        expect(reports.single.durationSeconds, groupId.isEmpty ? 38 : 8);
+        expect(
+          reports.single.invitationResults['waiting'],
+          GroupCallMemberStatus.noResponse,
+        );
+      }
+    });
+  }
+
   for (final confirmed in [true, false]) {
     test('服务端结束先回调，按本人请求确认决定通话结果（$confirmed）', () async {
       final session = GroupCallSession();

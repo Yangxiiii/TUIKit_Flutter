@@ -197,9 +197,12 @@ class CallingMessageDataProvider {
 
   /// 群个人结果通常跟随发起人，只有本机的个人记录沿用报告者的气泡方向。
   bool? get isOutgoingCall => _personalRecord != null
-      ? _personalRecord!.isLocalOnly ||
-          direction == CallMessageDirection.outcoming
+      ? _recordIsOutgoing(_personalRecord!, _viewerId)
       : isOutgoingC2c;
+
+  /// OA 个人结果以原发起人为准，本机导入的个人记录例外。
+  static bool _recordIsOutgoing(GroupCallRecordData record, String viewerId) =>
+      record.isLocalOnly || record.callerId == viewerId;
 
   /// 经发送身份与会话校验的个人报告，展示资料不能作为权限依据。
   GroupCallRecordData? get personalRecord => _personalRecord;
@@ -258,7 +261,8 @@ class CallingMessageDataProvider {
       attemptId != null ||
       _personalRecord?.outcome == GroupCallRecordOutcome.joined ||
       (_personalRecord?.groupId.isNotEmpty == true &&
-          _personalRecord?.outcome == GroupCallRecordOutcome.otherDeviceAccepted);
+          _personalRecord?.outcome ==
+              GroupCallRecordOutcome.otherDeviceAccepted);
 
   /// 气泡和摘要共用本机同场的设备证据，账号、对端和动作匹配后才覆盖正文。
   String contentForAcceptedAttempt(String? acceptedAttempt,
@@ -424,6 +428,43 @@ class CallingMessageDataProvider {
         : messages.where((m) => !hidden.contains(m)).toList();
   }
 
+  /// 判断成功送达的单聊通话气泡是否显示在本人一侧，不依赖界面或本地化。
+  static bool isOwnDirectBubble(MessageInfo message, String viewerId) {
+    if (viewerId.isEmpty ||
+        message.conversationType != ConversationType.c2c ||
+        message.status != MessageStatus.sendSuccess) {
+      return false;
+    }
+    final record = GroupCallRecordMessage.fromMessage(message, viewerId);
+    if (record != null) return _recordIsOutgoing(record, viewerId);
+    final signal = _visibleDirectSignal(message, viewerId);
+    return signal?.isOutgoingCall == true;
+  }
+
+  /// 仅使用聊天页可见的腾讯单聊信令，并按气泡的原发起人规则计算方向。
+  static CallingMessageDataProvider? _visibleDirectSignal(
+    MessageInfo message,
+    String viewerId, {
+    bool? excludedFromUnread,
+    bool? excludedFromLastMessage,
+  }) {
+    final signal = CallingMessageDataProvider._(message);
+    if (!signal._readSignalEnvelope() ||
+        !signal.isCallingSignal ||
+        signal._groupID.isNotEmpty ||
+        signal.protocolType == CallProtocolType.unknown) {
+      return null;
+    }
+    signal._setParticipantType();
+    signal._setCallerId();
+    signal._setParticipantRole(viewerId);
+    signal._setDirection();
+    signal._setExcludeFromHistory(
+        excludedFromLastMessage: excludedFromLastMessage,
+        excludedFromUnread: excludedFromUnread);
+    return signal.excludeFromHistory ? null : signal;
+  }
+
   /// 返回 SDK 不计数的可见来电气泡标识，群邀请及其终态共用一次未读。
   /// 排除标记取自同一条 SDK 消息，用于区分隐形信令与需要补计的气泡。
   static String? supplementalUnreadKey(
@@ -474,19 +515,10 @@ class CallingMessageDataProvider {
     }
     // 安卓 SDK 会在被叫端本地写入超时记录，原发起人仍是单聊对端。
     // 其他单聊气泡仅在 SDK 明确排除未读时补计，取消等正常来信由 SDK 计数。
-    final signal = CallingMessageDataProvider._(message);
-    if (!signal._readSignalEnvelope() ||
-        !signal.isCallingSignal ||
-        signal._groupID.isNotEmpty ||
-        signal.protocolType == CallProtocolType.unknown) {
-      return null;
-    }
-    signal._setParticipantType();
-    signal._setCallerId();
-    signal._setExcludeFromHistory(
+    final signal = _visibleDirectSignal(message, viewerId,
         excludedFromLastMessage: excludedFromLastMessage,
         excludedFromUnread: excludedFromUnread);
-    if (signal.excludeFromHistory) return null;
+    if (signal == null || signal.isOutgoingCall != false) return null;
     final incoming = message.isSentBySelf
         ? signal.protocolType == CallProtocolType.timeout &&
             signal.callerId == message.to

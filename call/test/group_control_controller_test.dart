@@ -202,6 +202,84 @@ void main() {
     expect(media['a']!.operations.every((operation) => !operation.$2), isTrue);
   });
 
+  test('语音等待主动开的摄像头只在可信策略允许后恢复', () async {
+    final host = create('host', video: false);
+    await host.start();
+    final member = create('a', video: false);
+    await member.start(ringingDeviceChoices: {GroupControlDevice.camera: true});
+    await flush();
+    expect(member.value.policyKnown, isTrue);
+    expect(member.value.cameraOn, isTrue);
+    await host.updatePolicy(allowVideo: false);
+    await flush();
+    expect(member.value.cameraOn, isFalse);
+  });
+
+  test('语音主叫接通后只恢复一次晚到的摄像头关闭', () async {
+    final host = create('host', video: false);
+    final device = media['host']!..camera = true;
+    await host.start(ringingDeviceChoices: {GroupControlDevice.camera: true});
+    expect(host.value.cameraOn, isTrue);
+    expect(
+      device.operations,
+      isNot(contains((GroupControlDevice.camera, true))),
+    );
+
+    device.reportCamera(false);
+    await flush();
+    expect(host.value.cameraOn, isTrue);
+    expect(
+      device.operations.where((entry) => entry.$1 == GroupControlDevice.camera),
+      [(GroupControlDevice.camera, true)],
+    );
+    device.reportCamera(false);
+    await flush();
+    expect(host.value.cameraOn, isFalse);
+  });
+
+  for (final stop in ['本人关闭', '主持关停', '交接到期', '离开通话']) {
+    test('语音主叫$stop后不因旧回调恢复摄像头', () async {
+      final host = create('host', video: false);
+      final device = media['host']!..camera = true;
+      await host.start(ringingDeviceChoices: {GroupControlDevice.camera: true});
+      switch (stop) {
+        case '本人关闭':
+          await host.setSelfDevice(GroupControlDevice.camera, false);
+        case '主持关停':
+          host.updateMembers(['host']);
+          await host.setAllCameras(false);
+          await host.setAllCameras(true);
+        case '交接到期':
+          clock = clock.add(const Duration(seconds: 2));
+        case '离开通话':
+          controls.remove('host')!.dispose();
+      }
+      device.reportCamera(false);
+      await flush();
+      expect(
+        device.operations,
+        isNot(contains((GroupControlDevice.camera, true))),
+      );
+    });
+  }
+
+  test('本人关闭早于恢复权限回包，交接不能再次打开摄像头', () async {
+    final host = create('host', video: false);
+    final device = media['host']!..camera = true;
+    await host.start(ringingDeviceChoices: {GroupControlDevice.camera: true});
+    device.cameraDelay = Completer<void>();
+    device.reportCamera(false);
+    await flush();
+    final close = host.setSelfDevice(GroupControlDevice.camera, false);
+    device.cameraDelay!.complete();
+    expect((await close).success, isTrue);
+    expect(host.value.cameraOn, isFalse);
+    expect(
+      device.operations,
+      isNot(contains((GroupControlDevice.camera, true))),
+    );
+  });
+
   test('首个握手早于主持端成员事件时重试，随后可控制两个设备', () async {
     final host = create('host')..updateMembers(['host']);
     await host.start();
@@ -699,6 +777,64 @@ void main() {
     expect(media['a']!.microphoneOn, isFalse);
   });
 
+  test('鸿蒙多人语音主叫恢复摄像头后等待原生快照再更新按钮', () async {
+    const channel = MethodChannel('test/harmony_audio_host');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final native = HarmonyGroupControlMedia(
+      presentationId: 'native-view',
+      callId: 'call',
+      channel: channel,
+    )..update(microphone: true, camera: true);
+    final lifecycle = GroupControlLifecycle.harmony(ActionGuard());
+    final actions = <Object?>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'harmonyPresentationGroupDevice');
+      final args = call.arguments as Map;
+      expect(args['id'], 'native-view');
+      expect(args['callId'], 'call');
+      expect(args['device'], 'camera');
+      actions.add(args['enabled']);
+      return true;
+    });
+    addTearDown(() {
+      lifecycle.clear(clearAuthority: true);
+      native.dispose();
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+
+    lifecycle.setTransport(network.transport('host'));
+    lifecycle.updateHarmony(
+      callId: 'call',
+      selfId: 'host',
+      inviterId: 'host',
+      groupId: '',
+      video: false,
+      connectedAtMs: DateTime.now().millisecondsSinceEpoch,
+      joinedIds: ['host', 'a'],
+      media: native,
+      confirm: (_, _) async => true,
+      ringingDeviceChoices: {GroupControlDevice.camera: true},
+    );
+    final host = lifecycle.controller!;
+    await flush();
+    expect(host.value.cameraOn, isTrue);
+    expect(actions, isEmpty);
+
+    native.update(microphone: true, camera: false);
+    await flush();
+    expect(actions, [null, true]);
+    expect(host.value.cameraOn, isFalse);
+    native.update(microphone: true, camera: true);
+    expect(host.value.cameraOn, isTrue);
+    final close = host.setSelfDevice(GroupControlDevice.camera, false);
+    await flush();
+    expect(actions, [null, true, false]);
+    native.update(microphone: true, camera: false);
+    expect((await close).success, isTrue);
+    expect(host.value.cameraOn, isFalse);
+  });
+
   test('鸿蒙接收共用主持策略，设备快照确认后才回执', () async {
     const channel = MethodChannel('test/harmony_group_control');
     final messenger =
@@ -884,6 +1020,13 @@ class _Media extends ChangeNotifier implements GroupControlMedia {
   bool get microphoneOn => microphone;
   @override
   bool get cameraOn => camera;
+
+  /// 模拟设备已接通后迟到的本机采集状态通知。
+  void reportCamera(bool enabled) {
+    camera = enabled;
+    notifyListeners();
+  }
+
   @override
   Future<GroupControlOutcome> setDevice(
     GroupControlDevice device,

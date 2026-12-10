@@ -190,7 +190,7 @@ class GroupCallResultTracker {
     }
   }
 
-  /// 在session.end之后调用；使用真实SDK原因，不以UI挂断点击作为成功终态。
+  /// 多人场次冻结结束快照后，依据 SDK 原因和同场成员结果发布本人记录。
   Future<void> onEnded(
     String callId,
     CallEndReason reason, {
@@ -226,7 +226,20 @@ class GroupCallResultTracker {
     final durationSeconds = entry.elapsed.inSeconds;
     final attemptId = entry.attemptId;
     final revision = ++entry.revision;
+    // SDK 的未应答来自最后一份待接邀请，不是已接通成员的通话中断。
+    final otherMembers =
+        snapshot.members.where((member) => member.id != reporter);
+    final endedAfterInviteTimeout = entry.joinedOnce &&
+        reason == CallEndReason.noResponse &&
+        otherMembers.any(
+            (member) => member.status == GroupCallMemberStatus.noResponse) &&
+        otherMembers.any((member) =>
+            member.status == GroupCallMemberStatus.left &&
+            member.joinOrder > 0) &&
+        !otherMembers.any(
+            (member) => member.status == GroupCallMemberStatus.joined);
     final completed = reason == CallEndReason.hangup ||
+        endedAfterInviteTimeout ||
         (entry.joinedOnce &&
             reason == CallEndReason.endByServer &&
             groupEndConfirmation != null &&

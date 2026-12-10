@@ -72,6 +72,10 @@ class GroupCallScene extends StatelessWidget {
     final inviter =
         visibleMembers.where((member) => member.id == inviterId).firstOrNull;
     final background = inviter ?? visibleMembers.firstOrNull;
+    final self = visibleMembers
+        .where((member) => member.id == selfId)
+        .firstOrNull;
+    final localPreview = incoming && self?.cameraOn == true;
     // 背景铺满屏幕，内容单独遵循安全区；来电与接通共用底部操作位置。
     return Stack(fit: StackFit.expand, children: [
       if (incoming)
@@ -79,12 +83,15 @@ class GroupCallScene extends StatelessWidget {
             userId: background?.id ?? '',
             name: background?.name ?? '',
             avatarUrl: background?.avatarUrl ?? '',
-            hasVideo: false,
+            hasVideo: localPreview,
             showAvatar: false,
-            video: const SizedBox.shrink())
-      else
-        ColoredBox(color: context.appColors.groupCallBackground),
-      SafeArea(
+            video: localPreview
+                ? videoBuilder(selfId)
+                : const SizedBox.shrink(),
+          )
+        else
+          ColoredBox(color: context.appColors.groupCallBackground),
+        SafeArea(
           // 源稿底部安全区为34像素；设备需要更大留白时继续采用实际系统边距。
           minimum: const EdgeInsets.only(bottom: 34),
           child: Column(children: [
