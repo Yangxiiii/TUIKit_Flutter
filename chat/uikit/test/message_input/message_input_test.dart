@@ -110,6 +110,8 @@ void main() {
           ChatFileSelector? fileSelector,
           ChatFileIconBuilder? fileIconBuilder,
           ChatMediaSender? mediaSender,
+          ChatImageStickerPack? imageStickerPack,
+          ActionGuard? actionGuard,
           String conversationID = 'c2c_test',
           Widget? message,
           bool voicePreview = false,
@@ -131,10 +133,11 @@ void main() {
                 sendMuted: sendMuted,
                 replyConfig: replyConfig,
                 config: ChatMessageInputConfig(
-                    actionGuard: ActionGuard(),
+                    actionGuard: actionGuard ?? ActionGuard(),
                     mentionPicker: mentionPicker,
                     fileSelector: fileSelector,
                     mediaSender: mediaSender,
+                    imageStickerPack: imageStickerPack,
                     previewVoiceBeforeSend: voicePreview,
                     enableReadReceipt: false,
                     richContentAttachmentUploader: uploader),
@@ -1355,6 +1358,153 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     expect(tester.takeException(), isNull);
   });
+
+  for (final conversation in ['c2c_test', 'group_test']) {
+    testWidgets('$conversation 图片表情直接发送并保留草稿、引用和选中分类', (tester) async {
+      final store = LoginStore.shared;
+      final previous = store.loginState.loginUserInfo;
+      await store.setSelfInfo(userInfo: UserProfile(userID: 'sender'));
+      addTearDown(() async {
+        await store.setSelfInfo(userInfo: previous ?? UserProfile(userID: ''));
+      });
+      const image = AssetImage('call_assets/handsfree_on.png',
+          package: 'tuikit_atomic_x');
+      const defaultEmojiCover =
+          AssetImage('call_assets/mute_on.png', package: 'tuikit_atomic_x');
+      EmojiManager.configure(assetPackage: 'tuikit_atomic_x', emojis: const [
+        EmojiPickerModelItem(
+            name: '[ZDEmoji_Like]',
+            label: '点赞',
+            path: 'call_assets/handsfree_on.png'),
+      ]);
+      var now = DateTime(2026);
+      var prepared = 0;
+      final requests = <ChatMediaSendRequest>[];
+      await mount(
+        tester,
+        conversationID: conversation,
+        actionGuard: ActionGuard(now: () => now),
+        imageStickerPack: ChatImageStickerPack(
+          label: '创始人表情',
+          cover: image,
+          defaultEmojiCover: defaultEmojiCover,
+          stickers: const [
+            ChatImageSticker(id: 'happy_birthday', label: '生日快乐', image: image),
+          ],
+          prepareImage: (_) async {
+            prepared++;
+            return ImageMessagePayload(
+                originalImagePath: '/test/happy_birthday.png',
+                originalImageWidth: 96,
+                originalImageHeight: 96);
+          },
+        ),
+        mediaSender: (request) {
+          requests.add(request);
+          return request.send(request.payload);
+        },
+      );
+      sdk.conversations.completeDraft('');
+      await tester.pump();
+      await enter(tester, '保留草稿');
+      tester
+          .state<MessageInputState>(find.byType(MessageInput))
+          .setQuotedMessage(MessageInfo(
+              msgID: 'quote',
+              status: MessageStatus.sendSuccess,
+              messageType: MessageType.text,
+              messagePayload: TextMessagePayload(text: '保留引用')));
+      await tester.pump();
+      final toolbarEmoji =
+          find.bySemanticsIdentifier('tim.message_input_toolbar.emoji');
+      final toolbarSmile = find.descendant(
+          of: toolbarEmoji, matching: find.byIcon(AppIcons.emoji));
+      final defaultCategory =
+          find.bySemanticsIdentifier('tim.emoji.category.default');
+      final defaultCategoryImage =
+          find.descendant(of: defaultCategory, matching: find.byType(Image));
+      expect(toolbarSmile, findsOneWidget);
+      await tester.tap(toolbarEmoji);
+      await tester.pumpAndSettle();
+      final sticker =
+          find.bySemanticsIdentifier('tim.emoji.sticker.happy_birthday');
+      final delete = find.bySemanticsIdentifier('tim.emoji.delete');
+      expect(sticker, findsNothing);
+      expect(delete, findsOneWidget);
+      expect(toolbarSmile, findsOneWidget);
+      expect(
+          tester.widget<Image>(defaultCategoryImage).image, defaultEmojiCover);
+      await tester
+          .tap(find.bySemanticsIdentifier('tim.emoji.category.image_stickers'));
+      await tester.pumpAndSettle();
+      expect(toolbarSmile, findsOneWidget);
+      expect(
+          tester.widget<Image>(defaultCategoryImage).image, defaultEmojiCover);
+      expect(find.text('生日快乐'), findsOneWidget);
+      expect(delete, findsNothing);
+      await tester.tap(sticker);
+      await tester.tap(sticker);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(prepared, 1);
+      expect(requests, hasLength(1));
+      expect(requests.single.message.messageType, MessageType.image);
+      expect(requests.single.option.quotedMessage, isNull);
+      expect(sdk.messages.mediaPaths, ['/test/happy_birthday.png']);
+      expect(sdk.messages.receivers.single,
+          conversation.startsWith('c2c_') ? 'test' : '');
+      expect(sdk.messages.groupIDs.single,
+          conversation.startsWith('group_') ? 'test' : '');
+
+      now = now.add(const Duration(milliseconds: 500));
+      await tester.tap(sticker);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(prepared, 2);
+      expect(sdk.messages.pending, hasLength(2));
+      sdk.messages.completeSend();
+      sdk.messages.completeSend();
+      await tester.pumpAndSettle();
+      expect(sticker, findsOneWidget);
+      expect(toolbarSmile, findsOneWidget);
+      expect(find.textContaining('保留引用'), findsOneWidget);
+      final field = tester.widget<ExtendedTextField>(
+          find.byKey(const Key('message_input_text_field')));
+      expect(field.controller!.text, '保留草稿');
+      await tester.tap(defaultCategory);
+      await tester.pumpAndSettle();
+      await tester.tap(
+          find.bySemanticsIdentifier('tim.emoji.quick.[ZDEmoji_Like]'));
+      await tester.pumpAndSettle();
+      expect(field.controller!.text, '保留草稿[ZDEmoji_Like]');
+      expect(toolbarSmile, findsOneWidget);
+      await tester.tap(delete);
+      await tester.pumpAndSettle();
+      expect(field.controller!.text, '保留草稿');
+      await tester.tap(delete);
+      await tester.pumpAndSettle();
+      expect(field.controller!.text, '保留草');
+
+      // 模拟原生键盘恢复，确认同一个按钮仍有切换动作并保留选区。
+      final selection = field.controller!.selection;
+      final keyboardHeight = tester.getSize(find.byType(EmojiPicker)).height;
+      addTearDown(tester.view.resetViewInsets);
+      tester.testTextInput.log.clear();
+      await tester.tap(toolbarEmoji);
+      await tester.pump();
+      tester.view.viewInsets = FakeViewPadding(
+          bottom: keyboardHeight * tester.view.devicePixelRatio);
+      await tester.pumpAndSettle();
+      expect(find.byType(EmojiPicker), findsNothing);
+      expect(toolbarSmile, findsOneWidget);
+      expect(field.controller!.selection, selection);
+      expect(field.focusNode!.hasFocus, isTrue);
+      expect(
+          tester.testTextInput.log.any((call) => call.method == 'TextInput.show'),
+          isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 1));
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets('媒体加载时收起或重开仍可完成预览，普通输入区删除占位后不被迟到结果复活', (tester) async {
     final path = await createPreview(tester);
@@ -2844,6 +2994,7 @@ final class _Sdk implements V2TIMManager {
         #getConversationManager => conversations,
         #getMessageManager => messages,
         #getFriendshipManager => friends,
+        #setSelfInfo => Future.value(V2TimCallback(code: 0, desc: '')),
         #callExperimentalAPI => Future.value(
             V2TimValueCallback<String>(code: 0, desc: '', data: ''),
           ),
@@ -2917,6 +3068,7 @@ final class _Messages implements V2TIMMessageManager {
   final mediaPaths = <String>[];
   final sentIds = <String?>[];
   final receivers = <String?>[];
+  final groupIDs = <String?>[];
   final pending = <Completer<V2TimValueCallback<V2TimMessage>>>[];
 
   /// 测试可让排队气泡先渲染，再逐条触发 SDK 的正式消息 ID。
@@ -2995,6 +3147,7 @@ final class _Messages implements V2TIMMessageManager {
             call.namedArguments[#onSyncMsgID] as void Function(String)?;
         if (id != null && onId != null) _publishIds.add(() => onId(id));
         receivers.add(call.namedArguments[#receiver] as String?);
+        groupIDs.add(call.namedArguments[#groupID] as String?);
         pushDescriptions.add((call.namedArguments[#offlinePushInfo]
                 as sdk_model.OfflinePushInfo?)
             ?.desc);
@@ -3028,6 +3181,8 @@ final class _Message implements V2TimMessage {
   bool? needReadReceipt;
   @override
   bool? isForwardMessage;
+  @override
+  String? sender;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

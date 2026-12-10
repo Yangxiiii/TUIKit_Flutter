@@ -6,6 +6,50 @@ import 'package:flutter/painting.dart';
 import 'package:tuikit_atomic_x/base_component/utils/app_builder.dart';
 import 'chat_media_sender.dart';
 
+/// 宿主提供的单张图片表情，展示资源和原生发送原件使用相同业务标识。
+final class ChatImageSticker {
+  const ChatImageSticker({
+    required this.id,
+    required this.label,
+    required this.image,
+  });
+
+  /// 批内唯一的稳定标识，用于发送节流及无障碍定位。
+  final String id;
+
+  /// 同时用作网格名称及读屏标签。
+  final String label;
+
+  /// 面板用的透明图片；资源归宿主管理。
+  final ImageProvider image;
+}
+
+/// 为普通聊天输入配置一个直发图片的表情分类。
+final class ChatImageStickerPack {
+  const ChatImageStickerPack({
+    required this.label,
+    required this.cover,
+    required this.stickers,
+    required this.prepareImage,
+    this.defaultEmojiCover,
+  });
+
+  /// 分类标签供读屏和自动化识别。
+  final String label;
+
+  /// 底部分类入口展示的 24 逻辑像素透明图。
+  final ImageProvider cover;
+
+  /// 默认表情分类的 24 逻辑像素封面，缺省时使用 UIKit 表情字形。
+  final ImageProvider? defaultEmojiCover;
+
+  /// 按面板展示顺序提供，外部不得在面板打开时修改列表。
+  final List<ChatImageSticker> stickers;
+
+  /// 根据 ID 取得本地原图，携带实际像素宽高以复用原生图片发送。
+  final Future<ImageMessagePayload> Function(String id) prepareImage;
+}
+
 /// 群成员选择由宿主按当前群权限和分页数据展示。
 typedef ChatMentionPicker = Future<List<MentionInfo>?> Function(
     BuildContext context);
@@ -125,6 +169,9 @@ abstract class MessageInputConfigProtocol {
   /// 宿主统一媒体大小分流；为空时保留UIKit原生发送。
   ChatMediaSender? get mediaSender;
 
+  /// 宿主显式配置后，普通表情面板才显示可以直接发送图片的分类。
+  ChatImageStickerPack? get imageStickerPack;
+
   /// 宿主文件选择页；为空时使用UIKit原生文件选择器。
   ChatFileSelector? get fileSelector;
 
@@ -176,6 +223,10 @@ class ChatMessageInputConfig implements MessageInputConfigProtocol {
   final ImageProvider? videoLoadingPlaceholder;
   @override
   final ChatMediaSender? mediaSender;
+
+  /// 单聊、群聊共用的可选图片分类，缺省时仍只展示普通表情。
+  @override
+  final ChatImageStickerPack? imageStickerPack;
   @override
   final ChatFileSelector? fileSelector;
 
@@ -263,6 +314,7 @@ class ChatMessageInputConfig implements MessageInputConfigProtocol {
     this.imageLoadingPlaceholder,
     this.videoLoadingPlaceholder,
     this.mediaSender,
+    this.imageStickerPack,
     this.fileSelector,
     this.actionGuard,
     this.callLauncher,

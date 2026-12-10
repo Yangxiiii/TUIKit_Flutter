@@ -15,6 +15,7 @@ import 'rich_content_selection_format.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Platform;
+import 'dart:math' as math;
 import 'package:app_core/app_core.dart';
 import 'package:app_ui/app_ui.dart'
     show
@@ -1296,6 +1297,88 @@ class MessageInputState extends State<MessageInput>
       text: current.text.replaceRange(selection.start, selection.end, code),
       selection: TextSelection.collapsed(offset: selection.start + code.length),
     );
+  }
+
+  /// 准备表情原图后仍向同一会话发送，保留正文、附件、引用及面板状态。
+  Future<void> _sendImageSticker(ChatImageSticker sticker) async {
+    final pack = widget.config.imageStickerPack;
+    final account = LoginStore.shared.loginState.loginUserInfo?.userID;
+    final conversation = widget.conversationID;
+    if (pack == null ||
+        account == null ||
+        account.isEmpty ||
+        !_canSendImageSticker) {
+      return;
+    }
+
+    await _textSendGuard.throttleAsync<void>(
+      ('tim.emoji.sticker.send', account, conversation, sticker.id),
+      () async {
+        try {
+          final image = await pack.prepareImage(sticker.id);
+          // 文件落盘期间可能切换会话、退出账号或收到新的禁言状态。
+          if (!mounted ||
+              widget.conversationID != conversation ||
+              LoginStore.shared.loginState.loginUserInfo?.userID != account ||
+              !_canSendImageSticker) {
+            return;
+          }
+          await _sendMessage(
+            MessageInfo(
+              messageType: MessageType.image,
+              messagePayload: image,
+            ),
+            includeQuote: false,
+            showQueuedMedia: true,
+          );
+        } on Object {
+          // 准备失败时还没有可重发的消息，提示后保留用户输入和面板。
+          if (mounted &&
+              widget.conversationID == conversation &&
+              LoginStore.shared.loginState.loginUserInfo?.userID == account) {
+            Toast.error(context, atomicLocale.sendMessageFail);
+          }
+        }
+      },
+    );
+  }
+
+  /// 校验入口展示和异步落盘后的发送权限。
+  bool get _canSendImageSticker =>
+      !widget.readOnly && !widget.connectionUnavailable && !widget.sendMuted;
+
+  /// 在普通分类内退格，保留表情和富文本附件令牌的原子性。
+  void _deleteEmojiPanelText() {
+    final current = _textEditingController.value;
+    final selection = current.selection.isValid
+        ? current.selection
+        : TextSelection.collapsed(offset: current.text.length);
+    final range = selection.isCollapsed
+        ? TextRange(start: math.max(0, selection.start - 1), end: selection.end)
+        : selection;
+    var start = range.start;
+    var end = range.end;
+    // 同一个附件或业务表情只允许整块删除，正文退格仍按可见字素。
+    for (final pattern in [
+      EmojiManager.tokenPattern,
+      richContentAttachmentTokenPattern,
+    ]) {
+      for (final token in pattern.allMatches(current.text)) {
+        if (token.start < end && token.end > start) {
+          start = math.min(start, token.start);
+          end = math.max(end, token.end);
+        }
+      }
+    }
+    _textEditingController.value = selection.isCollapsed &&
+            start == range.start &&
+            end == range.end
+        ? deleteMessageCharacterBefore(current.copyWith(selection: selection))
+        : current.copyWith(
+            text: current.text.replaceRange(start, end, ''),
+            selection: TextSelection.collapsed(offset: start),
+            composing: TextRange.empty,
+          );
   }
 
   /// 纯业务表情使用SDK表情消息，混合正文保留文字消息；表情令牌作为自定义数据透传。
@@ -3505,7 +3588,7 @@ class MessageInputState extends State<MessageInput>
                         alignment: Alignment.topCenter,
                         minHeight: _activeKeyboardPanel?.height ?? 280,
                         maxHeight: _activeKeyboardPanel?.height ?? 280,
-                        child: EmojiPicker(onEmojiClick: _onEmojiClicked),
+                        child: _buildComposerEmojiPicker(),
                       ),
                     )
                   : _showMorePanel
@@ -3553,8 +3636,26 @@ class MessageInputState extends State<MessageInput>
 
   /// 准备可独立挂载的表情面板，发送入口由输入工具栏提供。
   Future<bool> getEmojiPanelWidget() async {
-    stickerWidget = EmojiPicker(onEmojiClick: _onEmojiClicked);
+    stickerWidget = _buildComposerEmojiPicker();
     return true;
+  }
+
+  /// 只在普通聊天输入面板装配图片分类，展开的编辑器继续负责自己的表情。
+  Widget _buildComposerEmojiPicker() {
+    final pack =
+        _isRichContentEditorOpen ? null : widget.config.imageStickerPack;
+    if (pack == null) return EmojiPicker(onEmojiClick: _onEmojiClicked);
+    return ValueListenableBuilder<TextEditingValue>(
+      valueListenable: _textEditingController,
+      builder: (_, value, __) => EmojiPicker(
+        onEmojiClick: _onEmojiClicked,
+        imageStickerPack: pack,
+        onImageStickerClick: _canSendImageSticker
+            ? (sticker) => unawaited(_sendImageSticker(sticker))
+            : null,
+        onDeleteClick: value.text.isEmpty ? null : _deleteEmojiPanelText,
+      ),
+    );
   }
 
   /// 回复只在普通输入区内增加引用块，输入工具和当前草稿继续复用。
@@ -3655,7 +3756,9 @@ class MessageInputState extends State<MessageInput>
               : _inlineRichContentEnabled
                   ? _canSubmitRichContentDraft(_buildInlineRichContentDraft())
                   : _showSendButton),
-      showKeyboard: _isEmojiPanelVisible,
+      // 带分类栏的普通聊天始终保留笑脸，提示和点击动作跟随当前面板切换。
+      showKeyboard: _isEmojiPanelVisible &&
+          (_isRichContentEditorOpen || widget.config.imageStickerPack == null),
       emojiTooltip: _isEmojiPanelVisible ? '显示键盘' : '表情',
       imageTooltip: _isRichContentEditorOpen ? '插入图片/视频' : atomicLocale.album,
       fileTooltip: _isRichContentEditorOpen ? '插入文件' : atomicLocale.file,
@@ -3895,7 +3998,16 @@ class MessageInputState extends State<MessageInput>
         _showEmojiPanel = true;
         _showMorePanel = false;
       });
-      _keyboardPanel!.showEmoji(_textEditingFocusNode);
+      final keyboard = _keyboardPanel!;
+      // 设计面板含分类栏，常规屏幕预留三行高度，小屏继续允许滚动。
+      final stickerPanelHeight = widget.config.imageStickerPack == null
+          ? null
+          : math.max(
+              keyboard.height,
+              math.min(334.0, MediaQuery.sizeOf(context).height / 2),
+            );
+      keyboard.showEmoji(_textEditingFocusNode,
+          previousHeight: stickerPanelHeight);
     }
   }
 

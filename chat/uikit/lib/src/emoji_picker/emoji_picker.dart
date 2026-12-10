@@ -3,16 +3,23 @@ import 'package:tencent_chat_uikit/src/emoji_picker/emoji_manager.dart';
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
 
+import '../message_input/message_input_config.dart';
 import 'emoji_picker_config.dart';
 import 'emoji_picker_model.dart';
 
-/// 展示常用表情与完整目录，选择后将令牌交给活动输入框。
+/// 展示常用表情及完整目录，宿主配置图片分类时可直接点选独立图片。
 class EmojiPicker extends StatefulWidget {
   /// 选择后返回完整文字令牌，由输入框决定插入和发送时机。
   final Function(Map<String, dynamic> data)? onEmojiClick;
 
-  /// 语音预览的退格交由预览文字输入框处理。
+  /// 退格交由活动输入框处理；为空时仍可保留禁用态。
   final VoidCallback? onDeleteClick;
+
+  /// 图片分类仅用于普通聊天输入区，其他选择器仍保留自己的目录。
+  final ChatImageStickerPack? imageStickerPack;
+
+  /// 图片直发单独回调，避免进入文字令牌或常用统计。
+  final ValueChanged<ChatImageSticker>? onImageStickerClick;
 
   /// 语音编辑采用带分区标题的目录，确认发送仍由浮层提供，不在面板另放发送按钮。
   final bool voicePreview;
@@ -22,16 +29,21 @@ class EmojiPicker extends StatefulWidget {
     this.onEmojiClick,
     this.onDeleteClick,
     this.voicePreview = false,
+    this.imageStickerPack,
+    this.onImageStickerClick,
   });
 
   @override
   State<StatefulWidget> createState() => EmojiPickerState();
 }
 
-/// 加载常用表情并保持默认目录顺序，语音预览继续读取近期记录。
+/// 管理分类选中态和常用表情排序，语音预览继续读取近期记录。
 class EmojiPickerState extends State<EmojiPicker> {
   /// 保留本次面板的排序结果，父级重建时不重新异步加载或清空面板。
   late Future<List<EmojiPickerModelItem>> _quickEmojis;
+
+  /// 每次重新打开面板先显示普通表情，切换仅影响当前面板。
+  bool _showImageStickers = false;
 
   /// 首帧使用本机已加载的排名，后台读取完成后更新。
   late final _initialQuickEmojis =
@@ -98,6 +110,7 @@ class EmojiPickerState extends State<EmojiPicker> {
 
   @override
   Widget build(BuildContext context) {
+    final pack = widget.imageStickerPack;
     // 整个面板接收空白处点击，阻止聊天页祖先的收起手势；子级表情和按钮仍优先响应。
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -107,19 +120,201 @@ class EmojiPickerState extends State<EmojiPicker> {
           ? const EmojiPickerError()
           : widget.voicePreview
               ? _voicePanel(context)
-              : Column(children: [
-                  FutureBuilder<List<EmojiPickerModelItem>>(
-                    future: _quickEmojis,
-                    initialData: _initialQuickEmojis,
-                    builder: (context, snapshot) => EmojiPickerContent(
-                      activeTabIndex: 0,
-                      quickEmojis: snapshot.data!,
-                      onEmojiClick: _onEmojiClick,
-                    ),
-                  ),
-                ]),
+              : _composerPanel(context, pack),
     );
   }
+
+  /// 两种内容共用底部切换栏，只有内容网格随分类切换。
+  Widget _composerPanel(BuildContext context, ChatImageStickerPack? pack) {
+    final showImages = pack != null && _showImageStickers;
+    final panel = Column(
+      children: [
+        // 默认和图片网格都在固定分类栏上方独立滚动。
+        if (showImages)
+          Expanded(child: _imageGrid(context, pack))
+        else
+          FutureBuilder<List<EmojiPickerModelItem>>(
+            future: _quickEmojis,
+            initialData: _initialQuickEmojis,
+            builder: (context, snapshot) => EmojiPickerContent(
+              activeTabIndex: 0,
+              quickEmojis: snapshot.data!,
+              onEmojiClick: _onEmojiClick,
+              includeBottomSafeArea: pack == null,
+            ),
+          ),
+        // 分类栏统一承载底部安全区，网格不会再为系统留白。
+        if (pack != null) _categoryBar(context, pack),
+      ],
+    );
+    return pack == null
+        ? panel
+        : ColoredBox(
+            color: context.appColors.groupedPageBackground, child: panel);
+  }
+
+  /// 固定五列并让短屏滚动，文字与图片共用同一个命中区域。
+  Widget _imageGrid(BuildContext context, ChatImageStickerPack pack) {
+    final colors = context.appColors;
+    final labelColor = Theme.of(context).brightness == Brightness.light
+        ? const Color(0xFF7E7E89)
+        : colors.textSecondary;
+    return GridView.builder(
+      primary: false,
+      padding: const EdgeInsets.fromLTRB(12, 16, 12, 16),
+      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: 5,
+        mainAxisExtent: 69,
+        mainAxisSpacing: 16,
+      ),
+      itemCount: pack.stickers.length,
+      itemBuilder: (context, index) {
+        final sticker = pack.stickers[index];
+        final onTap = widget.onImageStickerClick == null
+            ? null
+            : () => widget.onImageStickerClick!(sticker);
+        return _panelButton(
+          identifier: 'tim.emoji.sticker.${sticker.id}',
+          label: sticker.label,
+          onTap: onTap,
+          child: Column(
+            children: [
+              Image(image: sticker.image, width: 50, height: 50),
+              const SizedBox(height: 4),
+              Flexible(
+                child: Text(
+                  sticker.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontFamily: AppThemeFactory.fontFamily,
+                    fontSize: 12,
+                    height: 15 / 12,
+                    fontWeight: FontWeight.w400,
+                    fontStyle: FontStyle.normal,
+                    color: labelColor,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  /// 左侧依序排列两种目录，只有默认表情保留右侧退格。
+  Widget _categoryBar(BuildContext context, ChatImageStickerPack pack) {
+    final colors = context.appColors;
+    final defaultCover = pack.defaultEmojiCover;
+    return ColoredBox(
+      color: colors.surface,
+      child: SafeArea(
+        top: false,
+        child: SizedBox(
+          height: 40,
+          child: Row(
+            children: [
+              const SizedBox(width: 10),
+              _categoryButton(
+                context,
+                identifier: 'tim.emoji.category.default',
+                label: '默认表情',
+                showImages: false,
+                child: defaultCover == null
+                    ? const Icon(AppIcons.emoji, size: 24)
+                    : Image(image: defaultCover, width: 24, height: 24),
+              ),
+              const SizedBox(width: 16),
+              _categoryButton(
+                context,
+                identifier: 'tim.emoji.category.image_stickers',
+                label: pack.label,
+                showImages: true,
+                child: Image(image: pack.cover, width: 24, height: 24),
+              ),
+              // 退格单独占右侧，切换为独立图片时该位置不拦截点击。
+              if (!_showImageStickers) ...[
+                const Spacer(),
+                _panelButton(
+                  identifier: 'tim.emoji.delete',
+                  label: '删除表情或文字',
+                  onTap: widget.onDeleteClick,
+                  child: ColoredBox(
+                    color: colors.groupedPageBackground,
+                    child: SizedBox(
+                      width: 58,
+                      height: 40,
+                      child: Icon(
+                        AppIcons.close,
+                        size: 18,
+                        color: widget.onDeleteClick == null
+                            ? colors.textPrimary.withValues(alpha: .5)
+                            : colors.textPrimary,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 选中态跟随当前分类，重复点击已选项保留当前滚动位置。
+  Widget _categoryButton(
+    BuildContext context, {
+    required String identifier,
+    required String label,
+    required bool showImages,
+    required Widget child,
+  }) {
+    final selected = _showImageStickers == showImages;
+    return _panelButton(
+      identifier: identifier,
+      label: label,
+      selected: selected,
+      onTap: () {
+        if (!selected) setState(() => _showImageStickers = showImages);
+      },
+      child: Container(
+        width: 32,
+        height: 32,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: selected ? context.appColors.groupedPageBackground : null,
+          borderRadius: BorderRadius.circular(6),
+        ),
+        child: child,
+      ),
+    );
+  }
+
+  /// 合并图案和名称的语义，读屏、自动化和普通手势触发同一个操作。
+  Widget _panelButton({
+    required String identifier,
+    required String label,
+    required VoidCallback? onTap,
+    required Widget child,
+    bool? selected,
+  }) =>
+      Semantics(
+        identifier: identifier,
+        label: label,
+        button: true,
+        enabled: onTap != null,
+        selected: selected,
+        excludeSemantics: true,
+        onTap: onTap,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          excludeFromSemantics: true,
+          onTap: onTap,
+          child: child,
+        ),
+      );
 
   /// 常用行、完整目录与底部退格分别定位，目录只滚动自身，不挤压语音确认操作。
   Widget _voicePanel(BuildContext context) {
@@ -237,11 +432,15 @@ class EmojiPickerContent extends StatelessWidget {
   /// 已按频次排序的常用项；为空时省略常用分组。
   final List<EmojiPickerModelItem> quickEmojis;
 
+  /// 普通内容独立挂载时处理安全区，带分类栏时交给分类栏处理。
+  final bool includeBottomSafeArea;
+
   const EmojiPickerContent({
     super.key,
     required this.activeTabIndex,
     this.onEmojiClick,
     this.quickEmojis = const [],
+    this.includeBottomSafeArea = true,
   });
 
   @override
@@ -251,6 +450,7 @@ class EmojiPickerContent extends StatelessWidget {
     return Expanded(
       child: SafeArea(
         top: false,
+        bottom: includeBottomSafeArea,
         // 标题和两组网格一起滚动，短面板也能滑到完整目录。
         child: CustomScrollView(
           primary: false,
