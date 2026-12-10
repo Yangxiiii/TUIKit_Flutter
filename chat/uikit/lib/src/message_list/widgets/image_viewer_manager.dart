@@ -101,7 +101,7 @@ class ImageViewerManager {
     if (builder == null) return null;
     final locate = MessageList.mediaLocatorOf(context);
     return (context, element) {
-      final source = _dataManager.findImageSource(element);
+      final source = _dataManager.findMediaSource(element);
       if (source == null) return null;
       final (message, blockIndex) = source;
       return builder(context, element, message, blockIndex,
@@ -542,15 +542,16 @@ class ImageViewerDataManager {
                 payload.videoSnapshotURL == imagePath;
       }).firstOrNull;
 
-  /// 根据媒体身份定位原消息和富文本块；相同 URL 的两张图片保留各自身份。
-  (MessageInfo, int?)? findImageSource(ImageElement element) {
+  /// 按消息和富文本块标识定位原媒体，封面相同的视频也各自绑定操作。
+  (MessageInfo, int?)? findMediaSource(ImageElement element) {
     final id = element.mediaId;
-    if (!element.isImage || id == null) return null;
+    if (id == null || (!element.isImage && !element.isVideo)) return null;
     final rich = id.startsWith('rich:');
+    final type = element.isVideo ? MessageType.video : MessageType.image;
     // 首次历史查询未完成前，仍能为点中的媒体构建工具栏。
     for (final message in [currentMessage, ..._sourceMessages]) {
       if (!rich) {
-        if (message.msgID == id && message.messageType == MessageType.image) {
+        if (message.msgID == id && message.messageType == type) {
           return (message, null);
         }
         continue;

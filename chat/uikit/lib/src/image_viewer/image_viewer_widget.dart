@@ -909,6 +909,12 @@ class ImageViewerWidget extends StatefulWidget {
 
 /// 管理预览切页和加载，图片捏合或放大时暂停外层手势，关闭后忽略迟到结果。
 class _ImageViewerWidgetState extends State<ImageViewerWidget> {
+  /// 媒体操作栏离视口底部的距离。
+  static const _actionBarBottom = 64.0;
+
+  /// 为操作栏在普通播放器的进度条下方预留高度及间距。
+  static const _videoActionBarInset = _actionBarBottom + 48.0;
+
   late List<ImageElement> _imageElements;
   late int _currentIndex;
   late int _previousIndex;
@@ -1255,24 +1261,30 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
   @override
   Widget build(BuildContext context) {
     final current = _imageElements[_currentIndex];
-    final actionBar = widget.actionBarBuilder?.call(
-        context, current);
+    final actionBar = widget.actionBarBuilder?.call(context, current);
+    // 搜索预览的紧凑播放器已有底部留白，仅补充普通播放器的空间。
+    final videoActionBarInset =
+        current.isVideo && !widget.reserveActionBar && actionBar != null
+            ? _videoActionBarInset
+            : 0.0;
     return AppMediaPreviewDismiss(
       backgroundColor: context.appColors.scrim.withValues(alpha: 1),
       enabled: !_imageGesturesLocked,
       onDismissed: _onImageTap,
       origin: widget.origin,
-      mediaInsets: _mediaInsets(context, current),
+      mediaInsets: _mediaInsets(context, current,
+          videoActionBarInset: videoActionBarInset),
       // 工具栏绑定当前媒体；拖动时移除原生保存按钮，回弹后再显示。
       overlay: actionBar == null
           ? null
-          : Positioned(right: 16, bottom: 64, child: actionBar),
+          : Positioned(right: 16, bottom: _actionBarBottom, child: actionBar),
       child: Stack(
         fit: StackFit.expand,
         children: [
           // 补齐历史时保留当前媒体；稳定后继续从横向视口接收手势。
           if (_isUpdatingData && _currentIndex < _imageElements.length)
-            _buildMediaItem(_imageElements[_currentIndex], _currentIndex)
+            _buildMediaItem(current, _currentIndex,
+                videoActionBarInset: videoActionBarInset)
           else
             NotificationListener<ScrollNotification>(
               onNotification: (ScrollNotification notification) {
@@ -1323,7 +1335,9 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
                         : const PageScrollPhysics(),
                 itemBuilder: (context, index) {
                   final element = _imageElements[index];
-                  final item = _buildMediaItem(element, index);
+                  final item = _buildMediaItem(element, index,
+                      videoActionBarInset:
+                          index == _currentIndex ? videoActionBarInset : 0);
                   final id = element.mediaId;
                   return id == null
                       ? item
@@ -1371,16 +1385,18 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
       );
 
   /// 画面的布局与操作区分开，收回入口时以当前图片或视频的显示区为中心。
-  EdgeInsets _mediaInsets(BuildContext context, ImageElement element) {
+  EdgeInsets _mediaInsets(BuildContext context, ImageElement element,
+      {double videoActionBarInset = 0}) {
     if (element.isImage &&
         (widget.reserveActionBar || widget.actionBarBuilder != null)) {
       return EdgeInsets.only(bottom: _imageBottomInset(context));
     }
     if (element.isVideo && _videoPathOf(element) != null) {
       return VideoPlayerWidget.pictureInsetsOf(context,
-          compactControls: widget.reserveActionBar);
+              compactControls: widget.reserveActionBar) +
+          EdgeInsets.only(bottom: videoActionBarInset);
     }
-    return EdgeInsets.zero;
+    return EdgeInsets.only(bottom: videoActionBarInset);
   }
 
   /// 图片和退场动画均避开底部安全区及操作栏保留区。
@@ -1405,7 +1421,8 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
     }
   }
 
-  Widget _buildMediaItem(ImageElement element, int index) {
+  Widget _buildMediaItem(ImageElement element, int index,
+      {required double videoActionBarInset}) {
     final isCurrentPage = index == _currentIndex;
 
     if (element.isImage) {
@@ -1443,18 +1460,22 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
       final cached = _videoCache[element.resourceKey];
       return Semantics(
         identifier: isCurrentPage ? 'tim.mediaViewer.video' : null,
-        child: _VideoItemView(
-          element: element,
-          videoPath: _videoPathOf(element),
-          isCheckingCache: isCurrentPage &&
-              widget.findCachedVideo != null &&
-              _needsVideoCacheCheck(element) &&
-              cached?.checking != false,
-          isDownloading: _downloadingVideoElements.contains(element.resourceKey),
-          isCurrentPage: isCurrentPage,
-          onDownloadTap: () => _downloadVideo(element),
-          onClose: _onImageTap,
-          compactControls: widget.reserveActionBar,
+        child: Padding(
+          padding: EdgeInsets.only(bottom: videoActionBarInset),
+          child: _VideoItemView(
+            element: element,
+            videoPath: _videoPathOf(element),
+            isCheckingCache: isCurrentPage &&
+                widget.findCachedVideo != null &&
+                _needsVideoCacheCheck(element) &&
+                cached?.checking != false,
+            isDownloading:
+                _downloadingVideoElements.contains(element.resourceKey),
+            isCurrentPage: isCurrentPage,
+            onDownloadTap: () => _downloadVideo(element),
+            onClose: _onImageTap,
+            compactControls: widget.reserveActionBar,
+          ),
         ),
       );
     }

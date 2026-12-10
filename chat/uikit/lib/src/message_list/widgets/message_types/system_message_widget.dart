@@ -29,12 +29,16 @@ class SystemMessageWidget extends StatelessWidget {
   /// 宿主提供的群资料变更操作人名片入口。
   final void Function(BuildContext, String)? onOperatorTap;
 
+  /// 纯文字通知可关闭默认底色，仍使用同样的正文排版与留白。
+  final bool showBackground;
+
   const SystemMessageWidget({
     super.key,
     this.message,
     this.customContent,
     this.operator,
     this.onOperatorTap,
+    this.showBackground = true,
   }) : assert(message != null || customContent != null,
             'Either message or customContent must be provided');
 
@@ -105,10 +109,12 @@ class SystemMessageWidget extends StatelessWidget {
       child: Center(
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-          decoration: BoxDecoration(
-            color: colorsTheme.strokeColorPrimary,
-            borderRadius: BorderRadius.circular(10),
-          ),
+          decoration: showBackground
+              ? BoxDecoration(
+                  color: colorsTheme.strokeColorPrimary,
+                  borderRadius: BorderRadius.circular(10),
+                )
+              : null,
           child: Text(
             systemContent,
             textAlign: TextAlign.center,

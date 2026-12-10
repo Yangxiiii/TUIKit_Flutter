@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:tencent_chat_uikit/src/message_input/widget/message_edit_limit_dialog.dart';
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart' show SemanticsAction;
 import 'package:tencent_chat_uikit/src/third_party/extended_text/extended_text.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text_field/extended_text_field.dart';
@@ -441,6 +442,16 @@ void main() {
       ));
       await tester.longPress(find.text('附件.pdf'));
       await tester.pumpAndSettle();
+      for (final id in ['reply', 'forward']) {
+        final action = find.bySemanticsIdentifier('tim.message.action.$id');
+        expect(action, findsOneWidget);
+        expect(tester.widget<Semantics>(action).properties.enabled, online);
+        if (!online) {
+          await tester.tap(action);
+          await tester.pumpAndSettle();
+          expect(action, findsOneWidget);
+        }
+      }
       final copy = find.bySemanticsIdentifier('tim.message.action.copy');
       expect(copy, findsOneWidget);
       expect(tester.widget<Semantics>(copy).properties.enabled, isFalse);
@@ -469,6 +480,160 @@ void main() {
       await tester.pumpAndSettle();
     }
   }, variant: onlineMenu);
+
+  testWidgets('会话关闭回复、转发和复制时，长按文本仍可看到灰态按钮', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    const conversationId = 'c2c_peer';
+    await tester.pumpWidget(_host(Center(
+      child: MessageBubble(
+        message: MessageInfo(
+          msgID: 'text',
+          messageType: MessageType.text,
+          messagePayload: TextMessagePayload(text: '文本消息'),
+          status: MessageStatus.sendSuccess,
+        ),
+        isSelf: false,
+        maxWidth: 310,
+        conversationID: conversationId,
+        messageListStore:
+            MessageListStore.create(conversationID: conversationId),
+        config: const ChatMessageListConfig(
+          isSupportQuote: false,
+          isSupportForward: false,
+          isSupportCopy: false,
+        ),
+      ),
+    )));
+    await tester.longPress(find.text('文本消息'));
+    await tester.pumpAndSettle();
+
+    for (final id in ['reply', 'forward', 'copy']) {
+      final action = find.bySemanticsIdentifier('tim.message.action.$id');
+      expect(action, findsOneWidget);
+      expect(tester.widget<Semantics>(action).properties.enabled, isFalse);
+      await tester.tap(action);
+      await tester.pumpAndSettle();
+      expect(action, findsOneWidget);
+    }
+  });
+
+  testWidgets('屏蔽自定义卡片的长按和无障碍菜单，保留单击操作', (tester) async {
+    var opened = 0;
+    const conversationId = 'c2c_peer';
+    await tester.pumpWidget(_host(Center(
+      child: MessageBubble(
+        message: MessageInfo(
+          msgID: 'permission',
+          messageType: MessageType.custom,
+          messagePayload: CustomMessagePayload(customData: '{}'),
+          status: MessageStatus.sendSuccess,
+        ),
+        isSelf: false,
+        maxWidth: 310,
+        conversationID: conversationId,
+        messageListStore:
+            MessageListStore.create(conversationID: conversationId),
+        config: ChatMessageListConfig(
+          messageMenuPolicy: (_) => const ChatMessageMenuPolicy(hideMenu: true),
+          customContentBuilder: (_, __, ___) => Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('权限卡片'),
+              TextButton(
+                onPressed: () => opened++,
+                child: const Text('查看权限'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    )));
+    final semantics = tester.ensureSemantics();
+    await tester.pump();
+    try {
+      final bubble = find.bySemanticsIdentifier('tim.chat.message.permission');
+      final data = tester.getSemantics(bubble).getSemanticsData();
+      expect(data.hasAction(SemanticsAction.longPress), isFalse);
+    } finally {
+      semantics.dispose();
+    }
+    await tester.longPress(find.text('权限卡片'), warnIfMissed: false);
+    await tester.pumpAndSettle();
+    expect(find.byType(MessageTooltip), findsNothing);
+    expect(find.byType(MessageActionSheet), findsNothing);
+    expect(opened, 0);
+    await tester.tap(find.text('查看权限'));
+    expect(opened, 1);
+  });
+
+  final useActionSheet = ValueVariant({true, false});
+  testWidgets('自定义卡片菜单保留三个灰态动作及可用转发', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final useSheet = useActionSheet.currentValue!;
+    const conversationId = 'c2c_peer';
+    final bubble = Center(
+      child: MessageBubble(
+        message: MessageInfo(
+          msgID: 'recording',
+          messageType: MessageType.custom,
+          messagePayload: CustomMessagePayload(customData: '{}'),
+          status: MessageStatus.sendSuccess,
+        ),
+        isSelf: false,
+        maxWidth: 310,
+        conversationID: conversationId,
+        messageListStore:
+            MessageListStore.create(conversationID: conversationId),
+        config: ChatMessageListConfig(
+          isSupportQuote: false,
+          isSupportMultiSelect: false,
+          isSupportCopy: false,
+          customContentBuilder: (_, __, ___) => const Text('会议录制'),
+          messageMenuPolicy: (_) =>
+              const ChatMessageMenuPolicy(disabledActions: {
+            ChatMessageMenuAction.reply,
+            ChatMessageMenuAction.multiSelect,
+            ChatMessageMenuAction.copy,
+          }),
+        ),
+      ),
+    );
+    await tester.pumpWidget(_host(useSheet
+        ? Builder(
+            builder: (context) => MessageActionsScope(
+              config: null,
+              onMessagesChanged: (_) {},
+              showActions: (_, __, ___, items, ____) => unawaited(
+                MessageActionSheet.show(context,
+                    items: items, onBounds: (_) {}),
+              ),
+              child: bubble,
+            ),
+          )
+        : bubble));
+    await tester.longPress(find.text('会议录制'));
+    await tester.pumpAndSettle();
+
+    for (final id in ['reply', 'multiSelect', 'copy']) {
+      final action = find.bySemanticsIdentifier('tim.message.action.$id');
+      expect(action, findsOneWidget);
+      expect(tester.widget<Semantics>(action).properties.enabled, isFalse);
+      final context = tester.element(action);
+      final label = tester.widget<Text>(
+        find.descendant(of: action, matching: find.byType(Text)),
+      );
+      expect(
+          label.style?.color,
+          useSheet
+              ? context.appColors.textTertiary
+              : SemanticColorScheme.of(context).textColorDisable);
+      await tester.tap(action);
+      await tester.pumpAndSettle();
+      expect(action, findsOneWidget);
+    }
+    final forward = find.bySemanticsIdentifier('tim.message.action.forward');
+    expect(tester.widget<Semantics>(forward).properties.enabled, isTrue);
+  }, variant: useActionSheet);
 
   testWidgets('已打开菜单跨过编辑时限后保留编辑行并禁用提交', (tester) async {
     SharedPreferences.setMockInitialValues({});

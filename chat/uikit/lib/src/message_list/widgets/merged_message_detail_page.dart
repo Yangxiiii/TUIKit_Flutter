@@ -81,6 +81,7 @@ class _MergedMessageDetailPageState extends State<MergedMessageDetailPage> {
   /// 复用来源消息布局与媒体能力；只读详情不提供发送、长按菜单或回执操作。
   ChatMessageListConfig _recordConfig({bool isGroup = false}) =>
       ChatMessageListConfig(
+        previewOnly: widget.config?.previewOnly ?? false,
         enableReadReceipt: false,
         isSupportCopy: false,
         isSupportDelete: false,

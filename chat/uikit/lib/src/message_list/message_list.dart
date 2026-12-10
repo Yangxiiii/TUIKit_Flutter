@@ -2275,9 +2275,11 @@ class _MessageListState extends State<MessageList>
             onToggleSelection: () => toggleMessageSelection(message),
             onEnterMultiSelectMode: enterMultiSelectMode,
             asrDisplayManager: _asrDisplayManager,
-            onAsrBubbleLongPress: _showAsrTextMenu,
+            onAsrBubbleLongPress:
+                widget.config.previewOnly ? null : _showAsrTextMenu,
             translationDisplayManager: _translationDisplayManager,
-            onTranslationBubbleLongPress: _showTranslationTextMenu,
+            onTranslationBubbleLongPress:
+                widget.config.previewOnly ? null : _showTranslationTextMenu,
             onQuotePreviewTap: (message) =>
                 _onQuotePreviewTap(message, replyQuote),
             onQuoteMessage: (target) {
@@ -4301,6 +4303,7 @@ class _MessageListState extends State<MessageList>
   ///
   /// 转发 ASR 文本为文本消息
   void _forwardAsrText(MessageInfo message) {
+    if (widget.config.previewOnly) return;
     final asrText =
         (message.messagePayload as AudioMessagePayload?)?.asrText ?? '';
     if (asrText.isEmpty) return;
@@ -4316,6 +4319,7 @@ class _MessageListState extends State<MessageList>
   ///
   /// 将 ASR 文本复制到剪贴板
   void _copyAsrText(MessageInfo message) {
+    if (widget.config.previewOnly) return;
     final asrText =
         (message.messagePayload as AudioMessagePayload?)?.asrText ?? '';
     if (asrText.isEmpty) return;
@@ -4376,6 +4380,7 @@ class _MessageListState extends State<MessageList>
   ///
   /// 将翻译后的文本作为文本消息转发
   void _forwardTranslationText(MessageInfo message) {
+    if (widget.config.previewOnly) return;
     final translatedTextMap =
         (message.messagePayload as TextMessagePayload?)?.translatedText;
     if (translatedTextMap == null || translatedTextMap.isEmpty) return;
@@ -4403,6 +4408,7 @@ class _MessageListState extends State<MessageList>
   ///
   /// 将翻译文本复制到剪贴板
   void _copyTranslationText(MessageInfo message) {
+    if (widget.config.previewOnly) return;
     final translatedTextMap =
         (message.messagePayload as TextMessagePayload?)?.translatedText;
     if (translatedTextMap == null || translatedTextMap.isEmpty) return;

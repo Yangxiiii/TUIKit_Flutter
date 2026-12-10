@@ -253,7 +253,11 @@ class _VideoMessageWidgetState extends State<VideoMessageWidget>
   void _handleTap() {
     widget.onTap?.call();
     if (widget.localOnly) {
-      ImageViewer.viewLocalMessage(context, widget.message);
+      ImageViewer.viewLocalMessage(
+        context,
+        widget.message,
+        imagePreviewToolbar: widget.config.imagePreviewToolbar,
+      );
       return;
     }
     _showImageViewer();
@@ -353,7 +357,7 @@ class _VideoMessageWidgetState extends State<VideoMessageWidget>
     );
   }
 
-  /// 视频沿用原播放控制，滑到同一窗口的图片时启用图片工具栏。
+  /// 在线预览绑定当前媒体的工具栏，左右切换时更新操作目标。
   Future<void> _showImageViewer() async {
     if (_imageViewerManager == null) return;
 

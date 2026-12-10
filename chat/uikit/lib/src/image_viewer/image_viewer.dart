@@ -19,7 +19,7 @@ class ImageViewer {
     final elements = <ImageElement>[];
     final sources = Map<ImageElement, MessageInfo>.identity();
     var initialIndex = -1;
-    // 本机窗口不触发远端分页，并以消息标识定位用户点击的照片。
+    // 本机窗口不触发远端分页，并以消息标识定位用户点击的媒体。
     for (final candidate in mediaMessages ?? [message]) {
       final media = _localMedia(candidate);
       if (media == null ||
@@ -31,7 +31,7 @@ class ImageViewer {
       sources[media] = candidate;
     }
     if (!context.mounted || initialIndex < 0) return;
-    // 从当前路由取得定位入口，本机图片的操作仍绑定原始消息。
+    // 从当前路由取得定位入口，本机媒体的操作仍绑定原始消息。
     final locate = MessageList.mediaLocatorOf(context);
     await view(context,
         imageElements: elements,
@@ -40,7 +40,7 @@ class ImageViewer {
             ? null
             : (context, element) {
                 final source = sources[element];
-                if (source == null || !element.isImage) return null;
+                if (source == null) return null;
                 return imagePreviewToolbar(context, element, source, null,
                     locate == null ? null : () => locate(source));
               },

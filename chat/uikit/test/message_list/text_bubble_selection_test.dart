@@ -265,10 +265,12 @@ void main() {
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 350));
           expect(find.byType(MessageActionSheet), findsOneWidget);
-          expect(find.bySemanticsIdentifier('tim.message.action.copy'),
-              findsOneWidget);
-          expect(find.bySemanticsIdentifier('tim.message.action.forward'),
-              offline ? findsNothing : findsOneWidget);
+          for (final id in ['reply', 'forward', 'copy']) {
+            final action = find.bySemanticsIdentifier('tim.message.action.$id');
+            expect(action, findsOneWidget);
+            expect(tester.widget<Semantics>(action).properties.enabled,
+                id == 'copy' || !offline);
+          }
           navigator.currentState!.pop();
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 350));

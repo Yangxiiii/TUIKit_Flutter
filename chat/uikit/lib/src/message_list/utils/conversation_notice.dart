@@ -133,6 +133,19 @@ final class ConversationNotice {
   /// 新成员入群后的欢迎通知类型。
   static const _groupWelcome = 'group.welcome';
 
+  /// 群人数超限后由服务端投递的已读状态说明。
+  static const _groupReadReceiptLimitExceeded =
+      'group.read_receipt_limit_exceeded';
+
+  /// 群封禁通知来自群会话，正文不需要展示操作人。
+  static const _groupBanned = 'group.banned';
+
+  /// 宿主据此同步群聊和群设置的只读状态。
+  bool get isGroupBan => type == _groupBanned;
+
+  /// 封禁由后端使用 IM 管理员身份投递，只信任 SDK 外层发送方。
+  static bool isGroupBanSender(String? senderId) => senderId == 'administrator';
+
   /// 区分管理员任免事件，当前展示范围取决于 IM 实际投递。
   bool get isGroupAdminChange => type == _adminAdded || type == _adminRemoved;
 
@@ -236,6 +249,7 @@ final class ConversationNotice {
       if (data?['type'] == _descriptionChanged) {
         return true;
       }
+      if (data?['type'] == _groupBanned) return fromMessage(message) == null;
       // 未识别的群系统事件暂不展示；避免系统投递账号被绘制成普通群聊气泡。
       return message.conversationType == ConversationType.group &&
           tryParse(payload.customData) == null;
@@ -321,9 +335,16 @@ final class ConversationNotice {
     }
     if (message is _GroupNoticeMessage) return message.notice;
     final payload = message.messagePayload;
-    return payload is CustomMessagePayload
-        ? _tryParse(payload.customData, message)
-        : null;
+    if (payload is! CustomMessagePayload) return null;
+    final notice = _tryParse(payload.customData, message);
+    // 正文中的操作人是展示快照，只有外层 IM 身份能确认封禁来源。
+    if (notice?.isGroupBan == true &&
+        (message.conversationType != ConversationType.group ||
+            message.to.isEmpty ||
+            !isGroupBanSender(message.from.userID))) {
+      return null;
+    }
+    return notice;
   }
 
   /// 只识别当前版本和字段完整的已知类型，其他数据交还通用消息渲染。
@@ -402,6 +423,9 @@ final class ConversationNotice {
       _groupWelcome => _named(data['group'], 'groupId') &&
           member is Map &&
           _nonEmpty(member['userId']),
+      _groupReadReceiptLimitExceeded =>
+        _nonEmpty(data['groupId']) && _nonEmpty(data['text']),
+      _groupBanned => _person(data['operator']),
       _descriptionChanged =>
         _person(data['operator']) && data['newDescription'] is String,
       _ => false,
@@ -538,6 +562,8 @@ final class ConversationNotice {
       'group.members_removed' =>
         '${person('operator')} 将 ${people('members')} 移出了群组',
       _adminAdded || _adminRemoved => joinParts(groupMemberParts()),
+      _groupReadReceiptLimitExceeded => _data['text'] as String,
+      _groupBanned => '此群已封禁',
       _descriptionChanged => groupDescriptionText(
           descriptionOperator()!.name,
           _data['newDescription'] as String,

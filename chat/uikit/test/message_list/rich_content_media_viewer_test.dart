@@ -38,6 +38,7 @@ void main() {
   Future<void> mount(WidgetTester tester,
       {Future<String> Function(BigFileMessage)? download,
       Future<String?> Function(BigFileMessage)? findCachedVideo,
+      ChatImagePreviewToolbarBuilder? previewToolbar,
       RichContentMessage messageContent = content}) async {
     final cache = PaintingBinding.instance.imageCache;
     addTearDown(() {
@@ -62,18 +63,28 @@ void main() {
           () => OneFrameImageStreamCompleter(
               Future.value(ImageInfo(image: image!.clone()))));
     }
+    final message = MessageInfo(
+        msgID: 'rich',
+        messageType: MessageType.custom,
+        messagePayload:
+            CustomMessagePayload(customData: messageContent.toCustomData()));
     await tester.pumpWidget(MaterialApp(
         home: Scaffold(
             body: CustomMessageWidget(
-      message: MessageInfo(
-          msgID: 'rich',
-          messageType: MessageType.custom,
-          messagePayload:
-              CustomMessagePayload(customData: messageContent.toCustomData())),
+      message: message,
       isSelf: false,
       maxWidth: 320,
+      conversationMedia: previewToolbar == null
+          ? null
+          : (
+              conversationId: 'c2c_peer',
+              presetMessages: [message],
+              loadOlderMedia: null,
+            ),
       config: ChatMessageListConfig(
-          fileDownloader: download, findCachedVideo: findCachedVideo),
+          fileDownloader: download,
+          findCachedVideo: findCachedVideo,
+          imagePreviewToolbar: previewToolbar),
     ))));
     await tester.pumpAndSettle();
   }
@@ -430,6 +441,8 @@ void main() {
     await mount(tester, download: (file) {
       requested = file;
       return pending.future;
+    }, previewToolbar: (_, element, message, index, __) {
+      return Text('${message.msgID}:$index:${element.type}');
     });
     await tester.tap(
         find.bySemanticsIdentifier('tim.rich.rich.video.${video.hashCode}'));
@@ -439,6 +452,7 @@ void main() {
             .widget<ImageViewerWidget>(find.byType(ImageViewerWidget))
             .initialIndex,
         1);
+    expect(find.text('rich:2:1'), findsOneWidget);
     await tester.tap(find.byIcon(Icons.download));
     await tester.pump();
     expect(find.byType(AppVideoLoadingIndicator), findsOneWidget);
@@ -450,6 +464,10 @@ void main() {
         tester.widget<VideoPlayerWidget>(find.byType(VideoPlayerWidget));
     expect(player.video.localPath, local.path);
     expect(player.video.snapshotUrl, cover);
+    await tester.drag(find.byType(PageView), const Offset(550, 0));
+    await tester.pumpAndSettle();
+    expect(find.text('rich:1:0'), findsOneWidget);
+    expect(find.text('rich:2:1'), findsNothing);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
     debugDefaultTargetPlatformOverride = null;

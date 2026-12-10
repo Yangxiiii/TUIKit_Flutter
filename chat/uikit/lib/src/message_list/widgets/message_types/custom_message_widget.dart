@@ -178,6 +178,7 @@ class CustomMessageWidget extends StatelessWidget {
       return SystemMessageWidget(
         message: message,
         customContent: text,
+        showBackground: !notice.isGroupBan,
         operator:
             groupInfo == null ? null : (id: groupInfo.id, name: groupInfo.name),
         onOperatorTap: config.onGroupInfoOperatorTap,

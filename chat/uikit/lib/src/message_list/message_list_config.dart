@@ -11,7 +11,7 @@ import 'utils/conversation_notice.dart';
 import '../image_viewer/image_element.dart';
 export 'message_forward_config.dart';
 
-/// 宿主为当前预览的图片提供操作栏，富文本使用原消息中的正文块序号。
+/// 宿主为当前预览的图片或视频提供操作栏，富文本使用原消息中的正文块序号。
 typedef ChatImagePreviewToolbarBuilder = Widget? Function(
   BuildContext context,
   ImageElement image,
@@ -40,8 +40,26 @@ final class ChatMessageReactionConfig {
   }) buildBar;
 }
 
+/// 支持由宿主按消息保留位置并禁用的菜单动作。
+enum ChatMessageMenuAction { reply, multiSelect, copy }
+
+/// 覆盖单条消息的长按行为，其他动作仍按会话配置决定。
+final class ChatMessageMenuPolicy {
+  const ChatMessageMenuPolicy(
+      {this.hideMenu = false, this.disabledActions = const {}});
+
+  /// 隐藏菜单时，触摸与无障碍长按均不可打开菜单。
+  final bool hideMenu;
+
+  /// 在线菜单保留这些动作的位置、图标和文案，但不执行动作。
+  final Set<ChatMessageMenuAction> disabledActions;
+}
+
 /// 约定消息列表的外观和可操作能力，具体默认值由聊天配置提供。
 abstract class MessageListConfigProtocol {
+  /// 允许浏览正文和媒体，关闭长按菜单、重发及写操作。
+  bool get previewOnly;
+
   /// 宿主可渲染已识别的自定义正文；返回空值时继续用原有气泡。
   Widget? Function(BuildContext, MessageInfo, double)? get customContentBuilder;
 
@@ -54,6 +72,9 @@ abstract class MessageListConfigProtocol {
   /// 双侧布局中，匹配的卡片保留发送侧头像，省略昵称和对侧头像留白。
   /// 发送侧头像沿用普通消息的位置和间距。
   bool Function(MessageInfo)? get useStandaloneCardLayout;
+
+  /// 返回空值时，该消息沿用既有会话菜单规则。
+  ChatMessageMenuPolicy? Function(MessageInfo)? get messageMenuPolicy;
 
   /// 宿主可在真实消息正文外观察视口，不能借此替代普通消息已读回执。
   Widget Function(BuildContext, MessageInfo, Widget)? get messageContentWrapper;
@@ -127,11 +148,14 @@ abstract class MessageListConfigProtocol {
   /// 宿主提供的视频播放图标；缺省时使用 UIKit 字体图标。
   ImageProvider? get videoPlayIcon;
 
-  /// 会话图片可复用宿主的转发、保存及定位操作，缺省时只显示媒体。
+  /// 会话媒体可复用宿主的转发、保存及定位操作，缺省时只显示媒体。
   ChatImagePreviewToolbarBuilder? get imagePreviewToolbar;
 
   /// 图片资源尚未取得或首帧尚未解码时使用的宿主占位图。
   ImageProvider? get imageLoadingPlaceholder;
+
+  /// 宿主识别需优先展示透明原图的原生图片，返回其正方形边长，单位为逻辑像素。
+  double? Function(MessageInfo)? get stickerImageExtent;
 
   /// 视频封面加载期间使用的宿主占位图，不替代播放按钮。
   ImageProvider? get videoLoadingPlaceholder;
@@ -190,8 +214,10 @@ abstract class MessageListConfigProtocol {
   bool get isSupportReaction;
   bool get isSupportTranslate;
   bool get isSupportTongue;
+
   /// 当前账号已确认阅读的群提及序号，用于移除其他设备已处理的提醒。
   Set<int> get groupMentionReadSequences;
+
   /// 只有当前前台视口内确认可见的提及才通知宿主。
   ValueChanged<Set<int>>? get onGroupMentionsRead;
   bool get isSupportQuote;
@@ -199,7 +225,11 @@ abstract class MessageListConfigProtocol {
 
 /// 提供消息列表默认外观，并保留宿主显式传入的单项覆盖。
 class ChatMessageListConfig implements MessageListConfigProtocol {
-  /// 仅在宿主配置时为会话图片挂载底部工具栏。
+  /// 只读会话仍使用正常媒体加载和历史分页。
+  @override
+  final bool previewOnly;
+
+  /// 仅在宿主配置时为会话媒体挂载底部工具栏。
   @override
   final ChatImagePreviewToolbarBuilder? imagePreviewToolbar;
 
@@ -211,6 +241,10 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   /// 由宿主匹配适用独立消息行的卡片正文。
   @override
   final bool Function(MessageInfo)? useStandaloneCardLayout;
+
+  /// 用当前气泡消息计算长按菜单和动作的可用性。
+  @override
+  final ChatMessageMenuPolicy? Function(MessageInfo)? messageMenuPolicy;
 
   /// 仅包裹气泡正文，避免把头像、时间分组和整行空白误算为正文可见区域。
   @override
@@ -324,6 +358,11 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   final ImageProvider? videoPlayIcon;
   @override
   final ImageProvider? imageLoadingPlaceholder;
+
+  /// 缺省或返回空值时沿用普通图片布局及缩略图优先级。
+  @override
+  final double? Function(MessageInfo)? stickerImageExtent;
+
   @override
   final ImageProvider? videoLoadingPlaceholder;
   @override
@@ -485,10 +524,12 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   bool get isSupportQuote => _isSupportQuote;
 
   const ChatMessageListConfig({
+    this.previewOnly = false,
     this.imagePreviewToolbar,
     this.messageContentWrapper,
     this.customContentBuilder,
     this.useStandaloneCardLayout,
+    this.messageMenuPolicy,
     this.senderNameWrapper,
     this.groupMemberNoticeBuilder,
     this.groupSenderName,
@@ -516,6 +557,7 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
     this.hiddenMessageIDs = const {},
     this.videoPlayIcon,
     this.imageLoadingPlaceholder,
+    this.stickerImageExtent,
     this.videoLoadingPlaceholder,
     this.mediaSender,
     this.fileTransfers = const {},

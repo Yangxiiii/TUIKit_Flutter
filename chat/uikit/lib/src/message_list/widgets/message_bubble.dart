@@ -398,7 +398,7 @@ class _MessageBubbleState extends State<MessageBubble> {
     // 可复制的图文正文由自定义气泡处理拖选，整条消息的长按入口独立保留。
     final richTextMenu = type == MessageType.custom &&
             !isFile &&
-            _showsCopyAction &&
+            _supportsCopyEntry &&
             supportsMessageTextSelection(platform)
         ? _textSelectionMenu
         : null;
@@ -495,11 +495,12 @@ class _MessageBubbleState extends State<MessageBubble> {
           onLongPress: hasQuote ? null : _longPressCallback,
           // 引用预览仍由外层处理长按，正文拖选沿用整条消息的复制权限。
           onTextSelectionMenu:
-              !isFace && _showsCopyAction ? _textSelectionMenu : null,
+              !isFace && _supportsCopyEntry ? _textSelectionMenu : null,
           // 带引用的表情继续使用正文作为菜单锚点，背景由引用外层绘制。
           bubbleKey: !hasQuote || isFace ? _messageKey : null,
           backgroundBuilder: hasQuote ? (child) => child : bodyBackground,
-          onResendTap: widget.message.status == MessageStatus.sendFail
+          onResendTap: !widget.config.previewOnly &&
+                  widget.message.status == MessageStatus.sendFail
               ? _showResendConfirmDialog
               : null,
           isInMergedDetailView: widget.isInMergedDetailView,
@@ -547,7 +548,8 @@ class _MessageBubbleState extends State<MessageBubble> {
           conversationID: widget.conversationID,
           asrDisplayManager: widget.asrDisplayManager,
           reactionBar: bodyReactionBar,
-          onConvertToText: _handleConvertVoiceToText,
+          onConvertToText:
+              widget.config.previewOnly ? null : _handleConvertVoiceToText,
           isSelf: widget.isSelf,
           maxWidth: widget.maxWidth,
           config: widget.config,
@@ -714,6 +716,17 @@ class _MessageBubbleState extends State<MessageBubble> {
       }
     }
 
+    // 只读时保留文件、影音、富文本附件和合并记录的预览，其余正文只展示。
+    if (widget.config.previewOnly &&
+        (widget.message.messageType == MessageType.text ||
+            widget.message.messageType == MessageType.face ||
+            widget.message.messageType == MessageType.tips ||
+            customContent != null ||
+            notification != null ||
+            announcement != null)) {
+      messageWidget = IgnorePointer(child: messageWidget);
+    }
+
     // 引用与正文共享气泡背景，Web 回复使用单行快照，定位仍交给原列表。
     if (quoteInfo != null) {
       // Web 引用使用消息行在头像和回执之外的可用宽度。
@@ -731,7 +744,7 @@ class _MessageBubbleState extends State<MessageBubble> {
         compactDividerColor:
             widget.isSelf ? context.appColors.textTertiary : null,
         maxWidth: quoteWidth,
-        onTap: widget.onQuotePreviewTap != null
+        onTap: !widget.config.previewOnly && widget.onQuotePreviewTap != null
             ? () => widget.onQuotePreviewTap!(widget.message)
             : null,
       );
@@ -791,11 +804,21 @@ class _MessageBubbleState extends State<MessageBubble> {
   MessageSelectionMenu? get _textSelectionMenu =>
       _longPressCallback == null ? null : _onOpenToolTip;
 
-  /// 合并详情、系统提示和公告通知只读，离线消息仅在可展示复制项时响应长按。
-  VoidCallback? get _longPressCallback => widget.isInMergedDetailView ||
+  /// 按当前消息载荷取菜单策略，SDK 更新正文时沿用最新结果。
+  ChatMessageMenuPolicy? get _menuPolicy =>
+      widget.config.messageMenuPolicy?.call(widget.message);
+
+  /// 指定的灰态动作保留原位置，默认不覆盖任何会话动作。
+  Set<ChatMessageMenuAction> get _disabledMenuActions =>
+      _menuPolicy?.disabledActions ?? const {};
+
+  /// 只读消息和宿主屏蔽的消息不响应长按，离线继续以复制入口决定是否可打开。
+  VoidCallback? get _longPressCallback => widget.config.previewOnly ||
+          widget.isInMergedDetailView ||
+          _menuPolicy?.hideMenu == true ||
           ConversationNotice.fromMessage(widget.message) != null ||
           _oaAnnouncement != null ||
-          (widget.messageListStore == null && !_showsCopyAction)
+          (widget.messageListStore == null && !_supportsCopyEntry)
       ? null
       : _handleLongPress;
 
@@ -826,8 +849,8 @@ class _MessageBubbleState extends State<MessageBubble> {
             BigFileMessage.tryParse(payload.customData) != null);
   }
 
-  /// 会话已接入复制时，文件保留入口；违规和公告消息仍隐藏该项。
-  bool get _showsCopyAction =>
+  /// 文字选区和离线长按沿用原有复制入口条件，文件只提供灰态入口。
+  bool get _supportsCopyEntry =>
       widget.config.isSupportCopy &&
       _groupAnnouncement == null &&
       widget.message.status != MessageStatus.violation &&
@@ -839,18 +862,20 @@ class _MessageBubbleState extends State<MessageBubble> {
     String? Function()? selectedText,
     VoidCallback? clearTextSelection,
   ]) async {
-    // 操作提示不可删除、撤回或再次置顶，不能进入普通消息菜单。
-    if (StickyMessageEvent.fromMessage(widget.message) != null ||
+    // 打开前复核最新卡片策略；操作提示也不能进入普通消息菜单。
+    if (widget.config.previewOnly ||
+        _menuPolicy?.hideMenu == true ||
+        StickyMessageEvent.fromMessage(widget.message) != null ||
         ConversationNotice.fromMessage(widget.message) != null) {
       return;
     }
     final canReact = widget.messageListStore != null &&
         widget.config.isSupportReaction &&
         widget.message.status != MessageStatus.violation;
-    // 复制读取点击时的选区，保留原复制动作处理空行、附件或空选区。
+    // 只有可用的复制动作才读取选区，灰态动作不能通过选区重新获得回调。
     final menuItems = [
       for (final item in _buildMenuItems())
-        if (item.id == 'copy' && selectedText != null)
+        if (item.id == 'copy' && item.onTap != null && selectedText != null)
           _buildCopyMenuItem(() {
             final text = selectedText();
             if (text == null || text.isEmpty) {
@@ -1067,29 +1092,63 @@ class _MessageBubbleState extends State<MessageBubble> {
   }
 
   List<MessageMenuItem> _buildMenuItems() {
-    // 离线保留复制入口，其余菜单由在线会话提供。
     if (widget.messageListStore == null) {
-      return [
-        if (_showsCopyAction)
-          _buildCopyMenuItem(() => DefaultMessageMenuCallbacks.copyLocally(
-              context, widget.conversationID, widget.message)),
-      ];
+      return _buildPrimaryMenuItems();
     }
-    final items = <MessageMenuItem>[];
-
-    items.addAll(_buildMenuItemsForMessageType(widget.message.messageType));
-
-    return items;
+    return _buildMenuItemsForMessageType(widget.message.messageType);
   }
 
-  /// 在线和离线共用复制项，文件仅展示入口，不提供剪贴板回调。
+  /// 菜单固定展示转发、回复和复制，缺少操作权限时用空回调置灰。
+  List<MessageMenuItem> _buildPrimaryMenuItems() {
+    final isOnline = widget.messageListStore != null;
+    final canUseOnlineActions =
+        isOnline && widget.message.status == MessageStatus.sendSuccess;
+    final canForward = canUseOnlineActions &&
+        widget.config.isSupportForward &&
+        _groupAnnouncement == null;
+    final canReply = canUseOnlineActions &&
+        widget.config.isSupportQuote &&
+        !_disabledMenuActions.contains(ChatMessageMenuAction.reply);
+    return [
+      MessageMenuItem(
+        title: atomicLocal.forward,
+        id: 'forward',
+        assetName: 'chat_assets/icon/forward.svg',
+        package: 'tencent_chat_uikit',
+        icon: Icons.shortcut,
+        onTap: canForward
+            ? () => _menuCallbacks?.onForwardMessage(widget.message)
+            : null,
+      ),
+      MessageMenuItem(
+        title: atomicLocal.quote,
+        id: 'reply',
+        icon: AppIcons.message,
+        onTap: canReply
+            ? () => _menuCallbacks?.onQuoteMessage(widget.message)
+            : null,
+      ),
+      _buildCopyMenuItem(
+        isOnline
+            ? () => _menuCallbacks?.onCopyMessage(widget.message)
+            : () => DefaultMessageMenuCallbacks.copyLocally(
+                context, widget.conversationID, widget.message),
+      ),
+    ];
+  }
+
+  /// 整条复制和选区复制共用能力判断，灰态入口没有点击回调。
   MessageMenuItem _buildCopyMenuItem(VoidCallback onTap) => MessageMenuItem(
         title: atomicLocal.copy,
         id: 'copy',
         assetName: 'chat_assets/icon/copy.svg',
         package: 'tencent_chat_uikit',
         icon: Icons.copy,
-        onTap: _isFileMessage ? null : onTap,
+        onTap: _supportsCopyEntry &&
+                !_isFileMessage &&
+                !_disabledMenuActions.contains(ChatMessageMenuAction.copy)
+            ? onTap
+            : null,
       );
 
   List<MessageMenuItem> _buildMenuItemsForMessageType(MessageType messageType) {
@@ -1503,65 +1562,27 @@ class _MessageBubbleState extends State<MessageBubble> {
     return items;
   }
 
+  /// 按会话能力和消息状态生成通用动作，保留宿主指定的灰态入口。
   List<MessageMenuItem> _buildCommonMenuItems() {
     final items = <MessageMenuItem>[];
+    final multiSelectDisabled =
+        _disabledMenuActions.contains(ChatMessageMenuAction.multiSelect);
 
-    // Multi-select button
-    //
-    // 多选按钮
-    if (widget.config.isSupportMultiSelect) {
+    // 指定置灰的多选仍占用原菜单位置。
+    if (widget.config.isSupportMultiSelect || multiSelectDisabled) {
       items.add(MessageMenuItem(
         title: _getMultiSelectText(),
         id: 'multiSelect',
         assetName: 'chat_assets/icon/multi_select.svg',
         package: 'tencent_chat_uikit',
         icon: Icons.checklist,
-        onTap: () => _menuCallbacks?.onMultiSelectMessage(widget.message),
+        onTap: multiSelectDisabled
+            ? null
+            : () => _menuCallbacks?.onMultiSelectMessage(widget.message),
       ));
     }
 
-    // Forward button
-    //
-    // 转发按钮
-    // 群公告卡片的发布与撤回由公告服务处理，不开放普通消息转发。
-    if (widget.config.isSupportForward && _groupAnnouncement == null) {
-      final isSentSuccess = widget.message.status == MessageStatus.sendSuccess;
-      // Violation messages cannot be forwarded
-      //
-      // 违规消息不能转发
-      final isNotViolation = widget.message.status != MessageStatus.violation;
-      if (isSentSuccess && isNotViolation) {
-        items.add(MessageMenuItem(
-          title: atomicLocal.forward,
-          id: 'forward',
-          assetName: 'chat_assets/icon/forward.svg',
-          package: 'tencent_chat_uikit',
-          icon: Icons.shortcut,
-          onTap: () => _menuCallbacks?.onForwardMessage(widget.message),
-        ));
-      }
-    }
-
-    // Quote button
-    //
-    // 引用按钮
-    if (widget.config.isSupportQuote) {
-      final isSentSuccess = widget.message.status == MessageStatus.sendSuccess;
-      final isNotViolation = widget.message.status != MessageStatus.violation;
-      if (isSentSuccess && isNotViolation) {
-        items.add(MessageMenuItem(
-          title: atomicLocal.quote,
-          id: 'reply',
-          icon: AppIcons.message,
-          onTap: () => _menuCallbacks?.onQuoteMessage(widget.message),
-        ));
-      }
-    }
-
-    if (_showsCopyAction) {
-      items.add(_buildCopyMenuItem(
-          () => _menuCallbacks?.onCopyMessage(widget.message)));
-    }
+    items.addAll(_buildPrimaryMenuItems());
 
     // Recall button
     //

@@ -54,7 +54,7 @@ class MessageActionSheet extends StatefulWidget {
 
   /// 展示底部操作面板并持续报告避让边界，关闭后结束。
   /// 正文拖选期间使用同页浮层，因为 Navigator 压入路由会取消正在进行的触摸。
-  /// 同页浮层打开后通过 [onSelectionSheetOpened] 提供关闭句柄，供宿主销毁时清理。
+  /// 两种菜单均通过 [onSheetOpened] 提供关闭句柄，供宿主在权限失效时回收。
   /// [onUserDragUp] 在首次上滑时触发，点击更多表情导致的展开不会触发。
   static Future<void> show(
     BuildContext context, {
@@ -66,7 +66,7 @@ class MessageActionSheet extends StatefulWidget {
     DateTime? editExpiresAt,
     DateTime? recallExpiresAt,
     bool keepSelectionGesture = false,
-    ValueChanged<VoidCallback>? onSelectionSheetOpened,
+    ValueChanged<VoidCallback>? onSheetOpened,
     VoidCallback? onUserDragUp,
   }) {
     final navigator = Navigator.of(context);
@@ -97,7 +97,7 @@ class MessageActionSheet extends StatefulWidget {
         context,
         buildSheet,
         onDismissByBackgroundDrag,
-        onSelectionSheetOpened,
+        onSheetOpened,
       );
     }
     late final _MessageActionSheetRoute route;
@@ -111,7 +111,16 @@ class MessageActionSheet extends StatefulWidget {
           localizations.scrimOnTapHint(localizations.bottomSheetLabel),
       builder: (_) => buildSheet(route._dismiss, route.updateExpansion),
     );
-    return navigator.push(route);
+    final result = navigator.push(route);
+    onSheetOpened?.call(() {
+      // 菜单上方可能已有预览页，关闭权限失效的菜单不能弹掉预览。
+      if (route.isCurrent) {
+        route._dismiss();
+      } else if (route.isActive) {
+        navigator.removeRoute(route);
+      }
+    });
+    return result;
   }
 
   /// 同页展示面板，同时将系统返回登记到当前聊天页。

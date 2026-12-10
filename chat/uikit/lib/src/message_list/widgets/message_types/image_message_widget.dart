@@ -1,6 +1,7 @@
 import 'package:atomic_x_core/api/message/message_action_store.dart';
 import '../../message_history_config.dart';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:tuikit_atomic_x/base_component/base_component.dart';
 import 'package:tencent_chat_uikit/src/image_viewer/image_element.dart';
@@ -12,7 +13,7 @@ import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
 import '../chat_media_placeholder.dart';
 
-/// 展示普通图片消息，优先使用本地资源，加载时使用宿主占位图，点击进入共用预览器。
+/// 展示原生图片消息及透明表情，加载、点按预览和长按操作共用同一入口。
 class ImageMessageWidget extends StatefulWidget {
   final MessageInfo message;
   final String conversationID;
@@ -140,6 +141,11 @@ class _ImageMessageWidgetState extends State<ImageMessageWidget>
 
   Widget _buildImageContent(SemanticColorScheme colorsTheme) {
     final imagePayload = widget.message.messagePayload as ImageMessagePayload?;
+    final requestedExtent =
+        widget.config.stickerImageExtent?.call(widget.message);
+    final stickerExtent = requestedExtent == null
+        ? null
+        : math.min(requestedExtent, widget.maxWidth);
     String? originalImagePath = imagePayload?.originalImagePath;
     String? largeImagePath = imagePayload?.largeImagePath;
     String? thumbImagePath = imagePayload?.thumbImagePath;
@@ -170,13 +176,16 @@ class _ImageMessageWidgetState extends State<ImageMessageWidget>
       if (widget.messageListStore != null &&
           widget.message.rawMessage != null) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          MessageActionStore.create(widget.message)
-              .downloadMedia(quality: MediaQuality.thumbnail);
+          MessageActionStore.create(widget.message).downloadMedia(
+            quality: stickerExtent == null
+                ? MediaQuality.thumbnail
+                : MediaQuality.original,
+          );
         });
 
         return Container(
-          width: 200,
-          height: ImageMessageWidget.kImageFixedHeight,
+          width: stickerExtent ?? 200,
+          height: stickerExtent ?? ImageMessageWidget.kImageFixedHeight,
           clipBehavior: Clip.hardEdge,
           decoration: BoxDecoration(
             color: colorsTheme.bgColorTopBar,
@@ -204,15 +213,17 @@ class _ImageMessageWidgetState extends State<ImageMessageWidget>
                     .originalImageHeight
             : 1.0;
 
-    double displayHeight = ImageMessageWidget.kImageFixedHeight;
-    double displayWidth = displayHeight * aspectRatio;
+    final displayHeight = stickerExtent ?? ImageMessageWidget.kImageFixedHeight;
+    double displayWidth = stickerExtent ?? displayHeight * aspectRatio;
 
     if (displayWidth > widget.maxWidth) {
       displayWidth = widget.maxWidth;
     }
 
+    final fit = stickerExtent == null ? BoxFit.cover : BoxFit.contain;
     return ClipRRect(
-      borderRadius: BorderRadius.circular(8),
+      borderRadius:
+          stickerExtent == null ? BorderRadius.circular(8) : BorderRadius.zero,
       child: SizedBox(
         width: displayWidth,
         height: displayHeight,
@@ -223,6 +234,11 @@ class _ImageMessageWidgetState extends State<ImageMessageWidget>
           String? displayPath;
           if (originalImagePath != null && originalImagePath.isNotEmpty) {
             displayPath = originalImagePath;
+          } else if (stickerExtent != null &&
+              originalImageURL != null &&
+              originalImageURL.isNotEmpty) {
+            // SDK 缩略图可能丢失透明通道，创始人表情优先使用远端原图。
+            displayPath = originalImageURL;
           } else if (largeImagePath != null && largeImagePath.isNotEmpty) {
             displayPath = largeImagePath;
           } else if (thumbImagePath != null && thumbImagePath.isNotEmpty) {
@@ -241,7 +257,7 @@ class _ImageMessageWidgetState extends State<ImageMessageWidget>
                 displayPath,
                 width: displayWidth,
                 height: displayHeight,
-                fit: BoxFit.cover,
+                fit: fit,
                 frameBuilder: _buildLoadingFrame,
                 errorBuilder: (context, error, stackTrace) {
                   return Container(
@@ -258,7 +274,7 @@ class _ImageMessageWidgetState extends State<ImageMessageWidget>
                 File(displayPath),
                 width: displayWidth,
                 height: displayHeight,
-                fit: BoxFit.cover,
+                fit: fit,
                 frameBuilder: _buildLoadingFrame,
                 errorBuilder: (context, error, stackTrace) {
                   return Container(

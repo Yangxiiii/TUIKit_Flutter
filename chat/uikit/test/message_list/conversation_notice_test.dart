@@ -1052,6 +1052,7 @@ void main() {
   test('仅接受当前版本和必填字段完整的提示', () {
     final emptyDescription = {'operator': _operator, 'newDescription': ''};
     const group = {'groupId': 'test', 'nameSnapshot': '测试群'};
+    const limitType = 'group.read_receipt_limit_exceeded';
     expect(
       ConversationNotice.tryParse(
         _encode('group.description_changed', emptyDescription),
@@ -1073,6 +1074,11 @@ void main() {
         'group': {'groupId': 'test'},
         'member': _member,
       }),
+      _encode(limitType, {'groupId': 'test'}),
+      _encode(limitType, {'groupId': 'test', 'text': ' '}),
+      _encode(limitType, {'groupId': 'test', 'text': 1000}),
+      _encode(limitType, {'text': '群人数超限'}),
+      _encode(limitType, {'groupId': ' ', 'text': '群人数超限'}),
       _encode('group.unknown', emptyDescription),
       _encode('group.description_changed', emptyDescription, version: 2),
       _encode('group.description_changed', emptyDescription,

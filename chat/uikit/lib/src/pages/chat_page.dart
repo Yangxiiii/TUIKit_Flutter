@@ -240,8 +240,8 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
   /// 取消或重新打开编辑时递增，旧保存结果不能关闭新的编辑会话。
   int _editRevision = 0;
 
-  /// 会话退出时主动关闭同页的选区操作面板。
-  VoidCallback? _closeSelectionActions;
+  /// 消息操作面板可能在同页浮层或独立路由，权限失效时关闭对应实例。
+  ({VoidCallback close, bool inPage})? _messageActions;
 
   /// 操作面板独立构建，通过此状态同步打开后发生的置顶权限变更。
   late final _stickyActionVisibility = ValueNotifier(_canModifySticky);
@@ -279,6 +279,14 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
       _editRevision++;
       _overlay.clear();
     }
+    if (_messageActions case final actions?
+        when !oldWidget.messageListConfig.previewOnly &&
+            widget.messageListConfig.previewOnly) {
+      // 菜单独立于聊天构建树，等本帧结束再移除具体浮层或路由。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _messageActions == actions) actions.close();
+      });
+    }
   }
 
   @override
@@ -288,7 +296,10 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
     _pageInteractions.dispose();
     _keyboardDismissTicker?.dispose();
     _editRevision++;
-    _closeSelectionActions?.call();
+    // 路由菜单由 Navigator 回收，同页选区浮层仍须在页面销毁时主动清理。
+    if (_messageActions case (close: final close, inPage: true)) {
+      close();
+    }
     _stickyActionVisibility.dispose();
     _overlay.dispose();
     super.dispose();
@@ -304,6 +315,7 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
     VoidCallback? clearTextSelection,
   }) {
     Future<void> open() async {
+      if (!mounted || widget.messageListConfig.previewOnly) return;
       // 长按始终进入操作面板，先退出旧多选；只有面板中的明确点击才能重新进入多选。
       _multiSelectState?.onCancel();
       // 先收起普通输入面板，消息操作与普通草稿互不替换。
@@ -337,7 +349,10 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
         items: items,
         keepSelectionGesture: clearTextSelection != null,
         onUserDragUp: clearTextSelection,
-        onSelectionSheetOpened: (close) => _closeSelectionActions = close,
+        onSheetOpened: (close) => _messageActions = (
+          close: close,
+          inPage: clearTextSelection != null,
+        ),
         onDismissByBackgroundDrag: _overlay.clear,
         stickyActionVisibility: _stickyActionVisibility,
         recallExpiresAt:
@@ -357,10 +372,12 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
         onReaction: reaction == null
             ? null
             : (emoji) {
-                if (mounted) reaction(emoji);
+                if (mounted && !widget.messageListConfig.previewOnly) {
+                  reaction(emoji);
+                }
               },
       );
-      if (clearTextSelection != null) _closeSelectionActions = null;
+      _messageActions = null;
       if (mounted && _editingMessage == null) {
         // 进入编辑后由新编辑区继续报告边界，普通关闭才在这里复原位移。
         _overlay.clear();

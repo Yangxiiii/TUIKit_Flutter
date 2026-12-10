@@ -382,6 +382,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
 
   /// 重发只允许 SDK 标记为本人发送的失败消息，展示方向和头像不能授予发送权限。
   bool get _canResend =>
+      !config.previewOnly &&
       message.isSentBySelf &&
       message.status == MessageStatus.sendFail &&
       messageListStore != null &&
@@ -447,6 +448,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
   Widget? _buildReadReceipt(BuildContext context, SemanticColorScheme colors,
       AppLocalizedText locale) {
     final builder = config.groupReadReceiptBuilder;
+    if (config.previewOnly) return null;
     final store = messageListStore;
     if (isGroup && builder != null) {
       // 历史选择和合并转发没有可以打开的实时回执入口。
@@ -581,7 +583,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
         translationDisplayManager: translationDisplayManager,
         onTranslationBubbleLongPress: onTranslationBubbleLongPress,
         // 多选点通话气泡时由消息行切换勾选，退出后恢复呼叫入口。
-        allowCallActions: !isMultiSelectMode,
+        allowCallActions: !config.previewOnly && !isMultiSelectMode,
         onCallMessageClick: onCallMessageClick,
         onQuotePreviewTap: onQuotePreviewTap,
         replyQuote: replyQuote,
@@ -642,7 +644,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
         : config.onDirectSenderAvatarTap;
     final fallbackTap = isSelf ? null : onUserClick;
     // 普通聊天由宿主打开名片，转发详情只展示来源头像。
-    final tap = switch (isInMergedDetailView) {
+    final tap = switch (isInMergedDetailView || config.previewOnly) {
       true => null,
       _ when userID.trim().isEmpty => null,
       _ when openContact != null => () => openContact(context, userID),
@@ -1045,6 +1047,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
       AppBuilder.MESSAGE_ALIGNMENT_RIGHT => false,
       _ => !isSelf,
     };
+    if (config.previewOnly) return buildBubble(null);
     final reaction = config.reactionConfig;
     if (reaction != null) {
       return reaction.buildBar(

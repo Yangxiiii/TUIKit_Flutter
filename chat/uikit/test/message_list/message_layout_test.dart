@@ -5065,6 +5065,183 @@ void main() {
     expect(find.text('欢迎加入 项目群 群组', findRichText: true), findsOneWidget);
   });
 
+  testWidgets('群人数超限通知实时显示并可从历史恢复，沿用系统消息文字样式', (tester) async {
+    const groupId = '@TGS#example';
+    const text = '当前群人数已超 1000 人，消息将不再生成已读状态';
+    const joinedText = '李四 加入了群组';
+    final notice = V2TimCustomElem(data: '''
+{"businessID":"oa_system_notice","version":1,"eventId":"notice-004",
+"type":"group.read_receipt_limit_exceeded","occurredAt":"2026-12-09T10:00:00+08:00",
+"data":{"groupId":"$groupId","text":"$text"}}
+''');
+    final joined =
+        _Message('system-1', groupId: groupId, custom: V2TimCustomElem(data: '''
+{"businessID":"oa_system_notice","version":1,"eventId":"joined-001",
+"type":"group.members_joined","occurredAt":"2026-12-09T09:00:00+08:00",
+"data":{"members":[{"userId":"u002","nameSnapshot":"李四"}]}}
+'''));
+    final exceeded = _Message('system-2', groupId: groupId, custom: notice);
+    final repeated = _Message('system-3', groupId: groupId, custom: notice);
+    SharedPreferences.setMockInitialValues({});
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/history');
+    sdk.messages.chronologicalHistory = [joined];
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    MessageList.clearViewportSnapshots();
+    addTearDown(MessageList.clearViewportSnapshots);
+
+    Future<void> openChat() async {
+      await tester.pumpWidget(const MaterialApp(
+        home: Scaffold(
+          body:
+              Column(children: [MessageList(conversationID: 'group_$groupId')]),
+        ),
+      ));
+      await tester.pumpAndSettle();
+    }
+
+    await openChat();
+    expect(find.text(joinedText), findsOneWidget);
+    sdk.messages.listener!.onRecvNewMessage(exceeded);
+    await tester.pumpAndSettle();
+    final systemText = find.descendant(
+      of: find.byType(SystemMessageWidget),
+      matching: find.text(text),
+    );
+    expect(systemText, findsOneWidget);
+    final paragraph = tester.widget<Text>(systemText);
+    expect(paragraph.textAlign, TextAlign.center);
+    expect(paragraph.style, tester.widget<Text>(find.text(joinedText)).style);
+    expect(paragraph.style!.fontSize, 12);
+    expect(paragraph.style!.color,
+        tester.element(systemText).appColors.textSecondary);
+    expect(
+      MessageUtil.getMessageAbstract(
+          ChatUtil.convertToUIMessage(exceeded), tester.element(systemText)),
+      text,
+    );
+    sdk.messages.listener!.onRecvNewMessage(repeated);
+    await tester.pumpAndSettle();
+    expect(systemText, findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    MessageList.clearViewportSnapshots();
+    sdk.messages.chronologicalHistory = [joined, exceeded, repeated];
+    await openChat();
+    expect(systemText, findsOneWidget);
+  });
+
+  testWidgets('群封禁沿用系统消息样式并关闭已打开的菜单，历史仍可浏览', (tester) async {
+    const groupId = '@TGS#banned';
+    const noticeText = '此群已封禁';
+    final banned = _Message('ban-2',
+        groupId: groupId,
+        sender: 'administrator',
+        custom: V2TimCustomElem(data: '''
+{"businessID":"oa_system_notice","version":1,"eventId":"ban-001",
+"type":"group.banned","occurredAt":"2026-12-09T21:46:20+08:00",
+"data":{"operator":{"userId":"operator","nameSnapshot":"管理员"}}}
+'''));
+    final joined =
+        _Message('join-1', groupId: groupId, custom: V2TimCustomElem(data: '''
+{"businessID":"oa_system_notice","version":1,"eventId":"join-001",
+"type":"group.members_joined","occurredAt":"2026-12-09T21:00:00+08:00",
+"data":{"members":[{"userId":"member","nameSnapshot":"李四"}]}}
+'''));
+    final text = _Message('text-3', groupId: groupId, text: '保留的历史正文');
+    SharedPreferences.setMockInitialValues({});
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/history');
+    sdk.messages.chronologicalHistory = [joined, text];
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    addTearDown(MessageList.clearViewportSnapshots);
+    final previewOnly = ValueNotifier(false);
+    addTearDown(previewOnly.dispose);
+
+    Future<void> open() async {
+      await tester.pumpWidget(ProviderScope(
+        child: MaterialApp(
+          home: ValueListenableBuilder(
+            valueListenable: previewOnly,
+            builder: (_, value, __) => ChatPage(
+              conversation: ConversationInfo(
+                  conversationID: 'group_$groupId',
+                  type: ConversationType.group),
+              showMessageInput: !value,
+              messageListConfig: ChatMessageListConfig(
+                previewOnly: value,
+                forwardHandler: (_, __) async => false,
+              ),
+            ),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+    }
+
+    await open();
+    final bubble = find.bySemanticsIdentifier('tim.chat.message.text-3');
+    expect(find.byType(MessageInput), findsOneWidget);
+    await tester.longPress(bubble);
+    await tester.pumpAndSettle();
+    expect(find.byType(MessageActionSheet), findsOneWidget);
+    sdk.messages.listener!.onRecvNewMessage(banned);
+    previewOnly.value = true;
+    await tester.pumpAndSettle();
+
+    // 只检查通知组件内部的底色，聊天页主题背景不属于通知样式。
+    Finder noticeBackground(Finder text) => find.descendant(
+          of: find.ancestor(
+            of: text,
+            matching: find.byType(SystemMessageWidget),
+          ),
+          matching: find.byWidgetPredicate(
+            (widget) =>
+                widget is DecoratedBox &&
+                widget.decoration is BoxDecoration &&
+                (widget.decoration as BoxDecoration).color != null,
+          ),
+        );
+    final notice = find.text(noticeText);
+    final joinedNotice = find.text('李四 加入了群组');
+    expect(notice, findsOneWidget);
+    expect(noticeBackground(notice), findsNothing);
+    expect(noticeBackground(joinedNotice), findsOneWidget);
+    expect(tester.widget<Text>(notice).textAlign, TextAlign.center);
+    expect(tester.widget<Text>(notice).style,
+        tester.widget<Text>(joinedNotice).style);
+    expect(
+      MessageUtil.getMessageAbstract(
+          ChatUtil.convertToUIMessage(banned), tester.element(notice)),
+      noticeText,
+    );
+    final duplicate = _Message('ban-4',
+        groupId: groupId, sender: 'administrator', custom: banned.custom);
+    sdk.messages.listener!.onRecvNewMessage(duplicate);
+    await tester.pumpAndSettle();
+    expect(notice, findsOneWidget);
+    expect(find.byType(MessageInput), findsNothing);
+    expect(find.byType(MessageActionSheet), findsNothing);
+    await tester.longPress(bubble, warnIfMissed: false);
+    await tester.pumpAndSettle();
+    expect(find.byType(MessageActionSheet), findsNothing);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    MessageList.clearViewportSnapshots();
+    sdk.messages.chronologicalHistory = [joined, text, banned, duplicate];
+    await open();
+    expect(notice, findsOneWidget);
+    expect(noticeBackground(notice), findsNothing);
+    expect(find.text('保留的历史正文'), findsOneWidget);
+  },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+        TargetPlatform.ohos,
+      }));
+
   testWidgets('普通输入键盘打开时回到最新消息，后续尺寸变化允许继续浏览历史', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
@@ -5499,14 +5676,23 @@ final class _Messages implements V2TIMMessageManager {
       // SDK 按群序列号查询时包含起点，按原消息作为游标时排除起点。
       final sequence = call.namedArguments[#lastMsgSeq] as int? ?? -1;
       final includeAnchor = cursor == null && sequence > 0;
-      final index = history.indexWhere((message) =>
-          includeAnchor ? message.seq == '$sequence' : message.msgID == cursor);
-      assert((cursor == null && !includeAnchor) || index >= 0);
       final newer = call.namedArguments[#getType] ==
           HistoryMsgGetTypeEnum.V2TIM_GET_CLOUD_NEWER_MSG;
+      // 序号可能被跳过，云端返回游标指定方向的下一条实际消息。
+      final index = includeAnchor
+          ? (newer ? history.indexWhere : history.lastIndexWhere)((message) {
+              final messageSequence = int.tryParse(message.seq ?? '') ?? 0;
+              return newer
+                  ? messageSequence >= sequence
+                  : messageSequence <= sequence;
+            })
+          : history.indexWhere((message) => message.msgID == cursor);
+      assert(cursor == null || index >= 0);
       final messages = cursor == null && !includeAnchor
           ? history.reversed.toList()
-          : newer
+          : index < 0
+              ? <V2TimMessage>[]
+              : newer
               ? history.skip(includeAnchor ? index : index + 1).toList()
               : history
                   .take(includeAnchor ? index + 1 : index)
@@ -5610,15 +5796,24 @@ final class _Message implements V2TimMessage {
       {this.timestampOverride,
       this.statusOverride = 2,
       this.isSelfOverride = false,
+      String? sender,
       this.needsReceipt = false,
       this.isMerged = false,
       this.groupId,
       this.custom,
       this.image,
-      this.text});
+      this.text})
+      : _sender = sender;
   final int? timestampOverride;
   final int statusOverride;
   final bool isSelfOverride;
+
+  /// 可模拟系统发件人，普通测试仍按原会话生成账号。
+  final String? _sender;
+
+  @override
+  String get sender =>
+      _sender ?? (msgID.contains('-') ? 'history_visual' : 'visual');
 
   /// 标记对端消息在满足消息列表的可见条件后发送已读回执。
   final bool needsReceipt;
@@ -5658,7 +5853,7 @@ final class _Message implements V2TimMessage {
         #mergerElem => isMerged
             ? V2TimMergerElem(title: '测试合并记录', abstractList: ['测试摘要'])
             : null,
-        #sender || #userID => msgID.contains('-') ? 'history_visual' : 'visual',
+        #userID => msgID.contains('-') ? 'history_visual' : 'visual',
         #isSelf => isSelfOverride,
         #needReadReceipt => needsReceipt,
         #isRead || #isPeerRead || #isSupportMessageExtension => false,
