@@ -16,6 +16,7 @@ final class ChatMessageReplyConfig {
     required this.canStart,
     required this.contentTooLongMessage,
     this.sendMentionReply,
+    this.previewSummary,
   });
 
   /// 每次窗口变化按可见消息派生引用与计数。
@@ -47,6 +48,9 @@ final class ChatMessageReplyConfig {
     String sourceId,
     Future<CompletionHandler> Function() send,
   )? sendMentionReply;
+
+  /// 宿主提供业务卡片的引用摘要，返回空值时沿用 UIKit 默认预览。
+  final String? Function(MessageInfo message)? previewSummary;
 
   /// SDK 原始扩展字段只在 UIKit 边界取出，宿主无需读取可变的内部消息对象。
   static String? cloudDataOf(MessageInfo message) =>

@@ -3780,6 +3780,7 @@ class MessageInputState extends State<MessageInput>
           quotedMessage: reply,
           onClose: clearQuotedMessage,
           compactReply: widget.replyConfig != null,
+          summaryOverride: widget.replyConfig?.previewSummary?.call(reply),
         ),
       );
 

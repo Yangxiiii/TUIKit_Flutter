@@ -20,11 +20,15 @@ class QuotePreviewBar extends StatelessWidget {
   /// 单聊回复的摘要位于共享输入卡片内，旧引用仍展示对应媒体预览。
   final bool compactReply;
 
+  /// 回复栏采用的业务摘要，撤回提示仍优先于该快照。
+  final String? summaryOverride;
+
   const QuotePreviewBar({
     super.key,
     required this.quotedMessage,
     required this.onClose,
     this.compactReply = false,
+    this.summaryOverride,
   });
 
   @override
@@ -39,9 +43,10 @@ class QuotePreviewBar extends StatelessWidget {
       final prefix = senderName.isEmpty ? '' : '$senderName：';
       final summary = quotedMessage.status == MessageStatus.revoked
           ? '此消息已撤回'
-          : quotedMessage.messagePayload is FaceMessagePayload
-              ? _getContentSummary(locale)
-              : MessageUtil.getMessageAbstract(quotedMessage, context);
+          : summaryOverride ??
+              (quotedMessage.messagePayload is FaceMessagePayload
+                  ? _getContentSummary(locale)
+                  : MessageUtil.getMessageAbstract(quotedMessage, context));
       return Container(
         padding: const EdgeInsets.symmetric(horizontal: 6),
         constraints: const BoxConstraints(minHeight: 32),

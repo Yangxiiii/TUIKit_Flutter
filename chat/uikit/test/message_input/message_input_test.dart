@@ -1837,6 +1837,38 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('引用输入栏展示宿主摘要，撤回时优先显示撤回提示', (tester) async {
+    await mount(tester,
+        replyConfig: ChatMessageReplyConfig(
+          project: (window, isRevoked) => (quotes: {}, replies: {}),
+          openDetails: (context, message, replies, store) {},
+          sendError: (_) => (message: '', reset: false),
+          canStart: (context, message, count) => true,
+          contentTooLongMessage: '回复内容超长',
+          previewSummary: (message) =>
+              message.msgID == 'card' ? '[个人名片]张三(小张)' : null,
+        ));
+    sdk.conversations.completeDraft('');
+    await tester.pump();
+    final state = tester.state<MessageInputState>(find.byType(MessageInput));
+    final card = MessageInfo(
+      msgID: 'card',
+      messageType: MessageType.custom,
+      status: MessageStatus.sendSuccess,
+      messagePayload: CustomMessagePayload(customData: '{}'),
+    );
+    state.setQuotedMessage(card);
+    await tester.pump();
+    expect(find.textContaining('[个人名片]张三(小张)'), findsOneWidget);
+
+    card.status = MessageStatus.revoked;
+    state.invalidateRecalledQuote([card]);
+    await tester.pump();
+    expect(find.textContaining('[个人名片]张三(小张)'), findsNothing);
+    expect(find.textContaining('此消息已撤回'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('回复复用普通输入并显示引用，超限提示后可发送截断正文', (tester) async {
     await mount(tester,
         replyConfig: ChatMessageReplyConfig(
