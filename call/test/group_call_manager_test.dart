@@ -479,25 +479,44 @@ void main() {
     expect(store.hangups, 1);
   });
 
-  test('SDK 挂断成功后结束录制，迟到的结束事件不会重复保存', () async {
-    final recording = GlobalState.instance.groupCallRecording;
-    final requests = <(String, String?)>[];
-    recording.setHandler((callId, seconds, recordId, _) async {
-      requests.add((callId, recordId));
-      return recordId ?? 'record';
-    });
-    addTearDown(() => recording.setHandler(null));
-    await recording.toggle(
-      callId: 'call',
-      roomId: 'room',
-      connectedAtMs: DateTime.now().millisecondsSinceEpoch,
-    );
-    store.state.activeCall.value = FakeCallInfo(callId: 'call');
+  for (final inviter in ['self', '']) {
+    test('发起人挂断与停录并行，迟到的结束事件不会重复保存（重入缺失发起人：${inviter.isEmpty}）', () async {
+      final recording = GlobalState.instance.groupCallRecording;
+      final hangup = Completer<CompletionHandler>();
+      final stop = Completer<String>();
+      final requests = <(String, String?)>[];
+      recording.setHandler((callId, seconds, recordId, _) async {
+        requests.add((callId, recordId));
+        if (recordId == null) return 'record';
+        return stop.future;
+      });
+      addTearDown(() => recording.setHandler(null));
+      recording.rememberInitiator('call', 'self', 'self');
+      await recording.toggle(
+        callId: 'call',
+        roomId: 'room',
+        connectedAtMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      store.state.activeCall.value = FakeCallInfo(
+        callId: 'call',
+        inviterId: inviter,
+      );
+      store.operation = () => hangup.future;
 
-    expect(await manager.hangup(), isTrue);
-    manager.finishGroupRecording('call');
-    expect(requests, [('call', null), ('call', 'record')]);
-  });
+      final leaving = manager.hangup();
+      await Future<void>.delayed(Duration.zero);
+      expect(store.hangups, 1);
+      expect(requests, [('call', null), ('call', 'record')]);
+
+      hangup.complete(CompletionHandler());
+      expect(await leaving, isTrue);
+      manager.finishGroupRecording('call');
+      stop.complete('record');
+      await Future<void>.delayed(Duration.zero);
+      expect(requests, [('call', null), ('call', 'record')]);
+      expect(recording.isRecording('call'), isFalse);
+    });
+  }
 
   for (final (platform, media, hangups) in [
     (TargetPlatform.iOS, CallMediaType.audio, 1),

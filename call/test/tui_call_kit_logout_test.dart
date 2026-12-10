@@ -10,6 +10,7 @@ import 'package:tencent_calls_uikit/src/bridge/bootloader/bootloader.dart';
 import 'package:tencent_calls_uikit/src/manager/call_page_router.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
+import 'package:tencent_calls_uikit/src/view/callview/call_view.dart';
 import 'package:tencent_calls_uikit/src/view/component/incoming_banner/incoming_banner_widget.dart';
 import 'package:tencent_cloud_chat_sdk/enum/V2TimSDKListener.dart';
 import 'package:tencent_cloud_chat_sdk/enum/log_level_enum.dart';
@@ -204,6 +205,67 @@ void main() {
 
   for (final group in ['', 'group']) {
     testWidgets(
+      '${group.isEmpty ? '临时多人' : '群通话'}重入缺少发起人和邀请名单时仍可录制',
+      (tester) async {
+        final (kit, _, _) = await _startCallee(CallMediaType.audio);
+        final global = GlobalState.instance;
+        final session = global.groupCallSession;
+        final state = CallStore.shared.state;
+        final active = state.activeCall as ValueNotifier<CallInfo>;
+        final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+        addTearDown(() => global.groupCallRecording.setHandler(null));
+        final requests = <(String, int, String?)>[];
+        kit.setGroupCallRecordingHandler((callId, seconds, _, roomId) async {
+          requests.add((callId, seconds, roomId));
+          return 'record';
+        });
+        kit.setGroupCallTitle('group', '测试群');
+
+        // 原 SDK 场次接通后，本机挂断和重入会清空原 Store 与展示会话。
+        const id = 'rejoin-recording';
+        final firstStart = DateTime.now().subtract(const Duration(seconds: 30));
+        session.clear();
+        active.value = _OutgoingGroupCall(id, group, [
+          'first',
+          'second',
+        ], startTime: firstStart.millisecondsSinceEpoch);
+        self.value = _Callee(CallParticipantStatus.none);
+        active.value = _OutgoingGroupCall(
+          '',
+          '',
+          [],
+          inviter: '',
+          startTime: 0,
+          mediaType: null,
+        );
+        session.clear();
+        active.value = _OutgoingGroupCall(
+          id,
+          group,
+          [],
+          inviter: '',
+          startTime: DateTime.now().millisecondsSinceEpoch,
+        );
+        await tester.pumpWidget(const MaterialApp(home: CallView()));
+        final record = find.bySemanticsIdentifier('call.group.record');
+        expect(record, findsOneWidget);
+        // SDK 接通后，按钮读取最新状态；桌面回放在下一帧的原生视频挂载前提交录制。
+        self.value = _Callee(CallParticipantStatus.accept);
+        await tester.tap(record);
+        await tester.pumpWidget(const SizedBox.shrink());
+        expect(requests.single.$1, id);
+        expect(requests.single.$2, greaterThanOrEqualTo(30));
+        expect(requests.single.$3, 'test-room');
+        expect(global.groupCallRecording.isRecording(id), isTrue);
+        await kit.logoutCallOnly();
+      },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      }),
+    );
+
+    testWidgets(
       '${group.isEmpty ? '临时多人' : '群通话'}的主叫从 SDK 状态确认首位被叫接听',
       (tester) async {
         final (kit, engine, _) = await _startCallee(
@@ -392,15 +454,19 @@ final class _Callee extends FakeParticipant {
 }
 
 final class _OutgoingGroupCall extends FakeCallInfo {
-  _OutgoingGroupCall(String id, String group, List<String> invitees)
-    : super(
-        callId: id,
-        chatGroupId: group,
-        inviterId: 'callee',
-        inviteeIds: invitees,
-        mediaType: CallMediaType.audio,
-        startTime: 1,
-      );
+  _OutgoingGroupCall(
+    String id,
+    String group,
+    List<String> invitees, {
+    String inviter = 'callee',
+    super.startTime = 1,
+    super.mediaType = CallMediaType.audio,
+  }) : super(
+         callId: id,
+         chatGroupId: group,
+         inviterId: inviter,
+         inviteeIds: invitees,
+       );
 
   @override
   int get duration => 0;

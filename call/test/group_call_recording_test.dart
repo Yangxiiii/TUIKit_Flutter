@@ -4,6 +4,33 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_calls_uikit/src/manager/group_call_recording.dart';
 
 void main() {
+  test('仅 SDK 确认的原发起人可在同一场重入恢复录制和首次接通时间', () async {
+    final recording = GroupCallRecording();
+    addTearDown(recording.dispose);
+    recording.setHandler((_, _, _, _) async => 'record');
+
+    // 初次等待时可用当前 SDK 身份显示预约，空场次不会被记为可重入。
+    expect(recording.isInitiator('', 'caller', 'caller'), isTrue);
+    recording.rememberInitiator('', 'caller', 'caller');
+    expect(recording.isInitiator('', 'caller', ''), isFalse);
+    recording.rememberInitiator('untrusted', 'host', 'caller');
+    expect(recording.isInitiator('untrusted', 'host', ''), isFalse);
+
+    recording.rememberInitiator('call', 'caller', 'caller');
+    recording.rememberInitiator('call', 'caller', 'caller', connectedAtMs: 10);
+    await recording.end('call');
+    recording.rememberInitiator('call', 'caller', 'caller', connectedAtMs: 20);
+    expect(recording.isInitiator('call', 'caller', ''), isTrue);
+    expect(recording.isInitiator('call', 'host', ''), isFalse);
+    expect(recording.isInitiator('other', 'caller', ''), isFalse);
+    expect(recording.firstConnectedAtMs('call', 'caller'), 10);
+    expect(recording.firstConnectedAtMs('call', 'host'), isNull);
+
+    recording.setHandler(null);
+    expect(recording.isInitiator('call', 'caller', ''), isFalse);
+    expect(recording.firstConnectedAtMs('call', 'caller'), isNull);
+  });
+
   test('没有 SDK 通话 ID 时可预约，接通后用真实标识从零秒录制', () async {
     final connectedAt = DateTime.utc(2026, 11, 18);
     var now = connectedAt.subtract(const Duration(seconds: 20));
@@ -140,6 +167,8 @@ void main() {
     expect(await toggle(), isFalse);
     expect(requests, [('old', 80, null)]);
     now = start.add(const Duration(seconds: 82));
+    await recording.end('old', callEnded: false);
+    now = start.add(const Duration(seconds: 85));
     await recording.end('old');
     now = start.add(const Duration(seconds: 90));
     started.complete('saved');
@@ -147,5 +176,36 @@ void main() {
     expect(recording.isRecording('old'), isFalse);
     expect(recording.isRecording('new'), isFalse);
     expect(requests, [('old', 80, null), ('old', 82, 'saved')]);
+  });
+
+  test('挂断前的停录失败时，仍在通话可以用原片段重试', () async {
+    final start = DateTime.utc(2026, 11, 18);
+    final recording = GroupCallRecording(now: () => start);
+    addTearDown(recording.dispose);
+    final stops = <String>[];
+    recording.setHandler((_, _, recordId, _) async {
+      if (recordId == null) return 'record';
+      stops.add(recordId);
+      if (stops.length == 1) throw StateError('停止失败');
+      return recordId;
+    });
+    await recording.toggle(
+      callId: 'call',
+      roomId: 'room',
+      connectedAtMs: start.millisecondsSinceEpoch,
+    );
+
+    await expectLater(
+      recording.end('call', callEnded: false),
+      throwsStateError,
+    );
+    expect(recording.isRecording('call'), isTrue);
+    expect(recording.isPending('call'), isFalse);
+    expect(
+      await recording.toggle(callId: 'call', roomId: '', connectedAtMs: null),
+      isTrue,
+    );
+    expect(recording.isRecording('call'), isFalse);
+    expect(stops, ['record', 'record']);
   });
 }

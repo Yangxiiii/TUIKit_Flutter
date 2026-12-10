@@ -114,6 +114,7 @@ class HarmonyGroupCallView extends StatefulWidget {
     required this.camera,
     required this.videoBuilder,
     required this.onAction,
+    required this.showRecording,
     this.control,
     this.unanswered = false,
     this.onRetry,
@@ -134,7 +135,7 @@ class HarmonyGroupCallView extends StatefulWidget {
   /// 原生场次的来源群 ID，临时多人通话为空。
   final String? groupId;
 
-  /// 用于区分本端和远端，并与 SDK 发起人标识对照确定录制资格。
+  /// 用于标记当前账号的成员画面和设备状态。
   final String selfId;
 
   /// SDK 已接通的通话时长，单位为秒。
@@ -166,6 +167,9 @@ class HarmonyGroupCallView extends StatefulWidget {
 
   /// 将扬声器按钮位置传给鸿蒙系统输出源菜单。
   final ValueChanged<Rect>? onAudioOutput;
+
+  /// 由浮层按当前场次和原发起人身份计算，上一段收尾时仍显示入口。
+  final bool showRecording;
 
   /// 服务端已经确认本场片段开始。
   final bool recording;
@@ -250,9 +254,7 @@ class _HarmonyGroupCallViewState extends State<HarmonyGroupCallView> {
         connected: widget.accepted,
         ended: widget.unanswered,
         retryable: widget.unanswered,
-        // 管理权限可以交接，录制仍只归原发起人。
-        showRecording: widget.selfId.isNotEmpty &&
-            widget.selfId == widget.group.inviterId,
+        showRecording: widget.showRecording,
         recording: widget.recording,
         recordingScheduled: widget.recordingScheduled,
         recordingPending: widget.recordingPending,

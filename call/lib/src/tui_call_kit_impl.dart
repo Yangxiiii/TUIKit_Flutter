@@ -323,14 +323,16 @@ class TUICallKitImpl implements TUICallKit {
       // 新场次资料可能先于来电事件到达，替换快照前要先关闭旧的超时界面。
       CallManager.instance.dismissGroupCallResult();
     }
-    // 只在 SDK 已给出群或多人事实时创建快照；两人临时多人由明确展示元数据创建。
+    // 重入快照可能丢失初始邀请名单，原发起人可按同一 SDK 场次恢复多人展示。
     final participants = state.allParticipants.value;
+    final self = state.selfInfo.value;
+    final recording = global.groupCallRecording;
     final group =
         call.chatGroupId.isNotEmpty ||
         call.inviteeIds.length > 1 ||
-        participants.length > 2;
+        participants.length > 2 ||
+        recording.isInitiator(call.callId, self.id);
     // 多人名单已批量读取资料，单聊只查询邀请人或唯一受邀人。
-    final self = state.selfInfo.value;
     if (group ||
         (previous?.callId == call.callId && call.callId.isNotEmpty) ||
         self.status == CallParticipantStatus.none ||
@@ -357,6 +359,19 @@ class TUICallKitImpl implements TUICallKit {
           CallStore.shared.state.selfInfo.value.id,
           ...participants.map((member) => member.id),
         },
+      );
+    }
+    // 只用当前多人快照的 SDK 发起人身份记账，主持交接和普通成员重入不会登记。
+    final currentGroup = session.value;
+    if (self.id == LoginStore.shared.loginState.loginUserInfo?.userID &&
+        currentGroup != null &&
+        !currentGroup.ended &&
+        (currentGroup.callId.isEmpty || currentGroup.callId == call.callId)) {
+      recording.rememberInitiator(
+        call.callId,
+        self.id,
+        call.inviterId,
+        connectedAtMs: call.startTime,
       );
     }
     // 资料补齐不会删除已拒绝或超时成员，也不会重新激活已结束的场次。
@@ -418,12 +433,10 @@ class TUICallKitImpl implements TUICallKit {
     final global = GlobalState.instance;
     final state = CallStore.shared.state;
     final call = state.activeCall.value;
+    final recording = global.groupCallRecording;
     final reservationKey = global.groupCallSession.recordingReservationKey;
     if (reservationKey == null ||
-        !global.groupCallRecording.isScheduled(
-          call.callId,
-          reservationKey: reservationKey,
-        )) {
+        !recording.isScheduled(call.callId, reservationKey: reservationKey)) {
       return;
     }
     final selfId = state.selfInfo.value.id;
@@ -431,7 +444,11 @@ class TUICallKitImpl implements TUICallKit {
     bool isCurrent() =>
         epoch == CallManager.instance.sessionEpoch &&
         state.activeCall.value.callId == call.callId &&
-        state.activeCall.value.inviterId == selfId &&
+        recording.isInitiator(
+          call.callId,
+          selfId,
+          state.activeCall.value.inviterId,
+        ) &&
         state.selfInfo.value.id == selfId &&
         state.selfInfo.value.status == CallParticipantStatus.accept &&
         global.groupCall.value?.callId == call.callId &&
@@ -450,13 +467,16 @@ class TUICallKitImpl implements TUICallKit {
         );
     if (selfId.isEmpty || !remoteJoined) return;
     final control = global.groupControl.value;
+    final controlConnectedAtMs = control?.callId == call.callId
+        ? control?.connectedAtMs
+        : null;
     CallManager.instance.startScheduledGroupRecording(
       callId: call.callId,
       roomId: call.roomId,
-      connectedAtMs: call.startTime > 0
-          ? call.startTime
-          : (control?.callId == call.callId ? control?.connectedAtMs : null) ??
-                DateTime.now().millisecondsSinceEpoch,
+      connectedAtMs:
+          recording.firstConnectedAtMs(call.callId, selfId) ??
+          (call.startTime > 0 ? call.startTime : controlConnectedAtMs) ??
+          DateTime.now().millisecondsSinceEpoch,
       reservationKey: reservationKey,
       isCurrent: isCurrent,
     );

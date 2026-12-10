@@ -478,8 +478,11 @@ void main() {
   }));
 
   testWidgets('群来电及两人临时多人均保留横幅，补充场景不会强制展开', (tester) async {
-    // Store 仍用真实状态通知，仅替换原生观察者注册，测试无需加载音视频动态库。
+    // 来电仍由真实 Store 状态通知驱动，原生观察者、IM 指标和权限使用测试替身。
     TUICallEngine.instance = _Engine();
+    final im = TencentImSDKPlugin.v2TIMManager;
+    TencentImSDKPlugin.v2TIMManager = _IMMetrics();
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = im);
     final state = CallStore.shared.state;
     final active = state.activeCall as ValueNotifier<CallInfo>;
     final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
@@ -509,7 +512,19 @@ void main() {
         home: const Scaffold(body: Text('首页'))));
     await pumpApp(ThemeMode.light);
 
-    for (final groupId in ['group', '']) {
+    const attempt = '0123456789abcdef0123456789abcdef';
+    const legacyUserData = '{"oaMultiCall":true,"oaCallAttemptId":"$attempt"}';
+    const permission = MethodChannel('atomic_x/permission');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(permission, (_) async => 'denied');
+    addTearDown(() => messenger.setMockMethodCallHandler(permission, null));
+    for (final (groupId, userData, video) in [
+      ('group', '', false),
+      ('', GroupCallMetadata.temporaryMultiUserData, false),
+      ('', legacyUserData, false),
+      ('', legacyUserData, true),
+    ]) {
       kit.pageRouter.closeAllPage();
       GlobalState.instance.clearGroupCall();
       active.value = originalCall;
@@ -517,23 +532,40 @@ void main() {
       participants.value = [_Participant('inviter', name: '真实邀请人')];
 
       // 复现 SDK 的先写场次/待接听，再发送 userData 的真实事件顺序。
-      active.value = _Call(groupId);
+      final media = video ? CallMediaType.video : CallMediaType.audio;
+      final callId = 'call-$groupId';
+      active.value = _Call(groupId, video: video);
       self.value = _Participant('self');
-      kit.callEventListener.onCallReceived!('call-$groupId',
-          CallMediaType.audio, GroupCallMetadata.temporaryMultiUserData);
+      kit.callEventListener.onCallReceived!(callId, media, userData);
       await tester.pump();
+      final session = GlobalState.instance.groupCallSession;
+      expect(session.value?.callId, callId);
+      expect(session.attemptId, GroupCallMetadata.attemptId(userData));
       expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.banner);
       expect(find.byType(IncomingBannerContent), findsOneWidget);
       expect(find.text('真实邀请人'), findsOneWidget);
-      expect(find.text('邀请你加入多人语音通话…'), findsOneWidget);
-      final acceptButton = find.bySemanticsIdentifier('call.banner.accept');
-      final acceptInk = tester.widget<Ink>(
-        find.descendant(of: acceptButton, matching: find.byType(Ink)),
-      );
       expect(
-        (acceptInk.decoration as BoxDecoration).image!.image,
-        const AssetImage('call_assets/dialing.png', package: 'tuikit_atomic_x'),
+        find.text(video ? '邀请你加入多人视频通话…' : '邀请你加入多人语音通话…'),
+        findsOneWidget,
       );
+      final acceptButton = find.bySemanticsIdentifier('call.banner.accept');
+      if (video) {
+        expect(
+          find.descendant(
+            of: acceptButton,
+            matching: find.byIcon(AppIcons.cameraOnFilled),
+          ),
+          findsOneWidget,
+        );
+      } else {
+        final acceptInk = tester.widget<Ink>(
+          find.descendant(of: acceptButton, matching: find.byType(Ink)),
+        );
+        expect(
+          (acceptInk.decoration as BoxDecoration).image!.image,
+          const AssetImage('call_assets/dialing.png', package: 'tuikit_atomic_x'),
+        );
+      }
 
       // 来电按钮保持原有配色，底层首页仍能切换到深色。
       await pumpApp(ThemeMode.dark);
@@ -551,6 +583,31 @@ void main() {
       expect(find.text('真实邀请人'), findsOneWidget);
       expect(find.text('真实群名'), findsNothing);
       expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.banner);
+
+      if (userData == legacyUserData) {
+        // 用同一个来电快照回放被叫接通和挂断，固定时钟核对个人时长。
+        var now = DateTime.utc(2026);
+        final reports = <GroupCallResultReport>[];
+        final tracker = GroupCallResultTracker(
+          session: session,
+          accountId: () => 'self',
+          now: () => now,
+        )..setHandler((report) async => reports.add(report));
+        try {
+          session.updateMember('self', GroupCallMemberStatus.joined);
+          now = now.add(const Duration(seconds: 3));
+          session.end(callId, CallEndReason.hangup, isCaller: false);
+          await tracker.onEnded(callId, CallEndReason.hangup);
+          final report = reports.single;
+          expect(report.attemptId, attempt);
+          expect(report.reporterId, 'self');
+          expect(report.mediaType, media);
+          expect(report.outcome, GroupCallResultOutcome.completed);
+          expect(report.durationSeconds, 3);
+        } finally {
+          tracker.dispose();
+        }
+      }
     }
 
     // 两种单聊来电即使已加载组织资料，横幅仍只显示姓名与通话提示。
@@ -576,7 +633,10 @@ void main() {
         find.byType(IncomingBannerContent),
       ).video, video);
     }
-  });
+  }, variant: const TargetPlatformVariant({
+    TargetPlatform.android,
+    TargetPlatform.iOS,
+  }));
 
   testWidgets('iOS 后台来电由系统提示，接通后展开现有通话页', (tester) async {
     TUICallEngine.instance = _Engine();

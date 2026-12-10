@@ -133,9 +133,13 @@ class _CallGridWidgetState extends State<CallGridWidget> {
       final (microphoneOn, cameraOn) = _localDeviceStates(self);
       final ended = snapshot?.ended ?? false;
       final connected = !ended && self.status == CallParticipantStatus.accept;
-      // 录制权限绑定 SDK 发起人；主持权交接不会转移录制入口。
-      final isInitiator = self.id.isNotEmpty && call.inviterId == self.id;
+      // 发起人重入后仍按原场次显示录制；主持权交接不会转移录制入口。
       final recording = GlobalState.instance.groupCallRecording;
+      final isInitiator = recording.isInitiator(
+        call.callId,
+        self.id,
+        call.inviterId,
+      );
       final reservationKey =
           GlobalState.instance.groupCallSession.recordingReservationKey;
       final recordingStart = _recordingStart(call, self);
@@ -264,12 +268,16 @@ class _CallGridWidgetState extends State<CallGridWidget> {
     },
   );
 
-  /// 发起人尚在等待时只允许预约，接通后读取同场时间作为片段偏移的起点。
+  /// 等待阶段只允许预约，接通后沿用整场首次接通时间计算片段偏移。
   int? _recordingStart(CallInfo call, CallParticipantInfo self) =>
       self.status != CallParticipantStatus.accept
-          ? null
-          : _control?.connectedAtMs ??
-              (call.startTime > 0 ? call.startTime : null);
+      ? null
+      : GlobalState.instance.groupCallRecording.firstConnectedAtMs(
+              call.callId,
+              self.id,
+            ) ??
+            _control?.connectedAtMs ??
+            (call.startTime > 0 ? call.startTime : null);
 
   /// 同一展示代次允许 SDK 补齐通话 ID，点击时读取最新通话及房间信息。
   Future<void> _toggleRecording(String expectedCallId, String? reservationKey) {
@@ -294,8 +302,11 @@ class _CallGridWidgetState extends State<CallGridWidget> {
             call.callId == active.callId &&
             call.roomId == active.roomId &&
             self.status != CallParticipantStatus.none &&
-            self.id.isNotEmpty &&
-            self.id == call.inviterId;
+            GlobalState.instance.groupCallRecording.isInitiator(
+              call.callId,
+              self.id,
+              call.inviterId,
+            );
       },
     );
   }

@@ -11,7 +11,7 @@ typedef GroupCallRecordingHandler =
       String? roomId,
     );
 
-/// 跟随本次通话管理接通前的录制预约和接通后的云端片段。
+/// 管理录制预约和云端片段，并保留同一登录会话内重入所需的原发起人身份。
 class GroupCallRecording extends ChangeNotifier {
   GroupCallRecording({DateTime Function()? now}) : _now = now ?? DateTime.now;
 
@@ -23,6 +23,9 @@ class GroupCallRecording extends ChangeNotifier {
 
   /// 每场只保留当前正在提交或尚未结束的片段，旧场次可独立异步收尾。
   final _segments = <String, _RecordingSegment>{};
+
+  /// 按真实 SDK 通话 ID 保留最近 64 场本机发起的多人通话，换号时清空。
+  final _initiatedCalls = <String, ({String account, int? connectedAtMs})>{};
 
   /// 当前呼叫的录制预约，可用接通前已知的本地标识保存。
   String? _scheduledCallKey;
@@ -40,11 +43,53 @@ class GroupCallRecording extends ChangeNotifier {
   bool isScheduled(String callId, {String? reservationKey}) =>
       _scheduledCallKey == (reservationKey ?? callId);
 
-  /// 注册当前账号的保存入口，切换账号时释放旧片段状态。
+  /// 仅记住 SDK 确认由本账号发起的多人场次，首次接通时间用于后续片段偏移。
+  void rememberInitiator(
+    String callId,
+    String account,
+    String sdkInviterId, {
+    int? connectedAtMs,
+  }) {
+    if (!available ||
+        callId.isEmpty ||
+        account.isEmpty ||
+        account != sdkInviterId) {
+      return;
+    }
+    final known = _initiatedCalls[callId];
+    if (known != null &&
+        (known.account != account || known.connectedAtMs != null)) {
+      return;
+    }
+    // 主动加入可刷新 SDK 时间，已记录的首次接通时间只补齐一次。
+    if (known == null && _initiatedCalls.length >= 64) {
+      _initiatedCalls.remove(_initiatedCalls.keys.first);
+    }
+    _initiatedCalls[callId] = (
+      account: account,
+      connectedAtMs: connectedAtMs != null && connectedAtMs > 0
+          ? connectedAtMs
+          : null,
+    );
+  }
+
+  /// 已知同场发起人优先于重入快照，省略 SDK 身份时只核对已保存的记录。
+  bool isInitiator(String callId, String account, [String sdkInviterId = '']) =>
+      account.isNotEmpty &&
+      account == (_initiatedCalls[callId]?.account ?? sdkInviterId);
+
+  /// 返回本账号这场通话的首次接通时间，供重入后的新片段计算偏移。
+  int? firstConnectedAtMs(String callId, String account) {
+    final known = _initiatedCalls[callId];
+    return known?.account == account ? known?.connectedAtMs : null;
+  }
+
+  /// 注册当前账号的保存入口，切换账号时释放旧片段和发起人记录。
   void setHandler(GroupCallRecordingHandler? handler) {
     if (identical(_handler, handler)) return;
     _handler = handler;
     _segments.clear();
+    _initiatedCalls.clear();
     _scheduledCallKey = null;
     notifyListeners();
   }
@@ -168,17 +213,25 @@ class GroupCallRecording extends ChangeNotifier {
     return recordId != null && identical(_handler, handler);
   }
 
-  /// SDK 结束事件取消未启动的预约，已提交的片段按最后一秒收尾。
-  Future<void> end(String callId, {String? reservationKey}) async {
-    _cancelScheduled(reservationKey ?? callId);
+  /// 主叫发出挂断时锁定录制结束秒数，确认离场后再撤销未启动的预约。
+  Future<void> end(
+    String callId, {
+    String? reservationKey,
+    bool callEnded = true,
+  }) async {
+    if (callEnded) _cancelScheduled(reservationKey ?? callId);
     final segment = _segments[callId];
-    if (segment == null || segment.endSecond != null) return;
-    segment.endSecond = _offset(segment);
+    if (segment == null) return;
+    // 挂断回包或回调可以早于停录回包，只确认离场，不重发请求或覆盖结束时间。
+    if (callEnded) segment.callEnded = true;
+    segment.endSecond ??= _offset(segment);
     if (!segment.pending) await _finish(callId, segment);
   }
 
-  /// 结束请求无论结果如何都释放已离场的片段，异常由通话层记录。
+  /// 串行停止同一片段；失败时仅给尚未确认离场的通话保留重试机会。
   Future<void> _finish(String callId, _RecordingSegment segment) async {
+    segment.pending = true;
+    var stopped = false;
     try {
       await _handler?.call(
         callId,
@@ -186,9 +239,16 @@ class GroupCallRecording extends ChangeNotifier {
         segment.recordId!,
         null,
       );
+      stopped = true;
     } finally {
       if (_isCurrent(callId, segment)) {
-        _segments.remove(callId);
+        segment.pending = false;
+        if (stopped || segment.callEnded) {
+          _segments.remove(callId);
+        } else {
+          // 停录失败且通话可能仍在进行，允许手动停录或由后续结束事件收尾。
+          segment.endSecond = null;
+        }
         notifyListeners();
       }
     }
@@ -217,9 +277,12 @@ class _RecordingSegment {
   /// 开始成功时的偏移秒数，结束时间不能早于它。
   int startSecond = 0;
 
-  /// SDK 结束瞬间对应的偏移秒数，与接口回包时间无关。
+  /// 挂断请求或离场事件对应的偏移秒数，与接口回包时间无关。
   int? endSecond;
 
-  /// 请求未返回时只标记通话已结束，由当前请求负责后续收尾。
+  /// SDK 已确认本端离场，停录失败时也释放本场的本地记录。
+  bool callEnded = false;
+
+  /// 当前片段已有请求在途，后续的挂断操作只登记停录时间。
   bool pending = false;
 }

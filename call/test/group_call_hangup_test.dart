@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
@@ -6,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rtc_room_engine/rtc_room_engine.dart'
     show TUICallEngine, TUICallObserver;
+import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/call_grid_widget.dart';
 import 'package:tencent_calls_uikit/src/view/harmony_call_overlay.dart';
 
@@ -153,6 +156,79 @@ void main() {
       {'id': 'next', 'action': 'end'},
     ]);
     expect(find.text('聊天页'), findsOneWidget);
+  });
+
+  testWidgets('鸿蒙发起人确认挂断即停录，两种回包互不等待', (tester) async {
+    const channel = MethodChannel('tencent_calls_uikit/harmony_presentation');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const self = {'id': 'self', 'name': '本人', 'avatar': '', 'joined': true};
+    const peer = {'id': 'peer', 'name': '成员', 'avatar': '', 'joined': true};
+    final start = DateTime.now().millisecondsSinceEpoch;
+    Map<String, Object?>? snapshot = {
+      'id': 'group-view',
+      'callId': 'recorded-call',
+      'roomId': 'room',
+      'groupId': 'group',
+      'chatGroup': true,
+      'inviterId': 'self',
+      'accepted': true,
+      'duration': 10,
+      'self': self,
+      'peer': peer,
+      'members': [self, peer],
+    };
+    final hangup = Completer<void>();
+    final stop = Completer<String>();
+    final operations = <Object>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'harmonyPresentationAction') {
+        operations.add(call.arguments as Object);
+        await hangup.future;
+        snapshot = null;
+      }
+      return snapshot;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final recording = GlobalState.instance.groupCallRecording;
+    recording.setHandler((callId, _, recordId, _) async {
+      if (recordId == null) return 'record';
+      operations.add((callId, recordId));
+      return stop.future;
+    });
+    addTearDown(() => recording.setHandler(null));
+    await recording.toggle(
+      callId: 'recorded-call',
+      roomId: 'room',
+      connectedAtMs: start,
+    );
+
+    await tester.pumpWidget(_host(const Text('聊天页'), harmony: true));
+    await tester.pumpAndSettle();
+    await tester.tap(end);
+    await tester.pumpAndSettle();
+    await tester.tap(cancel);
+    await tester.pumpAndSettle();
+    expect(operations, isEmpty);
+    expect(recording.isRecording('recorded-call'), isTrue);
+
+    await tester.tap(end);
+    await tester.pumpAndSettle();
+    await tester.tap(confirm);
+    await tester.pumpAndSettle();
+    expect(operations, [
+      ('recorded-call', 'record'),
+      {'id': 'group-view', 'action': 'end'},
+    ]);
+
+    hangup.complete();
+    await tester.pumpAndSettle();
+    expect(end, findsNothing);
+    expect(recording.isPending('recorded-call'), isTrue);
+    stop.complete('record');
+    await tester.pumpAndSettle();
+    expect(operations, hasLength(2));
+    expect(recording.isRecording('recorded-call'), isFalse);
+    await tester.pumpWidget(const SizedBox());
   });
 }
 

@@ -200,97 +200,146 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('鸿蒙首屏没有 SDK 通话 ID 也可预约，远端入会后开始录制', (tester) async {
-    const channel = MethodChannel('tencent_calls_uikit/harmony_presentation');
-    final messenger = tester.binding.defaultBinaryMessenger;
-    final members = [
-      {'id': 'self', 'name': '本人', 'avatar': '', 'joined': true},
-      {'id': 'peer', 'name': '其他成员', 'avatar': '', 'joined': false},
-    ];
-    Map<String, Object?>? snapshot = {
-      'id': 'group-presentation',
-      'callId': '',
-      'roomId': '',
-      'connectedAtMs': 0,
-      'chatGroup': true,
-      'inviterId': 'self',
-      'duration': 0,
-      'self': members.first,
-      'peer': members.last,
-      'members': members,
-    };
-    final recording = GlobalState.instance.groupCallRecording;
-    final requests = <(String, String?, String?)>[];
-    recording.setHandler((callId, _, recordId, roomId) async {
-      requests.add((callId, recordId, roomId));
-      return recordId ?? 'record';
+  for (final chatGroup in [true, false]) {
+    testWidgets('鸿蒙${chatGroup ? '群通话' : '临时多人'}支持预约录制及原发起人重入录制', (
+      tester,
+    ) async {
+      const channel = MethodChannel('tencent_calls_uikit/harmony_presentation');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final members = [
+        {'id': 'self', 'name': '本人', 'avatar': '', 'joined': true},
+        {'id': 'peer', 'name': '其他成员', 'avatar': '', 'joined': false},
+      ];
+      Map<String, Object?>? snapshot = {
+        'id': 'group-presentation',
+        'callId': '',
+        'roomId': '',
+        'connectedAtMs': 0,
+        'chatGroup': chatGroup,
+        'inviterId': 'self',
+        'duration': 0,
+        'self': members.first,
+        'peer': members.last,
+        'members': members,
+      };
+      final recording = GlobalState.instance.groupCallRecording;
+      final firstStop = Completer<String>();
+      final requests = <(String, String?, String?)>[];
+      final startOffsets = <int>[];
+      recording.setHandler((callId, seconds, recordId, roomId) async {
+        requests.add((callId, recordId, roomId));
+        if (recordId == null) startOffsets.add(seconds);
+        if (requests.length == 2) return firstStop.future;
+        return recordId ?? 'record';
+      });
+      addTearDown(() => recording.setHandler(null));
+      messenger.setMockMethodCallHandler(channel, (_) async => snapshot);
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: (_, child) => HarmonyCallOverlay(child: child!),
+          home: const Scaffold(),
+        ),
+      );
+      await tester.pump();
+      final record = find.bySemanticsIdentifier('call.group.record');
+      expect(record, findsOneWidget);
+      await tester.tap(record);
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('取消录制'), findsOneWidget);
+      expect(find.text('00:00'), findsOneWidget);
+      expect(requests, isEmpty);
+
+      // 原生先补齐通话 ID 时预约仍保留，直到收到房间号和远端已加入状态。
+      snapshot = {
+        ...snapshot,
+        'callId': 'group-call',
+        'accepted': true,
+        'duration': 5,
+      };
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
+      expect(requests, isEmpty);
+      expect(find.text('取消录制'), findsOneWidget);
+      expect(find.text('00:00'), findsOneWidget);
+
+      snapshot = {
+        ...snapshot,
+        'connectedAtMs': DateTime.now()
+            .subtract(const Duration(seconds: 30))
+            .millisecondsSinceEpoch,
+        'roomId': 'harmony-room',
+        'duration': 1,
+        'members': [
+          members.first,
+          {...members.last, 'joined': true},
+        ],
+      };
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
+      final staleAction = tester
+          .widget<GroupCallControls>(find.byType(GroupCallControls))
+          .onRecord;
+      expect(staleAction, isNotNull);
+      expect(find.text('结束录制'), findsOneWidget);
+      expect(find.text('00:01'), findsOneWidget);
+      expect(requests, [('group-call', null, 'harmony-room')]);
+
+      // 原生撤下场次后收尾，结束只使用服务端确认的片段 ID。
+      final next = {...snapshot, 'id': 'next-view', 'callId': 'next-call'};
+      snapshot = null;
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
+      expect(requests, [
+        ('group-call', null, 'harmony-room'),
+        ('group-call', 'record', null),
+      ]);
+      snapshot = {
+        ...next,
+        'id': 'rejoined-view',
+        'callId': 'group-call',
+        'inviterId': '',
+        'connectedAtMs': DateTime.now().millisecondsSinceEpoch,
+      };
+      Future<void> showSnapshot() async {
+        await messenger.handlePlatformMessage(
+          channel.name,
+          const StandardMethodCodec().encodeMethodCall(
+            const MethodCall('harmonyPresentationChanged', true),
+          ),
+          (_) {},
+        );
+        await tester.pump();
+      }
+
+      // 重新加入同一 SDK 场次后，原发起人可以开始新的录制片段。
+      await showSnapshot();
+      expect(record, findsOneWidget);
+      expect(
+        tester
+            .widget<GroupCallControls>(find.byType(GroupCallControls))
+            .onRecord,
+        isNull,
+      );
+      staleAction!.call();
+      await tester.pump();
+      expect(requests, hasLength(2));
+      firstStop.complete('record');
+      await tester.pump();
+      expect(find.text('录制通话'), findsOneWidget);
+      await tester.tap(record);
+      await tester.pump();
+      expect(find.text('结束录制'), findsOneWidget);
+      expect(requests.last, ('group-call', null, 'harmony-room'));
+      expect(startOffsets, [0, greaterThanOrEqualTo(30)]);
+
+      snapshot = {...next, 'inviterId': 'peer', 'video': true};
+      await showSnapshot();
+      expect(record, findsNothing);
+      expect(requests, hasLength(4));
+      await tester.pumpWidget(const SizedBox());
     });
-    addTearDown(() => recording.setHandler(null));
-    messenger.setMockMethodCallHandler(channel, (_) async => snapshot);
-    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-    await tester.pumpWidget(
-      MaterialApp(
-        builder: (_, child) => HarmonyCallOverlay(child: child!),
-        home: const Scaffold(),
-      ),
-    );
-    await tester.pump();
-    final record = find.bySemanticsIdentifier('call.group.record');
-    expect(record, findsOneWidget);
-    await tester.tap(record);
-    await tester.pump(const Duration(seconds: 1));
-    expect(find.text('取消录制'), findsOneWidget);
-    expect(find.text('00:00'), findsOneWidget);
-    expect(requests, isEmpty);
-
-    // 原生先补齐通话 ID 时预约仍保留，直到收到房间号和远端已加入状态。
-    snapshot = {...snapshot, 'callId': 'group-call', 'accepted': true, 'duration': 5};
-    await tester.pump(const Duration(milliseconds: 250));
-    await tester.pump();
-    expect(requests, isEmpty);
-    expect(find.text('取消录制'), findsOneWidget);
-    expect(find.text('00:00'), findsOneWidget);
-
-    snapshot = {
-      ...snapshot,
-      'connectedAtMs': DateTime.now().millisecondsSinceEpoch,
-      'roomId': 'harmony-room',
-      'duration': 1,
-      'members': [members.first, {...members.last, 'joined': true}],
-    };
-    await tester.pump(const Duration(milliseconds: 250));
-    await tester.pump();
-    final staleAction =
-        tester.widget<GroupCallControls>(find.byType(GroupCallControls)).onRecord;
-    expect(staleAction, isNotNull);
-    expect(find.text('结束录制'), findsOneWidget);
-    expect(find.text('00:01'), findsOneWidget);
-    expect(requests, [('group-call', null, 'harmony-room')]);
-
-    // 原生撤下场次后收尾，结束只使用服务端确认的片段 ID。
-    final next = {...snapshot, 'id': 'next-view', 'callId': 'next-call'};
-    snapshot = null;
-    await tester.pump(const Duration(milliseconds: 250));
-    await tester.pump();
-    expect(requests, [
-      ('group-call', null, 'harmony-room'),
-      ('group-call', 'record', null),
-    ]);
-    snapshot = {...next, 'inviterId': 'peer', 'video': true};
-    await messenger.handlePlatformMessage(
-      channel.name,
-      const StandardMethodCodec().encodeMethodCall(
-        const MethodCall('harmonyPresentationChanged', true),
-      ),
-      (_) {},
-    );
-    await tester.pump();
-    expect(record, findsNothing);
-    staleAction!.call();
-    await tester.pump();
-    expect(requests, hasLength(2));
-    await tester.pumpWidget(const SizedBox());
-  });
+  }
 
   testWidgets('鸿蒙原生提示与应用提示共用同一底部浮层', (tester) async {
     const channel = MethodChannel('tencent_calls_uikit/harmony_presentation');

@@ -255,6 +255,15 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
         _startPolling();
       }
       _syncGroupControl(next);
+      // 原生重入快照可能不再给出发起人，保留首次看到的同场身份和时间。
+      if (next.group case final group? when !next.unanswered) {
+        GlobalState.instance.groupCallRecording.rememberInitiator(
+          next.sdkCallId,
+          next.self.id,
+          group.inviterId,
+          connectedAtMs: _recordingStart(next),
+        );
+      }
       if (next != _call) {
         setState(() {
           if (_call?.id != next.id) {
@@ -287,19 +296,26 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
     }
   }
 
-  /// 关闭已结束场次的录制，晚到的开始回包由录制状态负责按结束时刻收尾。
-  void _finishRecording(_HarmonyCallSnapshot? call) {
+  /// 用原生快照的 SDK 通话 ID 收尾，迟到的开始回包仍沿用已锁定的时间。
+  void _finishRecording(_HarmonyCallSnapshot? call, {bool callEnded = true}) {
     if (call == null || call.group == null) return;
     final generation = _generation;
     unawaited(
       GlobalState.instance.groupCallRecording
-          .end(call.sdkCallId, reservationKey: call.recordingReservationKey)
+          .end(
+            call.sdkCallId,
+            reservationKey: call.recordingReservationKey,
+            callEnded: callEnded,
+          )
           .catchError((Object error, StackTrace stack) {
             appLogger.error('通话结束保存云端录制片段失败', error: error, stackTrace: stack);
             if (mounted &&
-                generation == _generation &&
+                (generation == _generation || (!callEnded && _call == null)) &&
                 (_call == null || _call?.id == call.id)) {
-              AppToast.show('通话已结束，录制保存失败', context: context);
+              AppToast.show(
+                callEnded ? '通话已结束，录制保存失败' : '结束录制失败',
+                context: context,
+              );
             }
           }),
     );
@@ -308,25 +324,34 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
   /// 快照必须仍属于有效发起人，等待接听时也可操作本场预约。
   bool _isRecordingInitiator(_HarmonyCallSnapshot call) {
     final current = _call;
+    final group = current?.group;
     return mounted &&
         current != null &&
         current.id == call.id &&
         (call.sdkCallId.isEmpty || current.sdkCallId == call.sdkCallId) &&
         (call.roomId.isEmpty || current.roomId == call.roomId) &&
         !current.unanswered &&
-        current.self.id.isNotEmpty &&
         current.self.id == call.self.id &&
-        current.self.id == current.group?.inviterId;
+        group != null &&
+        GlobalState.instance.groupCallRecording.isInitiator(
+          current.sdkCallId,
+          current.self.id,
+          group.inviterId,
+        );
   }
 
-  /// 远端尚未入会时保持预约；接通起点优先读取同场会控，再回退到原生快照。
+  /// 远端尚未入会时保持预约，重入后沿用首次接通时间计算整场偏移。
   int? _recordingStart(_HarmonyCallSnapshot call) {
     final remoteJoined = call.group?.members.any(
       (member) => member.joined && member.id != call.self.id,
     );
     if (!call.accepted || remoteJoined != true) return null;
     final control = GlobalState.instance.groupControl.value;
-    return (control?.callId == call.sdkCallId ? control?.connectedAtMs : null) ??
+    return GlobalState.instance.groupCallRecording.firstConnectedAtMs(
+          call.sdkCallId,
+          call.self.id,
+        ) ??
+        (control?.callId == call.sdkCallId ? control?.connectedAtMs : null) ??
         call.connectedAtMs;
   }
 
@@ -552,9 +577,15 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
 
   /// 操作携带原生展示会话标识，界面从回读的真实结果更新。
   Future<void> _act(String action) async {
-    final id = _call?.id;
-    if (id == null || !_pending.add('$id:$action')) return;
+    final call = _call;
+    if (call == null) return;
+    final id = call.id;
+    if (!_pending.add('$id:$action')) return;
     try {
+      // 主叫提交挂断时用当前快照停录，原生挂断及场次回读无需等待停录结果。
+      if (action == 'end' && call.accepted && _isRecordingInitiator(call)) {
+        _finishRecording(call, callEnded: false);
+      }
       await _channel.invokeMethod<void>('harmonyPresentationAction', {
         'id': id,
         'action': action,
@@ -945,6 +976,12 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
                   final control = GlobalState.instance.groupControl.value;
                   final currentControl =
                       control?.callId == call.sdkCallId ? control : null;
+                  // 停录回包未到时仍展示入口，能否点击由当前场次和片段状态共同决定。
+                  final showRecording = recording.isInitiator(
+                    call.sdkCallId,
+                    call.self.id,
+                    group.inviterId,
+                  );
                   final canRecord =
                       _isRecordingInitiator(call) &&
                       recording.canToggle(
@@ -982,6 +1019,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
                     onRetry: call.unanswered ? _retryUnanswered : null,
                     onManage: () => _openGroupManagement(context, call),
                     onAudioOutput: _showAudioMenu,
+                    showRecording: showRecording,
                     recording: recording.isRecording(call.sdkCallId),
                     recordingScheduled: recording.isScheduled(
                       call.sdkCallId,

@@ -847,7 +847,7 @@ class CallManager {
         (current.callId == callId || current.mediaType == null);
   }
 
-  /// 普通离开先交接；到期结束直接释放媒体，不能等待网络交接延长会期。
+  /// 普通离开先交接，发起人提交挂断时并行结束录制；到期直接释放媒体。
   Future<bool> hangup({bool transferHost = true}) =>
       AppServiceLocator.get<ActionGuard>().singleFlight(
           transferHost ? 'tim.call.end' : 'tim.call.deadline.end', () async {
@@ -873,6 +873,15 @@ class CallManager {
             epoch != _deviceEpoch ||
             callId != _store.state.activeCall.value.callId) {
           return false;
+        }
+        // 录制归原发起人，主持交接不转移录制；挂断不等待停录回包。
+        if (transferHost &&
+            GlobalState.instance.groupCallRecording.isInitiator(
+              callId,
+              account,
+              _store.state.activeCall.value.inviterId,
+            )) {
+          finishGroupRecording(callId, callEnded: false);
         }
         // 主持交接未确认不能困住用户，SDK 挂断始终优先释放本端媒体。
         final success = _checkResult(await _sdkResult(_store.hangup));
@@ -915,16 +924,24 @@ class CallManager {
     );
   }
 
-  /// 结束事件可用本地标识撤销预约，已开始的录制按 SDK 通话 ID 收尾。
-  void finishGroupRecording(String callId, {String? reservationKey}) {
+  /// 按 SDK 通话 ID 收尾；挂断尚未确认时允许原场次在停录失败后重试。
+  void finishGroupRecording(
+    String callId, {
+    String? reservationKey,
+    bool callEnded = true,
+  }) {
     final account = _accountId;
     final epoch = _deviceEpoch;
     unawaited(GlobalState.instance.groupCallRecording
-        .end(callId, reservationKey: reservationKey)
+        .end(callId, reservationKey: reservationKey, callEnded: callEnded)
         .catchError((Object error, StackTrace stack) {
       appLogger.error('通话结束保存云端录制片段失败', error: error, stackTrace: stack);
-      if (account.isNotEmpty && account == _accountId && epoch == _deviceEpoch) {
-        AppToast.show('通话已结束，录制保存失败');
+      final activeId = _store.state.activeCall.value.callId;
+      if (account.isNotEmpty &&
+          account == _accountId &&
+          epoch == _deviceEpoch &&
+          (callEnded || activeId.isEmpty || activeId == callId)) {
+        AppToast.show(callEnded ? '通话已结束，录制保存失败' : '结束录制失败');
       }
     }));
   }
