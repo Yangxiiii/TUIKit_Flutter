@@ -162,7 +162,11 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   /// 按原命令缓存 ACK，重传只回原结果，禁止再次打开设备。
   final Map<String, GroupControlMessage> _ackCache = {};
 
-  /// 主持端等待的真实回执，以 commandId 唯一关联。
+  /// 同一成员操作只转发一次，重传沿用该次执行结果直到过期。
+  final Map<(String, String, String),
+      (String, Future<GroupControlOutcome>, int)> _relayed = {};
+
+  /// 等待真实回执，以 commandId 唯一关联。
   final Map<String, _PendingControl> _pending = {};
 
   /// 按成员和设备保留等待所有权，空设备表示策略或交接。
@@ -240,39 +244,39 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
 
   /// 入会及重连向可信主持请求同步。合并同会话的请求，只重试握手消息。
   Future<void> requestSync() => _guard.singleFlight(
-    ('tim.call.control.sync', callId, sessionId),
-    () async {
-      final response = Completer<void>();
-      _syncResponse = response;
-      try {
-        for (
-          var attempt = 0;
-          attempt < _maxSyncAttempts && !response.isCompleted;
-          attempt++
-        ) {
-          if (_disposed || _hostId == selfId || !_members.contains(selfId)) {
-            return;
+        ('tim.call.control.sync', callId, sessionId),
+        () async {
+          final response = Completer<void>();
+          _syncResponse = response;
+          try {
+            for (var attempt = 0;
+                attempt < _maxSyncAttempts && !response.isCompleted;
+                attempt++) {
+              if (_disposed ||
+                  _hostId == selfId ||
+                  !_members.contains(selfId)) {
+                return;
+              }
+              // 每次使用新的有效期，保持同一个入会标识，避免迟到包绑定到其他设备。
+              final hello = _message(
+                GroupControlMessageKind.hello,
+                _hostId,
+                targetSession: '',
+                commandId: _newId(),
+              );
+              final sent = Future<void>.sync(() => _send(hello))
+                  .timeout(_syncRetryInterval)
+                  .catchError((Object _) {});
+              await Future.wait([
+                sent,
+                response.future.timeout(_syncRetryInterval, onTimeout: () {}),
+              ]);
+            }
+          } finally {
+            _syncResponse = null;
           }
-          // 每次使用新的有效期，保持同一个入会标识，避免迟到包绑定到其他设备。
-          final hello = _message(
-            GroupControlMessageKind.hello,
-            _hostId,
-            targetSession: '',
-            commandId: _newId(),
-          );
-          final sent = Future<void>.sync(() => _send(hello))
-              .timeout(_syncRetryInterval)
-              .catchError((Object _) {});
-          await Future.wait([
-            sent,
-            response.future.timeout(_syncRetryInterval, onTimeout: () {}),
-          ]);
-        }
-      } finally {
-        _syncResponse = null;
-      }
-    },
-  );
+        },
+      );
 
   /// 收到有效策略或离场时唤醒等待，避免后续重发旧入会的握手。
   void _finishSyncRequest() {
@@ -305,7 +309,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
         });
       });
 
-  /// 控制他人须为主持，开启只向本人发送请求；直接操作自己的设备沿用本地入口。
+  /// 已接通成员可操作同场成员，开启由设备本人确认。
   Future<GroupControlResult> setMemberDevice(
     String userId,
     GroupControlDevice device,
@@ -313,6 +317,30 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   ) async {
     if (userId == selfId) {
       return GroupControlResult({selfId: await setSelfDevice(device, enabled)});
+    }
+    if (_disposed ||
+        !_known ||
+        !_members.contains(selfId) ||
+        !_members.contains(userId)) {
+      return _denied();
+    }
+    final action =
+        enabled ? GroupControlAction.requestOpen : GroupControlAction.close;
+    if (!value.canManage) {
+      if (!_members.contains(_hostId) || _sessions[_hostId] == null) {
+        return _denied();
+      }
+      final pending = _beginPending(userId, device);
+      final result = await _sendAndWait(_message(
+        GroupControlMessageKind.memberRequest,
+        _hostId,
+        commandId: _newId(),
+        device: device,
+        action: action,
+        memberUserId: userId,
+      ));
+      _finishPending(pending, result);
+      return GroupControlResult({userId: result});
     }
     return _hostAction(
       'device/$userId/${device.name}/$enabled',
@@ -444,8 +472,9 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   /// 同类重复操作合并，其他操作串行并复核排队前的主持身份、策略版本。
   Future<GroupControlResult> _hostAction(
     String action,
-    Future<GroupControlResult> Function() execute,
-  ) {
+    Future<GroupControlResult> Function() execute, {
+    bool requireSameVersion = true,
+  }) {
     // 确认时的权限快照随动作入队，等待其他主持动作后不能悄悄采用另一版策略。
     final expectedVersion = _version;
     final expectedHost = _hostId;
@@ -456,7 +485,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
           if (_disposed ||
               !value.canManage ||
               expectedHost != _hostId ||
-              expectedVersion != _version) {
+              (requireSameVersion && expectedVersion != _version)) {
             return _denied();
           }
           // 同一主持操作只占一个版本，所有目标都接收同一策略快照。
@@ -530,6 +559,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     GroupControlAction? action,
     bool? allowed,
     String? nextHost,
+    int? deadlineMs,
   }) async {
     final outcomes = <String, GroupControlOutcome>{};
     _publish();
@@ -551,6 +581,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
           action: action,
           allowed: allowed,
           nextHost: nextHost,
+          deadlineMs: deadlineMs,
         );
         final pending = _beginPending(id, device);
         final outcome = await _sendAndWait(message);
@@ -600,9 +631,73 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
       _receiveAck(inbound.senderId, message);
       return;
     }
+    if (message.kind == GroupControlMessageKind.memberRequest) {
+      unawaited(_receiveMemberRequest(inbound.senderId, message)
+          .catchError((Object _, StackTrace _) {}));
+      return;
+    }
     _receiving = _receiving
         .then((_) => _receive(inbound.senderId, message))
         .catchError((Object _, StackTrace _) {});
+  }
+
+  /// 主持端验证当前入会身份，使用自己的版本转发并回报目标设备结果。
+  Future<void> _receiveMemberRequest(
+      String sender, GroupControlMessage request) async {
+    final target = request.memberUserId!;
+    final expiresAt = request.expiresAtMs!;
+    bool current() =>
+        !_disposed &&
+        value.canManage &&
+        request.hostEpoch == _hostEpoch &&
+        request.targetSessionId == sessionId &&
+        _members.contains(sender) &&
+        _sessions[sender] == request.senderSessionId &&
+        _remaining(request) != Duration.zero;
+    if (!current() ||
+        sender == target ||
+        _remaining(request) > const Duration(seconds: 45)) {
+      return;
+    }
+    final now = _now().millisecondsSinceEpoch;
+    _relayed.removeWhere((_, entry) => entry.$3 <= now);
+    final key = (sender, request.senderSessionId, request.commandId);
+    final body = jsonEncode(request.toJson());
+    final previous = _relayed[key];
+    if (previous != null && previous.$1 != body) return;
+    // 首次收包锁定目标入会身份，等待前面的主持动作时也要防止转给重入后的设备。
+    final targetSession = _sessions[target];
+    final device = request.device!;
+    final result = previous?.$2 ??
+        _hostAction('member/$sender/${request.commandId}', () async {
+          if (!current() ||
+              !_members.contains(target) ||
+              targetSession == null ||
+              _sessions[target] != targetSession) {
+            return _denied();
+          }
+          if (target == selfId) {
+            final command = _message(GroupControlMessageKind.command, selfId,
+                commandId: _newId(),
+                device: device,
+                action: request.action,
+                deadlineMs: expiresAt);
+            _deviceVersions[device] = command.version;
+            return GroupControlResult({selfId: await _apply(command)});
+          }
+          return _broadcast(GroupControlMessageKind.command,
+              targets: [target],
+              device: device,
+              action: request.action,
+              deadlineMs: expiresAt);
+        }, requireSameVersion: false)
+            .then((result) =>
+                result.outcomes[target] ??
+                result.outcomes[selfId] ??
+                _actual(GroupControlStatus.failed));
+    if (previous == null) _relayed[key] = (body, result, expiresAt);
+    final outcome = await result;
+    if (current()) await _send(_replyMessage(sender, request, outcome));
   }
 
   /// 只以已登记的对端会话、主持代次和实际设备状态完成等待。
@@ -617,6 +712,13 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
         ack.device != pending.message.device ||
         _remaining(pending.message) == Duration.zero ||
         pending.result.isCompleted) {
+      return;
+    }
+    if (pending.message.kind == GroupControlMessageKind.memberRequest &&
+        (!_known ||
+            sender != _hostId ||
+            _sessions[sender] != ack.senderSessionId ||
+            ack.hostEpoch != _hostEpoch)) {
       return;
     }
     // 线上的 applied 还需要对应动作的 SDK 状态佐证，恢复授权允许设备继续关闭。
@@ -682,7 +784,8 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
       return;
     }
     final knownHostSession = _sessions[sender];
-    if (knownHostSession != null && knownHostSession != message.senderSessionId) {
+    if (knownHostSession != null &&
+        knownHostSession != message.senderSessionId) {
       return;
     }
     if (message.kind == GroupControlMessageKind.command) {
@@ -955,12 +1058,17 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     GroupControlAction? action,
     bool? allowed,
     String? nextHost,
+    String? memberUserId,
+    int? deadlineMs,
   }) {
     final carriesPolicy = kind == GroupControlMessageKind.sync ||
         kind == GroupControlMessageKind.transfer;
-    final ttl = action == GroupControlAction.requestOpen
-        ? _openRequestTimeout
-        : ackTimeout;
+    final ttl = kind == GroupControlMessageKind.memberRequest
+        ? const Duration(seconds: 30)
+        : action == GroupControlAction.requestOpen
+            ? _openRequestTimeout
+            : ackTimeout;
+    final expires = _now().add(ttl).millisecondsSinceEpoch;
     return GroupControlMessage(
       kind: kind,
       callId: callId,
@@ -970,7 +1078,8 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
       targetUserId: target,
       targetSessionId: targetSession ?? _sessions[target] ?? '',
       version: _version,
-      expiresAtMs: _now().add(ttl).millisecondsSinceEpoch,
+      expiresAtMs:
+          deadlineMs != null && deadlineMs < expires ? deadlineMs : expires,
       hostId: carriesPolicy ? nextHost ?? _hostId : null,
       hostEpoch: _hostEpoch + (nextHost == null ? 0 : 1),
       allowSelfUnmute: carriesPolicy ? _allowUnmute : null,
@@ -983,6 +1092,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
       sessions: nextHost != null ? Map.unmodifiable(_sessions) : null,
       device: device,
       action: action,
+      memberUserId: memberUserId,
       allowed: allowed,
     );
   }
@@ -1109,6 +1219,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     _pendingOwners.clear();
     _sessions.clear();
     _ackCache.clear();
+    _relayed.clear();
     _runningCommands.clear();
     super.dispose();
   }
