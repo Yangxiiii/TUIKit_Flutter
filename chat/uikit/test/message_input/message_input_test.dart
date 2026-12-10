@@ -847,6 +847,82 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('普通正文仅在 iOS 请求系统发送键', (tester) async {
+    await mount(tester);
+    sdk.conversations.completeDraft('');
+    await tester.pump();
+    await enter(tester, '测试键盘');
+    await tester.tap(find.byKey(const Key('message_input_text_field')));
+    await tester.pump();
+    final isIOS = Theme.of(tester.element(find.byType(MessageInput))).platform ==
+        TargetPlatform.iOS;
+    expect(tester.testTextInput.setClientArgs?['inputAction'],
+        isIOS ? 'TextInputAction.send' : 'TextInputAction.newline');
+  },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+        TargetPlatform.ohos,
+      }));
+
+  testWidgets('iOS 键盘沿用发送校验，展开富文本后正文换行', (tester) async {
+    await mount(tester);
+    sdk.conversations.completeDraft('');
+    await tester.pump();
+    await enter(tester, '  ');
+    final input = find.byKey(const Key('message_input_text_field'));
+    await tester.tap(input);
+    await tester.pump();
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    await tester.pump();
+    expect(sdk.messages.created, 0);
+
+    const composing = TextEditingValue(
+      text: 'ni',
+      selection: TextSelection.collapsed(offset: 2),
+      composing: TextRange(start: 0, end: 2),
+    );
+    tester.testTextInput.updateEditingValue(composing);
+    await tester.pump();
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    await tester.pump();
+    final field = tester.widget<ExtendedTextField>(input);
+    expect(sdk.messages.created, 0);
+    expect(field.controller?.value, composing);
+
+    // 候选词已提交时，键盘和工具栏连续触发也只发送一次。
+    tester.testTextInput.enterText('你好');
+    await tester.pump();
+    final toolbarSend = sendButton(tester).onPressed!;
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    toolbarSend();
+    await tester.pump();
+    expect(sdk.messages.textMessages, ['你好']);
+    expect(field.focusNode?.hasFocus, isTrue);
+    sdk.messages.completeSend();
+    await tester.pump();
+
+    await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+    await tester.pumpAndSettle();
+    final body = find.descendant(
+      of: find.byKey(const Key('rich_content_body')),
+      matching: find.byType(ExtendedTextField),
+    );
+    await tester.tap(find.byKey(const Key('rich_content_title')));
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.setClientArgs?['inputAction'],
+        'TextInputAction.next');
+    await tester.testTextInput.receiveAction(TextInputAction.next);
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.setClientArgs?['inputAction'],
+        'TextInputAction.newline');
+    tester.testTextInput.enterText('第一行\n');
+    await tester.testTextInput.receiveAction(TextInputAction.newline);
+    await tester.pump();
+    expect(tester.widget<ExtendedTextField>(body).controller?.text, '第一行\n');
+    expect(sdk.messages.textMessages, ['你好']);
+  }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
+
   testWidgets('群聊原生提及发送保留空格和目标成员', (tester) async {
     await mount(tester, conversationID: 'group_test');
     sdk.conversations.completeDraft('');
@@ -856,14 +932,25 @@ void main() {
         .state<MessageInputState>(find.byType(MessageInput))
         .insertMention(userID: 'member', displayName: '小张');
     await tester.pump();
-    sendButton(tester).onPressed!();
+    if (Theme.of(tester.element(find.byType(MessageInput))).platform ==
+        TargetPlatform.iOS) {
+      await tester.tap(find.byKey(const Key('message_input_text_field')));
+      await tester.pump();
+      await tester.testTextInput.receiveAction(TextInputAction.send);
+    } else {
+      sendButton(tester).onPressed!();
+    }
     await tester.pump();
     final message = sdk.messages.mentionMessages.single;
     expect(message.text, '  @小张 ');
     expect(message.targets, ['member']);
     await tester.pump(const Duration(seconds: 4));
     await tester.pumpWidget(const SizedBox.shrink());
-  });
+  },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      }));
 
   testWidgets('单个及多个纯表情调用SDK表情消息，混合正文仍调用文本消息', (tester) async {
     EmojiManager.configure(assetPackage: 'tuikit_atomic_x', emojis: const [

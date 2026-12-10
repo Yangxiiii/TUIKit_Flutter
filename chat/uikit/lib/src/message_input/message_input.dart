@@ -4013,6 +4013,12 @@ class MessageInputState extends State<MessageInput>
       colorsTheme: colorsTheme,
       hintText:
           '发送给 ${widget.conversationDisplayName ?? _conversationInfo?.title ?? widget.conversationID}',
+      onKeyboardSend: !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS
+          ? () {
+              // 展开编辑器接管焦点时，丢弃普通正文连接上迟到的发送动作。
+              if (!_isRichContentEditorOpen) unawaited(_handleInputSend());
+            }
+          : null,
       onExpand: _openRichContentEditor,
       onTap: () => _onInlineFieldTap(_textEditingFocusNode),
     );
@@ -4102,6 +4108,9 @@ class _MentionTextField extends StatefulWidget {
   /// 正文被点击时通知父输入区收起其他输入面板。
   final VoidCallback? onTap;
 
+  /// iOS 普通正文的系统发送动作，由父输入区复用工具栏的校验和提交。
+  final VoidCallback? onKeyboardSend;
+
   /// 当前会话的空输入提示，不作为实际正文保存。
   final String? hintText;
 
@@ -4142,6 +4151,7 @@ class _MentionTextField extends StatefulWidget {
     this.keyboardMode = ExtendedKeyboardMode.system,
     required this.colorsTheme,
     this.onTap,
+    this.onKeyboardSend,
     this.hintText,
     this.onExpand,
     this.inputFormatter,
@@ -4302,6 +4312,11 @@ class _MentionTextFieldState extends State<_MentionTextField> {
                             centerCaretOnTextLine: true,
                             onTap: widget.onTap,
                             focusNode: widget.focusNode,
+                            textInputAction: widget.onKeyboardSend == null
+                                ? null
+                                : TextInputAction.send,
+                            // 接管编辑完成动作，保留焦点和候选词状态供统一发送入口判断。
+                            onEditingComplete: widget.onKeyboardSend,
                             groupId: widget.keyboardFocusGroup,
                             keyboardMode: widget.keyboardMode,
                             controller: widget.controller,

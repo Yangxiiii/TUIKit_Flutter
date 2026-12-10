@@ -161,7 +161,7 @@ final class RichContentInputToolbar extends StatelessWidget {
   /// 标题聚焦时禁用正文工具，发送仍独立校验整份草稿。
   final bool _enabled;
 
-  /// 表情面板展开时，原表情入口显示键盘字形。
+  /// 由调用方决定表情入口是否显示键盘字形，与切换动作分别控制。
   final bool _showKeyboard;
 
   final String _emojiTooltip;
@@ -278,8 +278,17 @@ final class RichContentInputToolbar extends StatelessWidget {
   /// 快捷操作由调用方的回调决定，展开态不为不支持的操作预留位置。
   Widget _buildMainToolbar(SemanticColorScheme colors) => _buildActionRow(
         [
-          _iconButton(_showKeyboard ? AppIcons.inputKeyboard : AppIcons.emoji,
-              _emojiTooltip, _onEmoji, colors),
+          // 入口身份在表情和系统键盘之间保持稳定，提示对应当前操作。
+          MergeSemantics(
+            child: Semantics(
+              identifier: 'tim.$_keyPrefix.emoji',
+              child: _iconButton(
+                  _showKeyboard ? AppIcons.inputKeyboard : AppIcons.emoji,
+                  _emojiTooltip,
+                  _onEmoji,
+                  colors),
+            ),
+          ),
           if (_onMention != null)
             Semantics(
               identifier: 'tim.$_keyPrefix.mention',
