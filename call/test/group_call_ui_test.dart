@@ -129,135 +129,176 @@ void main() {
     expect(find.text('暂无匹配成员'), findsOneWidget);
   });
 
-  testWidgets('底部安全区至少34并尊重更大系统边距，大图麦克风紧邻姓名', (tester) async {
+  testWidgets('单人铺满媒体区，底部安全区随系统边距，麦克风紧邻姓名', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     for (final bottom in [0.0, 16.0, 34.0, 48.0]) {
-      await tester.pumpWidget(_app(MediaQuery(
-          data: MediaQueryData(
+      await tester.pumpWidget(
+        _app(
+          MediaQuery(
+            data: MediaQueryData(
               size: const Size(390, 844),
-              padding: EdgeInsets.only(top: 46, bottom: bottom)),
-          child: GroupCallScene(
+              padding: EdgeInsets.only(top: 46, bottom: bottom),
+            ),
+            child: GroupCallScene(
               title: '群名',
               status: const SizedBox.shrink(),
               members: const [
                 GroupCallMember(
-                    id: 'self', name: '我', status: GroupCallMemberStatus.joined)
+                  id: 'self',
+                  name: '我',
+                  status: GroupCallMemberStatus.joined,
+                ),
               ],
               inviterId: 'self',
               selfId: 'self',
               incoming: false,
               video: true,
-              initialFocusedId: 'self',
               videoBuilder: (_) => const SizedBox.shrink(),
-              controls:
-                  const SizedBox(key: ValueKey('controls'), height: 216)))));
+              controls: const SizedBox(key: ValueKey('controls'), height: 216),
+            ),
+          ),
+        ),
+      );
       final controls = tester.getRect(find.byKey(const ValueKey('controls')));
       expect(844 - controls.bottom, (bottom < 34 ? 34 : bottom) + 16);
       final main = find.bySemanticsIdentifier('call.group.member.self');
-      final microphone =
-          find.descendant(of: main, matching: find.byIcon(AppIcons.micOff));
+      expect(
+        tester.getRect(main),
+        Rect.fromLTRB(0, 110, 390, controls.top - 32),
+      );
+      final microphone = find.descendant(
+        of: main,
+        matching: find.byIcon(AppIcons.micOff),
+      );
       final label = find.descendant(
-          of: main,
-          matching: find.byWidgetPredicate((widget) =>
+        of: main,
+        matching: find.byWidgetPredicate(
+          (widget) =>
               widget is Text &&
               widget.data == '我' &&
-              widget.style?.fontSize == 12));
+              widget.style?.fontSize == 12,
+        ),
+      );
       expect(microphone, findsOneWidget);
       expect(tester.getRect(microphone).left - tester.getRect(label).right, 8);
       expect(tester.getCenter(microphone).dy, tester.getCenter(label).dy);
       expect(
-          tester.getRect(main).bottom - tester.getRect(microphone).bottom, 3);
-      final thumbnailMic = find.descendant(
-          of: find.bySemanticsIdentifier('call.group.thumbnail.self'),
-          matching: find.byIcon(AppIcons.micOff));
+        tester.getRect(main).bottom - tester.getRect(microphone).bottom,
+        3,
+      );
       expect(
-          tester.getRect(thumbnailMic).top -
-              tester
-                  .getRect(
-                      find.bySemanticsIdentifier('call.group.thumbnail.self'))
-                  .top,
-          5);
+        find.bySemanticsIdentifier('call.group.thumbnail.self'),
+        findsNothing,
+      );
       expect(tester.takeException(), isNull);
     }
   });
 
-  testWidgets('390×844画布双人起点220，大图340且缩略条从450开始', (tester) async {
+  testWidgets('双人等宽分屏，大图和另一名成员缩略图保留原位', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     for (final focused in [false, true]) {
-      await tester.pumpWidget(_app(MediaQuery(
-        data: const MediaQueryData(
-            size: Size(390, 844),
-            padding: EdgeInsets.only(top: 46, bottom: 34)),
-        child: GroupCallScene(
-            key: ValueKey(focused),
-            title: '群名',
-            status: const SizedBox.shrink(),
-            members: List.generate(2, _member),
-            inviterId: '0',
-            selfId: '0',
-            incoming: false,
-            video: true,
-            controls: const SizedBox(height: 216),
-            initialFocusedId: focused ? '0' : null,
-            videoBuilder: (_) => const SizedBox.shrink()),
-      )));
+      await tester.pumpWidget(
+        _app(
+          MediaQuery(
+            data: const MediaQueryData(
+              size: Size(390, 844),
+              padding: EdgeInsets.only(top: 46, bottom: 34),
+            ),
+            child: GroupCallScene(
+              key: ValueKey(focused),
+              title: '群名',
+              status: const SizedBox.shrink(),
+              members: List.generate(2, _member),
+              inviterId: '0',
+              selfId: '0',
+              incoming: false,
+              video: true,
+              controls: const SizedBox(height: 216),
+              initialFocusedId: focused ? '0' : null,
+              videoBuilder: (_) => const SizedBox.shrink(),
+            ),
+          ),
+        ),
+      );
       await tester.pump();
-      final main =
-          tester.getRect(find.bySemanticsIdentifier('call.group.member.0'));
-      expect(main.top, focused ? 110 : 220);
-      expect(main.size, focused ? const Size(390, 340) : const Size(195, 195));
+      final main = tester.getRect(
+        find.bySemanticsIdentifier('call.group.member.0'),
+      );
+      expect(
+        main,
+        focused
+            ? const Rect.fromLTWH(0, 110, 390, 340)
+            : const Rect.fromLTWH(4, 114, 189, 428),
+      );
       if (focused) {
-        final thumbnail = tester
-            .getRect(find.bySemanticsIdentifier('call.group.thumbnail.1'));
+        final thumbnail = tester.getRect(
+          find.bySemanticsIdentifier('call.group.thumbnail.1'),
+        );
         expect(thumbnail.top, 450);
         expect(thumbnail.size, const Size(94, 94));
+      } else {
+        final other = tester.getRect(
+          find.bySemanticsIdentifier('call.group.member.1'),
+        );
+        expect(other, main.shift(const Offset(193, 0)));
       }
       expect(tester.takeException(), isNull);
     }
   });
 
-  testWidgets('未接听成员的头像可从宫格放大并返回', (tester) async {
-    await tester.pumpWidget(_app(Center(
-        child: SizedBox(
+  testWidgets('已加入成员关闭摄像头时也能点击头像放大并返回', (tester) async {
+    await tester.pumpWidget(
+      _app(
+        Center(
+          child: SizedBox(
             width: 390,
             height: 434,
             child: GroupCallMedia(
-                members: [
-                  _member(0),
-                  _member(1, status: GroupCallMemberStatus.waiting),
-                ],
-                videoBuilder: (_) => const SizedBox.shrink())))));
-    final waitingCard = find.bySemanticsIdentifier('call.group.member.1');
-    final waitingAvatar =
-        find.descendant(of: waitingCard, matching: find.byType(AppUserAvatar));
-    expect(tester.getSize(waitingCard), const Size(195, 195));
+              members: List.generate(2, _member),
+              videoBuilder: (_) => const SizedBox.shrink(),
+            ),
+          ),
+        ),
+      ),
+    );
+    final card = find.bySemanticsIdentifier('call.group.member.1');
+    final avatar = find.descendant(
+      of: card,
+      matching: find.byType(AppUserAvatar),
+    );
+    expect(tester.getSize(card), const Size(189, 426));
+    expect(tester.getSize(avatar), tester.getSize(card));
+    final initials = find.descendant(of: avatar, matching: find.byType(Text));
+    expect(tester.widget<Text>(initials).style?.fontSize, 63);
 
-    await tester.tapAt(tester.getCenter(waitingAvatar));
+    await tester.tapAt(tester.getCenter(avatar));
     await tester.pump();
-    expect(tester.getSize(waitingCard), const Size(390, 340));
-    expect(waitingAvatar, findsOneWidget);
-    expect(find.descendant(of: waitingCard, matching: find.text('未加入')),
-        findsOneWidget);
-    expect(find.bySemanticsIdentifier('call.group.thumbnail.0'), findsOneWidget);
+    expect(tester.getSize(card), const Size(390, 340));
+    expect(avatar, findsOneWidget);
     expect(
-        tester
-            .getSemantics(waitingCard)
-            .getSemanticsData()
-            .hasAction(SemanticsAction.tap),
-        isTrue);
+      find.bySemanticsIdentifier('call.group.thumbnail.0'),
+      findsOneWidget,
+    );
+    expect(
+      tester
+          .getSemantics(card)
+          .getSemanticsData()
+          .hasAction(SemanticsAction.tap),
+      isTrue,
+    );
 
-    await tester.tapAt(tester.getCenter(waitingAvatar));
+    await tester.tapAt(tester.getCenter(avatar));
     await tester.pump();
-    expect(tester.getSize(waitingCard), const Size(195, 195));
+    expect(tester.getSize(card), const Size(189, 426));
   });
 
-  testWidgets('呼叫和通话宫格只显示呼叫中及已加入成员', (tester) async {
+  testWidgets('只显示已加入成员，离场清理大画面，重入按人数恢复分屏', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -272,45 +313,66 @@ void main() {
       GroupCallMemberStatus.unansweredCaller,
     ];
     Future<void> show(GroupCallMemberStatus status) => tester.pumpWidget(
-          _app(GroupCallScene(
-            title: '多人通话',
-            status: const SizedBox.shrink(),
-            members: [
-              _member(0),
-              _member(1, status: status),
-              for (final (index, hidden) in hiddenStatuses.indexed)
-                _member(index + 2, status: hidden),
-            ],
-            inviterId: '0',
-            selfId: '0',
-            incoming: false,
-            video: true,
-            controls: const SizedBox.shrink(),
-            videoBuilder: (_) => const SizedBox.shrink(),
-          )),
+          _app(
+            GroupCallScene(
+              title: '多人通话',
+              status: const SizedBox.shrink(),
+              members: [
+                _member(0),
+                _member(1, status: status),
+                for (final (index, hidden) in hiddenStatuses.indexed)
+                  _member(index + 2, status: hidden),
+              ],
+              inviterId: '0',
+              selfId: '0',
+              incoming: false,
+              video: true,
+              controls: const SizedBox.shrink(),
+              videoBuilder: (_) => const SizedBox.shrink(),
+            ),
+          ),
         );
     final peer = find.bySemanticsIdentifier('call.group.member.1');
+    final self = find.bySemanticsIdentifier('call.group.member.0');
     final visible = find.bySemanticsIdentifier(RegExp(r'^call.group.member\.'));
     await show(GroupCallMemberStatus.waiting);
-    expect(visible, findsNWidgets(2));
-    expect(find.descendant(of: peer, matching: find.text('未加入')),
-        findsOneWidget);
+    expect(visible, findsOneWidget);
+    expect(peer, findsNothing);
+    final solo = tester.getRect(self);
 
     await show(GroupCallMemberStatus.joined);
     await tester.tap(peer);
     await tester.pump();
     expect(tester.getSize(peer), const Size(390, 340));
-    expect(find.bySemanticsIdentifier('call.group.thumbnail.0'), findsOneWidget);
+    expect(
+      find.bySemanticsIdentifier('call.group.thumbnail.0'),
+      findsOneWidget,
+    );
 
     await show(GroupCallMemberStatus.left);
     expect(peer, findsNothing);
-    expect(find.bySemanticsIdentifier(RegExp(r'^call.group.thumbnail\.')),
-        findsNothing);
+    expect(
+      find.bySemanticsIdentifier(RegExp(r'^call.group.thumbnail\.')),
+      findsNothing,
+    );
     expect(visible, findsOneWidget);
+    expect(tester.getRect(self), solo);
 
     await show(GroupCallMemberStatus.waiting);
-    expect(tester.getSize(peer), const Size(195, 195));
-    expect(visible, findsNWidgets(2));
+    expect(peer, findsNothing);
+
+    await show(GroupCallMemberStatus.joined);
+    expect(tester.getSize(peer).width, 189);
+    await tester.tap(self);
+    await tester.pump();
+    expect(
+      find.bySemanticsIdentifier('call.group.thumbnail.1'),
+      findsOneWidget,
+    );
+    await show(GroupCallMemberStatus.left);
+    expect(tester.getRect(self), solo);
+    await show(GroupCallMemberStatus.joined);
+    expect(tester.getSize(self).width, 189);
   });
 
   testWidgets('来电预览只统计呼叫中及已加入成员，且排除本人', (tester) async {
@@ -346,30 +408,55 @@ void main() {
     expect(find.text('+1'), findsOneWidget);
   });
 
-  testWidgets('九格、双人和大画面只保留每个成员一份视频纹理', (tester) async {
+  testWidgets('多人档位间距一致，分屏、宫格和放大每人只有一份视频纹理', (tester) async {
     final keys = {
-      for (var index = 0; index < 9; index++) '$index': GlobalKey()
+      for (var index = 0; index < 9; index++) '$index': GlobalKey(),
     };
     final semantics = tester.ensureSemantics();
-    for (final count in [2, 3, 9]) {
-      await tester.pumpWidget(_app(Center(
-          child: SizedBox(
+    for (final count in [2, 3, 4, 5, 9]) {
+      await tester.pumpWidget(
+        _app(
+          Center(
+            child: SizedBox(
               width: 390,
               height: 434,
               child: GroupCallMedia(
-                  key: ValueKey(count),
-                  members: List.generate(count, _member),
-                  videoBuilder: (id) => SizedBox(key: keys[id]))))));
+                key: ValueKey(count),
+                members: List.generate(count, _member),
+                videoBuilder: (id) => SizedBox(key: keys[id]),
+              ),
+            ),
+          ),
+        ),
+      );
       await tester.pump();
-      expect(find.bySemanticsIdentifier(RegExp(r'^call.group.member\.')),
-          findsNWidgets(count));
-      final first =
-          tester.getRect(find.bySemanticsIdentifier('call.group.member.0'));
-      expect(first.width, closeTo(count <= 4 ? 195 : 124.67, 1));
+      expect(
+        find.bySemanticsIdentifier(RegExp(r'^call.group.member\.')),
+        findsNWidgets(count),
+      );
+      final first = tester.getRect(
+        find.bySemanticsIdentifier('call.group.member.0'),
+      );
+      final second = tester.getRect(
+        find.bySemanticsIdentifier('call.group.member.1'),
+      );
+      expect(first.size, second.size);
+      expect(second.left - first.right, closeTo(4, 0.01));
+      expect(first.width, closeTo(count <= 4 ? 189 : 124.67, 0.01));
+      if (count > 2) {
+        final nextRow = tester.getRect(
+          find.bySemanticsIdentifier('call.group.member.${count <= 4 ? 2 : 3}'),
+        );
+        expect(first.height, closeTo(first.width, 0.01));
+        expect(nextRow.top - first.bottom, closeTo(4, 0.01));
+        expect(nextRow.left, first.left);
+      }
       await tester.tap(find.bySemanticsIdentifier('call.group.member.0'));
       await tester.pump();
-      expect(find.bySemanticsIdentifier('call.group.thumbnail.0'),
-          count == 2 ? findsNothing : findsOneWidget);
+      expect(
+        find.bySemanticsIdentifier('call.group.thumbnail.0'),
+        count == 2 ? findsNothing : findsOneWidget,
+      );
       expect(find.byKey(keys['0']!, skipOffstage: false), findsOneWidget);
       await tester.tap(find.bySemanticsIdentifier('call.group.thumbnail.1'));
       await tester.pump();
@@ -704,12 +791,24 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
-    await tester.pumpWidget(DefaultAssetBundle(
-        bundle: RepositoryAssets(), child: const GroupCallPreviewApp()));
+    await tester.pumpWidget(
+      DefaultAssetBundle(
+        bundle: RepositoryAssets(),
+        child: const GroupCallPreviewApp(),
+      ),
+    );
     await tester.pump();
     expect(find.byType(GroupCallMedia), findsOneWidget);
     expect(find.bySemanticsIdentifier('call.minimize'), findsOneWidget);
     expect(find.bySemanticsIdentifier('call.group.invite'), findsOneWidget);
+    final stage = find.bySemanticsIdentifier(RegExp(r'^call.group.member\.'));
+    final sceneMenu = find.bySemanticsIdentifier('call.preview.scene');
+    expect(stage, findsOneWidget);
+    await tester.tap(sceneMenu);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('五人通话'));
+    await tester.pumpAndSettle();
+    expect(stage, findsNWidgets(5));
     final invitee = find.bySemanticsIdentifier('call.group.member.user1');
     final name = find.descendant(of: invitee, matching: find.text('测试成员1'));
     final subtitle = find.descendant(of: invitee, matching: find.text('开发部'));
@@ -718,14 +817,22 @@ void main() {
     await tester.tap(invitee);
     await tester.pump();
     expect(find.text('开发部'), findsOneWidget);
-    expect(tester.getTopLeft(subtitle).dy,
-        greaterThanOrEqualTo(tester.getBottomLeft(name).dy));
+    expect(
+      tester.getTopLeft(subtitle).dy,
+      greaterThanOrEqualTo(tester.getBottomLeft(name).dy),
+    );
     expect(tester.widget<Text>(subtitle).style?.color, const Color(0xFFAEAEB2));
-    await tester.tap(invitee);
-    await tester.pump();
+    await tester.tap(find.bySemanticsIdentifier('call.preview.departure'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('测试成员1 离场'));
+    await tester.pumpAndSettle();
+    expect(invitee, findsNothing);
+    expect(stage, findsNWidgets(4));
+    expect(find.bySemanticsIdentifier(RegExp(r'^call.group.thumbnail\.')),
+        findsNothing);
     expect(find.text('开发部'), findsNothing);
     expect(find.text('已拒绝'), findsNothing);
-    expect(find.bySemanticsIdentifier('call.group.member.user4'), findsNothing);
+    expect(find.bySemanticsIdentifier('call.group.member.user4'), findsOneWidget);
     expect(find.bySemanticsIdentifier('call.group.member.user5'), findsNothing);
     await tester.tap(find.bySemanticsIdentifier('call.preview.scene'));
     await tester.pump();
@@ -754,17 +861,23 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       if (scene == '双人大画面') {
-        expect(find.bySemanticsIdentifier(RegExp(r'^call.group.thumbnail\.')),
-            findsOneWidget);
-        expect(find.bySemanticsIdentifier('call.group.thumbnail.self'),
-            findsNothing);
+        expect(
+          find.bySemanticsIdentifier(RegExp(r'^call.group.thumbnail\.')),
+          findsOneWidget,
+        );
+        expect(
+          find.bySemanticsIdentifier('call.group.thumbnail.self'),
+          findsNothing,
+        );
         expect(find.text('摄像头已开'), findsOneWidget);
       } else {
         expect(find.byType(IncomingBannerContent), findsOneWidget);
         expect(find.byType(GroupCallScene), findsNothing);
         expect(find.text('来电横幅组件预览'), findsOneWidget);
         expect(
-            find.bySemanticsIdentifier('call.banner.accept'), findsOneWidget);
+          find.bySemanticsIdentifier('call.banner.accept'),
+          findsOneWidget,
+        );
       }
     }
     expect(tester.takeException(), isNull);

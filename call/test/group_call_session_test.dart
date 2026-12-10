@@ -39,21 +39,31 @@ void main() {
 
   test('加入序号只由真实事件递增，资料列表、重复事件及重入保持正确边界', () {
     final call = FakeCallInfo(callId: 'first', mediaType: CallMediaType.audio);
-    session.sync(
-        call, [FakeParticipant('a', status: CallParticipantStatus.accept)]);
-    expect(session.value!.members.singleWhere((m) => m.id == 'a').joinOrder, 0);
+    final accepted = [
+      FakeParticipant('a', status: CallParticipantStatus.accept),
+    ];
+    GroupCallMember memberA() =>
+        session.value!.members.singleWhere((member) => member.id == 'a');
+    session.sync(call, accepted);
+    expect(memberA().status, GroupCallMemberStatus.joined);
+    expect(memberA().joinOrder, 0);
     expect(session.joinedIdsFromSdkEvents('first'), isEmpty);
     session.updateMember('a', GroupCallMemberStatus.joined);
     session.updateMember('a', GroupCallMemberStatus.joined);
-    expect(session.value!.members.singleWhere((m) => m.id == 'a').joinOrder, 1);
+    expect(memberA().joinOrder, 1);
     session.updateMember('b', GroupCallMemberStatus.joined);
     session.updateMember('a', GroupCallMemberStatus.left);
-    session.sync(
-        call, [FakeParticipant('a', status: CallParticipantStatus.accept)]);
+    session.sync(call, accepted);
+    expect(memberA().status, GroupCallMemberStatus.left);
     expect(session.joinedIdsFromSdkEvents('first'), ['b']);
     expect(session.joinedIdsFromSdkEvents('other'), isEmpty);
+    session.updateMember('a', GroupCallMemberStatus.waiting);
+    session.sync(call, accepted);
+    expect(memberA().status, GroupCallMemberStatus.waiting);
+    expect(session.joinedIdsFromSdkEvents('first'), ['b']);
     session.updateMember('a', GroupCallMemberStatus.joined);
-    expect(session.value!.members.singleWhere((m) => m.id == 'a').joinOrder, 3);
+    expect(memberA().status, GroupCallMemberStatus.joined);
+    expect(memberA().joinOrder, 3);
     expect(session.joinedIdsFromSdkEvents('first'), ['b', 'a']);
     session.end('first', CallEndReason.noResponse, isCaller: true);
     expect(session.joinedIdsFromSdkEvents('first'), isEmpty);

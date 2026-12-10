@@ -87,11 +87,14 @@ List<GroupCallMember> projectHarmonyGroupMembers(
       // 宫格中的主叫可预览本机，管理列表仍以实际入会状态判断操作权限。
       status: unanswered
           ? member.id == group.inviterId
-              ? GroupCallMemberStatus.unansweredCaller
-              : GroupCallMemberStatus.noResponse
-          : member.joined || (!incoming && member.id == localMedia?.id)
-              ? GroupCallMemberStatus.joined
-              : GroupCallMemberStatus.waiting,
+                ? GroupCallMemberStatus.unansweredCaller
+                : GroupCallMemberStatus.noResponse
+          : member.joined ||
+                (!incoming &&
+                    member.id == localMedia?.id &&
+                    member.id == group.inviterId)
+          ? GroupCallMemberStatus.joined
+          : GroupCallMemberStatus.waiting,
       microphoneOn: member.id == localMedia?.id
           ? localMedia!.microphone
           : member.microphone,
@@ -250,16 +253,17 @@ class _HarmonyGroupCallViewState extends State<HarmonyGroupCallView> {
       ended: widget.unanswered,
       onManage: widget.onManage,
       video: widget.video,
-      // 等待可预览本机，接通才渲染其他成员已开启的画面。
+      // 本机允许主动开启等待预览，其他成员只按原生已入会状态挂载纹理。
       videoBuilder: (id) =>
           !widget.unanswered &&
-              (id == widget.selfId && widget.camera ||
-                  members.any(
-                    (member) =>
-                        member.id == id &&
-                        member.joined &&
-                        (widget.video || member.cameraOn),
-                  ))
+              (id == widget.selfId
+                  ? widget.camera
+                  : widget.group.members.any(
+                      (member) =>
+                          member.id == id &&
+                          member.joined &&
+                          (widget.video || member.camera),
+                    ))
           ? widget.videoBuilder(id)
           : const SizedBox.shrink(),
       controls: GroupCallControls(

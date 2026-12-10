@@ -86,4 +86,44 @@ void main() {
     expect(snapshot.members.map((member) => member.id),
         ['self', 'waiting', 'late', 'rejected']);
   });
+
+  test('离场及再次邀请后忽略旧接听快照，真实重入后恢复展示', () {
+    final call = FakeCallInfo(callId: 'call', inviterId: 'self');
+    final memberSession = session.GroupCallSession()
+      ..begin(
+        callId: 'call',
+        groupId: 'group',
+        groupName: '群名',
+        inviterId: 'self',
+        mediaType: CallMediaType.audio,
+        memberIds: ['self', 'member'],
+      );
+    addTearDown(memberSession.dispose);
+
+    // 直接投影 SDK 的接听快照，模拟界面先于成员资料同步收到该数据。
+    ({bool joined, String status}) projectMember() {
+      final result = projectGroupCallMembers(
+        snapshot: memberSession.value,
+        call: call,
+        self: _MediaParticipant('self', status: CallParticipantStatus.accept),
+        participants: [
+          _MediaParticipant('member', status: CallParticipantStatus.accept),
+        ],
+        microphoneOn: true,
+        cameraOn: false,
+        volumes: const {},
+      );
+      final member = result.singleWhere((member) => member.id == 'member');
+      return (joined: member.joined, status: member.statusLabel);
+    }
+
+    memberSession.updateMember('member', session.GroupCallMemberStatus.joined);
+    expect(projectMember().joined, isTrue);
+    memberSession.updateMember('member', session.GroupCallMemberStatus.left);
+    expect(projectMember(), (joined: false, status: '已离开'));
+    memberSession.updateMember('member', session.GroupCallMemberStatus.waiting);
+    expect(projectMember(), (joined: false, status: '呼叫中'));
+    memberSession.updateMember('member', session.GroupCallMemberStatus.joined);
+    expect(projectMember().joined, isTrue);
+  });
 }

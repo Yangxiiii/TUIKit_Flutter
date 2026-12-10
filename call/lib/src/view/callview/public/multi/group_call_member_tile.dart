@@ -66,17 +66,15 @@ class GroupCallMemberTile extends StatelessWidget {
             child: video,
           ),
           if (!showVideo || !member.cameraOn || !member.joined)
+            // 分屏和大画面可为长方形，头像占满卡片，姓名按短边计算字号。
             LayoutBuilder(
-                builder: (context, constraints) => FittedBox(
-                      fit: BoxFit.cover,
-                      clipBehavior: Clip.hardEdge,
-                      child: AppUserAvatar(
-                        userId: member.id,
-                        name: member.name,
-                        url: member.avatarUrl,
-                        size: constraints.maxWidth,
-                        borderRadius: BorderRadius.zero,
-                      ),
+                builder: (context, constraints) => AppUserAvatar(
+                      userId: member.id,
+                      name: member.name,
+                      url: member.avatarUrl,
+                      size: constraints.maxWidth,
+                      height: constraints.maxHeight,
+                      borderRadius: BorderRadius.zero,
                     )),
           if (showInvitationStatus)
             ColoredBox(color: colors.scrim.withValues(alpha: .55)),
