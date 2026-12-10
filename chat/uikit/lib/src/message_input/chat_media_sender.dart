@@ -35,6 +35,13 @@ typedef ChatFileIconBuilder = Widget Function(
 /// 宿主把业务文件下载到当前账号的托管目录，再交还可打开的本地路径。
 typedef ChatFileDownloader = Future<String> Function(BigFileMessage file);
 
+/// 当前传输的累计字节数和总字节数；缓存命中不会报告进度。
+typedef ChatFileProgress = void Function(int transferred, int total);
+
+/// 聊天卡片下载并接收字节进度；file 为空表示使用 SDK 下载原消息文件。
+typedef ChatFileCardDownloader = Future<String?> Function(
+    MessageInfo message, BigFileMessage? file, ChatFileProgress onProgress);
+
 /// 只检查当前账号的视频缓存；未命中或失效时返回空路径，不能发起下载。
 typedef ChatCachedVideoLookup = Future<String?> Function(BigFileMessage file);
 
@@ -207,6 +214,7 @@ final class ChatMediaSendRequest {
 final class ChatFileTransferView {
   const ChatFileTransferView(
       {this.progress,
+      this.uploadedBytes,
       this.failed = false,
       this.interrupted = false,
       this.failureMessage,
@@ -215,6 +223,9 @@ final class ChatFileTransferView {
 
   /// 上传进度，0到1；申请凭证或登记时为null。
   final double? progress;
+
+  /// COS 已上传的累计字节数；非字节传输阶段为 null。
+  final int? uploadedBytes;
 
   /// 失败卡片可通过retry恢复原任务。
   final bool failed;

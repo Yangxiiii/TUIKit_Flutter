@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
@@ -82,6 +83,230 @@ void main() {
     expect(find.text('发送中断'), findsOneWidget);
     expect(find.text('发送失败'), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('普通文件和直传独立显示速率，短暂停顿保留速率且续传重新采样', (tester) async {
+    const mib = 1024 * 1024;
+    final native = MessageInfo(
+      msgID: 'native-upload',
+      status: MessageStatus.sending,
+      messageType: MessageType.file,
+      messagePayload: FileMessagePayload(
+          fileName: '普通.pdf', fileSize: 10 * mib, filePath: '/普通.pdf'),
+      uploadMediaProgress: 10,
+    );
+    final direct = MessageInfo(
+      msgID: 'direct-upload',
+      status: MessageStatus.sending,
+      messageType: MessageType.file,
+      messagePayload:
+          FileMessagePayload(fileName: '直传.pdf', fileSize: 120 * mib),
+    );
+    Future<void> show(double progress, int sent) => tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Column(children: [
+                FileMessageWidget(
+                    message: native,
+                    isSelf: true,
+                    maxWidth: 284,
+                    config: const ChatMessageListConfig()),
+                FileMessageWidget(
+                    message: direct,
+                    isSelf: true,
+                    maxWidth: 140,
+                    config: ChatMessageListConfig(fileTransfers: {
+                      direct.msgID: ChatFileTransferView(
+                          progress: progress, uploadedBytes: sent),
+                    })),
+              ]),
+            ),
+          ),
+        );
+    Finder inCard(MessageInfo message, String text) => find.descendant(
+        of: find.bySemanticsIdentifier('tim.fileMessage.open.${message.msgID}'),
+        matching: find.text(text));
+
+    await show(.2, 24 * mib);
+    expect(find.textContaining('/s'), findsNothing);
+    native.uploadMediaProgress = 20;
+    await show(.3, 26 * mib);
+    await tester.pump(const Duration(seconds: 1));
+    expect(inCard(native, '· 8.39 Mb/s'), findsOneWidget);
+    expect(inCard(direct, '· 16.78 Mb/s'), findsOneWidget);
+    expect(inCard(direct, '120.0 MB'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // 直传回退时从新任务取样，另一张卡片在三秒前仍保留最后速率。
+    await show(0, 0);
+    expect(inCard(direct, '· 16.78 Mb/s'), findsNothing);
+    await tester.pump(const Duration(seconds: 1));
+    expect(inCard(native, '· 8.39 Mb/s'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    expect(inCard(native, '· 8.39 Mb/s'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    expect(inCard(native, '· 8.39 Mb/s'), findsNothing);
+    expect(inCard(native, '· 0 Mb/s'), findsOneWidget);
+    expect(inCard(direct, '· 0 Mb/s'), findsNothing);
+    native.uploadMediaProgress = 30;
+    await show(.1, 3 * mib);
+    await tester.pump(const Duration(seconds: 1));
+    expect(inCard(native, '· 2.10 Mb/s'), findsOneWidget);
+
+    native.status = MessageStatus.sendFail;
+    await show(1, 120 * mib);
+    expect(find.textContaining('/s'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('窄卡大字号仍以 Mb/s 显示速率，并区分极慢传输与停滞', (tester) async {
+    const samples = [
+      (1_249, '<0.01 Mb/s'),
+      (1_250, '0.01 Mb/s'),
+      (1_000_000, '8.00 Mb/s'),
+    ];
+    for (final (rate, label) in samples) {
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: MediaQuery(
+            data: const MediaQueryData(textScaler: TextScaler.linear(1.5)),
+            child: ChatFileCard(
+              name: '文件.pdf',
+              size: 120 * 1024 * 1024,
+              maxWidth: 140,
+              transferBytesPerSecond: rate,
+            ),
+          ),
+        ),
+      ));
+      expect(find.text('· $label'), findsOneWidget);
+      expect(find.text('120.0 MB'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    }
+  });
+
+  testWidgets('两条文件下载的字节速率互不干扰，完成、失败、重试和离页清空速率', (tester) async {
+    const mib = 1024 * 1024;
+    const remote = BigFileMessage(
+        url: 'https://files.test/remote', name: '大文件.pdf', size: 120 * mib);
+    final native = MessageInfo(
+      msgID: 'native-download',
+      messageType: MessageType.file,
+      messagePayload:
+          FileMessagePayload(fileName: '普通下载.pdf', fileSize: 8 * mib),
+    );
+    final direct = MessageInfo(msgID: 'remote-download');
+    final progress = <String, ChatFileProgress>{};
+    final completions = <String, Completer<String?>>{};
+    final config =
+        ChatMessageListConfig(fileCardDownloader: (message, file, notify) {
+      expect(file, message == native ? isNull : same(remote));
+      progress[message.msgID] = notify;
+      return (completions[message.msgID] = Completer<String?>()).future;
+    });
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+          body: Column(children: [
+        FileMessageWidget(
+            message: native, isSelf: false, maxWidth: 284, config: config),
+        FileMessageWidget(
+            message: direct,
+            isSelf: true,
+            maxWidth: 284,
+            config: config,
+            bigFile: remote),
+      ])),
+    ));
+    final nativeCard =
+        find.bySemanticsIdentifier('tim.fileMessage.open.${native.msgID}');
+    final directCard =
+        find.bySemanticsIdentifier('tim.fileMessage.open.${direct.msgID}');
+    Finder inCard(Finder card, String text) =>
+        find.descendant(of: card, matching: find.text(text));
+    await tester.tap(nativeCard);
+    await tester.tap(directCard);
+    await tester.pump();
+    final nativeProgress = progress[native.msgID]!;
+    final directProgress = progress[direct.msgID]!;
+    nativeProgress(1 * mib, 8 * mib);
+    directProgress(20 * mib, 120 * mib);
+    nativeProgress(3 * mib, 8 * mib);
+    directProgress(24 * mib, 120 * mib);
+    await tester.pump(const Duration(seconds: 1));
+    expect(inCard(nativeCard, '· 16.78 Mb/s'), findsOneWidget);
+    expect(inCard(directCard, '· 33.55 Mb/s'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 1));
+    expect(inCard(nativeCard, '· 16.78 Mb/s'), findsOneWidget);
+    expect(inCard(directCard, '· 33.55 Mb/s'), findsOneWidget);
+    // 重复报告同一字节数不能把原生文件的停滞时间往后推。
+    nativeProgress(3 * mib, 8 * mib);
+    directProgress(26 * mib, 120 * mib);
+    await tester.pump(const Duration(seconds: 1));
+    expect(inCard(directCard, '· 8.39 Mb/s'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    expect(inCard(nativeCard, '· 0 Mb/s'), findsOneWidget);
+    expect(inCard(directCard, '· 8.39 Mb/s'), findsOneWidget);
+    nativeProgress(4 * mib, 8 * mib);
+    await tester.pump(const Duration(seconds: 1));
+    expect(inCard(nativeCard, '· 2.10 Mb/s'), findsOneWidget);
+
+    directProgress(120 * mib, 120 * mib);
+    completions[native.msgID]!.completeError(StateError('断网'));
+    await tester.pump();
+    expect(find.textContaining('/s'), findsNothing);
+    await tester.tap(nativeCard);
+    await tester.pump();
+    expect(progress[native.msgID], isNot(same(nativeProgress)));
+    nativeProgress(6 * mib, 8 * mib);
+    nativeProgress(7 * mib, 8 * mib);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.textContaining('/s'), findsNothing);
+    progress[native.msgID]!(mib, 8 * mib);
+    await tester.pumpWidget(const SizedBox());
+    progress[native.msgID]!(2 * mib, 8 * mib);
+    completions[native.msgID]!.complete(null);
+    completions[direct.msgID]!.complete(null);
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('已有本地文件时不请求下载或展示速率', (tester) async {
+    final directory = Directory.systemTemp.createTempSync('chat-rate-cache');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final cached = File('${directory.path}/缓存.pdf')
+      ..writeAsStringSync('cached');
+    final message = MessageInfo(
+      msgID: 'cached-file',
+      messageType: MessageType.file,
+      messagePayload: FileMessagePayload(
+          fileName: '缓存.pdf', fileSize: 6, filePath: cached.path),
+    );
+    var downloads = 0;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+          body: FileMessageWidget(
+        message: message,
+        isSelf: false,
+        maxWidth: 284,
+        config: ChatMessageListConfig(fileCardDownloader: (_, __, ___) async {
+          downloads++;
+          return null;
+        }),
+      )),
+    ));
+    final tap = tester
+        .widget<GestureDetector>(find.descendant(
+          of: find.bySemanticsIdentifier('tim.fileMessage.open.cached-file'),
+          matching: find.byType(GestureDetector),
+        ))
+        .onTap!;
+    // 等实际磁盘检查完成，不让测试的虚拟时钟提前耗尽进度条的等待时间。
+    await tester.runAsync(tap as Future<void> Function());
+    await tester.pump();
+    expect(downloads, 0);
+    expect(find.textContaining('/s'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('收发两侧的单个 WAV 图文附件采用独立文件卡片尺寸', (tester) async {

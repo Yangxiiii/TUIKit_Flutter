@@ -172,6 +172,9 @@ abstract class MessageListConfigProtocol {
   /// 大文件下载由宿主提供账号隔离存储与资源失效判定。
   ChatFileDownloader? get fileDownloader;
 
+  /// 独立文件卡片的下载进度入口；缺省时沿用原下载方式。
+  ChatFileCardDownloader? get fileCardDownloader;
+
   /// 视频预览打开时按当前账号检查已下载文件。
   ChatCachedVideoLookup? get findCachedVideo;
   double get textBubbleCornerRadius;
@@ -374,6 +377,10 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   @override
   final ChatFileDownloader? fileDownloader;
 
+  /// 仅独立文件卡片消费进度，不改变媒体预览的下载入口。
+  @override
+  final ChatFileCardDownloader? fileCardDownloader;
+
   /// 仅用于预览进入时查询本地视频，未提供时保留手动下载。
   @override
   final ChatCachedVideoLookup? findCachedVideo;
@@ -563,6 +570,7 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
     this.fileTransfers = const {},
     this.fileIconBuilder,
     this.fileDownloader,
+    this.fileCardDownloader,
     this.findCachedVideo,
     this.loadLinkPreview,
     this.onOpenTextLink,

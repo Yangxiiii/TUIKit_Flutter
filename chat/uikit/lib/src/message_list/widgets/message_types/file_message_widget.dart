@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -72,16 +73,30 @@ class FileMessageWidget extends StatefulWidget {
   State<FileMessageWidget> createState() => _FileMessageWidgetState();
 }
 
-/// 展示文件导出和上传状态，管理卡片打开动作及资源失效反馈。
+/// 展示文件传输状态，在可见卡片内按字节采样，并管理打开和资源失效反馈。
 class _FileMessageWidgetState extends State<FileMessageWidget> {
-  /// 一个卡片只接受一次在途打开操作，结束后允许再次点击。
-  bool _opening = false;
+  /// 连续三个一秒采样周期无字节增长后，卡片显示零速率。
+  static const _stalledRateAfterTicks = 3;
+
+  /// 一次打开占用卡片直到结束，旧回调不能更新随后发起的尝试。
+  Object? _openAttempt;
+
+  bool get _opening => _openAttempt != null;
 
   /// 仅明确资源失效时锁定，网络异常不改变此值。
   bool _expired = false;
 
   /// 本次成功下载的路径；持久化与账号隔离由宿主下载服务负责。
   String? _localPath;
+
+  /// 只在有新传输样本时计时，每秒最多刷新一次速率。
+  Timer? _rateTimer;
+
+  /// 当前尝试的末次累计字节数，忽略只重复报告相同进度的回调。
+  int? _lastTransferredBytes;
+
+  /// 最近的字节每秒速率；零表示采样已建立但传输停滞，空值表示不展示。
+  int? _bytesPerSecond;
 
   FileMessagePayload? get _payload =>
       widget.message.messagePayload is FileMessagePayload
@@ -103,6 +118,101 @@ class _FileMessageWidgetState extends State<FileMessageWidget> {
 
   int get _size => _remoteFile?.size ?? _payload?.fileSize ?? 0;
 
+  /// 直传保留原始字节；IM 仅提供整数百分比，按文件大小估算。
+  int? get _uploadBytes {
+    if (!widget.isSelf ||
+        widget.attachment != null ||
+        widget.message.status != MessageStatus.sending) {
+      return null;
+    }
+    final transfer = widget.config.fileTransfers[widget.message.msgID];
+    if (transfer != null) {
+      return transfer.failed || transfer.interrupted || transfer.progress == 1
+          ? null
+          : transfer.uploadedBytes;
+    }
+    final percent = widget.message.uploadMediaProgress;
+    if (_payload?.filePath?.isNotEmpty != true ||
+        _size <= 0 ||
+        percent <= 0 ||
+        percent >= 100) {
+      return null;
+    }
+    return _size * percent ~/ 100;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _sampleTransfer(_uploadBytes);
+  }
+
+  @override
+  void didUpdateWidget(covariant FileMessageWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.message.msgID != widget.message.msgID) {
+      _openAttempt = null;
+      _expired = false;
+      _localPath = null;
+      _resetTransferRate();
+    }
+    if (!_opening) _sampleTransfer(_uploadBytes);
+  }
+
+  @override
+  void dispose() {
+    _resetTransferRate();
+    super.dispose();
+  }
+
+  /// 用同一秒级窗口采样上传或下载，分片重开不能沿用旧的累计字节。
+  void _sampleTransfer(int? bytes) {
+    if (bytes == null || bytes < (_lastTransferredBytes ?? 0)) {
+      _resetTransferRate();
+    }
+    if (bytes == null || bytes == _lastTransferredBytes) return;
+    _lastTransferredBytes = bytes;
+    if (_rateTimer != null) return;
+
+    // 首次回调可能包含续传前已完成的部分，只计算后续增长。
+    var previousBytes = bytes;
+    var previousTick = 0;
+    _rateTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      final currentBytes = _lastTransferredBytes!;
+      final delta = currentBytes - previousBytes;
+      final elapsedTicks = timer.tick - previousTick;
+      if (delta == 0) {
+        // 容忍稀疏进度，真正停滞时用零替代旧值，并保留上次有效采样时刻。
+        if (elapsedTicks >= _stalledRateAfterTicks &&
+            (_bytesPerSecond ?? 0) > 0) {
+          setState(() => _bytesPerSecond = 0);
+        }
+        return;
+      }
+      final next = math.max(1, delta ~/ elapsedTicks);
+      previousBytes = currentBytes;
+      previousTick = timer.tick;
+      if (next != _bytesPerSecond) setState(() => _bytesPerSecond = next);
+    });
+  }
+
+  /// 释放采样窗口，完成、失败或更换消息后均不保留速率。
+  void _resetTransferRate() {
+    _rateTimer?.cancel();
+    _rateTimer = null;
+    _lastTransferredBytes = null;
+    _bytesPerSecond = null;
+  }
+
+  /// 下载结束或字节回退时立即清除旧速率，不等到下一次采样。
+  void _clearDownloadRate() {
+    if (_bytesPerSecond != null) {
+      setState(_resetTransferRate);
+    } else {
+      _resetTransferRate();
+    }
+  }
+
   /// 等导出与发送结束后才允许打开，403 与断网保留重试，不判为过期。
   Future<void> _open() async {
     if (_opening ||
@@ -112,13 +222,35 @@ class _FileMessageWidgetState extends State<FileMessageWidget> {
         widget.config.fileTransfers.containsKey(widget.message.msgID)) {
       return;
     }
-    setState(() => _opening = true);
+    // 以本次打开动作隔离迟到的进度，即使同一消息已经开始重试。
+    final message = widget.message;
+    final attempt = Object();
+    bool isCurrent() => mounted && identical(_openAttempt, attempt);
+    setState(() => _openAttempt = attempt);
     try {
       // 优先打开本地文件，缺失时按文件来源调用对应下载入口。
       var path = _localPath ?? _payload?.filePath;
       if (path == null || !await File(path).exists()) {
+        if (!isCurrent()) return;
         final file = _remoteFile;
-        if (file != null) {
+        final downloadCard =
+            widget.attachment == null && message.msgID.isNotEmpty
+                ? widget.config.fileCardDownloader
+                : null;
+        if (downloadCard != null) {
+          var receivedAll = false;
+          path = await downloadCard(message, file, (received, total) {
+            if (!isCurrent() || receivedAll || received < 0 || total <= 0) {
+              return;
+            }
+            // 最后一批字节之后只等待落盘，打开阶段不继续显示下载速率。
+            receivedAll = received >= total;
+            if (receivedAll || received < (_lastTransferredBytes ?? 0)) {
+              _clearDownloadRate();
+            }
+            if (!receivedAll) _sampleTransfer(received);
+          });
+        } else if (file != null) {
           final download = widget.config.fileDownloader;
           if (download == null && widget.attachment != null) {
             // 转发预览等未注入下载服务的宿主仍支持打开原有附件链接。
@@ -139,25 +271,33 @@ class _FileMessageWidgetState extends State<FileMessageWidget> {
         }
       }
       if (path == null || !await File(path).exists()) throw StateError('文件不可用');
-      _localPath = path;
       // 页面已离开时保留下载缓存，跳过系统打开动作。
-      if (!mounted) return;
+      if (!isCurrent()) return;
+      _localPath = path;
+      _clearDownloadRate();
       if (!await FilePicker.openFile(path,
-              fileName: _name, canOpen: () => mounted) &&
-          mounted) {
+              fileName: _name, canOpen: isCurrent) &&
+          mounted &&
+          isCurrent()) {
         AppToast.show(AppLocalization.of(context).appFileOpenFailed);
       }
     } on ChatFileExpiredException {
-      if (mounted) {
+      if (mounted && isCurrent()) {
         setState(() => _expired = true);
         AppToast.show(AppLocalization.of(context).appFileExpiredHint);
       }
     } on Object {
-      if (mounted) {
+      if (mounted && isCurrent()) {
         AppToast.show(AppLocalization.of(context).appFileDownloadFailed);
       }
     } finally {
-      if (mounted) setState(() => _opening = false);
+      // 失败与完成都回收界面采样，下载服务仍自行管理文件缓存。
+      if (isCurrent()) {
+        setState(() {
+          _openAttempt = null;
+          _resetTransferRate();
+        });
+      }
     }
   }
 
@@ -206,6 +346,7 @@ class _FileMessageWidgetState extends State<FileMessageWidget> {
           key: widget.bubbleKey,
           name: _name,
           size: showSize ? _size : null,
+          transferBytesPerSecond: _bytesPerSecond,
           maxWidth: widget.maxWidth,
           fileIconBuilder: widget.config.fileIconBuilder,
           backgroundColor: widget.bubbleColor,
@@ -234,11 +375,17 @@ class _FileMessageWidgetState extends State<FileMessageWidget> {
 
 /// 共用气泡和输入框的文件卡片外观，打开、上传与删除由使用方管理。
 final class ChatFileCard extends StatelessWidget {
+  /// 文件正文与引用外框共用的卡片宽度，不超过消息项可用逻辑宽度。
+  static double widthFor(double rowWidth) => math.min(284, rowWidth);
+
   /// 原始文件名，用于文案及选择相应的文件图标。
   final String name;
 
   /// 文件大小，单位为字节；导出阶段未知时不展示。
   final int? size;
+
+  /// 当前传输的字节每秒速率，渲染时换算为 Mb/s；缓存或空闲时为空。
+  final int? transferBytesPerSecond;
 
   /// 由消息行或输入正文提供的可用逻辑宽度。
   final double maxWidth;
@@ -269,6 +416,7 @@ final class ChatFileCard extends StatelessWidget {
     required this.name,
     required this.size,
     required this.maxWidth,
+    this.transferBytesPerSecond,
     this.fileIconBuilder,
     this.backgroundColor,
     this.expired = false,
@@ -290,7 +438,7 @@ final class ChatFileCard extends StatelessWidget {
           ),
         );
     return Container(
-      width: math.min(284, maxWidth),
+      width: widthFor(maxWidth),
       clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
         color: backgroundColor ?? colors.surface,
@@ -329,6 +477,7 @@ final class ChatFileCard extends StatelessWidget {
   Widget _buildFileDetails(AppColorScheme colors) {
     final size = this.size;
     final status = this.status;
+    final rate = transferBytesPerSecond;
     final infoStyle = TextStyle(
       fontSize: 14,
       height: 20 / 14,
@@ -347,9 +496,16 @@ final class ChatFileCard extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 4),
-        Row(children: [
-          if (size != null) Text(formatChatFileSize(size), style: infoStyle),
-          if (status != null) ...[
+        // 窄屏或大字号时允许速率换行，优先保留完整的文件大小。
+        if (status == null)
+          Wrap(spacing: 4, children: [
+            if (size != null) Text(formatChatFileSize(size), style: infoStyle),
+            if (size != null && rate != null)
+              Text('· ${_formatChatFileRate(rate)}', style: infoStyle),
+          ])
+        else
+          Row(children: [
+            if (size != null) Text(formatChatFileSize(size), style: infoStyle),
             if (size != null) const SizedBox(width: 4),
             Flexible(
               child: Text(
@@ -359,8 +515,7 @@ final class ChatFileCard extends StatelessWidget {
                 style: infoStyle.copyWith(color: statusColor),
               ),
             ),
-          ],
-        ]),
+          ]),
       ],
     );
   }
@@ -394,6 +549,15 @@ final class ChatFileCard extends StatelessWidget {
           child: icon,
         ),
       );
+}
+
+/// 只转换卡片速率的显示单位，文件大小和采样仍使用字节。
+String _formatChatFileRate(int bytesPerSecond) {
+  if (bytesPerSecond == 0) return '0 Mb/s';
+  final megabitsPerSecond = bytesPerSecond * 8 / 1_000_000;
+  // 保留停滞和仍有少量进度的区别，避免极低速率被显示成零。
+  if (megabitsPerSecond < 0.01) return '<0.01 Mb/s';
+  return '${megabitsPerSecond.toStringAsFixed(2)} Mb/s';
 }
 
 /// 文件卡片保留一位小数；分流始终使用原始字节数。
