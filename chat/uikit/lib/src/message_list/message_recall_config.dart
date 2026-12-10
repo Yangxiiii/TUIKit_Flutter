@@ -126,9 +126,13 @@ class ChatMessageRecallConfig {
       RichContentMessage.tryParse(data) != null ||
       BigFileMessage.tryParse(data) != null;
 
-  /// 统一菜单的类型、身份与120秒边界，避免不同展示入口授予不同权限。
-  static bool isEligible(MessageInfo message, DateTime now) {
-    // 仅对已识别的富文本和直传文件授予自定义消息撤回资格。
+  /// 统一菜单的类型、身份与120秒边界，宿主可传入与提交复核一致的自定义类型校验。
+  static bool isEligible(
+    MessageInfo message,
+    DateTime now, {
+    bool Function(String?) supportsCustom = supportsCustomMessage,
+  }) {
+    // 自定义载荷必须通过已知类型校验，默认仍只接纳富文本和直传文件。
     final supported = switch (message.messageType) {
       MessageType.text ||
       MessageType.image ||
@@ -138,7 +142,7 @@ class ChatMessageRecallConfig {
       MessageType.face =>
         true,
       MessageType.custom => message.messagePayload is CustomMessagePayload &&
-          supportsCustomMessage(
+          supportsCustom(
               (message.messagePayload as CustomMessagePayload).customData),
       _ => false,
     };

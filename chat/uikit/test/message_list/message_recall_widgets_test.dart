@@ -62,6 +62,84 @@ void main() {
         isTrue);
   });
 
+  testWidgets('宿主允许的自定义卡片长按可撤回，气泡和摘要随后使用撤回文案', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    const data = '{"businessID":"oa_personal_card","version":1,'
+        '"payload":{"userId":"owner"}}';
+    for (final (id, type) in [
+      ('c2c_peer', ConversationType.c2c),
+      ('group_team', ConversationType.group),
+    ]) {
+      final message = MessageInfo(
+        msgID: 'card-$id',
+        isSentBySelf: true,
+        conversationType: type,
+        status: MessageStatus.sendSuccess,
+        timestamp: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+        from: MessageSenderInfo(userID: 'me', nickname: '发送人'),
+        messageType: MessageType.custom,
+        messagePayload: CustomMessagePayload(customData: data),
+      );
+      final store = MessageListStore.create(conversationID: id);
+      final recalled = <MessageInfo>[];
+
+      // 用宿主白名单打开真实菜单，再以成功回调后的消息状态核对两处文案。
+      Future<void> show(String key) => tester.pumpWidget(_host(
+            MessageRecallScope(
+              config: ChatMessageRecallConfig(
+                canRecall: (message) => ChatMessageRecallConfig.isEligible(
+                  message,
+                  DateTime.now(),
+                  supportsCustom: (raw) => raw == data,
+                ),
+                recall: (_, __) async => null,
+                editableUntil: (_) => null,
+                prepareReedit: (_) => (draft: null, error: null),
+                onLocalMessageSent: (_) {},
+              ),
+              onRecall: recalled.add,
+              onReedit: (_) {},
+              child: Center(
+                child: MessageBubble(
+                  key: ValueKey('$id-$key'),
+                  message: message,
+                  conversationID: id,
+                  isSelf: true,
+                  maxWidth: 310,
+                  messageListStore: store,
+                  config: ChatMessageListConfig(
+                    isSupportRecall: true,
+                    customContentBuilder: (_, __, ___) => const Text('个人名片'),
+                  ),
+                ),
+              ),
+            ),
+          ));
+      await show('sent');
+      await tester.longPress(find.text('个人名片'));
+      await tester.pumpAndSettle();
+      final recall = find.bySemanticsIdentifier('tim.message.action.recall');
+      expect(recall, findsOneWidget);
+      await tester.tap(recall);
+      await tester.pumpAndSettle();
+      expect(recalled, [message]);
+
+      message.status = MessageStatus.revoked;
+      await show('revoked');
+      expect(find.text('个人名片'), findsNothing);
+      expect(
+          find.textContaining('撤回了一条消息', findRichText: true), findsOneWidget);
+      expect(find.textContaining('重新编辑', findRichText: true), findsNothing);
+      expect(
+        MessageUtil.getMessageAbstract(
+          message,
+          tester.element(find.byType(MessageBubble)),
+        ),
+        contains('撤回了一条消息'),
+      );
+    }
+  });
+
   testWidgets('本人提示和蓝色链接同列居中，到期只移除链接且无气泡背景', (tester) async {
     var edits = 0;
     await tester.pumpWidget(_host(MessageRecallNotice(
