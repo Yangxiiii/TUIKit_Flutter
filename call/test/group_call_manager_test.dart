@@ -639,6 +639,19 @@ void main() {
     expect(groupAttributes.queries, isEmpty);
   });
 
+  test('临时多人旧标记只接受 JSON 布尔值 true', () {
+    expect(GroupCallMetadata.isTemporaryMulti('{"oaMultiCall":true}'), isTrue);
+    for (final data in [
+      '{}',
+      '{"oaMultiCall":false}',
+      '{"oaMultiCall":"true"}',
+      '{"oaMultiCall":1}',
+      '{"oaMultiCall":null}',
+    ]) {
+      expect(GroupCallMetadata.isTemporaryMulti(data), isFalse, reason: data);
+    }
+  });
+
   test('同群已有其他成员通话时拒绝发起，属性清空后允许重试', () async {
     final attempts = <String>[];
     manager.onGroupCallStarted = (_, _, _, _, attempt) async {

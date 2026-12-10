@@ -465,6 +465,37 @@ for (const [group, data] of [['group', '{}'], ['', '{"zdoaCallScene":"multi","ve
   });
 }
 
+test('鸿蒙只有布尔旧标记的单受邀来电接通后按多人发布结果', () => {
+  const f = fixture();
+  const events = [];
+  const userData = '{"oaMultiCall":true,"oaCallAttemptId":"0123456789abcdef0123456789abcdef"}';
+  f.listenToChatStatus((_, id, status, raw, details) => {
+    if (status === 'groupBegin') events.push([id, status, raw]);
+    if (status === 'groupResult') events.push([id, status, details.get('reason')]);
+  });
+  f.state.selfInfo.status = 1;
+  f.call.receive('old', 0, userData);
+  assert.equal(f.view.temporaryMulti, true);
+  f.state.selfInfo.status = 2;
+  f.status(2);
+  f.call.end('old', 0, 1, 'self');
+  f.call.end('old', 0, 1, 'self');
+  assert.deepEqual(events, [['old', 'groupBegin', userData], ['old', 'groupResult', 1]]);
+});
+
+test('鸿蒙临时多人旧标记忽略非布尔真值', () => {
+  for (const userData of ['{}', '{"oaMultiCall":false}', '{"oaMultiCall":"true"}',
+    '{"oaMultiCall":1}', '{"oaMultiCall":null}']) {
+    const f = fixture();
+    f.state.selfInfo.status = 1;
+    const events = [];
+    f.listenToChatStatus((_, id, status) => events.push([id, status]));
+    f.call.receive('old', 0, userData);
+    assert.equal(f.view.temporaryMulti, false, userData);
+    assert.equal(events.some(([, status]) => status === 'groupBegin'), false, userData);
+  }
+});
+
 test('鸿蒙主叫快速取消时以 SDK 结束回调补齐空的初始场次，不重复发送记录', async () => {
   const f = fixture();
   f.state.selfInfo.status = 0;

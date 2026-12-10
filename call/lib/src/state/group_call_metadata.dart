@@ -38,10 +38,12 @@ class GroupCallMetadata {
     return id is String && RegExp(r'^[0-9a-f]{32}$').hasMatch(id) ? id : null;
   }
 
-  /// 仅识别当前版本的明确标识；不解析失败、未知版本和其他业务载荷。
+  /// 识别当前场景格式及其他端仍在发送的旧布尔标记。
   static bool isTemporaryMulti(String userData) {
     final value = _decode(userData);
-    return value?['version'] == 1 && value?['zdoaCallScene'] == 'multi';
+    // 单受邀来电需要场景标记建立多人会话；所有发起端迁移后可移除旧标记。
+    return value?['oaMultiCall'] == true ||
+        (value?['version'] == 1 && value?['zdoaCallScene'] == 'multi');
   }
 
   /// 其他调用方可以使用非 JSON 透传，展示解析忽略此类载荷。

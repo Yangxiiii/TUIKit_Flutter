@@ -43,10 +43,12 @@ import { CallEndedFlag } from './state/CallEndedFlag';
 import { CallStatusObserver } from './feature/CallStatusObserver';
 import { GroupCallRecordEvents } from './feature/GroupCallRecordEvents';
 
-/** Flutter 群通话透传的场景和版本，只用于选择展示。 */
+/** 临时多人通话透传的场景标记，只用于场景识别和绑定本人记录。 */
 interface TemporaryMultiMetadata {
   zdoaCallScene?: string;
   version?: number;
+  /** 其他端仍在发送的旧标记，仅布尔真值表示临时多人。 */
+  oaMultiCall?: boolean;
 }
 
 /** 来电标识和透传先于 SDK 场次资料送达时，按原始邀请补齐个人记录。 */
@@ -937,12 +939,13 @@ class TUICallKitImpl extends TUICallKit {
     RouterManager.closeView(unansweredCallId);
   }
 
-  /** 只识别 Flutter 发出的已知展示标识；其他业务传入的透传内容保持原语义。 */
+  /** 识别当前场景格式及其他端仍在发送的旧布尔标记。 */
   private static isTemporaryMulti(userData: string): boolean {
     if (!userData) return false;
     try {
       const data = JSON.parse(userData) as TemporaryMultiMetadata | null;
-      return data?.zdoaCallScene === 'multi' && data.version === 1;
+      // 单受邀来电需要场景标记绑定多人记录；所有发起端迁移后可移除旧标记。
+      return data?.oaMultiCall === true || (data?.zdoaCallScene === 'multi' && data.version === 1);
     } catch (_) {
       return false;
     }
