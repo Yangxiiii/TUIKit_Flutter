@@ -405,9 +405,11 @@ private final class VoIPSystemConversation: ConversationManagerDelegate {
     private let manager: ConversationManager
 
     private init() {
+        // 系统语音和视频来电共用主包中的 OA 铃声，未打包该资源的宿主沿用系统默认音。
+        let ringtoneName = Bundle.main.url(forResource: "oa_voip_incoming", withExtension: "caf")?.lastPathComponent
         // OA 同时处理一场通话，系统最近通话列表由普通电话自身管理。
         manager = ConversationManager(configuration: .init(
-            ringtoneName: nil, iconTemplateImageData: nil,
+            ringtoneName: ringtoneName, iconTemplateImageData: nil,
             maximumConversationGroups: 1, maximumConversationsPerConversationGroup: 1,
             includesConversationInRecents: false, supportsVideo: true, supportedHandleTypes: [.generic]
         ))
