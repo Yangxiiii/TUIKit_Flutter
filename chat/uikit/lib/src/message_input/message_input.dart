@@ -1946,12 +1946,38 @@ class MessageInputState extends State<MessageInput>
       primaryColor: Theme.of(context).colorScheme.primary,
     );
 
+    final fallbackKinds = <ChatMediaKind>{};
     try {
       await AlbumPickerMediaSendManager.shared.pickAlbumMedia(
-        conversationID: widget.conversationID,
+        conversationID: albumConversation,
         listener: _albumPickerListener,
         config: config,
         theme: theme,
+        onFileFallback: (kind) {
+          // 同一批次合并图片和视频提示，避免并行上传时相互覆盖。
+          if (!mounted ||
+              widget.conversationID != albumConversation ||
+              !fallbackKinds.add(kind)) {
+            return;
+          }
+          final messages = [
+            if (fallbackKinds.contains(ChatMediaKind.image))
+              atomicLocale.resolve(
+                'chat.uikit.albumImageFileFallback',
+                '图片超过28MB，将以文件形式发送',
+              ),
+            if (fallbackKinds.contains(ChatMediaKind.video))
+              atomicLocale.resolve(
+                'chat.uikit.albumVideoFileFallback',
+                '视频超过100MB，将以文件形式发送',
+              ),
+          ];
+          AppToast.show(
+            messages.join('\n'),
+            semanticsIdentifier: 'tim.album.send_as_file',
+            context: context,
+          );
+        },
       );
     } catch (e) {
       debugPrint("_onPickAlbum error: $e");
@@ -2017,8 +2043,10 @@ class MessageInputState extends State<MessageInput>
   /// 统一组装独立消息的引用和推送选项，再交给对应的发送通道。
   /// 自动发送录音可通过 onMessageCreated 在消息进入聊天列表时关闭浮层。
   /// 批量附件在取得发送名额前显示本地气泡。
+  /// onAlbumFileFallback 仅用于相册首发，发送确认转为文件后提示当前聊天页。
   Future<CompletionHandler> _sendMessage(MessageInfo messageInfo,
       {MessageInfo? albumUploadPlaceholder,
+      VoidCallback? onAlbumFileFallback,
       List<Map<String, Object>> mentions = const [],
       void Function(MessageInfo)? onMessageCreated,
       bool includeQuote = true,
@@ -2075,6 +2103,7 @@ class MessageInputState extends State<MessageInput>
         conversationID: conversation,
         sender: widget.config.mediaSender,
         albumUploadPlaceholder: albumUploadPlaceholder,
+        onAlbumFileFallback: onAlbumFileFallback,
         queuedMediaPlaceholder: showQueuedMedia
             ? QueuedMediaMessage(messageInfo, option: option)
             : null,
@@ -4399,10 +4428,13 @@ class _AlbumPickerMediaSendListenerImpl
 
   @override
   void onSendMessage(MessageInfo messageInfo,
-      {MessageInfo? albumUploadPlaceholder}) {
+      {MessageInfo? albumUploadPlaceholder, VoidCallback? onFileFallback}) {
     _state
-        ._sendMessage(messageInfo,
-            albumUploadPlaceholder: albumUploadPlaceholder)
+        ._sendMessage(
+      messageInfo,
+      albumUploadPlaceholder: albumUploadPlaceholder,
+      onAlbumFileFallback: onFileFallback,
+    )
         .then((result) {
       if (!result.isSuccess) {
         debugPrint(

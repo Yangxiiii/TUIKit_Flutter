@@ -61,6 +61,33 @@ class _Input implements MessageInputStore {
 }
 
 void main() {
+  test('相册只在宿主实际发布文件卡片后提示，无需预先生成文件占位', () async {
+    var notices = 0;
+    for (final type in [MessageType.video, MessageType.file]) {
+      await sendChatMedia(
+        message: MessageInfo(messageType: MessageType.video),
+        payload: const VideoSendMessagePayload(
+          videoFilePath: '/cache/album.mp4',
+          videoType: 'mp4',
+          duration: 1,
+          snapshotPath: '',
+        ),
+        option: SendMessageOption(),
+        conversationID: 'c2c_peer',
+        store: _Input(),
+        onAlbumFileFallback: () => notices++,
+        sender: (request) async {
+          expect(request.albumUploadPlaceholder, isNull);
+          expect(notices, 0);
+          request.showLocalMessage(MessageInfo(messageType: type));
+          expect(notices, type == MessageType.file ? 1 : 0);
+          return CompletionHandler();
+        },
+      );
+    }
+    expect(notices, 1);
+  });
+
   test('占位仅匹配同会话同任务SDK消息，发送结束取消监听，失败行删除发生在发送边界', () async {
     final input = _Input();
     final created = <String>[];

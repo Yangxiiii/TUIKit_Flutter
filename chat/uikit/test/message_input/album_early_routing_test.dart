@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -164,6 +165,119 @@ void main() {
     expect(find.byIcon(Icons.broken_image_outlined), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('相册媒体确定转文件时提示实际类型，混选保留两条文案', (tester) async {
+    const method = MethodChannel('atomic_x/album_picker');
+    const events = MethodChannel('atomic_x/album_picker_events');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    late String sessionId;
+    messenger.setMockMethodCallHandler(events, (_) async => null);
+    messenger.setMockMethodCallHandler(method, (call) async {
+      sessionId = call.arguments['sessionId'] as String;
+      return null;
+    });
+    addTearDown(() async {
+      AppToast.dismiss();
+      await AlbumPickerPlatform.dispose();
+      messenger.setMockMethodCallHandler(method, null);
+      messenger.setMockMethodCallHandler(events, null);
+    });
+    Future<void> emit(String type, Map<String, Object?> fields) =>
+        messenger.handlePlatformMessage(
+          events.name,
+          const StandardMethodCodec().encodeSuccessEnvelope({
+            'sessionId': sessionId,
+            'type': type,
+            ...fields,
+          }),
+          (_) {},
+        );
+
+    final routed = <MessageType>[];
+    final group = defaultTargetPlatform == TargetPlatform.iOS;
+    await tester.pumpWidget(MaterialApp(
+      theme: AppThemeFactory.create(
+          const AppNormalColorScheme(), Brightness.light),
+      builder: (_, child) => AppToast.host(child!),
+      home: Scaffold(
+        body: Column(children: [
+          const Spacer(),
+          MessageInput(
+            conversationID: group ? 'group_album_files' : 'c2c_album_files',
+            config: ChatMessageInputConfig(mediaSender: (request) async {
+              // 模拟宿主接管导出占位，发布实际要上传的文件卡片。
+              expect(request.albumUploadPlaceholder, isNotNull);
+              routed.add(request.message.messageType);
+              request.showLocalMessage(request.albumUploadPlaceholder!);
+              return CompletionHandler();
+            }),
+          ),
+        ]),
+      ),
+    ));
+    await tester
+        .tap(find.bySemanticsIdentifier('tim.message_input_toolbar.album'));
+    await tester.pumpAndSettle();
+    final image = {
+      'id': 1,
+      'mediaType': 0,
+      'isOriginal': true,
+      'sourceFileSize': ChatMediaKind.image.nativeLimitBytes + 1,
+    };
+    final video = {
+      'id': 2,
+      'mediaType': 1,
+      'isOriginal': true,
+      'sourceFileSize': ChatMediaKind.video.nativeLimitBytes + 1,
+    };
+    final failedImage = {...image, 'id': 3};
+    await emit('onPickConfirm', {
+      'pickedAlbumMedias': [image, video, failedImage],
+    });
+    await tester.pump();
+    final toast = find.bySemanticsIdentifier('tim.album.send_as_file');
+    expect(toast, findsNothing);
+    expect(routed, isEmpty);
+    await emit('onMediaProcessing', {
+      'data': failedImage,
+      'progress': 1.0,
+      'error': true,
+    });
+    await tester.pump();
+    expect(toast, findsNothing);
+    expect(routed, isEmpty);
+
+    const imageText = '图片超过28MB，将以文件形式发送';
+    const videoText = '视频超过100MB，将以文件形式发送';
+    final ordered = group
+        ? [(video, '/above.mp4', videoText), (image, '/above.jpg', imageText)]
+        : [(image, '/above.jpg', imageText), (video, '/above.mp4', videoText)];
+    for (final (asset, path, text) in ordered) {
+      await emit('onMediaProcessing', {
+        'data': {
+          ...asset,
+          'mediaPath': path,
+          'fileSize': asset['sourceFileSize'],
+        },
+        'progress': 1.0,
+      });
+      await tester.pumpAndSettle();
+      expect(toast, findsOneWidget);
+      expect(find.text(routed.length == 1 ? text : '$imageText\n$videoText'),
+          findsOneWidget);
+    }
+    await emit('onMediaProcessed', {});
+    expect(
+        routed,
+        group
+            ? [MessageType.video, MessageType.image]
+            : [MessageType.image, MessageType.video]);
+    await tester.pumpWidget(const SizedBox.shrink());
+  },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      }));
 
   test('压缩时先显示文件占位，导出后按实际大小移交或清理', () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
@@ -330,7 +444,7 @@ final class _Listener implements AlbumPickerMediaSendListener {
 
   @override
   void onSendMessage(MessageInfo messageInfo,
-      {MessageInfo? albumUploadPlaceholder}) {
+      {MessageInfo? albumUploadPlaceholder, VoidCallback? onFileFallback}) {
     messages.add(messageInfo);
     uploadPlaceholders.add(albumUploadPlaceholder);
   }

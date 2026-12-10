@@ -235,6 +235,7 @@ final class ChatFileTransferView {
 /// 普通发送与失败重发共用宿主分流入口，原生通知只在 UIKit 边界使用。
 /// onMessageCreated 在 SDK 发布对应消息时回调，用于交接上传气泡或自动录音浮层。
 /// albumUploadPlaceholder 仅由相册确认阶段创建，用于固定直传通道及占位身份。
+/// onAlbumFileFallback 在宿主接管相册附件并发布文件卡片时反馈实际分流结果。
 /// beforeSend 在申请原生上传名额前执行发送所需的前置操作。
 /// beforeSubmit 在实际提交前执行，供重发清理旧行。
 /// queuedMediaPlaceholder 在取得发送名额前显示，之后交给 SDK 或宿主。
@@ -249,6 +250,7 @@ Future<CompletionHandler> sendChatMedia(
     ChatMediaSender? sender,
     MessageInputStore? store,
     MessageInfo? albumUploadPlaceholder,
+    VoidCallback? onAlbumFileFallback,
     QueuedMediaMessage? queuedMediaPlaceholder,
     Future<CompletionHandler> Function()? forward,
     bool Function()? canStart,
@@ -406,6 +408,8 @@ Future<CompletionHandler> sendChatMedia(
           queued._retry = null;
         }
         showLocalMessage(local);
+        // 相册的临时文件占位也可能用于压缩准备，只有宿主接管才说明实际转文件。
+        if (local.messageType == MessageType.file) onAlbumFileFallback?.call();
       },
       removeLocalMessage: removeLocalMessage,
     ));

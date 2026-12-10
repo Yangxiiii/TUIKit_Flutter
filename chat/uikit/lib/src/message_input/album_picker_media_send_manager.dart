@@ -10,8 +10,9 @@ import 'utils/album_video_snapshot.dart';
 
 /// 将相册预览占位、导出失败和可发送文件交给当前会话。
 abstract class AlbumPickerMediaSendListener {
+  /// 将导出的媒体交给发送层，只有确认以文件发送时才执行提示回调。
   void onSendMessage(MessageInfo messageInfo,
-      {MessageInfo? albumUploadPlaceholder});
+      {MessageInfo? albumUploadPlaceholder, VoidCallback? onFileFallback});
 
   void onSendPlaceholderMessage(MessageInfo placeholder);
 
@@ -30,11 +31,13 @@ class AlbumPickerMediaSendManager {
 
   final Map<String, _PickerSession> _pickerSessions = {};
 
+  /// 打开本批相册选择，发送层确认转文件后通过 onFileFallback 回报原媒体类型。
   Future<void> pickAlbumMedia({
     required String conversationID,
     required AlbumPickerMediaSendListener listener,
     AlbumPickerConfig? config,
     AlbumPickerTheme? theme,
+    ValueChanged<ChatMediaKind>? onFileFallback,
   }) async {
     final sessionKey =
         '${DateTime.now().millisecondsSinceEpoch}_${conversationID.hashCode}';
@@ -43,6 +46,7 @@ class AlbumPickerMediaSendManager {
       conversationID: conversationID,
       listener: listener,
       routeLargeFiles: config?.includeSourceMetadata ?? false,
+      onFileFallback: onFileFallback,
     );
     _pickerSessions[sessionKey] = session;
 
@@ -264,9 +268,13 @@ class AlbumPickerMediaSendManager {
     if (placeholder != null && directPlaceholder == null) {
       session.listener.onRemovePlaceholderMessage(placeholder);
     }
+    final onFileFallback = session.onFileFallback;
     session.listener.onSendMessage(
       MessageInfo(messageType: _messageType(media), messagePayload: payload),
       albumUploadPlaceholder: directPlaceholder,
+      onFileFallback: onFileFallback == null
+          ? null
+          : () => onFileFallback(_mediaKind(media)),
     );
   }
 
@@ -306,6 +314,9 @@ class _PickerSession {
 
   /// 宿主提供大文件上传时，允许根据确认资料提前分流。
   final bool routeLargeFiles;
+
+  /// 本次选择的提示入口，保留原始批次并等待上传层确认分流。
+  final ValueChanged<ChatMediaKind>? onFileFallback;
   final Map<int, _MediaState> mediaStates = {};
   final Set<int> processedMediaIds = {};
 
@@ -317,6 +328,7 @@ class _PickerSession {
     required this.conversationID,
     required this.listener,
     required this.routeLargeFiles,
+    required this.onFileFallback,
   });
 }
 
