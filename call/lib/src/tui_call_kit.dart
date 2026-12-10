@@ -9,7 +9,8 @@ import 'bridge/bootloader/bootloader.dart';
 import 'control/group_control_transport.dart';
 import 'manager/group_call_result_tracker.dart' show GroupCallResultHandler;
 import 'manager/group_call_recording.dart' show GroupCallRecordingHandler;
-import 'state/group_call_metadata.dart' show GroupCallStartedHandler;
+import 'state/group_call_metadata.dart'
+    show EndGroupCallIfLastConnected, GroupCallStartedHandler;
 import 'manager/group_call_attendance_tracker.dart' show GroupCallAttendanceHandler;
 
 export 'manager/group_call_recording.dart' show GroupCallRecordingHandler;
@@ -207,6 +208,9 @@ abstract class TUICallKit {
 
   /// 注册群通话和临时多人发起通知发布器，随宿主登录装配和清除。
   void setGroupCallStartedHandler(GroupCallStartedHandler? handler);
+
+  /// 注册 Android 和 iOS 最后离会时的原场次关闭请求，null 清除会话绑定。
+  void setEndGroupCallIfLastConnected(EndGroupCallIfLastConnected? handler);
 
   /// 绑定已登录宿主的云端录制时间接口，传 null 禁用入口并清理本端片段状态。
   void setGroupCallRecordingHandler(GroupCallRecordingHandler? handler);

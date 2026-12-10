@@ -150,7 +150,7 @@ class GroupCallMemberRow extends StatelessWidget {
         ? state?.canOpenMicrophone == true
         : state?.canOpenCamera == true;
     final permitted =
-        member.id == selfId ? on || canOpen : state?.canManage == true;
+        member.id == selfId ? on || canOpen : state?.policyKnown == true;
     final enabled = !ended &&
         !pending &&
         permitted &&

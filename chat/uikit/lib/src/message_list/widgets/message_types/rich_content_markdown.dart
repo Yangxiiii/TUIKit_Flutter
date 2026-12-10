@@ -62,21 +62,33 @@ class RichContentMarkdown extends StatelessWidget {
     final colors = context.appColors;
     final direction = Directionality.of(context);
     final linkColor = useChatBubbleStyle ? colors.chatLink : null;
-    final markdownTheme = MarkdownStyleSheet.fromTheme(Theme.of(context));
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final markdownTheme = MarkdownStyleSheet.fromTheme(theme);
     final style = markdownTheme.copyWith(
       p: textStyle,
       pPadding: EdgeInsets.zero,
-      blockquote: textStyle,
-      // 引用沿用提示线到文字的距离，末端由气泡统一留白。
+      blockquote: useChatBubbleStyle
+          ? textStyle.copyWith(
+              color: isDark ? const Color(0xFFD1D5DB) : const Color(0xFF606266),
+            )
+          : textStyle,
+      // 聊天气泡的引用沿用 uni-app 的底色、起始侧竖线和内边距。
       blockquoteDecoration: useChatBubbleStyle
           ? BoxDecoration(
+              color: isDark ? const Color(0xFF1F1F1F) : const Color(0xFFF3F4F6),
               border: BorderDirectional(
-                start: BorderSide(color: colors.textTertiary, width: 3),
+                start: BorderSide(
+                  color: isDark
+                      ? const Color(0xFF3A3A3C)
+                      : const Color(0xFFE4E7ED),
+                  width: 3,
+                ),
               ),
             )
           : null,
       blockquotePadding: useChatBubbleStyle
-          ? const EdgeInsetsDirectional.fromSTEB(12, 4, 0, 4).resolve(direction)
+          ? const EdgeInsets.symmetric(horizontal: 12, vertical: 4)
           : null,
       // 任务列表沿用 Markdown 的复选框列，普通标记按实际文字宽度布局。
       listBullet: markdownTheme.listBullet?.copyWith(color: linkColor),
@@ -119,6 +131,7 @@ class RichContentMarkdown extends StatelessWidget {
       highlightedMentionUserId,
       onMentionTap,
       buildMentionReceipt,
+      quoteColor: useChatBubbleStyle ? style.blockquote?.color : null,
     );
     final hasEmoji = EmojiManager.tokenPattern.hasMatch(display);
     // 富文本保留消息原始字号，仅跟随平台无障碍缩放，不叠加宿主的普通文字档位。
@@ -158,6 +171,7 @@ class RichContentMarkdown extends StatelessWidget {
         ],
         // 与会话列表共用行内样式转换，块级排版继续使用 MarkdownBody。
         builders: {
+          if (useChatBubbleStyle) 'blockquote': inlineBuilder,
           for (final tag in ['strong', 'em', 'u', 'del', 'a', 'code'])
             if (tag != 'code' || mentionsByToken.isNotEmpty) tag: inlineBuilder,
           if (mentionsByToken.isNotEmpty) 'zd-mention': inlineBuilder,
@@ -392,13 +406,15 @@ final class _MentionSyntax extends md.InlineSyntax {
 /// 将聊天窗口的行内节点交给共用样式转换，保留 MarkdownBody 提供的段落上下文。
 class _InlineFormatBuilder extends MarkdownElementBuilder {
   _InlineFormatBuilder(
-      this.baseStyle,
-      this.linkColor,
-      this.enableLinkTap,
-      this.mentions,
-      this.highlightedMentionUserId,
-      this.onMentionTap,
-      this.buildMentionReceipt);
+    this.baseStyle,
+    this.linkColor,
+    this.enableLinkTap,
+    this.mentions,
+    this.highlightedMentionUserId,
+    this.onMentionTap,
+    this.buildMentionReceipt, {
+    required this.quoteColor,
+  });
 
   /// 当前文字块从展示令牌到已校验身份的映射。
   final Map<String, MentionInfo> mentions;
@@ -421,19 +437,34 @@ class _InlineFormatBuilder extends MarkdownElementBuilder {
   /// 正文可选中时仍按宿主权限决定是否创建链接识别器。
   final bool enableLinkTap;
 
+  /// 自定义段落也要继承引用文字颜色，链接与提及继续使用自身样式。
+  final Color? quoteColor;
+  int _quoteDepth = 0;
+
+  @override
+  void visitElementBefore(md.Element element) {
+    if (element.tag == 'blockquote') _quoteDepth++;
+  }
+
   @override
   Widget? visitElementAfterWithContext(BuildContext context, md.Element element,
-          TextStyle? preferredStyle, TextStyle? parentStyle) =>
-      _InlineFormattedText(
-        element: element,
-        style: parentStyle ?? baseStyle,
-        linkColor: linkColor,
-        enableLinkTap: enableLinkTap,
-        mentions: mentions,
-        highlightedMentionUserId: highlightedMentionUserId,
-        onMentionTap: onMentionTap,
-        buildMentionReceipt: buildMentionReceipt,
-      );
+      TextStyle? preferredStyle, TextStyle? parentStyle) {
+    if (element.tag == 'blockquote') {
+      _quoteDepth--;
+      return null;
+    }
+    final style = parentStyle ?? baseStyle;
+    return _InlineFormattedText(
+      element: element,
+      style: _quoteDepth > 0 ? style.copyWith(color: quoteColor) : style,
+      linkColor: linkColor,
+      enableLinkTap: enableLinkTap,
+      mentions: mentions,
+      highlightedMentionUserId: highlightedMentionUserId,
+      onMentionTap: onMentionTap,
+      buildMentionReceipt: buildMentionReceipt,
+    );
+  }
 }
 
 /// 渲染共享的行内样式，并负责聊天链接识别器的创建与释放。

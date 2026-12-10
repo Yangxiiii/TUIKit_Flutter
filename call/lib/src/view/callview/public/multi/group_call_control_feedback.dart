@@ -38,5 +38,5 @@ String? groupControlStatusText(
             failure.key;
     return '$name：${groupControlOutcomeText(failure.value)}';
   }
-  return state.canManage ? null : '仅主持人可以管理其他成员';
+  return null;
 }

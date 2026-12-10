@@ -1,11 +1,10 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:app_ui/app_ui.dart' show AppNormalColorScheme;
+import 'package:app_ui/app_ui.dart' show AppDarkColorScheme, AppNormalColorScheme;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tencent_chat_uikit/src/conversation_list/rich_content_preview.dart';
 import 'package:tencent_chat_uikit/src/message_input/rich_content_draft.dart';
 import 'package:tencent_chat_uikit/src/message_input/mention/message_mentions.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_markdown_parser.dart';
@@ -92,7 +91,7 @@ void main() {
     }
   });
 
-  testWidgets('连续引用共享竖线，普通段落隔开的引用各自绘线', (tester) async {
+  testWidgets('连续引用共享底色和竖线，普通段落隔开的引用各自绘制', (tester) async {
     await tester.pumpWidget(const MaterialApp(
       home: Scaffold(
         body: RichContentMarkdown(
@@ -117,15 +116,16 @@ void main() {
         );
 
     final firstQuote = quoteOf('第一段引用');
+    expect((firstQuote.decoration as BoxDecoration).color,
+        const Color(0xFFF3F4F6));
     expect(quoteOf('第二段引用'), same(firstQuote));
     expect(quoteOf('第三段引用'), same(firstQuote));
     expect(quoteOf('独立引用'), isNot(same(firstQuote)));
     expect(find.text('> 代码原文', findRichText: true), findsOneWidget);
   });
 
-  testWidgets('富文本收发气泡的引用和列表对齐普通消息的左右留白', (tester) async {
+  testWidgets('富文本收发气泡沿用 uni-app 引用样式并保留列表对齐', (tester) async {
     const source = '普通段落\n\n> 引用内容\n\n9. 第一项\n10. 第二项\n\n- 无序项';
-    const colors = AppNormalColorScheme();
     final message = MessageInfo(
       messageType: MessageType.custom,
       messagePayload: CustomMessagePayload(
@@ -133,9 +133,18 @@ void main() {
             const RichContentMessage([RichTextBlock(source)]).toCustomData(),
       ),
     );
-    for (final isSelf in [false, true]) {
+    for (final (isSelf, brightness) in [
+      (false, Brightness.light),
+      (true, Brightness.light),
+      (false, Brightness.dark),
+      (true, Brightness.dark),
+    ]) {
+      final isDark = brightness == Brightness.dark;
+      final colors =
+          isDark ? const AppDarkColorScheme() : const AppNormalColorScheme();
       final plainBubbleKey = GlobalKey();
       await tester.pumpWidget(MaterialApp(
+        theme: ThemeData(brightness: brightness, extensions: [colors]),
         home: Scaffold(
           body: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -160,6 +169,7 @@ void main() {
           ),
         ),
       ));
+      await tester.pumpAndSettle();
 
       final quoteBox = find.ancestor(
         of: find.text('引用内容', findRichText: true),
@@ -170,11 +180,13 @@ void main() {
       );
       final quote = tester.widget<DecoratedBox>(quoteBox);
       final quoteDecoration = quote.decoration as BoxDecoration;
-      expect(quoteDecoration.color, isNull);
+      expect(quoteDecoration.color,
+          isDark ? const Color(0xFF1F1F1F) : const Color(0xFFF3F4F6));
       expect(quoteDecoration.border, isA<BorderDirectional>());
       final border = quoteDecoration.border! as BorderDirectional;
-      expect(border.start.width, greaterThan(0));
-      expect(border.start.color, colors.textTertiary);
+      expect(border.start.width, 3);
+      expect(border.start.color,
+          isDark ? const Color(0xFF3A3A3C) : const Color(0xFFE4E7ED));
       expect(border.top, BorderSide.none);
       expect(border.end, BorderSide.none);
       expect(border.bottom, BorderSide.none);
@@ -187,8 +199,15 @@ void main() {
       final richBody = tester.getRect(find.byType(RichContentBody));
       expect(richBubble.right - richBody.right, plainPadding.right);
       expect(tester.getTopLeft(quoteBox).dx - richBubble.left, plainPadding.left);
-      expect((quote.child as Padding).padding.resolve(TextDirection.ltr).right,
-          0);
+      expect((quote.child as Padding).padding,
+          const EdgeInsets.symmetric(horizontal: 12, vertical: 4));
+      final quoteText = tester.widget<RichText>(
+        find.descendant(of: quoteBox, matching: find.byType(RichText)),
+      );
+      final quoteSpan =
+          _textSpans(quoteText.text).singleWhere((span) => span.text == '引用内容');
+      expect(quoteSpan.style?.color,
+          isDark ? const Color(0xFFD1D5DB) : const Color(0xFF606266));
       for (final (marker, label) in [
         ('9.', '第一项'),
         ('10.', '第二项'),

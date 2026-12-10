@@ -235,7 +235,10 @@ void main() {
             .getSemantics(target)
             .getSemanticsData()
             .hasAction(SemanticsAction.tap),
-        isFalse);
+        isTrue);
+    command = null;
+    await tester.tap(target);
+    expect(command, ('peer', GroupControlDevice.microphone, false));
     semantics.dispose();
   });
 

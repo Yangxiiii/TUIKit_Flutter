@@ -54,7 +54,7 @@ class GroupCallResultReport {
   /// 本人对应的终态，不由页面关闭或本地振铃倒计时伪造。
   final GroupCallResultOutcome outcome;
 
-  /// 本人所有已加入区间累计秒数；主叫从首位被叫接通时开始。
+  /// 本人累计通话秒数；采用群聊重叠计时时只累计有其他成员同时在场的区间。
   final int durationSeconds;
 
   /// 结果生成时的UTC毫秒时间戳。
@@ -86,15 +86,20 @@ class GroupCallResultTracker {
     required GroupCallSession session,
     required String Function() accountId,
     DateTime Function()? now,
+    bool measureGroupOverlap = false,
   })  : _session = session,
         _accountId = accountId,
-        _now = now ?? DateTime.now {
+        _now = now ?? DateTime.now,
+        _measureGroupOverlap = measureGroupOverlap {
     _session.addListener(_refresh);
   }
 
   final GroupCallSession _session;
   final String Function() _accountId;
   final DateTime Function() _now;
+
+  /// Android 和 iOS 的真实群通话可依靠 SDK 接通及离场事件累计同场时长。
+  final bool _measureGroupOverlap;
 
   /// 仅保留当前账号最近一小时内可重入的场次，不跨账号携带个人资料。
   final Map<String, _Participation> _calls = {};
@@ -164,24 +169,33 @@ class GroupCallResultTracker {
     entry.attemptId ??= _session.attemptId;
     if (snapshot.inviterId.isNotEmpty) entry.callerId = snapshot.inviterId;
     final self = snapshot.members.where((m) => m.id == account).firstOrNull;
-    // 主叫自身waiting不表示接通；必须有SDK确认的首次通话建立。
+    final hasJoinedPeer = snapshot.members.any(
+      (member) =>
+          member.id != account && member.status == GroupCallMemberStatus.joined,
+    );
+    // 主叫自身 waiting 不表示接通；必须有 SDK 确认的首次通话建立。
     final joined = !snapshot.ended &&
         snapshot.hasConnected &&
         (self?.status == GroupCallMemberStatus.joined ||
             (self?.status == GroupCallMemberStatus.waiting &&
                 snapshot.inviterId == account &&
-                snapshot.members.any((m) =>
-                    m.id != account &&
-                    m.status == GroupCallMemberStatus.joined)));
-    if (joined) {
-      entry.join(now);
+                hasJoinedPeer));
+    if (joined) entry.joinedOnce = true;
+    // 最后一名对端离场后可能仍有待接邀请，独自留房的时间不计入群聊气泡。
+    final measureOverlap = _measureGroupOverlap && snapshot.groupId.isNotEmpty;
+    if (joined && (!measureOverlap || hasJoinedPeer)) {
+      entry.enteredAt ??= now;
     } else {
       entry.leave(now);
     }
   }
 
   /// 在session.end之后调用；使用真实SDK原因，不以UI挂断点击作为成功终态。
-  Future<void> onEnded(String callId, CallEndReason reason) async {
+  Future<void> onEnded(
+    String callId,
+    CallEndReason reason, {
+    Future<bool>? groupEndConfirmation,
+  }) async {
     _refresh();
     final snapshot = _session.value;
     final entry = _calls[callId];
@@ -206,8 +220,20 @@ class GroupCallResultTracker {
       ..add(callerId)
       ..remove('');
     if (ids.length < 2) return;
+    // 固定原场次的报告人和累计区间，避免等待服务端时混入重拨或重入后的状态。
+    final reporter = _account;
+    final handler = _handler;
+    final durationSeconds = entry.elapsed.inSeconds;
+    final attemptId = entry.attemptId;
+    final revision = ++entry.revision;
+    final completed = reason == CallEndReason.hangup ||
+        (entry.joinedOnce &&
+            reason == CallEndReason.endByServer &&
+            groupEndConfirmation != null &&
+            await groupEndConfirmation);
+    if (_accountId() != reporter || !identical(_handler, handler)) return;
     final outcome = entry.joinedOnce
-        ? (reason == CallEndReason.hangup
+        ? (completed
             ? GroupCallResultOutcome.completed
             : GroupCallResultOutcome.interrupted)
         : switch (reason) {
@@ -229,7 +255,7 @@ class GroupCallResultTracker {
       callerId: callerId,
       callerName: caller?.name ?? '',
       callerAvatarURL: caller?.avatarURL ?? '',
-      reporterId: _account,
+      reporterId: reporter,
       participantIds: ids.toList(),
       invitationResults: {for (final m in snapshot.members) m.id: m.status},
       joinedUserIds: {
@@ -238,12 +264,12 @@ class GroupCallResultTracker {
       },
       mediaType: snapshot.mediaType,
       outcome: outcome,
-      durationSeconds: entry.elapsed.inSeconds,
+      durationSeconds: durationSeconds,
       endedAtMs: now.millisecondsSinceEpoch,
-      revision: ++entry.revision,
-      attemptId: entry.attemptId,
+      revision: revision,
+      attemptId: attemptId,
     );
-    await _handler?.call(report);
+    await handler?.call(report);
   }
 
   /// 注销时清空个人区间及代次；不会替其他账号发布旧通话记录。
@@ -291,11 +317,6 @@ class _Participation {
 
   /// 同场本人已发布结果的次数，重入后的报告递增。
   int revision = 0;
-
-  void join(DateTime now) {
-    enteredAt ??= now;
-    joinedOnce = true;
-  }
 
   void leave(DateTime now) {
     final start = enteredAt;

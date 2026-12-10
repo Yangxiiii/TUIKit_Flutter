@@ -45,6 +45,97 @@ void main() {
     GlobalState.instance.groupControlController = null;
   });
 
+  group('退出仍有待接听成员的真实群通话', () {
+    late List<(String, String)> endRequests;
+    late Future<bool> Function() endOnServer;
+
+    setUp(() {
+      endRequests = [];
+      store.state.activeCall.value = FakeCallInfo(
+        callId: 'old-call',
+        chatGroupId: 'group',
+        mediaType: CallMediaType.audio,
+      );
+      store.state.selfInfo.value =
+          FakeParticipant('self', status: CallParticipantStatus.accept);
+      store.state.allParticipants.value = [
+        store.state.selfInfo.value,
+        FakeParticipant('waiting'),
+      ];
+      endOnServer = () async => false;
+      manager.onEndGroupCallIfLastConnected = (groupId, callId) {
+        endRequests.add((groupId, callId));
+        return endOnServer();
+      };
+    });
+
+    test('服务端结束后等待 SDK 清理原场次，免发重复挂断', () async {
+      endOnServer = () async {
+        scheduleMicrotask(() {
+          store.state.activeCall.value = FakeCallInfo();
+        });
+        return true;
+      };
+
+      expect(await manager.hangup(), isTrue);
+      expect(endRequests, [('group', 'old-call')]);
+      expect(store.hangups, 0);
+    });
+
+    test('群里仍有人接通时只退出本机', () async {
+      store.state.allParticipants.value = [
+        ...store.state.allParticipants.value,
+        FakeParticipant('connected', status: CallParticipantStatus.accept),
+      ];
+
+      expect(await manager.hangup(), isTrue);
+      expect(endRequests, isEmpty);
+      expect(store.hangups, 1);
+    });
+
+    test('临时多人通话与未接通阶段使用 SDK 挂断', () async {
+      store.state.activeCall.value = FakeCallInfo(
+        callId: 'temporary',
+        mediaType: CallMediaType.video,
+        inviteeIds: ['a', 'b'],
+      );
+      expect(await manager.hangup(), isTrue);
+
+      store.state.activeCall.value = FakeCallInfo(
+        callId: 'outgoing',
+        chatGroupId: 'group',
+        mediaType: CallMediaType.audio,
+      );
+      store.state.selfInfo.value = FakeParticipant('self');
+      expect(await manager.hangup(), isTrue);
+      expect(endRequests, isEmpty);
+      expect(store.hangups, 2);
+    });
+
+    test('服务端拒绝结束或旧网关不可用时仍可挂断', () async {
+      expect(await manager.hangup(), isTrue);
+      endOnServer = () async => throw StateError('测试环境旧网关');
+      expect(await manager.hangup(), isTrue);
+      expect(endRequests, [('group', 'old-call'), ('group', 'old-call')]);
+      expect(store.hangups, 2);
+    });
+
+    test('旧场次结束请求晚到时不挂断新场次', () async {
+      endOnServer = () async {
+        store.state.activeCall.value = FakeCallInfo(
+          callId: 'new-call',
+          chatGroupId: 'group',
+          mediaType: CallMediaType.video,
+        );
+        return false;
+      };
+
+      expect(await manager.hangup(), isFalse);
+      expect(store.state.activeCall.value.callId, 'new-call');
+      expect(store.hangups, 0);
+    });
+  });
+
   group('系统接听媒体权限', () {
     const channel = MethodChannel('atomic_x/permission');
     const callChannel = MethodChannel('tencent_calls_uikit');

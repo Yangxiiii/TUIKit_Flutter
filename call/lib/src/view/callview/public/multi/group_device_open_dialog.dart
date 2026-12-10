@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../../../../state/group_control_state.dart';
 
-/// 各平台共用主持人请求开麦或开摄像头的本人确认文案。
+/// 各平台共用通话成员请求开麦或开摄像头的本人确认文案。
 Widget buildGroupDeviceOpenDialog(
   BuildContext context,
   GroupControlDevice device,

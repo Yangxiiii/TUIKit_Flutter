@@ -13,6 +13,7 @@ enum GroupControlMessageKind {
   hello,
   sync,
   command,
+  memberRequest,
   ack,
   transfer,
   transferAck,
@@ -50,6 +51,7 @@ class GroupControlMessage {
     this.expiresAtMs,
     this.device,
     this.action,
+    this.memberUserId,
     this.allowed,
     this.status,
     this.deviceState,
@@ -100,6 +102,9 @@ class GroupControlMessage {
 
   /// 目标设备的操作，开启必须由本人确认。
   final GroupControlAction? action;
+
+  /// 单人操作请求的实际设备所属成员，消息本身投递给当前主持端。
+  final String? memberUserId;
 
   /// setAllowed 必填，true 只恢复权限，false 还会关闭正在采集的设备。
   final bool? allowed;
@@ -190,9 +195,25 @@ class GroupControlMessage {
         'sessions',
       }.any(payload.containsKey);
       final hasAction = const {'action', 'allowed'}.any(payload.containsKey);
-      final hasStatus = const {'status', 'deviceState'}.any(payload.containsKey);
+      final hasStatus =
+          const {'status', 'deviceState'}.any(payload.containsKey);
       final hasExpiry = (message.expiresAtMs ?? 0) > 0;
+      if (message.kind != GroupControlMessageKind.memberRequest &&
+          payload.containsKey('memberUserId')) {
+        return null;
+      }
+      final member = message.memberUserId;
       final valid = switch (message.kind) {
+        GroupControlMessageKind.memberRequest => !hasPolicy &&
+            !hasStatus &&
+            hasExpiry &&
+            message.device != null &&
+            !payload.containsKey('allowed') &&
+            (message.action == GroupControlAction.close ||
+                message.action == GroupControlAction.requestOpen) &&
+            member != null &&
+            member.isNotEmpty &&
+            member == member.trim(),
         GroupControlMessageKind.command => !hasPolicy &&
             !hasStatus &&
             hasExpiry &&

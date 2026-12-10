@@ -117,8 +117,7 @@ class GroupCallManagementFlow {
 
   /// 打开的成员表只属于原场次，旧表不显示新来电成员也不能下发设备命令。
   Future<void> open() =>
-      _guard.singleFlight<void>(('call.group.members', _sessionKey),
-          () async {
+      _guard.singleFlight<void>(('call.group.members', _sessionKey), () async {
         final initialMembers = readMembers();
         await showModalBottomSheet<void>(
           context: context,
@@ -157,12 +156,11 @@ class GroupCallManagementFlow {
     setDevice(_selfId, device, !on);
   }
 
-  /// 本人按当前设备权限操作，开麦默认允许；远端操作仍需主持权限和真实回执。
+  /// 本人按当前设备权限操作，开麦默认允许；远端操作须同场接通并等待真实回执。
   Future<void> setDevice(
           String userId, GroupControlDevice device, bool enabled) =>
       _guard.singleFlight<void>(
-          ('call.group.device', _sessionKey, userId, device),
-          () async {
+          ('call.group.device', _sessionKey, userId, device), () async {
         if (!_current) return;
         final state = _state;
         final controller = _readController();
@@ -182,7 +180,7 @@ class GroupCallManagementFlow {
                 (device == GroupControlDevice.microphone
                     ? state.canOpenMicrophone
                     : state.canOpenCamera)
-            : state.canManage;
+            : state.policyKnown;
         if (!permitted ||
             !readMembers()
                 .any((member) => member.id == userId && member.joined)) {
@@ -207,8 +205,8 @@ class GroupCallManagementFlow {
       });
 
   /// 解除全员静音由控制器恢复策略，成员自行决定何时开麦。
-  Future<void> unmuteAll() =>
-      _guard.singleFlight<void>(('call.group.unmuteAll', _sessionKey), () async {
+  Future<void> unmuteAll() => _guard
+          .singleFlight<void>(('call.group.unmuteAll', _sessionKey), () async {
         final state = _state;
         final controller = _readController();
         if (state == null ||

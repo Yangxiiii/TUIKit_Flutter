@@ -94,6 +94,44 @@ void main() {
     await network.dispose();
   });
 
+  test('普通成员可关闭主持和另一成员的设备，开启等待目标确认', () async {
+    await joinAll();
+    final member = controls['a']!;
+    expect(member.value.canManage, isFalse);
+    expect(
+      (await member.setMemberDevice(
+        'host',
+        GroupControlDevice.microphone,
+        false,
+      )).success,
+      isTrue,
+    );
+    expect(media['host']!.microphoneOn, isFalse);
+    expect(
+      (await member.setMemberDevice(
+        'b',
+        GroupControlDevice.camera,
+        false,
+      )).success,
+      isTrue,
+    );
+    expect(media['b']!.cameraOn, isFalse);
+
+    final consent = Completer<bool>();
+    confirmations['b'] = (_) => consent.future;
+    final opening = member.setMemberDevice(
+      'b',
+      GroupControlDevice.camera,
+      true,
+    );
+    await flush();
+    expect(media['b']!.cameraOn, isFalse);
+    consent.complete(true);
+    expect((await opening).success, isTrue);
+    expect(media['b']!.cameraOn, isTrue);
+    expect((await member.muteAll()).success, isFalse);
+  });
+
   for (final video in [true, false]) {
     test('主叫入会时${video ? '视频默认开' : '语音默认关'}相机，不等待麦克风', () async {
       final host = create('host', video: video);
