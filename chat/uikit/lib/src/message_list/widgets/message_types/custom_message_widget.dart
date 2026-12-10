@@ -78,6 +78,29 @@ class CustomMessageWidget extends StatelessWidget {
     this.fileReactionBar,
   });
 
+  /// 普通自定义气泡和图文混排的宽度上限，单位为逻辑像素。
+  static double bubbleMaxWidth(double rowWidth) => rowWidth * 0.7;
+
+  /// 图文只有一个普通文件时不套图文气泡，引用外框沿用文件卡宽度。
+  double get quotedBubbleMaxWidth {
+    final payload = message.messagePayload;
+    final content = switch (payload) {
+      PendingRichContentMessage() => payload.draft.localPreview,
+      CustomMessagePayload(:final customData) =>
+        RichContentMessage.tryParse(customData),
+      _ => null,
+    };
+    return _isOnlyFile(content)
+        ? ChatFileCard.widthFor(maxWidth)
+        : bubbleMaxWidth(maxWidth);
+  }
+
+  static bool _isOnlyFile(RichContentMessage? content) =>
+      switch (content?.blocks.singleOrNull) {
+        RichFileBlock(:final mimeType) => !mimeType.startsWith('video/'),
+        _ => false,
+      };
+
   @override
   Widget build(BuildContext context) {
     final notice = ConversationNotice.fromMessage(message);
@@ -301,10 +324,7 @@ class CustomMessageWidget extends StatelessWidget {
         ? FontScheme.caption1Regular.copyWith(color: foreground)
         : TextStyle(fontSize: 14, height: 20 / 14, color: foreground);
     // 只有一个普通文件时由卡片自己形成气泡，混排时继续用图文容器保持正文顺序。
-    final onlyFile = switch (content.blocks.singleOrNull) {
-      RichFileBlock(:final mimeType) => !mimeType.startsWith('video/'),
-      _ => false,
-    };
+    final onlyFile = _isOnlyFile(content);
     final wrapInBubble = detail == null && !onlyFile;
     final selectionOnly =
         messageListStore == null && onTextSelectionMenu != null;
@@ -317,7 +337,7 @@ class CustomMessageWidget extends StatelessWidget {
       onLongPress: onLongPress,
       child: Container(
         constraints: BoxConstraints(
-          maxWidth: wrapInBubble ? maxWidth * 0.7 : maxWidth,
+          maxWidth: wrapInBubble ? bubbleMaxWidth(maxWidth) : maxWidth,
         ),
         // 有文字的图文气泡对齐普通文字的横向留白，纯媒体沿用自身尺寸。
         padding: wrapInBubble
@@ -339,7 +359,7 @@ class CustomMessageWidget extends StatelessWidget {
           maxMediaWidth: onlyFile
               ? maxWidth
               : detail == null
-                  ? maxWidth * 0.7 - 24
+                  ? bubbleMaxWidth(maxWidth) - 24
                   : (maxWidth < 208 ? maxWidth : 208),
           message: message,
           conversationMedia: conversationMedia,
@@ -361,7 +381,7 @@ class CustomMessageWidget extends StatelessWidget {
   ) {
     return Container(
       constraints: BoxConstraints(
-        maxWidth: maxWidth * 0.7,
+        maxWidth: bubbleMaxWidth(maxWidth),
       ),
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
       decoration: BoxDecoration(

@@ -198,27 +198,52 @@ void main() {
     });
   }
 
-  testWidgets('单聊己方语音回执位于气泡右侧', (tester) async {
-    await tester.pumpWidget(_host(MessageItem(
-      message: MessageInfo(
-        msgID: 'outgoing-voice',
-        conversationType: ConversationType.c2c,
-        messageType: MessageType.audio,
-        messagePayload: AudioMessagePayload(audioDuration: 2),
-        isSentBySelf: true,
-        status: MessageStatus.sendSuccess,
-        needReadReceipt: true,
-        readReceiptInfo: MessageReceipt(isPeerRead: true),
-      ),
-      conversationID: 'c2c_peer',
-      messageListStore: null,
-      isHighlighted: false,
-      config: const ChatMessageListConfig(enableReadReceipt: true),
-    )));
+  testWidgets('单聊语音从未读变为已读时回执都在左下角，发送提示保留在右侧', (tester) async {
+    final message = _voice(2)
+      ..isSentBySelf = true
+      ..needReadReceipt = true;
+    Future<void> show() => tester.pumpWidget(_host(MessageItem(
+          message: message,
+          conversationID: 'c2c_peer',
+          messageListStore: null,
+          isHighlighted: false,
+          config: const ChatMessageListConfig(enableReadReceipt: true),
+        )));
+    final bubble = find.byType(SoundMessageWidget);
+    final read = find.byIcon(AppIcons.read);
+    final unread = find.byIcon(AppIcons.unread);
+
+    for (final isRead in [false, true]) {
+      message.readReceiptInfo = MessageReceipt(isPeerRead: isRead);
+      await show();
+      final indicator = isRead ? read : unread;
+      final receipt = tester.getRect(indicator);
+      expect(
+          tester.widget<Icon>(indicator).semanticLabel, isRead ? '已读' : '未读');
+      expect(receipt.right, lessThan(tester.getRect(bubble).left));
+      expect(receipt.bottom, closeTo(tester.getRect(bubble).bottom, 0.01));
+      expect(isRead ? unread : read, findsNothing);
+    }
+
+    message
+      ..needReadReceipt = false
+      ..readReceiptInfo = null;
+    await show();
+    expect(read, findsNothing);
+    expect(unread, findsNothing);
+
+    // 发送进度和失败提示不属于阅读回执，仍留在气泡与头像之间。
+    message.status = MessageStatus.sending;
+    await show();
+    expect(tester.getRect(find.byType(CircularProgressIndicator)).left,
+        greaterThan(tester.getRect(bubble).right));
+    message.status = MessageStatus.sendFail;
+    await show();
+    final retry = find.bySemanticsIdentifier('tim.message.retry.voice');
     expect(
-      tester.getTopLeft(find.byIcon(AppIcons.read)).dx,
-      greaterThan(tester.getTopRight(find.byType(SoundMessageWidget)).dx),
-    );
+        tester.getRect(retry).left, greaterThan(tester.getRect(bubble).right));
+    expect(read, findsNothing);
+    expect(unread, findsNothing);
   });
 
   testWidgets('群聊己方语音回执位于气泡左下角', (tester) async {

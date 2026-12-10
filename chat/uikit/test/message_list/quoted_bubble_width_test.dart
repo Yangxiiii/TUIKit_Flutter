@@ -1,0 +1,148 @@
+import 'package:app_ui/app_ui.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
+import 'package:tencent_chat_uikit/src/message_list/widgets/quote_message_preview.dart';
+import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
+
+void main() {
+  for (final (platform, isGroup, screenWidth, textScale) in [
+    (TargetPlatform.android, false, 390.0, 1.0),
+    (TargetPlatform.iOS, true, 390.0, 1.0),
+    (TargetPlatform.ohos, true, 320.0, 1.6),
+    (TargetPlatform.ohos, false, 600.0, 1.0),
+  ]) {
+    for (final isSelf in [false, true]) {
+      testWidgets('引用气泡沿用普通宽度（${platform.name}，宽=$screenWidth，发送=$isSelf）',
+          (tester) async {
+        tester.view.physicalSize = Size(screenWidth, 1000);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+
+        final longText = List.filled(50, '内容用于核对气泡的最大宽度').join(' ');
+        final quote = MessageQuoteInfo(
+          msgID: 'source',
+          status: MessageStatus.sendSuccess,
+          messageType: MessageType.text,
+          messagePayload: TextMessagePayload(text: longText),
+        );
+        final taps = <String>[];
+        const config = ChatMessageListConfig(
+          isShowLeftAvatar: true,
+          isShowRightAvatar: true,
+          enableReadReceipt: true,
+        );
+
+        TextMessagePayload text(String value) =>
+            TextMessagePayload(text: value);
+        CustomMessagePayload rich(RichContentBlock block) =>
+            CustomMessagePayload(
+                customData: RichContentMessage([block]).toCustomData());
+        final file = FileMessagePayload(fileName: '布局测试.pdf', fileSize: 128);
+        final richFile = rich(const RichFileBlock(
+            'https://files.test/layout.pdf',
+            '布局测试.pdf',
+            128,
+            'application/pdf'));
+        MessageItem row(String id, MessagePayload payload,
+                {MessageQuoteInfo? compact, bool legacy = false}) =>
+            MessageItem(
+              message: MessageInfo(
+                msgID: id,
+                isSentBySelf: isSelf,
+                from: MessageSenderInfo(userID: isSelf ? 'me' : 'peer'),
+                conversationType:
+                    isGroup ? ConversationType.group : ConversationType.c2c,
+                messageType: switch (payload) {
+                  FileMessagePayload() => MessageType.file,
+                  CustomMessagePayload() => MessageType.custom,
+                  _ => MessageType.text,
+                },
+                messagePayload: payload,
+                status: MessageStatus.sendSuccess,
+                needReadReceipt: true,
+                readReceiptInfo: MessageReceipt(isPeerRead: true, readCount: 1),
+                quoteInfo: legacy ? quote : null,
+              ),
+              conversationID: isGroup ? 'group_team' : 'c2c_peer',
+              isGroup: isGroup,
+              config: config,
+              maxWidth: screenWidth - 32,
+              horizontalPadding: 16,
+              messageListStore: null,
+              isHighlighted: false,
+              replyQuote: compact,
+              onQuotePreviewTap: (message) => taps.add(message.msgID),
+            );
+
+        await tester.pumpWidget(MaterialApp(
+          theme: AppThemeFactory.create(
+                  const AppNormalColorScheme(), Brightness.light)
+              .copyWith(platform: platform),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: TextScaler.linear(textScale)),
+            child: child!,
+          ),
+          home: Scaffold(
+              body: SingleChildScrollView(
+                  child: Column(children: [
+            row('plain', text(longText.substring(0, 90))),
+            row('compact', text('好'), compact: quote),
+            row('short', text('好'),
+                compact: MessageQuoteInfo(
+                  msgID: 'short-source',
+                  status: MessageStatus.sendSuccess,
+                  messagePayload: TextMessagePayload(text: '短'),
+                )),
+            row('legacy', text('好'), legacy: true),
+            row('plain-rich', rich(RichTextBlock(longText.substring(0, 90)))),
+            row('quoted-rich', rich(const RichTextBlock('好')), compact: quote),
+            row('plain-file', file),
+            row('quoted-file', file, compact: quote),
+            row('plain-rich-file', richFile),
+            row('quoted-rich-file', richFile, compact: quote),
+          ]))),
+        ));
+        await tester.pumpAndSettle();
+
+        Finder bubble(String id) =>
+            find.bySemanticsIdentifier('tim.chat.message.$id');
+        for (final (id, plain) in [
+          ('compact', 'plain'),
+          ('legacy', 'plain'),
+          ('quoted-rich', 'plain-rich'),
+          ('quoted-file', 'plain-file'),
+          ('quoted-rich-file', 'plain-rich-file'),
+        ]) {
+          final rect = tester.getRect(bubble(id));
+          final reference = tester.getRect(bubble(plain));
+          expect(rect.width, lessThanOrEqualTo(reference.width + .01),
+              reason: '$id 实际 ${rect.width}，普通气泡 ${reference.width}');
+          expect(isSelf ? rect.right : rect.left,
+              closeTo(isSelf ? reference.right : reference.left, .01));
+        }
+        expect(tester.getSize(bubble('short')).width,
+            lessThan(tester.getSize(bubble('compact')).width));
+
+        final summary = find.bySemanticsIdentifier('tim.reply.quote.compact');
+        expect(summary, findsOneWidget);
+        final summaryTextFinder = find.descendant(
+            of: summary,
+            matching: find.byWidgetPredicate((widget) =>
+                widget is ExtendedText && widget.data == longText));
+        final summaryText = tester.widget<ExtendedText>(summaryTextFinder);
+        expect(summaryText.maxLines, 1);
+        expect(summaryText.overflow, TextOverflow.ellipsis);
+        await tester.ensureVisible(summaryTextFinder);
+        await tester.tap(summaryTextFinder);
+        final legacyPreview = find.descendant(
+            of: bubble('legacy'), matching: find.byType(QuoteMessagePreview));
+        await tester.ensureVisible(legacyPreview);
+        await tester.tap(legacyPreview);
+        expect(taps, ['compact', 'legacy']);
+        expect(tester.takeException(), isNull);
+      });
+    }
+  }
+}

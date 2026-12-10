@@ -57,6 +57,9 @@ class TextMessageWidget extends StatefulWidget {
   /// 合并消息详情中关闭原会话的回执操作。
   final bool isInMergedDetailView;
 
+  /// 文字正文和引用外框共用的上限，取消息项可用逻辑宽度的九成。
+  static double bubbleMaxWidth(double rowWidth) => rowWidth * 0.9;
+
   const TextMessageWidget({
     super.key,
     required this.message,
@@ -161,7 +164,7 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
     final content = Container(
       key: widget.bubbleKey,
       constraints: BoxConstraints(
-        maxWidth: widget.maxWidth * 0.9,
+        maxWidth: TextMessageWidget.bubbleMaxWidth(widget.maxWidth),
       ),
       // 链接变体使用 10 像素内边距，普通文本保留原有行距和边距。
       padding: links.isNotEmpty

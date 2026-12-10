@@ -840,7 +840,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
     );
   }
 
-  /// 状态标记与主气泡底边对齐，群聊语音回执沿用普通消息的左下角布局。
+  /// 语音阅读回执沿用普通消息的左下角布局，和发送状态分开定位。
   Widget _buildRightBubbleRow(
     BuildContext context,
     Widget bubble, {
@@ -850,11 +850,10 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
     required double statusGap,
     required bool isSelf,
   }) {
-    // 单聊语音、通话记录和群聊语音的发送提示沿用右侧布局。
+    // 语音只有发送进度和失败提示留在右侧，通话记录沿用原有位置。
     final trailing = isSelf &&
         (receipt != null || status != null) &&
-        ((message.messageType == MessageType.audio &&
-                (!isGroup || status != null)) ||
+        ((message.messageType == MessageType.audio && status != null) ||
             (message.messageType == MessageType.custom &&
                 CallingMessageDataProvider(message, context).isCallingSignal));
     final body = Flexible(child: bubble);
@@ -863,6 +862,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
       mainAxisAlignment: MainAxisAlignment.end,
       crossAxisAlignment: CrossAxisAlignment.end,
       children: [
+        // 正文前后共用气泡底边，回执更新不会改变语音正文的尺寸。
         if (trailing) body,
         if (mediaStatus != null) mediaStatus,
         if (mediaStatus == null && receipt != null) ...[
@@ -900,9 +900,8 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
         isSelf: true,
         beforeBubble: true);
 
-    // 普通消息按对侧头像对齐，独立卡片和回复可以使用这段留白。
-    final needLeftSpacer =
-        !standaloneCard && _showsLeftAvatar && replyQuote == null;
+    // 回复和普通消息共用对侧留白，仅独立卡片可使用这段宽度。
+    final needLeftSpacer = !standaloneCard && _showsLeftAvatar;
     final leftSpacerWidth =
         needLeftSpacer ? AvatarSize.s.value + config.avatarSpacing : 0.0;
 
@@ -992,8 +991,8 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
           ],
         ),
       ),
-      // 对方普通消息按己方头像对齐，独立卡片和回复可以使用这段留白。
-      if (!standaloneCard && _showsRightAvatar && replyQuote == null)
+      // 收到的回复也保留对侧留白，长引用不能越过普通气泡的边界。
+      if (!standaloneCard && _showsRightAvatar)
         SizedBox(width: AvatarSize.s.value + config.avatarSpacing),
     ];
   }

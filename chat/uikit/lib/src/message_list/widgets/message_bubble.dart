@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'package:app_core/app_core.dart';
 import '../../audio_player/audio_player_platform.dart';
 import '../utils/voice_message_media.dart';
@@ -693,6 +694,11 @@ class _MessageBubbleState extends State<MessageBubble> {
         messageWidget = _buildUnsupportedMessage(context);
     }
 
+    // 引用摘要和回应都服从正文类型的宽度上限，不能把外层气泡撑宽。
+    final quoteWidth = quoteInfo == null
+        ? null
+        : _quotedBubbleMaxWidth(messageWidget, isFile: isFile);
+
     // 公告、宿主卡片和手机号通知可走本地路由，依赖 SDK 的正文操作在联网后恢复。
     if (widget.messageListStore == null &&
         announcement == null &&
@@ -728,10 +734,7 @@ class _MessageBubbleState extends State<MessageBubble> {
     }
 
     // 引用与正文共享气泡背景，Web 回复使用单行快照，定位仍交给原列表。
-    if (quoteInfo != null) {
-      // Web 引用使用消息行在头像和回执之外的可用宽度。
-      final quoteWidth =
-          widget.replyQuote == null ? _getBubbleMaxWidth() : widget.maxWidth;
+    if (quoteInfo != null && quoteWidth != null) {
       final quotePreview = QuoteMessagePreview(
         groupId: widget.message.conversationType == ConversationType.group
             ? widget.message.to
@@ -1716,6 +1719,23 @@ class _MessageBubbleState extends State<MessageBubble> {
     } else {
       return colorsTheme.bgColorBubbleReciprocal;
     }
+  }
+
+  /// 取正常正文的上限，并保留旧版多行引用原有的更窄限制。
+  double _quotedBubbleMaxWidth(Widget body, {required bool isFile}) {
+    final rowWidth = widget.maxWidth;
+    final bodyMaxWidth = switch (body) {
+      TextMessageWidget() ||
+      CallMessageWidget() =>
+        TextMessageWidget.bubbleMaxWidth(rowWidth),
+      FileMessageWidget() => ChatFileCard.widthFor(rowWidth),
+      CustomMessageWidget() when isFile => ChatFileCard.widthFor(rowWidth),
+      final CustomMessageWidget custom => custom.quotedBubbleMaxWidth,
+      _ => rowWidth,
+    };
+    return widget.replyQuote == null
+        ? math.min(_getBubbleMaxWidth(), bodyMaxWidth)
+        : bodyMaxWidth;
   }
 
   double _getBubbleMaxWidth() {
