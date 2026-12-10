@@ -3244,6 +3244,111 @@ void main() {
     });
   }
 
+  for (final mode in ['跨页点击和重试', '手动上翻', '未读都在首屏', '搜索定位优先']) {
+    testWidgets('单聊右上未读和分割线（$mode）', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final original = TencentImSDKPlugin.v2TIMManager;
+      final sdk = _Sdk('/layout');
+      TencentImSDKPlugin.v2TIMManager = sdk;
+      addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+      MessageList.clearViewportSnapshots();
+      addTearDown(MessageList.clearViewportSnapshots);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      addTearDown(tester.view.reset);
+
+      // 单聊历史可能没有可用序号，手动上翻按消息 ID 替代序号确定入场边界。
+      final scrollManually = mode == '手动上翻';
+      String id(int number) => 'direct-entry-$number${scrollManually ? 'x' : ''}';
+      // 第 10 条是首条新消息，夹入本人发送和本机隐藏消息，不能计入 29 条普通未读。
+      sdk.messages
+        ..limitHistoryPages = true
+        ..chronologicalHistory = List.generate(40, (index) {
+          final number = index + 1;
+          return _Message(
+            id(number),
+            isSelfOverride: number == 18,
+            timestampOverride: 1796890000 + number,
+          );
+        });
+      final fitsOnScreen = mode == '未读都在首屏';
+      final fromSearch = mode == '搜索定位优先';
+      final history = sdk.messages.chronologicalHistory!;
+      await tester.pumpWidget(MaterialApp(
+        home: ProviderScope(
+          child: ChatPage(
+            conversation: ConversationInfo(
+              conversationID: 'c2c_history_visual',
+              type: ConversationType.c2c,
+              unreadCount: fitsOnScreen ? 2 : 29,
+            ),
+            message: fromSearch ? ChatUtil.convertToUIMessage(history[5]) : null,
+            messageListConfig: ChatMessageListConfig(
+              hiddenMessageIDs: {id(12)},
+            ),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      final unread = find.bySemanticsIdentifier('tim.chat.jumpToUnread');
+      final divider = find.text('以下为新消息');
+      expect(divider.hitTestable(), findsNothing);
+      if (fitsOnScreen || fromSearch) {
+        expect(unread, findsNothing);
+        if (fromSearch) {
+          expect(find.text(id(6)).hitTestable(), findsOneWidget);
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+        return;
+      }
+      expect(unread, findsOneWidget);
+      if (scrollManually) {
+        for (var step = 0; step < 10 && unread.evaluate().isNotEmpty; step++) {
+          await tester.drag(
+              find.byType(ScrollablePositionedList), const Offset(0, 325));
+          await tester.pumpAndSettle();
+        }
+      } else {
+        // 补页失败不消费提醒，重试仍沿单聊历史定位同一个分界。
+        sdk.messages.olderHistoryGate = Completer()
+          ..complete(V2TimValueCallback<List<V2TimMessage>>(
+              code: 1, desc: 'retry'));
+        await tester.tap(unread);
+        await tester.pumpAndSettle();
+        expect(unread, findsOneWidget);
+        expect(divider.hitTestable(), findsNothing);
+        sdk.messages.olderHistoryGate = null;
+        await tester.tap(unread);
+        await tester.pumpAndSettle();
+      }
+      expect(unread, findsNothing);
+      expect(divider.hitTestable(), findsOneWidget);
+      expect(tester.getTopLeft(divider).dy,
+          greaterThan(tester.getBottomLeft(find.text(id(9))).dy));
+      expect(tester.getBottomLeft(divider).dy,
+          lessThan(tester.getTopLeft(find.text(id(10))).dy));
+      expect(sdk.messages.historyCursors.whereType<String>(), isNotEmpty);
+      // 切到另一单聊不能沿用本会话的未读数、分界或跳转状态。
+      sdk.messages.chronologicalHistory = [_Message('first'), _Message('second')];
+      await tester.pumpWidget(MaterialApp(
+        home: ProviderScope(
+          child: ChatPage(
+            conversation: ConversationInfo(
+              conversationID: 'c2c_visual',
+              type: ConversationType.c2c,
+              unreadCount: 0,
+            ),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(unread, findsNothing);
+      expect(divider, findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   for (final (hasSequence, sequenceGap) in [
     (true, false),
     (false, false),
