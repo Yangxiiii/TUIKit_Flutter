@@ -38,17 +38,19 @@ List<GroupCallMember> projectGroupCallMembers({
             : previous?.name.isNotEmpty == true
             ? previous!.name
             : id);
-    var status = previous == null
-        ? GroupCallMemberStatus.waiting
-        : GroupCallMemberStatus.values.byName(previous.status.name);
     // 主叫本人已在本地准备画面，这不等同于对方接通，也不启动通话时长。
-    if (!ended &&
+    final sdkAccepted =
+        !ended &&
         (current?.status == CallParticipantStatus.accept ||
             (id == self.id &&
                 call.inviterId == self.id &&
-                self.status != CallParticipantStatus.none))) {
-      status = GroupCallMemberStatus.joined;
-    } else if (snapshot?.canRetry == true &&
+                self.status != CallParticipantStatus.none));
+    var status = GroupCallMemberStatus.values.byName(
+      session
+          .resolveGroupCallMemberStatus(previous, sdkAccepted: sdkAccepted)
+          .name,
+    );
+    if (snapshot?.canRetry == true &&
         id == snapshot?.inviterId &&
         status == GroupCallMemberStatus.waiting) {
       // 全员未接时主叫可能仍是等待态；只修正卡片展示，保留实际接通记录。

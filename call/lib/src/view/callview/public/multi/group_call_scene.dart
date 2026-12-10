@@ -62,12 +62,13 @@ class GroupCallScene extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // 呼叫和接通期间只画呼叫中、已加入的成员；结束态需要完整名单展示结果。
+    // 通话主画面只显示已加入成员，待接来电和结束结果仍使用各自的邀请名单。
     final visibleMembers = ended
         ? members
         : members
             .where((member) =>
-                member.joined || member.status == GroupCallMemberStatus.waiting)
+                member.joined ||
+                (incoming && member.status == GroupCallMemberStatus.waiting))
             .toList(growable: false);
     final inviter =
         visibleMembers.where((member) => member.id == inviterId).firstOrNull;
@@ -105,6 +106,7 @@ class GroupCallScene extends StatelessWidget {
                         child: GroupCallMedia(
                             initialFocusedId: initialFocusedId,
                             members: visibleMembers,
+                            ended: ended,
                             videoBuilder: videoBuilder,
                             // 任职资料仅供当前通话中其他成员的大画面使用。
                             showOrganizationFor:

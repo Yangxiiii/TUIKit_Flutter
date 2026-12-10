@@ -61,7 +61,7 @@ HarmonyGroupCall? decodeHarmonyGroup(
   );
 }
 
-/// 将同一份鸿蒙成员快照投影到宫格和管理列表。
+/// 将鸿蒙成员快照投影到通话画面和管理列表；主叫等待时允许画面显示本机预览。
 List<GroupCallMember> projectHarmonyGroupMembers(
   BuildContext context,
   HarmonyGroupCall group, {
@@ -69,6 +69,7 @@ List<GroupCallMember> projectHarmonyGroupMembers(
   required String inviterOrganization,
   required bool incoming,
   required bool unanswered,
+  String? localPreviewId,
 }) => [
   for (final member in group.members)
     GroupCallMember(
@@ -86,11 +87,14 @@ List<GroupCallMember> projectHarmonyGroupMembers(
       // 终态只展示头像和邀请结果；主叫没有待处理的邀请。
       status: unanswered
           ? member.id == group.inviterId
-              ? GroupCallMemberStatus.unansweredCaller
-              : GroupCallMemberStatus.noResponse
-          : member.joined
-              ? GroupCallMemberStatus.joined
-              : GroupCallMemberStatus.waiting,
+                ? GroupCallMemberStatus.unansweredCaller
+                : GroupCallMemberStatus.noResponse
+          : member.joined ||
+                (!incoming &&
+                    member.id == localPreviewId &&
+                    member.id == group.inviterId)
+          ? GroupCallMemberStatus.joined
+          : GroupCallMemberStatus.waiting,
       microphoneOn: member.microphone,
       cameraOn: member.camera,
       volume: member.volume,
@@ -213,6 +217,7 @@ class _HarmonyGroupCallViewState extends State<HarmonyGroupCallView> {
       inviterOrganization: widget.inviterOrganization,
       incoming: widget.incoming,
       unanswered: widget.unanswered,
+      localPreviewId: widget.selfId,
     );
     // 视频布局和设备按钮沿用共享组件，鸿蒙动作走原生场次通道。
     return GroupCallScene(
@@ -237,14 +242,14 @@ class _HarmonyGroupCallViewState extends State<HarmonyGroupCallView> {
       ended: widget.unanswered,
       onManage: widget.onManage,
       video: widget.video,
-      // 视频场次保留预置画面；语音场次只在已接通成员实际开镜头后挂载画面。
+      // 仅按原生已入会状态挂载纹理，本机等待预览只使用头像。
       videoBuilder: (id) =>
           !widget.unanswered &&
-              members.any(
+              widget.group.members.any(
                 (member) =>
                     member.id == id &&
                     member.joined &&
-                    (widget.video || member.cameraOn),
+                    (widget.video || member.camera),
               )
           ? widget.videoBuilder(id)
           : const SizedBox.shrink(),

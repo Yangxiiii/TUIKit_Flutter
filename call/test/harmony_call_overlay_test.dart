@@ -433,6 +433,9 @@ void main() {
       snapshot['chatGroup'] = scenario.chatGroup;
       snapshot['video'] = scenario.video;
       snapshot['accepted'] = scenario.accepted;
+      snapshot['members'] = [
+        for (final member in members) {...member, 'joined': scenario.accepted},
+      ];
       await tester.pump(const Duration(milliseconds: 300));
       await tester.pump();
       expect(tester.takeException(), isNull);
@@ -446,6 +449,15 @@ void main() {
       expect(firstSubtitle, findsNothing);
       expect(secondSubtitle, findsNothing);
       expect(selfSubtitle, findsNothing);
+
+      if (!scenario.accepted) {
+        expect(
+          find.bySemanticsIdentifier('call.group.member.self'),
+          findsOneWidget,
+        );
+        expect(find.bySemanticsIdentifier('call.group.member.a'), findsNothing);
+        continue;
+      }
 
       await tester.tap(find.bySemanticsIdentifier('call.group.member.a'));
       await tester.pump();
@@ -512,12 +524,18 @@ void main() {
       return snapshot;
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-    await tester.pumpWidget(MaterialApp(
-      builder: (_, child) => HarmonyCallOverlay(child: child!),
-      home: const Scaffold(body: Text('聊天页')),
-    ));
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (_, child) => HarmonyCallOverlay(child: child!),
+        home: const Scaffold(body: Text('聊天页')),
+      ),
+    );
     await tester.pump();
-    expect(find.byType(GroupCallDots), findsWidgets);
+    expect(
+      find.bySemanticsIdentifier('call.group.member.self'),
+      findsOneWidget,
+    );
+    expect(find.bySemanticsIdentifier('call.group.member.peer'), findsNothing);
 
     // 原生 SDK 已释放通话，平台快照只保留同一场次的只读结果。
     snapshot = {...snapshot!, 'unanswered': true};
@@ -796,7 +814,7 @@ void main() {
     expect(incoming.multi, isTrue);
     expect(incoming.userId, 'inviter');
 
-    // 等待成员的动效持续播放，只推进有限帧。
+    // 推进一轮通话快照读取。
     Future<void> renderGroupFrame() async {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
@@ -815,23 +833,31 @@ void main() {
     expect(find.byType(CallScene), findsNothing);
     expect(find.text('群通话'), findsOneWidget);
     final waiting = find.bySemanticsIdentifier('call.group.member.waiting');
-    final gridSize = tester.getSize(waiting);
+    final joined = find.bySemanticsIdentifier('call.group.member.joined');
+    final gridSize = tester.getSize(joined);
+    expect(waiting, findsNothing);
     expect(creating, 3);
 
-    // 等待成员切到大画面只放大头像，不新增原生纹理，也不发送通话操作。
-    await tester.tap(waiting);
+    // 放大已加入成员时继续使用同一个鸿蒙纹理。
+    await tester.tap(joined);
     await renderGroupFrame();
-    expect(tester.getSize(waiting).width, greaterThan(gridSize.width));
+    expect(tester.getSize(joined).width, greaterThan(gridSize.width));
     expect(creating, 3);
     expect(actions, ['accept']);
-    await tester.tap(waiting);
-    await renderGroupFrame();
-    expect(tester.getSize(waiting), gridSize);
 
-    // 宫格聚焦继续使用同一个鸿蒙纹理，不为同一成员重复订阅。
-    await tester.tap(find.bySemanticsIdentifier('call.group.member.joined'));
+    // 原生名单移除被放大的成员后恢复双人分屏。
+    snapshot['members'] = [inviter, self, member('waiting', joined: false)];
     await renderGroupFrame();
-    expect(creating, 3);
+    expect(joined, findsNothing);
+    expect(waiting, findsNothing);
+    expect(
+      find.bySemanticsIdentifier(RegExp(r'^call.group.thumbnail\.')),
+      findsNothing,
+    );
+    expect(
+      find.bySemanticsIdentifier(RegExp(r'^call.group.member\.')),
+      findsNWidgets(2),
+    );
     await tester.tap(find.bySemanticsIdentifier('call.group.microphone'));
     await renderGroupFrame();
     expect(actions, ['accept', 'microphone']);

@@ -7,12 +7,28 @@ enum GroupCallMemberStatus { waiting, joined, rejected, noResponse, busy, left }
 /// 保留 SDK 移出实时成员列表后的展示资料与邀请结果。
 @immutable
 class GroupCallMember {
-  const GroupCallMember(
-      {required this.id,
-      required this.status,
-      this.name = '',
-      this.avatarURL = '',
-      this.joinOrder = 0});
+  const GroupCallMember({
+    required String id,
+    required GroupCallMemberStatus status,
+    String name = '',
+    String avatarURL = '',
+    int joinOrder = 0,
+  }) : this._(
+    id: id,
+    status: status,
+    name: name,
+    avatarURL: avatarURL,
+    joinOrder: joinOrder,
+  );
+
+  const GroupCallMember._({
+    required this.id,
+    required this.status,
+    required this.name,
+    required this.avatarURL,
+    required this.joinOrder,
+    bool awaitingRejoin = false,
+  }) : _awaitingRejoin = awaitingRejoin || status == GroupCallMemberStatus.left;
 
   /// 腾讯用户 ID；同一场次按此字段去重。
   final String id;
@@ -28,6 +44,20 @@ class GroupCallMember {
 
   /// 本端收到真实加入事件的递增次序；零表示尚无该事件，不能推断跨端历史顺序。
   final int joinOrder;
+
+  /// 离场后即使再次收到邀请，也要等到真实入会事件才能恢复在席。
+  final bool _awaitingRejoin;
+}
+
+/// 合并 SDK 接听状态。离场后的旧快照可能仍为接听，需保留已确认的成员状态。
+GroupCallMemberStatus resolveGroupCallMemberStatus(
+  GroupCallMember? previous, {
+  required bool sdkAccepted,
+}) {
+  if (sdkAccepted && previous?._awaitingRejoin != true) {
+    return GroupCallMemberStatus.joined;
+  }
+  return previous?.status ?? GroupCallMemberStatus.waiting;
 }
 
 /// 群及临时多人通话的只读展示快照，不持有媒体或 SDK 会话资源。
@@ -154,16 +184,19 @@ class GroupCallSession extends ValueNotifier<GroupCallSnapshot?> {
     for (final participant in participants) {
       if (participant.id.isEmpty) continue;
       final old = members[participant.id];
-      members[participant.id] = GroupCallMember(
-          id: participant.id,
-          name: participant.name.isEmpty ? old?.name ?? '' : participant.name,
-          avatarURL: participant.avatarURL.isEmpty
-              ? old?.avatarURL ?? ''
-              : participant.avatarURL,
-          joinOrder: old?.joinOrder ?? 0,
-          status: participant.status == CallParticipantStatus.accept
-              ? GroupCallMemberStatus.joined
-              : old?.status ?? GroupCallMemberStatus.waiting);
+      members[participant.id] = GroupCallMember._(
+        id: participant.id,
+        name: participant.name.isEmpty ? old?.name ?? '' : participant.name,
+        avatarURL: participant.avatarURL.isEmpty
+            ? old?.avatarURL ?? ''
+            : participant.avatarURL,
+        joinOrder: old?.joinOrder ?? 0,
+        status: resolveGroupCallMemberStatus(
+          old,
+          sdkAccepted: participant.status == CallParticipantStatus.accept,
+        ),
+        awaitingRejoin: old?._awaitingRejoin ?? false,
+      );
     }
     // 主动加入可能先收到成员状态，群 ID 随同场接通状态补齐。
     value = GroupCallSnapshot(
@@ -195,12 +228,17 @@ class GroupCallSession extends ValueNotifier<GroupCallSnapshot?> {
     if (status != GroupCallMemberStatus.joined) {
       _joinedEventUsers.remove(userId);
     }
-    members[userId] = GroupCallMember(
-        id: userId,
-        name: old?.name ?? '',
-        avatarURL: old?.avatarURL ?? '',
-        joinOrder: isNewJoin ? ++_joinSequence : old?.joinOrder ?? 0,
-        status: status);
+    // 重复邀请可更新管理名单的等待状态，仅入会事件可以清除离场标记。
+    members[userId] = GroupCallMember._(
+      id: userId,
+      name: old?.name ?? '',
+      avatarURL: old?.avatarURL ?? '',
+      joinOrder: isNewJoin ? ++_joinSequence : old?.joinOrder ?? 0,
+      status: status,
+      awaitingRejoin:
+          status != GroupCallMemberStatus.joined &&
+          old?._awaitingRejoin == true,
+    );
     value = GroupCallSnapshot(
         callId: previous.callId,
         groupId: previous.groupId,

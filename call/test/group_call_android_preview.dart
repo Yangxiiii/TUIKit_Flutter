@@ -13,6 +13,16 @@ import 'group_call_control_preview_panel.dart';
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   SystemChrome.setSystemUIOverlayStyle(SystemUiOverlayStyle.light);
+  WidgetsBinding.instance.addPostFrameCallback((_) async {
+    try {
+      // 离线入口跳过宿主启动流程，首帧就绪后自行关闭原生开屏。
+      await const MethodChannel('oa/startup_animation').invokeMethod<void>(
+        'dismiss',
+      );
+    } on MissingPluginException {
+      // SDK 示例宿主没有 OA 启动层，无需交接。
+    }
+  });
   runApp(const GroupCallPreviewApp());
 }
 
@@ -41,15 +51,26 @@ class GroupCallPreviewApp extends StatelessWidget {
 
 /// 视觉样本类型与生产状态区分，不把预览数据写入 SDK Store。
 enum _Preview {
-  nineWaiting,
-  nineTimeout,
-  three,
-  two,
-  focus,
-  focusTwo,
-  incoming,
-  banner,
-  members
+  nineWaiting('九格呼叫', 1),
+  nineTimeout('九格超时', 1),
+  three('三人通话', 3, memberCount: 3),
+  two('双人通话', 2, memberCount: 2),
+  focus('大画面', 3),
+  focusTwo('双人大画面', 2, memberCount: 2),
+  incoming('来电待接听', 1),
+  banner('来电横幅', 1),
+  members('管理成员', 3),
+  one('单人通话', 1),
+  five('五人通话', 5),
+  nine('九人通话', 9);
+
+  const _Preview(this.label, this.joinedCount, {this.memberCount = 9});
+
+  final String label;
+  final int joinedCount;
+  final int memberCount;
+
+  bool get focused => this == focus || this == focusTwo;
 }
 
 /// 在相同生产布局中切换固定样本，方便真机审阅不同人数与邀请结果。
@@ -66,23 +87,14 @@ class _PreviewPageState extends State<_PreviewPage> {
   bool _microphoneOn = true;
   bool _cameraOn = false;
 
+  /// 保留离场成员用于管理列表，同时让生产布局收到真实的离场状态。
+  final Set<String> _departedIds = {};
+
   /// 仅模拟音频路由，离线预览无需启动腾讯音频设备。
   bool _speakerOn = true;
 
   /// 每次预览启动只记录一次设备指标，避免动画帧产生重复日志。
   bool _metricsPrinted = false;
-
-  static const _labels = [
-    '九格呼叫',
-    '九格超时',
-    '三人通话',
-    '双人通话',
-    '大画面',
-    '双人大画面',
-    '来电待接听',
-    '来电横幅',
-    '管理成员'
-  ];
 
   @override
   void didChangeDependencies() {
@@ -103,13 +115,9 @@ class _PreviewPageState extends State<_PreviewPage> {
     final incoming = _preview == _Preview.incoming;
     final ended = _preview == _Preview.nineTimeout;
     final connected = !incoming && !ended && _preview != _Preview.nineWaiting;
-    final focused = _preview == _Preview.focus || _preview == _Preview.focusTwo;
-    final count = _preview == _Preview.two || _preview == _Preview.focusTwo
-        ? 2
-        : _preview == _Preview.three
-            ? 3
-            : 9;
-    final members = _members(count, connected: connected, ended: ended);
+    final members = _members();
+    final joinedPeers =
+        members.where((member) => member.id != 'self' && member.joined);
     return Scaffold(
         body: Stack(children: [
       GroupCallScene(
@@ -129,7 +137,7 @@ class _PreviewPageState extends State<_PreviewPage> {
           incoming: incoming,
           ended: ended,
           video: !incoming,
-          initialFocusedId: focused ? 'self' : null,
+          initialFocusedId: _preview.focused ? 'self' : null,
           videoBuilder: (id) => _offlineVideo(members, id),
           onManage: () => _showMembers(members),
           controls: GroupCallControls(
@@ -142,14 +150,14 @@ class _PreviewPageState extends State<_PreviewPage> {
               speakerOn: _speakerOn,
               canFlip: connected && _cameraOn,
               onEnd: () => _notice('离线预览：结束操作'),
-              onAccept: () => setState(() => _preview = _Preview.three),
+              onAccept: () => _selectPreview(_Preview.three),
               onMicrophone: () =>
                   setState(() => _microphoneOn = !_microphoneOn),
               onCamera: () => setState(() => _cameraOn = !_cameraOn),
               onSpeaker: () => setState(() => _speakerOn = !_speakerOn),
               // 离线预览没有真实摄像头，仅展示按钮位置。
               onFlip: null,
-              onRetry: () => setState(() => _preview = _Preview.nineWaiting))),
+              onRetry: () => _selectPreview(_Preview.nineWaiting))),
       Positioned.fill(
           child: GroupCallHeaderActions(
               incoming: incoming,
@@ -159,61 +167,100 @@ class _PreviewPageState extends State<_PreviewPage> {
               onMinimize: () => _notice('离线预览：最小化通话'),
               onInvite: () => _notice('离线预览：添加成员'))),
       _sceneMenu(),
+      if (joinedPeers.isNotEmpty) _departureMenu(joinedPeers),
     ]));
   }
 
   /// 离线工具独立于生产头部，切换时只重置展示夹具。
-  Widget _sceneMenu() => Positioned(
+  Widget _sceneMenu() {
+    return Positioned(
       bottom: MediaQuery.paddingOf(context).bottom,
       left: 8,
       child: Semantics(
-          identifier: 'call.preview.scene',
-          child: PopupMenuButton<_Preview>(
-              tooltip: '离线预览场景',
-              child: Padding(
-                  padding: const EdgeInsets.all(6),
-                  child: Text('离线预览 · 切换场景',
-                      style: TextStyle(
-                          fontSize: 10,
-                          color: _preview == _Preview.banner
-                              ? context.appColors.textSecondary
-                              : context.appColors.onScrimSecondary))),
-              itemBuilder: (_) => [
-                    for (final value in _Preview.values)
-                      PopupMenuItem(
-                          value: value, child: Text(_labels[value.index]))
-                  ],
-              onSelected: (value) {
-                setState(() {
-                  _preview = value;
-                  // 大画面样本同时验证本端开摄像头与静音状态，不调用设备。
-                  _cameraOn =
-                      value == _Preview.focus || value == _Preview.focusTwo;
-                  _microphoneOn = !_cameraOn;
-                });
-                if (value == _Preview.members) {
-                  _showMembers(_members(9, connected: true, ended: false));
-                }
-              })));
+        identifier: 'call.preview.scene',
+        child: PopupMenuButton<_Preview>(
+          tooltip: '离线预览场景',
+          itemBuilder: (_) => [
+            for (final value in _Preview.values)
+              PopupMenuItem(value: value, child: Text(value.label)),
+          ],
+          onSelected: _selectPreview,
+          child: Padding(
+            padding: const EdgeInsets.all(6),
+            child: Text(
+              '离线预览 · 切换场景',
+              style: TextStyle(
+                fontSize: 10,
+                color: _preview == _Preview.banner
+                    ? context.appColors.textSecondary
+                    : context.appColors.onScrimSecondary,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 
-  List<GroupCallMember> _members(int count,
-          {required bool connected, required bool ended}) =>
-      List.generate(
-          count,
-          (index) => GroupCallMember(
-              id: index == 0 ? 'self' : 'user$index',
-              name: index == 0 ? '我' : '测试成员$index',
-              subtitle: '开发部',
-              status: index == 0 || connected && index < 3
-                  ? GroupCallMemberStatus.joined
-                  : ended || index == 4
-                      ? GroupCallMemberStatus.noResponse
-                      : index == 5
-                          ? GroupCallMemberStatus.rejected
-                          : GroupCallMemberStatus.waiting,
-              microphoneOn: index == 0 ? _microphoneOn : index.isEven,
-              cameraOn: index == 0 && _cameraOn && !ended,
-              volume: connected && index == 2 ? 65 : 0));
+  void _selectPreview(_Preview preview) {
+    setState(() {
+      _preview = preview;
+      _departedIds.clear();
+      // 大画面样本同时验证本端开摄像头与静音状态，不调用设备。
+      _cameraOn = preview.focused;
+      _microphoneOn = !_cameraOn;
+    });
+    if (preview == _Preview.members) _showMembers(_members());
+  }
+
+  /// 保持同一个通话场景，让正在放大的成员离场时触发生产界面的状态更新。
+  Widget _departureMenu(Iterable<GroupCallMember> joinedPeers) => Positioned(
+    bottom: MediaQuery.paddingOf(context).bottom,
+    right: 8,
+    child: Semantics(
+      identifier: 'call.preview.departure',
+      child: PopupMenuButton<String>(
+        tooltip: '模拟成员离场',
+        child: Padding(
+          padding: const EdgeInsets.all(6),
+          child: Text(
+            '模拟成员离场',
+            style: TextStyle(
+              fontSize: 10,
+              color: context.appColors.onScrimSecondary,
+            ),
+          ),
+        ),
+        itemBuilder: (_) => [
+          for (final member in joinedPeers)
+            PopupMenuItem(value: member.id, child: Text('${member.name} 离场')),
+        ],
+        onSelected: (id) => setState(() => _departedIds.add(id)),
+      ),
+    ),
+  );
+
+  List<GroupCallMember> _members() =>
+      List.generate(_preview.memberCount, (index) {
+        final id = index == 0 ? 'self' : 'user$index';
+        final ended = _preview == _Preview.nineTimeout;
+        final status = switch (index) {
+          _ when _departedIds.contains(id) => GroupCallMemberStatus.left,
+          _ when index < _preview.joinedCount => GroupCallMemberStatus.joined,
+          _ when ended || index == 4 => GroupCallMemberStatus.noResponse,
+          5 => GroupCallMemberStatus.rejected,
+          _ => GroupCallMemberStatus.waiting,
+        };
+        return GroupCallMember(
+          id: id,
+          name: index == 0 ? '我' : '测试成员$index',
+          subtitle: '开发部',
+          status: status,
+          microphoneOn: index == 0 ? _microphoneOn : index.isEven,
+          cameraOn: index == 0 && _cameraOn && !ended,
+          volume: status == GroupCallMemberStatus.joined && index == 2 ? 65 : 0,
+        );
+      });
 
   /// 用同源头像标记离线视频占位，不创建原生纹理或宣称摄像头正在采集。
   Widget _offlineVideo(List<GroupCallMember> members, String id) {
@@ -251,10 +298,9 @@ class _PreviewPageState extends State<_PreviewPage> {
                     avatarUrl: '',
                     video: true,
                     multi: true,
-                    onShowCalling: () =>
-                        setState(() => _preview = _Preview.incoming),
+                    onShowCalling: () => _selectPreview(_Preview.incoming),
                     onReject: () => _notice('离线预览：拒绝邀请'),
-                    onAccept: () => setState(() => _preview = _Preview.three))),
+                    onAccept: () => _selectPreview(_Preview.three))),
             _sceneMenu(),
           ])));
 
