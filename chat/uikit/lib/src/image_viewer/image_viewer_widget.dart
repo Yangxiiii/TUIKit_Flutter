@@ -29,13 +29,15 @@ ImageProvider? _previewImageProvider(String path) {
 typedef EventHandler = void Function(
     Map<String, dynamic> eventData, Function(dynamic) callback);
 
-/// 视频尚未落盘时提供下载入口，传输期间显示加载提示。
+/// 自动下载期间显示进度，失败后提供手动重试入口。
 class _VideoDownloadButton extends StatelessWidget {
+  /// 使用媒体标识区分同一预览中的重试入口。
   final ImageElement element;
 
   /// 记录当前视频是否正在下载，以避免重复启动同一次下载。
   final bool isDownloading;
 
+  /// 失败后仍只请求下载当前视频。
   final VoidCallback onDownloadTap;
 
   const _VideoDownloadButton({
@@ -701,35 +703,45 @@ class _ImageItemViewState extends State<_ImageItemView>
   }
 }
 
-/// 视频路径就绪后进入本地播放器，缺少文件时使用缩略图及下载入口。
+/// 在固定的画面区交接下载封面和本地播放器，避免播放前后画面跳位。
 class _VideoItemView extends StatelessWidget {
   /// 搜索入口为右下快捷操作保留独立空间。
   final bool compactControls;
+
+  /// 当前页对应的视频资源和封面。
   final ImageElement element;
 
   /// 来自消息缓存或当前预览的下载结果，非空即可加载播放器。
   final String? videoPath;
 
-  /// 本地缓存查询期间仅保留封面，统一由播放器显示打开视频时的加载提示。
-  final bool isCheckingCache;
+  /// 等待自动下载或磁盘查询时只展示封面，不显示重试按钮。
+  final bool isPreparing;
 
-  /// 已发起手动下载，视频传输完成前锁定下载入口。
+  /// 视频传输完成前锁定重试入口。
   final bool isDownloading;
 
   /// 横滑保留相邻媒体时，用当前页控制视频是否继续播放。
   final bool isCurrentPage;
+
+  /// 下载后为播放条定位，保持它与宿主工具栏独立。
+  final double? controlsBottom;
+
+  /// 下载失败后手动重试当前视频。
   final VoidCallback onDownloadTap;
+
+  /// 暂停播放器后，由外层关闭预览。
   final VoidCallback onClose;
 
   const _VideoItemView({
     required this.element,
     required this.videoPath,
-    required this.isCheckingCache,
+    required this.isPreparing,
     required this.isDownloading,
     required this.isCurrentPage,
     required this.onDownloadTap,
     required this.onClose,
     required this.compactControls,
+    required this.controlsBottom,
   });
 
   @override
@@ -751,29 +763,21 @@ class _VideoItemView extends StatelessWidget {
       onClose: onClose,
       showCloseButton: !compactControls,
       compactControls: compactControls,
+      controlsBottom: controlsBottom,
       backgroundColor: Colors.transparent,
       isActive: isCurrentPage,
       autoPlay: true,
     );
   }
 
+  /// 封面从下载开始就使用播放视口，加载状态和重试按钮保持在画面中央。
   Widget _buildThumbnailWithButton() {
-    // 缓存查询很快且不传输视频，避免先显示一个加载环，再切换到播放器的加载环。
-    if (isCheckingCache) {
-      return Center(child: _buildThumbnail());
-    }
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: () {
-        if (!isDownloading) {
-          onDownloadTap();
-        }
-      },
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          // 封面填充浏览区域，下载入口居中覆盖在封面上。
-          Center(child: _buildThumbnail()),
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        // 给封面传入完整约束，使小封面也能等比放大。
+        _buildThumbnail(),
+        if (isCurrentPage && !isPreparing)
           Center(
             child: _VideoDownloadButton(
               element: element,
@@ -781,8 +785,7 @@ class _VideoItemView extends StatelessWidget {
               onDownloadTap: onDownloadTap,
             ),
           ),
-        ],
-      ),
+      ],
     );
   }
 
@@ -791,7 +794,7 @@ class _VideoItemView extends StatelessWidget {
     if (provider != null) {
       return Image(
         image: provider,
-        fit: BoxFit.contain,
+        fit: BoxFit.cover,
         errorBuilder: (context, error, stackTrace) => _buildErrorImage(),
       );
     } else {
@@ -867,7 +870,7 @@ class ImageViewerWidget extends StatefulWidget {
   /// 由调用方处理历史分页和视频下载，完成后交还预览器更新当前媒体。
   final EventHandler onEventTriggered;
 
-  /// 当前页缺少视频路径时查询本机缓存；没有缓存才提供下载入口。
+  /// 当前页缺少视频路径时先查询本机缓存，未命中才启动下载。
   final Future<String?> Function(ImageElement)? findCachedVideo;
 
   /// 预览打开后逐次补全当前资源和相邻媒体，已有图片可先展示。
@@ -909,11 +912,11 @@ class ImageViewerWidget extends StatefulWidget {
 
 /// 管理预览切页和加载，图片捏合或放大时暂停外层手势，关闭后忽略迟到结果。
 class _ImageViewerWidgetState extends State<ImageViewerWidget> {
-  /// 媒体操作栏离视口底部的距离。
-  static const _actionBarBottom = 64.0;
+  /// 图片工具栏沿用原来的底部位置。
+  static const _imageActionBarBottom = 64.0;
 
-  /// 为操作栏在普通播放器的进度条下方预留高度及间距。
-  static const _videoActionBarInset = _actionBarBottom + 48.0;
+  /// 为宿主工具栏预留原生保存键的最大高度和 8 逻辑像素的行间距。
+  static const _videoControlGap = 36.0 + 8.0;
 
   late List<ImageElement> _imageElements;
   late int _currentIndex;
@@ -944,8 +947,11 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
   /// 当前正在下载的媒体标识，不同视频不能因封面相同而共享下载状态。
   final Set<String> _downloadingVideoElements = {};
 
-  /// 以媒体标识保存查询及下载结果，避免历史分页替换列表后丢失本地视频路径。
+  /// 按媒体保存准备状态和本地路径。失败后保留空结果，等待用户主动重试。
   final _videoCache = <String, ({bool checking, String? path})>{};
+
+  /// 动画退出期间不应用迟到的下载结果，也不再启动播放。
+  bool _isClosing = false;
 
   Timer? _overscrollToastTimer;
   DateTime? _lastOverscrollTime;
@@ -960,9 +966,7 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
     _currentIndex = widget.initialIndex.clamp(0, _imageElements.length - 1);
     _previousIndex = _currentIndex;
     _pageController = PageController(initialPage: _currentIndex);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_checkCurrentVideoCache());
-    });
+    _scheduleVideoPreparation();
     if (widget.imageUpdates case final updates?) {
       // 相邻媒体在后台补齐；当前图片已有资源时由图片组件自行处理解码状态。
       final initial = _imageElements[_currentIndex];
@@ -998,6 +1002,8 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
 
   /// 关闭当前媒体承载容器，浮层模式不弹出下方仍持有转发草稿的页面。
   void _onImageTap() {
+    if (_isClosing) return;
+    setState(() => _isClosing = true);
     final close = widget.onClose;
     if (close != null) {
       close();
@@ -1056,7 +1062,7 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
       _imageGesturesLocked = false;
     });
     _handleIndexChange(index);
-    unawaited(_checkCurrentVideoCache());
+    _scheduleVideoPreparation();
     widget.onIndexChanged?.call(index);
   }
 
@@ -1141,31 +1147,52 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
 
       _isUpdatingData = false;
     });
-    unawaited(_checkCurrentVideoCache());
+    _scheduleVideoPreparation();
   }
 
-  /// 进入或滑到视频时仅读取磁盘缓存，关闭后忽略查询结果。
-  Future<void> _checkCurrentVideoCache() async {
+  /// 滚动通知可能发生在布局期间，帧末才处理实际停在当前页的媒体。
+  void _scheduleVideoPreparation() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_acceptsVideoResult) unawaited(_prepareCurrentVideo());
+    });
+  }
+
+  /// 查询和下载的异步结果不能跨过路由关闭或浮层退出的边界。
+  bool get _acceptsVideoResult =>
+      mounted &&
+      !_isClosing &&
+      ModalRoute.of(context)?.animation?.status != AnimationStatus.reverse;
+
+  /// 首次进入视频先查本地资源，缓存未命中时仅为当前页自动下载一次。
+  Future<void> _prepareCurrentVideo() async {
     final element = _imageElements[_currentIndex];
-    final lookup = widget.findCachedVideo;
     final key = element.resourceKey;
-    if (lookup == null ||
-        !_needsVideoCacheCheck(element) ||
+    if (!element.isVideo ||
+        element.hasVideoFile ||
         _videoCache.containsKey(key)) {
       return;
     }
-    _videoCache[key] = (checking: true, path: null);
-    String? path;
-    try {
-      path = await lookup(element);
-    } on Object {
-      // 查询失败仍允许手动下载，无需在预览刚打开时弹出下载失败提示。
+    final lookup = widget.findCachedVideo;
+    if (lookup != null && _needsVideoCacheCheck(element)) {
+      _videoCache[key] = (checking: true, path: null);
+      String? path;
+      try {
+        path = await lookup(element);
+      } on Object {
+        // 缓存查询失败按未命中处理，仍由下载入口提供错误和重试提示。
+      }
+      if (!_acceptsVideoResult) return;
+      if (path != null && path.isNotEmpty) {
+        setState(() => _videoCache[key] = (checking: false, path: path));
+        return;
+      }
+      if (_imageElements[_currentIndex].resourceKey != key) {
+        // 已滑走时不启动后台下载，重新停在该页才再次准备。
+        _videoCache.remove(key);
+        return;
+      }
     }
-    if (!mounted) return;
-    setState(() => _videoCache[key] = (
-          checking: false,
-          path: path?.isNotEmpty == true ? path : null,
-        ));
+    _downloadVideo(_imageElements[_currentIndex]);
   }
 
   /// SDK 视频已在消息窗口解析本地路径，只有富文本视频需要宿主查询。
@@ -1231,7 +1258,9 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
   /// 合并同一媒体的下载交互，失败恢复入口，关闭后的迟到结果不再更新页面。
   /// 正文和富文本视频共用下载态；只有文件可用后才交给播放器。
   void _downloadVideo(ImageElement element) {
-    if (!element.isVideo ||
+    if (!_acceptsVideoResult ||
+        !element.isVideo ||
+        _imageElements[_currentIndex].resourceKey != element.resourceKey ||
         element.hasVideoFile ||
         _videoCache[element.resourceKey]?.path != null ||
         _downloadingVideoElements.contains(element.resourceKey)) {
@@ -1239,12 +1268,13 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
     }
 
     setState(() {
+      _videoCache[element.resourceKey] = (checking: false, path: null);
       _downloadingVideoElements.add(element.resourceKey);
     });
 
     _onDownloadVideo(element, (videoPath) async {
       final playable = await canPlayLocalVideo(videoPath);
-      if (!mounted) return;
+      if (!_acceptsVideoResult) return;
       setState(() {
         _downloadingVideoElements.remove(element.resourceKey);
         if (playable) {
@@ -1252,7 +1282,8 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
         }
       });
 
-      if (!playable) {
+      if (!playable &&
+          _imageElements[_currentIndex].resourceKey == element.resourceKey) {
         Toast.error(context, '视频下载失败，请重试');
       }
     });
@@ -1262,29 +1293,33 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
   Widget build(BuildContext context) {
     final current = _imageElements[_currentIndex];
     final actionBar = widget.actionBarBuilder?.call(context, current);
-    // 搜索预览的紧凑播放器已有底部留白，仅补充普通播放器的空间。
-    final videoActionBarInset =
-        current.isVideo && !widget.reserveActionBar && actionBar != null
-            ? _videoActionBarInset
-            : 0.0;
+    final safeArea = MediaQuery.paddingOf(context);
+    final actionBarBottom =
+        current.isVideo ? safeArea.bottom + 16 : _imageActionBarBottom;
+    // 两类视频控制条紧贴同一个工具栏，不在播放器内部重复添加安全区。
+    final controlsBottom = current.isVideo && actionBar != null
+        ? actionBarBottom + _videoControlGap
+        : null;
     return AppMediaPreviewDismiss(
       backgroundColor: context.appColors.scrim.withValues(alpha: 1),
       enabled: !_imageGesturesLocked,
       onDismissed: _onImageTap,
       origin: widget.origin,
-      mediaInsets: _mediaInsets(context, current,
-          videoActionBarInset: videoActionBarInset),
+      mediaInsets: _mediaInsets(context, current),
       // 工具栏绑定当前媒体；拖动时移除原生保存按钮，回弹后再显示。
       overlay: actionBar == null
           ? null
-          : Positioned(right: 16, bottom: _actionBarBottom, child: actionBar),
+          : Positioned(
+              right: 16 + (current.isVideo ? safeArea.right : 0),
+              bottom: actionBarBottom,
+              child: actionBar),
       child: Stack(
         fit: StackFit.expand,
         children: [
           // 补齐历史时保留当前媒体；稳定后继续从横向视口接收手势。
           if (_isUpdatingData && _currentIndex < _imageElements.length)
             _buildMediaItem(current, _currentIndex,
-                videoActionBarInset: videoActionBarInset)
+                controlsBottom: controlsBottom)
           else
             NotificationListener<ScrollNotification>(
               onNotification: (ScrollNotification notification) {
@@ -1336,8 +1371,8 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
                 itemBuilder: (context, index) {
                   final element = _imageElements[index];
                   final item = _buildMediaItem(element, index,
-                      videoActionBarInset:
-                          index == _currentIndex ? videoActionBarInset : 0);
+                      controlsBottom:
+                          index == _currentIndex ? controlsBottom : null);
                   final id = element.mediaId;
                   return id == null
                       ? item
@@ -1373,10 +1408,10 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
             _ImageScaleGestureRecognizer.new,
             (recognizer) {
               recognizer.canPan = () => _imageGesturesLocked;
-              recognizer.onStart =
-                  (details) => _imageViews[_currentIndex]?._onScaleStart(details);
-              recognizer.onUpdate =
-                  (details) => _imageViews[_currentIndex]?._onScaleUpdate(details);
+              recognizer.onStart = (details) =>
+                  _imageViews[_currentIndex]?._onScaleStart(details);
+              recognizer.onUpdate = (details) =>
+                  _imageViews[_currentIndex]?._onScaleUpdate(details);
               recognizer.onEnd =
                   (details) => _imageViews[_currentIndex]?._onScaleEnd(details);
             },
@@ -1384,19 +1419,13 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
         },
       );
 
-  /// 画面的布局与操作区分开，收回入口时以当前图片或视频的显示区为中心。
-  EdgeInsets _mediaInsets(BuildContext context, ImageElement element,
-      {double videoActionBarInset = 0}) {
+  /// 图片收回时仍按避开工具栏的显示区计算，视频直接使用全屏边界。
+  EdgeInsets _mediaInsets(BuildContext context, ImageElement element) {
     if (element.isImage &&
         (widget.reserveActionBar || widget.actionBarBuilder != null)) {
       return EdgeInsets.only(bottom: _imageBottomInset(context));
     }
-    if (element.isVideo && _videoPathOf(element) != null) {
-      return VideoPlayerWidget.pictureInsetsOf(context,
-              compactControls: widget.reserveActionBar) +
-          EdgeInsets.only(bottom: videoActionBarInset);
-    }
-    return EdgeInsets.only(bottom: videoActionBarInset);
+    return EdgeInsets.zero;
   }
 
   /// 图片和退场动画均避开底部安全区及操作栏保留区。
@@ -1422,7 +1451,7 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
   }
 
   Widget _buildMediaItem(ImageElement element, int index,
-      {required double videoActionBarInset}) {
+      {double? controlsBottom}) {
     final isCurrentPage = index == _currentIndex;
 
     if (element.isImage) {
@@ -1460,22 +1489,17 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
       final cached = _videoCache[element.resourceKey];
       return Semantics(
         identifier: isCurrentPage ? 'tim.mediaViewer.video' : null,
-        child: Padding(
-          padding: EdgeInsets.only(bottom: videoActionBarInset),
-          child: _VideoItemView(
-            element: element,
-            videoPath: _videoPathOf(element),
-            isCheckingCache: isCurrentPage &&
-                widget.findCachedVideo != null &&
-                _needsVideoCacheCheck(element) &&
-                cached?.checking != false,
-            isDownloading:
-                _downloadingVideoElements.contains(element.resourceKey),
-            isCurrentPage: isCurrentPage,
-            onDownloadTap: () => _downloadVideo(element),
-            onClose: _onImageTap,
-            compactControls: widget.reserveActionBar,
-          ),
+        child: _VideoItemView(
+          element: element,
+          videoPath: _videoPathOf(element),
+          isPreparing: cached?.checking != false,
+          isDownloading:
+              _downloadingVideoElements.contains(element.resourceKey),
+          isCurrentPage: isCurrentPage && !_isClosing,
+          onDownloadTap: () => _downloadVideo(element),
+          onClose: _onImageTap,
+          compactControls: widget.reserveActionBar,
+          controlsBottom: controlsBottom,
         ),
       );
     }

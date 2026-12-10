@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -16,6 +17,9 @@ class InlineVideoPlayerController extends ChangeNotifier {
 
   /// 消息提供的视频像素高度，缺省为零时由原生播放器识别。
   final int height;
+
+  /// 原生解码后的显示宽高比，覆盖消息中的尺寸估计。
+  double? _nativeAspectRatio;
 
   MethodChannel? _channel;
 
@@ -127,6 +131,8 @@ class InlineVideoPlayerController extends ChangeNotifier {
         if (args != null) {
           _duration =
               Duration(milliseconds: (args['duration'] as num?)?.toInt() ?? 0);
+          _nativeAspectRatio ??=
+              _positiveAspectRatio(args['videoWidth'], args['videoHeight']);
         }
         notifyListeners();
         break;
@@ -151,12 +157,23 @@ class InlineVideoPlayerController extends ChangeNotifier {
         notifyListeners();
         break;
       case 'onVideoSizeChanged':
-        // Video size changed - can be used for aspect ratio if needed
-        //
-        // 视频大小已更改——如果需要，可用于宽高比
+        if (call.arguments case final Map args) {
+          _nativeAspectRatio =
+              _positiveAspectRatio(args['width'], args['height']) ??
+                  _nativeAspectRatio;
+        }
         notifyListeners();
         break;
     }
+  }
+
+  /// 忽略尚未解码时的空尺寸，避免按零宽高计算平台视图。
+  double? _positiveAspectRatio(Object? width, Object? height) {
+    if (width is! num || height is! num || width <= 0 || height <= 0) {
+      return null;
+    }
+    final ratio = width / height;
+    return ratio.isFinite && ratio > 0 ? ratio : null;
   }
 
   /// 播完后保持暂停，并让原生画面和控制条一起回到起点。
@@ -266,12 +283,12 @@ class InlineVideoPlayerController extends ChangeNotifier {
   }
 }
 
-/// Inline video player widget - only renders video, no controls
-/// Controls are handled by Flutter layer
-///
-/// 内联视频播放器Widget——只渲染视频，没有控制按钮，控制由 Flutter 层处理
+/// 将三端视频画面放入 Flutter 视口，不负责播放控件。
 class InlineVideoPlayer extends StatefulWidget {
+  /// 提供本机文件、平台解码尺寸及播放状态。
   final InlineVideoPlayerController controller;
+
+  /// 全屏预览等比铺满视口，其他嵌入入口维持完整画面。
   final BoxFit fit;
 
   const InlineVideoPlayer({
@@ -284,9 +301,17 @@ class InlineVideoPlayer extends StatefulWidget {
   State<InlineVideoPlayer> createState() => _InlineVideoPlayerState();
 }
 
+/// 渲染原生视图或纹理，保留平台视图实例直到播放页销毁。
 class _InlineVideoPlayerState extends State<InlineVideoPlayer> {
   @override
   Widget build(BuildContext context) {
+    if (widget.fit == BoxFit.cover) {
+      return ListenableBuilder(
+        listenable: widget.controller,
+        child: _buildPlatformView(),
+        builder: (_, platformView) => _buildCoveredView(platformView),
+      );
+    }
     if (widget.controller._texturePlayer case final player?) {
       if (!player.value.isInitialized) return const SizedBox.expand();
       return Center(
@@ -295,6 +320,51 @@ class _InlineVideoPlayerState extends State<InlineVideoPlayer> {
           child: texture.VideoPlayer(player),
         ),
       );
+    }
+    return _buildPlatformView();
+  }
+
+  /// 保留真实解码比例，以刚好铺满视口的尺寸绘制并居中裁切。
+  Widget _buildCoveredView(Widget? platformView) {
+    final controller = widget.controller;
+    final texturePlayer = controller._texturePlayer;
+    final double? aspectRatio;
+    final Widget picture;
+    if (texturePlayer != null) {
+      if (!texturePlayer.value.isInitialized) return const SizedBox.expand();
+      aspectRatio = texturePlayer.value.aspectRatio;
+      picture = texture.VideoPlayer(texturePlayer);
+    } else {
+      aspectRatio = controller._nativeAspectRatio ??
+          controller._positiveAspectRatio(controller.width, controller.height);
+      picture = platformView!;
+    }
+    // 在收到尺寸之前保持同一棵视图树，避免原生播放器重新创建。
+    return ClipRect(
+      child: LayoutBuilder(
+        builder: (_, bounds) {
+          // 同时覆盖宽和高，横视频在竖屏也不会因只适配宽度而留黑。
+          final width = aspectRatio == null
+              ? bounds.maxWidth
+              : math.max(bounds.maxWidth, bounds.maxHeight * aspectRatio);
+          final height =
+              aspectRatio == null ? bounds.maxHeight : width / aspectRatio;
+          return OverflowBox(
+            minWidth: width,
+            maxWidth: width,
+            minHeight: height,
+            maxHeight: height,
+            child: picture,
+          );
+        },
+      ),
+    );
+  }
+
+  /// Android 和 iOS 使用现有平台视图，鸿蒙纹理由适配布局单独构建。
+  Widget _buildPlatformView() {
+    if (widget.controller._texturePlayer != null) {
+      return const SizedBox.shrink();
     }
     if (defaultTargetPlatform == TargetPlatform.android) {
       return _buildAndroidView();

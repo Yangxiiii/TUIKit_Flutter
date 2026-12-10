@@ -69,6 +69,12 @@ class InlineVideoPlayerPlatformView(
         // 创建用于视频渲染的 TextureView（避免 SurfaceView 缓冲冲突）
         textureView = TextureView(context)
         containerView.addView(textureView)
+        // 旋转屏幕或安全区改变后，按 Flutter 新给出的视口重新适配已解码画面。
+        containerView.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                updateTextureViewSize()
+            }
+        }
 
         // Create ExoPlayer
         //
@@ -130,6 +136,7 @@ class InlineVideoPlayerPlatformView(
         if (videoWidth <= 0 || videoHeight <= 0) return
         
         containerView.post {
+            if (isDisposed) return@post
             val containerWidth = containerView.width
             val containerHeight = containerView.height
             
@@ -150,6 +157,11 @@ class InlineVideoPlayerPlatformView(
                 (containerHeight * videoAspect).toInt() to containerHeight
             }
             
+            val previous = textureView.layoutParams as? FrameLayout.LayoutParams
+            if (previous != null && previous.width == targetWidth &&
+                previous.height == targetHeight && previous.gravity == Gravity.CENTER) {
+                return@post
+            }
             textureView.layoutParams = FrameLayout.LayoutParams(targetWidth, targetHeight).apply {
                 gravity = Gravity.CENTER
             }

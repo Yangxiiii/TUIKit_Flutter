@@ -29,18 +29,11 @@ class VideoPlayerWidget extends StatefulWidget {
   /// 当前视频第一次成为可见页时自动播放，保持独立播放器供调用方手动开始的行为。
   final bool autoPlay;
 
+  /// 播放控制条的底部位置，内嵌预览用它紧贴宿主工具栏，独立播放使用底部安全区。
+  final double? controlsBottom;
+
   /// 独立播放器自绘底色；嵌入媒体预览时使用外层可渐隐的底色。
   final Color? backgroundColor;
-
-  /// 播放画面与退场动画共用布局边界，缩放中心随控制区调整。
-  static EdgeInsets pictureInsetsOf(BuildContext context,
-          {required bool compactControls}) =>
-      compactControls
-          ? EdgeInsets.only(bottom: MediaQuery.sizeOf(context).height * .246)
-          : EdgeInsets.only(
-              top: MediaQuery.paddingOf(context).top + 50,
-              bottom: 80,
-            );
 
   const VideoPlayerWidget({
     super.key,
@@ -50,6 +43,7 @@ class VideoPlayerWidget extends StatefulWidget {
     this.compactControls = false,
     this.isActive = true,
     this.autoPlay = false,
+    this.controlsBottom,
     this.backgroundColor,
   });
 
@@ -193,63 +187,57 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.compactControls) return _buildCompactPlayer();
-    final pictureInsets =
-        VideoPlayerWidget.pictureInsetsOf(context, compactControls: false);
+    final safeArea = MediaQuery.paddingOf(context);
+    final controlsBottom = widget.controlsBottom ?? safeArea.bottom;
+    if (widget.compactControls) {
+      return _buildCompactPlayer(safeArea, controlsBottom);
+    }
     return Scaffold(
       backgroundColor: widget.backgroundColor ??
           context.appColors.scrim.withValues(alpha: 1),
       body: Stack(
         fit: StackFit.expand,
         children: [
-          // 画面区为关闭按钮和底部进度预留空间，封面和首帧复用同一区域。
-          Padding(
-            padding: pictureInsets,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                InlineVideoPlayer(controller: _controller),
-                if (_buildFrameOverlay() case final frame?) frame,
-              ],
-            ),
-          ),
-          // 手势层覆盖原生画面，中央控件沿用画面区边界，避免安全区使按钮偏移。
+          // 画面延伸到边缘，关闭键和进度条作为浮层显示。
+          _buildPicture(),
+          // 手势层覆盖原生画面，播放键保持在全屏画面中央。
           GestureDetector(
             behavior: HitTestBehavior.opaque,
             onTap: _onTap,
-            child: Padding(
-              padding: pictureInsets,
-              child:
-                  _showControls ? Center(child: _buildCenterControl()) : null,
-            ),
+            child: _showControls ? Center(child: _buildCenterControl()) : null,
           ),
           // 进度条单独固定在底部，保留拖动和播放快捷入口。
           if (_showControls)
             Positioned(
-              left: 0,
-              right: 0,
-              bottom: 0,
+              left: safeArea.left,
+              right: safeArea.right,
+              bottom: controlsBottom,
               child: _buildBottomControls(),
             ),
           // 会话和独立预览的关闭入口位于安全区内。
           if (widget.showCloseButton)
             Positioned(
-              top: MediaQuery.of(context).padding.top + 8,
-              left: 8,
-              child: GestureDetector(
-                // 退出时即刻停止当前播放器，不等待路由动画结束。
-                onTap: _onClose,
-                child: Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    color: Colors.black.withOpacity(0.5),
-                    shape: BoxShape.circle,
-                  ),
-                  child: const Icon(
-                    Icons.close,
-                    color: Colors.white,
-                    size: 24,
+              top: safeArea.top + 8,
+              left: safeArea.left + 8,
+              child: Semantics(
+                identifier: widget.isActive ? 'tim.mediaViewer.close' : null,
+                label: '关闭',
+                button: true,
+                child: GestureDetector(
+                  // 退出时即刻停止当前播放器，不等待路由动画结束。
+                  onTap: _onClose,
+                  child: Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      color: Colors.black.withOpacity(0.5),
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Icon(
+                      Icons.close,
+                      color: Colors.white,
+                      size: 24,
+                    ),
                   ),
                 ),
               ),
@@ -259,27 +247,28 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
     );
   }
 
-  /// 搜索版复用播放控制器，控制条和右下快捷操作分别命中手势。
-  Widget _buildCompactPlayer() => Scaffold(
+  /// 常规和搜索预览都让封面、首帧和实播填满同一视口。
+  Widget _buildPicture({bool showStartupStatus = false}) => Stack(
+        fit: StackFit.expand,
+        children: [
+          // 解码画面和封面采用相同的居中裁切，切换时不会重新留边。
+          InlineVideoPlayer(controller: _controller, fit: BoxFit.cover),
+          if (_buildFrameOverlay() case final frame?) frame,
+          // 搜索版没有中央播放按钮，加载状态由画面层显示。
+          if ((showStartupStatus ? _startupStatus() : null) case final status?)
+            Center(child: status),
+        ],
+      );
+
+  /// 搜索版复用全屏画面，控制条和右下快捷操作分别命中手势。
+  Widget _buildCompactPlayer(EdgeInsets safeArea, double controlsBottom) =>
+      Scaffold(
         backgroundColor: widget.backgroundColor ??
             context.appColors.scrim.withValues(alpha: 1),
         body: Stack(
           fit: StackFit.expand,
           children: [
-            // 封面和播放画面共享显示区，进度条固定在下方。
-            Padding(
-              padding: VideoPlayerWidget.pictureInsetsOf(context,
-                  compactControls: true),
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  InlineVideoPlayer(controller: _controller),
-                  if (_buildFrameOverlay() case final frame?) frame,
-                  if (_startupStatus() case final status?)
-                    Center(child: status),
-                ],
-              ),
-            ),
+            _buildPicture(showStartupStatus: true),
             // 关闭手势置于原生画面上层，实播暂停后也不会被 PlatformView 拦截。
             Positioned.fill(
               child: GestureDetector(
@@ -289,13 +278,16 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
             ),
             // 紧凑控制条与右下角操作栏分别接收触控。
             Positioned(
-              left: 16,
-              right: 16,
-              bottom: 112,
+              left: safeArea.left + 16,
+              right: safeArea.right + 16,
+              bottom: controlsBottom,
               child: Row(
                 children: [
                   Semantics(
-                    identifier: 'tim.history.preview.playPause',
+                    container: true,
+                    identifier: widget.isActive
+                        ? 'tim.history.preview.playPause'
+                        : null,
                     child: IconButton(
                       onPressed: _togglePlayPause,
                       tooltip: _controller.isPlaying ? '暂停' : '播放',
@@ -326,7 +318,10 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
                                     enabledThumbRadius: 8),
                               ),
                               child: Semantics(
-                                identifier: 'tim.history.preview.progress',
+                                container: true,
+                                identifier: widget.isActive
+                                    ? 'tim.history.preview.progress'
+                                    : null,
                                 child: Slider(
                                   value: _controller.progress.clamp(0.0, 1.0),
                                   onChanged: (value) =>
@@ -357,7 +352,7 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
       return Image(
         image: RichVideoFrameImage.local(
             File(widget.video.localPath!).absolute.path),
-        fit: BoxFit.contain,
+        fit: BoxFit.cover,
         excludeFromSemantics: true,
         errorBuilder: (context, error, stackTrace) => const SizedBox.shrink(),
       );
@@ -370,14 +365,14 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
     if (widget.video.hasSnapshotFile) {
       return Image.file(
         File(widget.video.snapshotLocalPath!),
-        fit: BoxFit.contain,
+        fit: BoxFit.cover,
         errorBuilder: (context, error, stackTrace) => _buildPlaceholder(),
       );
     }
     if (widget.video.snapshotUrl case final url?) {
       return Image(
         image: CachedNetworkImageProvider(url),
-        fit: BoxFit.contain,
+        fit: BoxFit.cover,
         errorBuilder: (context, error, stackTrace) => _buildPlaceholder(),
       );
     }
@@ -439,19 +434,22 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
     );
   }
 
+  /// 预览底部控制条保持独立拖动区域，不覆盖下面的保存和转发入口。
   Widget _buildBottomControls() {
     return Container(
       color: Colors.black.withOpacity(0.5),
-      child: SafeArea(
-        top: false,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-          child: Row(
-            children: [
-              // Play/Pause button
-              //
-              // 播放/暂停按钮
-              GestureDetector(
+      // 底部位置已经避开安全区，控制条内部不再叠加系统留白。
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: Row(
+          children: [
+            // 播放键独立于进度拖动，暂停后仍可从原位置继续。
+            Semantics(
+              identifier:
+                  widget.isActive ? 'tim.mediaViewer.bottomPlayPause' : null,
+              button: true,
+              label: _controller.isPlaying ? '暂停' : '播放',
+              child: GestureDetector(
                 onTap: _togglePlayPause,
                 child: Container(
                   width: 40,
@@ -467,34 +465,29 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
                   ),
                 ),
               ),
-              const SizedBox(width: 8),
+            ),
+            const SizedBox(width: 8),
 
-              // Current time
-              //
-              // 当前时间
-              Text(
-                _formatDuration(_controller.position),
-                style: const TextStyle(color: Colors.white, fontSize: 12),
-              ),
-              const SizedBox(width: 8),
+            // 时长使用自身宽度，把横向剩余空间留给进度条。
+            Text(
+              _formatDuration(_controller.position),
+              style: const TextStyle(color: Colors.white, fontSize: 12),
+            ),
+            const SizedBox(width: 8),
 
-              // Progress bar
-              //
-              // 进度条
-              Expanded(
+            Expanded(
+              child: Semantics(
+                identifier: widget.isActive ? 'tim.mediaViewer.progress' : null,
                 child: _buildProgressBar(),
               ),
-              const SizedBox(width: 8),
+            ),
+            const SizedBox(width: 8),
 
-              // Total time
-              //
-              // 总时间
-              Text(
-                _formatDuration(_controller.duration),
-                style: const TextStyle(color: Colors.white, fontSize: 12),
-              ),
-            ],
-          ),
+            Text(
+              _formatDuration(_controller.duration),
+              style: const TextStyle(color: Colors.white, fontSize: 12),
+            ),
+          ],
         ),
       ),
     );

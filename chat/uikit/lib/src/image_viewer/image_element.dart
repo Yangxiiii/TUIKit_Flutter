@@ -11,7 +11,7 @@ class ImageElement {
   /// 主图下载或解码失败时，按顺序尝试剩余地址。
   final List<String> fallbackImagePaths;
 
-  /// 已下载视频的本地路径，未下载时为空并展示下载入口。
+  /// 已下载视频的本地路径，为空时由当前预览页按需准备视频。
   final String? videoPath;
 
   /// 富文本媒体的稳定资源标识，区分缺少封面或共用封面的不同视频；普通消息可缺省。
