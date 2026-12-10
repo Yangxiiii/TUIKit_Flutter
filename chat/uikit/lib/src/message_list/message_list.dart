@@ -274,6 +274,9 @@ class MessageList extends StatefulWidget {
   /// 进入聊天时从 ConversationInfo 获取的初始未读计数
   final int initialUnreadCount;
 
+  /// 打开群聊时 SDK 会话的已读序号，缺失或为零时按可见普通未读条数定位。
+  final int? initialGroupReadSequence;
+
   /// 浮层仅改变列表绘制位置，逻辑分页和离开会话时的锚点保持原值。
   final MessageOverlayController? overlayController;
 
@@ -316,6 +319,7 @@ class MessageList extends StatefulWidget {
     this.groupAtInfoList,
     this.groupMentionConversations,
     this.initialUnreadCount = 0,
+    this.initialGroupReadSequence,
   });
 
   /// 清除进程内的会话浏览快照和未读进度；用户登出时调用。
@@ -350,8 +354,9 @@ class _NavIdle extends _NavigationState {
 /// 每次点击使用独立实例，旧回调不能接管新目标。
 class _NavToLoadedMessage extends _NavigationState {}
 
+/// 持有普通未读跳转，直到目标消息和分割线完成布局。
 class _NavToUnread extends _NavigationState {
-  const _NavToUnread();
+  _NavToUnread();
 }
 
 class _NavToAtMention extends _NavigationState {
@@ -753,7 +758,22 @@ class _MessageListState extends State<MessageList>
 
   /// 右上仍待查看的条数，点击定位时将落点之后的待看消息移交右下。
   int _unreadTongueCount = 0;
-  int? _oldestUnreadMessageSeq;
+
+  /// 首次进场冻结的群已读序号；之后的已读回调只结算计数。
+  int? _entryGroupReadSequence;
+
+  /// 恢复历史窗口时沿用退出前已定位的首条未读序号。
+  int? _restoredUnreadSequence;
+
+  /// 双向加载确认的首条可见未读 ID，后续换窗不能把分割线挪到其他消息上。
+  String? _loadedUnreadMessageId;
+
+  /// 右上提醒出现后保留本次会话的未读分界，计数归零时分割线仍可见。
+  bool _showEntryUnreadDivider = false;
+
+  /// 用于定位分割线本身，避免首条新消息过长时分割线被裁在视口外。
+  final _unreadDividerKey = GlobalKey();
+
   int? _viewedUnreadMinSequence;
   int? _viewedUnreadMaxSequence;
 
@@ -980,6 +1000,52 @@ class _MessageListState extends State<MessageList>
     );
   }
 
+  /// 在旧消息和首条新消息之间居中展示入场未读边界。
+  Widget _buildUnreadDivider(BuildContext context) {
+    final color = context.appColors.primary;
+    final lineColor = color.withValues(alpha: 0.55);
+    final transparentColor = color.withValues(alpha: 0);
+
+    Widget line(List<Color> colors) => Expanded(
+          child: DecoratedBox(
+            decoration: BoxDecoration(gradient: LinearGradient(colors: colors)),
+            child: const SizedBox(height: 1),
+          ),
+        );
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 320),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final gap = (constraints.maxWidth / 4).clamp(0.0, 10.0);
+              return Row(
+                key: _navigationState is _NavToUnread ? _unreadDividerKey : null,
+                spacing: gap,
+                children: [
+                  line([transparentColor, lineColor]),
+                  // 文字先按实际宽度布局，剩余空间由两侧线段等分。
+                  ConstrainedBox(
+                    constraints:
+                        BoxConstraints(maxWidth: constraints.maxWidth - gap * 4),
+                    child: Text(
+                      _atomicLocale.newMessageDivider,
+                      textAlign: TextAlign.center,
+                      style: FontScheme.caption3Regular.copyWith(color: color),
+                    ),
+                  ),
+                  line([lineColor, transparentColor]),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     widget.groupMentionConversations?.removeListener(_syncGroupMentionRead);
@@ -1012,13 +1078,16 @@ class _MessageListState extends State<MessageList>
       if (_archiveLoaded) {
         _viewportSnapshots.remove(_viewportAnchorKey);
       } else if (viewportAnchor != null && _messages.isNotEmpty) {
+        final unreadIndex = _findUnreadDividerIndex();
         final snapshot = createMessageViewportSnapshot(
           messages: _messages,
           anchor: viewportAnchor,
           messagesPerSide: _snapshotMessagesPerSide,
           unreadAboveCount: _unreadTongueCount,
           unreadBelowCount: _newMessageCount,
-          oldestUnreadSequence: _oldestUnreadMessageSeq,
+          oldestUnreadSequence: unreadIndex >= 0
+              ? _messages[unreadIndex].sequence
+              : _restoredUnreadSequence,
           viewedUnreadMinSequence: _viewedUnreadMinSequence,
           viewedUnreadMaxSequence: _viewedUnreadMaxSequence,
         );
@@ -1524,15 +1593,6 @@ class _MessageListState extends State<MessageList>
     // notifyListeners（例如 reaction/extension fetch），而我们不想重新触发 jump，把用户从刚落下的地方拉走。
     final navState = _navigationState;
     switch (navState) {
-      case _NavToUnread()
-          when _oldestUnreadMessageSeq != null && _oldestUnreadMessageSeq! > 0:
-        setState(() {
-          _messages = _visibleMessages(state.messageList.value.reversed);
-          isLoading = false;
-        });
-        _scrollToSeq(_oldestUnreadMessageSeq!);
-        return;
-
       case _NavToAtMention(targetSeq: final targetSeq?):
         debugPrint('messageList, _onMessageListStateChanged [AT_MENTION], '
             'targetSeq: $targetSeq, '
@@ -2075,12 +2135,13 @@ class _MessageListState extends State<MessageList>
     return '${message.msgID}-${message.timestamp}';
   }
 
-  /// 时间组仍留24像素；连续头像组留8像素，其他消息使用宿主间距，隐藏消息不占布局。
+  /// 按时间组、连续头像组或宿主间距布局消息，隐藏消息不占布局。
   Widget _renderItem(
     BuildContext context,
     int index,
     ChatMessageReplyView? replies,
     List<MessageInfo>? mediaWindow, {
+    required bool showUnreadDivider,
     Widget? ringing,
     bool ringingBefore = false,
   }) {
@@ -2092,7 +2153,6 @@ class _MessageListState extends State<MessageList>
       return ringing ?? const SizedBox.shrink();
     }
     final colors = SemanticColorScheme.of(context);
-
     final timeString = StickyMessageEvent.fromMessage(message) == null
         ? _getMessageTimeString(index)
         : null;
@@ -2122,7 +2182,7 @@ class _MessageListState extends State<MessageList>
         );
     final topSpacing = olderIndex == _messages.length
         ? 0.0
-        : shouldShowTime
+        : shouldShowTime || showUnreadDivider
             ? 24.0
             : isContinuation
                 ? 8.0
@@ -2137,6 +2197,8 @@ class _MessageListState extends State<MessageList>
             ringing,
             SizedBox(height: widget.config.cellSpacing),
           ],
+          // 分割线随首条新消息滚动，位于该行原有的时间标签和气泡之前。
+          if (showUnreadDivider) _buildUnreadDivider(context),
           if (shouldShowTime) _buildTimeDivider(timeString, colors),
           _buildMessageItem(
             message,
@@ -2392,7 +2454,8 @@ class _MessageListState extends State<MessageList>
               mediaWindow,
               banner?.visibleAccount == null ? null : banner,
               _buildDirectCallPreview(directState?.value
-                  .directPreviewFor(widget.conversationID.substring(4))));
+                  .directPreviewFor(widget.conversationID.substring(4))),
+              unreadDividerIndex: _findUnreadDividerIndex());
         },
       ),
     );
@@ -2520,8 +2583,9 @@ class _MessageListState extends State<MessageList>
     ChatMessageReplyView? replies,
     List<MessageInfo>? mediaWindow,
     JoinInGroupCallWidget? banner,
-    ({Widget row, int index, bool before})? directRinging,
-  ) =>
+    ({Widget row, int index, bool before})? directRinging, {
+    required int unreadDividerIndex,
+  }) =>
       MessageOverlayAvoider(
         controller: widget.overlayController,
         child: Container(
@@ -2575,6 +2639,7 @@ class _MessageListState extends State<MessageList>
                               index,
                               replies,
                               mediaWindow,
+                              showUnreadDivider: index == unreadDividerIndex,
                               ringing: directRinging?.index == index
                                   ? directRinging?.row
                                   : null,
@@ -2900,11 +2965,12 @@ class _MessageListState extends State<MessageList>
       // 恢复位置时保留两侧尚未浏览的消息；离开后新增的未读只会出现在当前锚点下方。
       _unreadTongueCount = snapshot.unreadAboveCount;
       _newMessageCount = snapshot.unreadBelowCount + widget.initialUnreadCount;
-      _oldestUnreadMessageSeq = snapshot.oldestUnreadSequence;
+      _restoredUnreadSequence = snapshot.oldestUnreadSequence;
       _viewedUnreadMinSequence = snapshot.viewedUnreadMinSequence;
       _viewedUnreadMaxSequence = snapshot.viewedUnreadMaxSequence;
       _unreadTongueType =
           _unreadTongueCount > 0 ? TongueType.unreadMessages : TongueType.none;
+      _showEntryUnreadDivider = _unreadTongueCount > 0;
       _tongueType =
           _newMessageCount > 0 ? TongueType.newMessages : TongueType.none;
       return;
@@ -2919,6 +2985,10 @@ class _MessageListState extends State<MessageList>
     }
 
     _initialUnreadCount = widget.initialUnreadCount;
+    final readSequence = widget.initialGroupReadSequence;
+    if (readSequence != null && readSequence > 0) {
+      _entryGroupReadSequence = readSequence;
+    }
     _pendingUnreadCheck = true;
   }
 
@@ -2935,7 +3005,7 @@ class _MessageListState extends State<MessageList>
     });
   }
 
-  /// 首屏只结算右上的普通未读数量，提及队列沿用各自的跳转状态。
+  /// 首屏同时确定右上提醒与分割线，提及队列沿用各自的跳转状态。
   void _checkUnreadTongueVisibility() {
     if (!_pendingUnreadCheck) return;
     _pendingUnreadCheck = false;
@@ -2967,11 +3037,12 @@ class _MessageListState extends State<MessageList>
         : _remainingGroupUnread(progress, positions);
     if (remainingUnreadCount <= 0) return;
 
+    // 当前未读边界属于入场批次，开启提示后便独立于剩余条数。
     setState(() {
       _unreadTongueCount = remainingUnreadCount;
       _unreadTongueType = TongueType.unreadMessages;
+      _showEntryUnreadDivider = true;
     });
-    _computeOldestUnreadSeq();
   }
 
   /// 普通未读和实时计数共用群系统消息的排除范围。
@@ -3030,20 +3101,50 @@ class _MessageListState extends State<MessageList>
     return progress.initialCount - seen.length;
   }
 
-  /// Compute the seq of the oldest unread message based on the latest message seq and unread count
-  ///
-  /// 根据最新消息的序列号和未读数量计算最旧未读消息的序列号
-  void _computeOldestUnreadSeq() {
-    if (_messages.isEmpty) return;
-
-    // Messages are in reverse order (newest first), so first message is newest
-    //
-    // 消息是倒序的（最新在前），所以第一条消息是最新的
-    final newestMessage = _messages.first;
-    final newestSeq = int.tryParse(newestMessage.rawMessage?.seq ?? '') ?? 0;
-    if (newestSeq > 0) {
-      _oldestUnreadMessageSeq = newestSeq - _initialUnreadCount + 1;
+  /// 从当前窗口找入场时的首条未读，渲染与右上按钮共用同一落点。
+  int _findUnreadDividerIndex({bool loadedAtReadSequence = false}) {
+    if (!_showEntryUnreadDivider || !widget.config.isSupportTongue) return -1;
+    final loadedMessageId = _loadedUnreadMessageId;
+    if (loadedMessageId != null) {
+      return _messages.indexWhere((message) => message.msgID == loadedMessageId);
     }
+    final restored = _restoredUnreadSequence;
+    if (restored != null && restored > 0) {
+      return _messages.indexWhere(
+        (message) => message.sequence == restored && message.msgID.isNotEmpty,
+      );
+    }
+
+    // 序号可能间断。沿真实历史走到已读边界，跳过不计未读的系统消息及己方消息。
+    final readSequence = _entryGroupReadSequence;
+    if (readSequence != null) {
+      var firstUnread = -1;
+      for (var index = 0; index < _messages.length; index++) {
+        final message = _messages[index];
+        final sequence = message.sequence;
+        if (sequence == null || sequence <= 0) continue;
+        if (sequence <= readSequence) return firstUnread;
+        if (_canCountGroupUnread(message)) firstUnread = index;
+        if (sequence == readSequence + 1) return firstUnread;
+      }
+      // 以已读点双向加载的窗口即使没有返回已读行，也从真实边界开始。
+      if (loadedAtReadSequence) return firstUnread;
+    }
+
+    // 旧会话快照或本机记录缺少已读序号时，从入场批次向前数实际普通消息。
+    final progress = _entryUnreadProgress;
+    if (progress == null) return -1;
+    final start = _messages.indexWhere(
+      (message) => message.msgID == progress.newestMessageId,
+    );
+    if (start < 0) return -1;
+    var remaining = progress.initialCount;
+    for (var index = start; index < _messages.length; index++) {
+      if (!_canCountGroupUnread(_messages[index])) continue;
+      remaining--;
+      if (remaining == 0) return index;
+    }
+    return -1;
   }
 
   /// 消耗刚进入视口的未读消息，确保提示数字与实际可见范围同步。
@@ -3198,130 +3299,119 @@ class _MessageListState extends State<MessageList>
     }
   }
 
-  /// 跳到普通未读起点；已有跳转时不抢占消息窗口。
+  /// 加载入场分界并在窗口布局后跳转，失败时保留右上提醒供重试。
   Future<void> _onUnreadTongueTap() async {
-    if (_navigationState is! _NavIdle || _unreadTongueCount <= 0) return;
-
-    if (_oldestUnreadMessageSeq == null || _oldestUnreadMessageSeq! <= 0) {
-      _computeOldestUnreadSeq();
+    if (_navigationState is! _NavIdle ||
+        _unreadTongueCount <= 0 ||
+        isLoading ||
+        _isLoadingNewer) {
+      return;
     }
 
-    final targetSeq = _oldestUnreadMessageSeq;
-    if (targetSeq == null || targetSeq <= 0) return;
-    final targetIndex = _messages.indexWhere(
-      (message) => message.sequence == targetSeq,
-    );
-    final unreadMovedBelow =
-        _unreadTongueCount > 1 ? _unreadTongueCount - 1 : 0;
+    final navigation = _NavToUnread();
+    setState(() => _navigationState = navigation);
 
-    setState(() {
-      _navigationState = const _NavToUnread();
-      _unreadTongueCount = 0;
-      _unreadTongueType = TongueType.none;
-      _newMessageCount += unreadMovedBelow;
-      _viewedUnreadMinSequence = targetSeq;
-      _viewedUnreadMaxSequence = targetSeq;
-      if (_newMessageCount > 0) _tongueType = _computeTongueType();
-    });
-
-    if (targetIndex != -1) {
-      _itemScrollController.jumpTo(index: targetIndex, alignment: 0.9);
-    } else {
-      setState(() {
-        isLoading = true;
-      });
-
-      // Use both direction to load messages around the oldest unread message.
-      // This gives us some older (read) messages above and newer (unread) messages below,
-      // matching WeChat's experience of showing context above the first unread message.
-      //
-      // 同时使用两个方向加载最早未读消息附近的消息。这样我们可以在其上方显示一些较早的（已读）消息，下方显示较新的（未读）消息，和微信展示首条未读消息上下文的体验一致。
-      final cursorMsg = MessageInfo(sequence: targetSeq);
-      final option = MessageLoadOption()
-        ..cursor = cursorMsg
-        ..direction = MessageLoadDirection.both
-        ..pageCount = 20;
-
-      final result = await _loadSdkWindow(option);
-
-      if (mounted) {
-        // All state (messages, isLoading, hasMore*) and the jumpTo have
-        // already been applied inside _onMessageListStateChanged (which
-        // fires synchronously via notifyListeners during fetchMessageList).
-        // No additional setState is needed here — doing one would cause a
-        // second build frame (visible as a "list flicker").
-        //
-        // 所有状态（消息、isLoading、hasMore*）和 jumpTo 已经在 _onMessageListStateChanged 内部应用（在 fetchMessageList 中通过
-        // notifyListeners 同步触发）。这里不需要额外的 setState —— 如果再做一次会导致第二次构建帧（在列表上会看到“闪烁”）。
-
-        debugPrint('messageList, _onUnreadTongueTap, fetchComplete, '
-            'result.isSuccess: ${result.isSuccess}, messageCount: ${_messages.length}, '
-            'oldestUnreadSeq: $_oldestUnreadMessageSeq');
+    // 未读目标尚未载入时占用导航权，避免视口的自动分页与跳转请求竞争。
+    if (_findUnreadDividerIndex() == -1) {
+      try {
+        await _loadUnreadBoundary(navigation);
+      } on Object catch (error) {
+        debugPrint('messageList, unread boundary load failed: ${error.runtimeType}');
       }
     }
+    if (!mounted || !identical(_navigationState, navigation)) return;
 
-    // Delay clearing _NavToUnread by TWO frames.
-    // After _scrollToSeq's jumpTo executes, _itemPositionsListener only
-    // fires after layout completes (next frame).  _scrollListener then
-    // re-checks `_navigationState is _NavIdle` — if we cleared it
-    // immediately and hasNewerMessages is true with index 0 visible
-    // (few messages), _loadNewerMessages would be triggered, pulling
-    // in the latest messages and causing a second visual change.
-    // Frame 1: jumpTo → build + layout, positions update
-    // Frame 2: scroll listener has fired; safe to exit nav state.
-    //
-    // 延迟清除 _NavToUnread 两帧。在 _scrollToSeq 的 jumpTo 执行后，_itemPositionsListener 只有在布局完成（下一帧）后才会触发。然后
-    // _scrollListener 再次检查 `_navigationState 是否为 _NavIdle` — 如果我们立即清除它，并且 hasNewerMessages 为 true 且索引 0
-    // 可见（几条消息），_loadNewerMessages 就会被触发，拉取最新消息并导致第二次视觉变化。帧 1：jumpTo → 构建 + 布局，位置更新 帧
-    // 2：滚动监听器已触发；可以安全退出导航状态。
+    // 等 SDK 窗口进入列表后再跳转，确保索引不会被上一帧的列表长度截断。
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !identical(_navigationState, navigation)) return;
+      final targetIndex = _findUnreadDividerIndex();
+      if (targetIndex == -1 || !_itemScrollController.isAttached) {
+        setState(() => _navigationState = const _NavIdle());
+        return;
+      }
+
+      // 只在实际落到未读分界时转移计数。之后收到的消息不会改变本次入场边界。
+      final target = _messages[targetIndex];
+      setState(() {
+        _newMessageCount += _unreadTongueCount - 1;
+        _unreadTongueCount = 0;
+        _unreadTongueType = TongueType.none;
+        _viewedUnreadMinSequence = target.sequence;
+        _viewedUnreadMaxSequence = target.sequence;
+        if (_newMessageCount > 0) _tongueType = _computeTongueType();
+      });
+      debugPrint('messageList, unread divider landed, '
+          'readSeq: $_entryGroupReadSequence, targetSeq: ${target.sequence}');
+      _jumpToUnreadMessage(targetIndex);
+
+      // 先让分割线布局及位置监听完成，避免落点触发更新页加载。
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _navigationState is _NavToUnread) {
-          setState(() {
-            _navigationState = const _NavIdle();
-            _unreadTongueType = TongueType.none;
-          });
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || !identical(_navigationState, navigation)) return;
+          setState(() => _navigationState = const _NavIdle());
           _activateAtMentionTongueIfNeeded();
-        }
+        });
+        WidgetsBinding.instance.ensureVisualUpdate();
       });
     });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  /// Scroll to a message by its seq number.
-  /// In a reversed list (reverse: true), the alignment is used as CustomScrollView's anchor.
-  /// anchor: 0.0 places the center item at the top of the viewport.
-  ///
-  /// 通过消息的序列号滚动到该消息。在反向列表（reverse: true）中，对齐方式用作 CustomScrollView 的锚点。anchor: 0.0 会把中心消息放在视口顶部。
-  void _scrollToSeq(int targetSeq, {double alignment = 0.9}) {
-    // Try exact match first
-    //
-    // 先尝试完全匹配
-    int targetIndex = _messages.indexWhere((m) {
-      final seq = int.tryParse(m.rawMessage?.seq ?? '') ?? 0;
-      return seq == targetSeq;
-    });
-
-    // Fallback: find the message with the closest seq
-    //
-    // 备用：找到 seq 最接近的消息
-    if (targetIndex == -1 && _messages.isNotEmpty) {
-      int bestIndex = -1;
-      int bestDiff = 999999999;
-      for (int i = 0; i < _messages.length; i++) {
-        final seq = int.tryParse(_messages[i].rawMessage?.seq ?? '') ?? 0;
-        if (seq <= 0) continue;
-        final diff = (seq - targetSeq).abs();
-        if (diff < bestDiff) {
-          bestDiff = diff;
-          bestIndex = i;
+  /// 优先用入场已读点双向取历史，旧数据缺少游标时沿已载入窗口向上补页。
+  Future<void> _loadUnreadBoundary(_NavToUnread navigation) async {
+    final cursor = _entryGroupReadSequence ?? _restoredUnreadSequence;
+    if (cursor != null && cursor > 0) {
+      setState(() => isLoading = true);
+      try {
+        final loaded = await _loadMessagesAround(MessageInfo(sequence: cursor));
+        if (!mounted || !identical(_navigationState, navigation) || !loaded) {
+          return;
+        }
+        final targetIndex = _findUnreadDividerIndex(
+          loadedAtReadSequence: _entryGroupReadSequence != null,
+        );
+        if (targetIndex >= 0) {
+          _loadedUnreadMessageId = _messages[targetIndex].msgID;
+        }
+      } finally {
+        if (mounted && identical(_navigationState, navigation)) {
+          setState(() => isLoading = false);
         }
       }
-      targetIndex = bestIndex;
+      return;
     }
 
-    if (targetIndex != -1) {
-      _itemScrollController.jumpTo(index: targetIndex, alignment: alignment);
+    // 读取失败或没有更早游标时停下，避免同一页反复请求。
+    final store = _messageListStore;
+    while (mounted &&
+        identical(_navigationState, navigation) &&
+        _findUnreadDividerIndex() == -1 &&
+        store.state.hasOlderMessages.value) {
+      final oldest = store.state.messageList.value.firstOrNull?.msgID;
+      await _loadPreviousMessages();
+      if (store.state.messageList.value.firstOrNull?.msgID == oldest) break;
     }
+  }
+
+  /// 将首条未读及其分割线移入视口，长消息按分割线位置补齐滚动距离。
+  void _jumpToUnreadMessage(int index) {
+    // 反向列表的锚点在气泡下方，先为气泡和其上方的分割线留出空间。
+    _itemScrollController.jumpTo(index: index, alignment: 0.65);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _navigationState is! _NavToUnread) return;
+      final dividerContext = _unreadDividerKey.currentContext;
+      if (dividerContext == null) return;
+
+      // 长气泡跨过顶部时，按可视坐标补齐距离。反向列表向旧消息滚动时偏移量增加。
+      final divider = dividerContext.findRenderObject() as RenderBox;
+      final viewport = RenderAbstractViewport.of(divider);
+      final top = divider.localToGlobal(Offset.zero, ancestor: viewport).dy;
+      if (top >= 0) return;
+      final position = Scrollable.of(dividerContext).position;
+      final offset = position.pixels - top + position.viewportDimension * 0.15;
+      position.jumpTo(
+          offset.clamp(position.minScrollExtent, position.maxScrollExtent));
+    });
   }
 
   /// 将右下按钮对准剩余最早的提及，消费完后恢复普通的返回入口。
@@ -3738,17 +3828,7 @@ class _MessageListState extends State<MessageList>
       }
     }
 
-    // Delay exiting the nav state by TWO frames (same pattern as
-    // _NavToUnread in _onUnreadTongueTap). After _scrollToSeq's jumpTo
-    // executes, _itemPositionsListener only fires after layout completes
-    // (next frame). _scrollListener then re-checks `is _NavIdle` — if
-    // we exited immediately, it could fire off an unwanted load.
-    // Frame 1: jumpTo → build + layout, positions update
-    // Frame 2: scroll listener has fired; safe to exit nav state.
-    //
-    // 将退出导航状态的延迟设置为两帧（与 _onUnreadTongueTap 中的 _NavToUnread 模式相同）。在 _scrollToSeq 的 jumpTo
-    // 执行后，_itemPositionsListener 只有在布局完成后（下一帧）才会触发。然后 _scrollListener 再次检查 `is _NavIdle`
-    // ——如果立即退出，可能会触发不想要的加载。第 1 帧：jumpTo → 构建 + 布局，位置更新 第 2 帧：滚动监听器触发；此时退出导航状态是安全的。
+    // 先让跳转后的布局和位置监听完成，避免在提及落点触发自动分页。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       WidgetsBinding.instance.ensureVisualUpdate();
       WidgetsBinding.instance.addPostFrameCallback((_) {

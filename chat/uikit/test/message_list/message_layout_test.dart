@@ -3112,8 +3112,143 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  for (final hasSequence in [true, false]) {
-    testWidgets('群聊上翻扣减未读且重进保留进度，消息有序号：$hasSequence',
+  for (final (unreadCount, needsPage, hiddenTarget, longTarget, sequenceGap,
+      hasReadSequence, narrow) in [
+    (19, false, false, false, false, true, false),
+    (48, true, false, false, false, true, false),
+    (48, true, true, false, false, true, false),
+    (19, false, false, true, false, true, false),
+    (48, true, false, false, true, true, false),
+    (48, true, false, false, true, false, false),
+    (19, false, false, false, false, true, true),
+  ]) {
+    testWidgets(
+        '右上未读跳转在首条可见未读前显示分割线（跨页=$needsPage，隐藏=$hiddenTarget，长消息=$longTarget，跳号=$sequenceGap，已读点=$hasReadSequence，窄屏大字=$narrow）',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final original = TencentImSDKPlugin.v2TIMManager;
+      final sdk = _Sdk('/layout');
+      TencentImSDKPlugin.v2TIMManager = sdk;
+      addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+      MessageList.clearViewportSnapshots();
+      addTearDown(MessageList.clearViewportSnapshots);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = Size(narrow ? 280 : 390, 844);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      const groupId = 'unread-divider';
+      final firstUnread = 51 - unreadCount;
+      final firstVisibleUnread = firstUnread + (hiddenTarget ? 1 : 0);
+      int sequence(int number) => sequenceGap ? number * 2 : number;
+      final targetId = 'divider-${sequence(firstVisibleUnread)}';
+      final hiddenId = 'divider-${sequence(firstUnread)}';
+      final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      sdk.messages
+        ..limitHistoryPages = true
+        ..chronologicalHistory = List.generate(50, (i) {
+          final number = i + 1;
+          return _Message('divider-${sequence(number)}',
+              groupId: groupId,
+              timestampOverride: now - (50 - number) * (longTarget ? 1 : 90),
+              text: longTarget && number == firstUnread
+                  ? List.filled(60, '此处是首条新消息的正文。').join('\n')
+                  : 'divider-$number');
+        });
+
+      Future<void> open(String id, int count) => tester.pumpWidget(MaterialApp(
+            theme: AppThemeFactory.create(
+                const AppNormalColorScheme(), Brightness.light),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: TextScaler.linear(narrow ? 2 : 1),
+              ),
+              child: child!,
+            ),
+            home: ProviderScope(
+              child: ChatPage(
+                conversation: ConversationInfo(
+                  conversationID: 'group_$id',
+                  type: ConversationType.group,
+                  unreadCount: count,
+                  rawConversation: hasReadSequence
+                      ? V2TimConversation(
+                          conversationID: 'group_$id',
+                          groupReadSequence: sequence(firstUnread - 1),
+                        )
+                      : null,
+                ),
+                aggregateMessages: true,
+                messageListConfig: ChatMessageListConfig(
+                    hiddenMessageIDs:
+                        hiddenTarget ? {hiddenId} : const <String>{}),
+              ),
+            ),
+          ));
+
+      await open(groupId, unreadCount);
+      await tester.pumpAndSettle();
+      final divider = find.text('以下为新消息');
+      final unread = find.bySemanticsIdentifier('tim.chat.jumpToUnread');
+      expect(unread, findsOneWidget);
+      expect(divider.hitTestable(), findsNothing);
+      final callsBeforeJump = sdk.messages.historyTypes.length;
+
+      await tester.tap(unread);
+      await tester.pumpAndSettle();
+      final requestedNewerPage = sdk.messages.historyTypes
+          .skip(callsBeforeJump)
+          .contains(HistoryMsgGetTypeEnum.V2TIM_GET_CLOUD_NEWER_MSG);
+      expect(requestedNewerPage, needsPage && hasReadSequence);
+      if (needsPage) {
+        expect(sdk.messages.historyCalls, greaterThan(callsBeforeJump));
+      }
+      expect(unread, findsNothing);
+
+      expect(divider.hitTestable(), findsOneWidget);
+      final label = tester.getRect(divider);
+      final older = tester.getRect(find.text('divider-${firstUnread - 1}'));
+      final target = tester.getRect(find.byWidgetPredicate((widget) =>
+          widget is TextMessageWidget && widget.message.msgID == targetId));
+      expect(label.top, greaterThan(older.bottom));
+      expect(label.bottom, lessThan(target.top));
+      final dividerRow = find.ancestor(of: divider, matching: find.byType(Row));
+      final row = tester.getRect(dividerRow);
+      expect(row.width, narrow ? 248 : 320);
+      expect(row.center.dx, closeTo(tester.view.physicalSize.width / 2, 0.01));
+      expect(label.center.dx, closeTo(row.center.dx, 0.01));
+      final lineBoxes = tester.widgetList<DecoratedBox>(find.descendant(
+        of: dividerRow,
+        matching: find.byWidgetPredicate((widget) =>
+            widget is DecoratedBox &&
+            widget.decoration is BoxDecoration &&
+            (widget.decoration as BoxDecoration).gradient is LinearGradient),
+      ));
+      final lines = lineBoxes.map((line) => tester.getRect(find.byWidget(line)));
+      expect(lines.length, 2);
+      expect(lines.first.left, closeTo(row.left, 0.01));
+      expect(label.left - lines.first.right, closeTo(10, 0.01));
+      expect(lines.last.left - label.right, closeTo(10, 0.01));
+      expect(lines.last.right, closeTo(row.right, 0.01));
+      expect(lines.first.width, closeTo(lines.last.width, 0.01));
+      expect(tester.widget<Text>(divider).style?.fontSize, 12);
+      expect(tester.widget<Text>(divider).style?.color,
+          const AppNormalColorScheme().primary);
+
+      await open('other-group', 0);
+      await tester.pumpAndSettle();
+      expect(divider, findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final (hasSequence, sequenceGap) in [
+    (true, false),
+    (false, false),
+    (true, true),
+  ]) {
+    testWidgets('群聊上翻扣减未读且重进保留进度（序号=$hasSequence，跳号=$sequenceGap）',
         (tester) async {
       SharedPreferences.setMockInitialValues({});
       final original = TencentImSDKPlugin.v2TIMManager;
@@ -3123,13 +3258,15 @@ void main() {
       MessageList.clearViewportSnapshots();
       addTearDown(MessageList.clearViewportSnapshots);
       final prefix = hasSequence ? 'unread-' : 'unread';
+      int sequence(int index) => sequenceGap ? index * 2 : index;
       sdk.messages.limitHistoryPages = true;
       sdk.messages.chronologicalHistory = List.generate(
         40,
         (index) => _Message(
-          '$prefix$index',
+          '$prefix${sequence(index)}',
           groupId: 'unread-progress',
           timestampOverride: 1700000000 + index,
+          text: '$prefix$index',
         ),
       );
       Widget page() => MaterialApp(
@@ -3139,6 +3276,12 @@ void main() {
                   conversationID: 'group_unread-progress',
                   type: ConversationType.group,
                   unreadCount: 35,
+                  rawConversation: sequenceGap
+                      ? V2TimConversation(
+                          conversationID: 'group_unread-progress',
+                          groupReadSequence: sequence(4),
+                        )
+                      : null,
                 ),
               ),
             ),
@@ -3146,6 +3289,7 @@ void main() {
       final unread = find.byWidgetPredicate((widget) =>
           widget is MessageTongueWidget &&
           widget.tongueState.type == TongueType.unreadMessages);
+      final divider = find.text('以下为新消息');
       int count() =>
           tester.widget<MessageTongueWidget>(unread).tongueState.unreadCount;
 
@@ -3180,16 +3324,24 @@ void main() {
         await tester.pumpAndSettle();
       }
       expect(unread, findsNothing);
+      expect(divider.hitTestable(), findsOneWidget);
+      final firstUnread = tester.getRect(find.text('${prefix}5'));
+      final lastRead = tester.getRect(find.text('${prefix}4'));
+      expect(tester.getTopLeft(divider).dy, greaterThan(lastRead.bottom));
+      expect(tester.getBottomLeft(divider).dy, lessThan(firstUnread.top));
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pumpWidget(page());
       await tester.pumpAndSettle();
       expect(unread, findsNothing);
+      expect(divider, findsNothing);
       await tester.pumpWidget(const SizedBox.shrink());
 
       // 新消息形成另一批相同数量的未读，旧批次的浏览进度不能抵扣。
       sdk.messages.chronologicalHistory!.add(
-        _Message('${prefix}40',
-            groupId: 'unread-progress', timestampOverride: 1700000040),
+        _Message('$prefix${sequence(40)}',
+            groupId: 'unread-progress',
+            timestampOverride: 1700000040,
+            text: '${prefix}40'),
       );
       await tester.pumpWidget(page());
       await tester.pumpAndSettle();

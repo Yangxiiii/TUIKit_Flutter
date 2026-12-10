@@ -1062,6 +1062,12 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
               },
               groupAtInfoList: widget.conversation.groupAtInfoList,
               initialUnreadCount: widget.conversation.unreadCount,
+              // 入场时保留 SDK 会话的已读位置，页面随后上报的已读不会覆盖本批边界。
+              initialGroupReadSequence: widget
+                  .conversation
+                  // ignore: invalid_use_of_internal_member
+                  .rawConversation
+                  ?.groupReadSequence,
             ),
             if (widget.historySelection == null &&
                 _multiSelectState?.isActive == true)
