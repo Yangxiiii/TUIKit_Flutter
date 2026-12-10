@@ -22,6 +22,7 @@ import 'package:tencent_chat_uikit/src/message_list/widgets/message_action_sheet
 import 'package:tencent_chat_uikit/src/message_input/widget/message_edit_composer.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/rich_content_editor_sheet.dart';
 import 'package:app_ui/app_ui.dart';
+import 'package:flutter/cupertino.dart' show CupertinoActivityIndicator;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
@@ -4497,6 +4498,112 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('回到最新位置显示圆形双箭头，加载期间保留尺寸和读屏名称', (tester) async {
+    const colors = AppNormalColorScheme();
+    var taps = 0;
+    Future<void> mount({required bool isLoading}) => tester.pumpWidget(
+          MaterialApp(
+            theme: AppThemeFactory.create(colors, Brightness.light),
+            home: Scaffold(
+              body: Center(
+                child: MessageTongueWidget(
+                  tongueState: TongueState(
+                    type: TongueType.backToLatest,
+                    isLoading: isLoading,
+                  ),
+                  onTap: () => taps++,
+                  backToLatestText: '回到最新位置',
+                ),
+              ),
+            ),
+          ),
+        );
+
+    // 按钮省去可见文案后，读屏仍应识别名称和点击动作。
+    await mount(isLoading: false);
+    final button = find.bySemanticsIdentifier('tim.chat.backToLatest');
+    expect(button, findsOneWidget);
+    expect(tester.getSemantics(button).label, '回到最新位置');
+    expect(find.text('回到最新位置'), findsNothing);
+    expect(tester.getSize(button), const Size.square(44));
+    final container = tester.widget<Container>(
+      find.descendant(of: button, matching: find.byType(Container)),
+    );
+    final decoration = container.decoration! as BoxDecoration;
+    expect(decoration.shape, BoxShape.circle);
+    expect(decoration.color, colors.surface);
+    final icon = find.byIcon(AppIcons.directionIcon);
+    expect(tester.widget<Icon>(icon).size, 20);
+    expect(tester.widget<Icon>(icon).color, colors.textPrimary);
+    expect(tester.getCenter(icon), tester.getCenter(button));
+    expect(
+        tester.getSemantics(button).getSemanticsData().hasAction(
+              ui.SemanticsAction.tap,
+            ),
+        isTrue);
+    await tester.tap(button);
+    expect(taps, 1);
+
+    // 补拉期间保留同样的触控区域，阻止用户再次派发跳转。
+    await mount(isLoading: true);
+    expect(tester.getSize(button), const Size.square(44));
+    expect(tester.getSemantics(button).label, '回到最新位置');
+    expect(
+        tester.getSemantics(button).getSemanticsData().hasAction(
+              ui.SemanticsAction.tap,
+            ),
+        isFalse);
+    expect(find.byType(CupertinoActivityIndicator), findsOneWidget);
+    expect(icon, findsNothing);
+    await tester.tap(button);
+    expect(taps, 1);
+  });
+
+  for (final groupId in [null, 'history_visual']) {
+    testWidgets('回到最新位置从历史滚回列表底部（群聊=${groupId != null}）', (tester) async {
+      final original = TencentImSDKPlugin.v2TIMManager;
+      final sdk = _Sdk('/history');
+      TencentImSDKPlugin.v2TIMManager = sdk;
+      addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+      MessageList.clearViewportSnapshots();
+      addTearDown(MessageList.clearViewportSnapshots);
+      sdk.messages.chronologicalHistory = List.generate(
+        40,
+        (index) => _Message('history-${index + 1}', groupId: groupId),
+      );
+      final conversationId =
+          groupId == null ? 'c2c_history_visual' : 'group_$groupId';
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Column(children: [
+            MessageList(conversationID: conversationId, startAtLatest: true),
+          ]),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      final list = find.byType(ScrollablePositionedList);
+      final latestMessage = find.text('history-40').hitTestable();
+      final button = find.bySemanticsIdentifier('tim.chat.backToLatest');
+      expect(button, findsNothing);
+      expect(latestMessage, findsOneWidget);
+
+      // 翻过既有的显示阈值，验证真实列表切换到返回按钮。
+      await tester.drag(list, const Offset(0, 1450));
+      await tester.pumpAndSettle();
+      expect(latestMessage, findsNothing);
+      expect(button, findsOneWidget);
+      expect(
+          tester.getBottomRight(button),
+          tester.getBottomRight(find.byType(MessageList)) -
+              const Offset(16, 16));
+
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(latestMessage, findsOneWidget);
+      expect(button, findsNothing);
+    });
+  }
 
   for (final type in [TongueType.newMessages, TongueType.unreadMessages]) {
     testWidgets('新消息提示保持44高与同源箭头：${type.name}', (tester) async {

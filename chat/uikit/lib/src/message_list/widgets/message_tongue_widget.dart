@@ -71,7 +71,7 @@ class MessageTongueWidget extends StatelessWidget {
   /// 加载期间禁用跳转，其他状态交由消息列表处理。
   final VoidCallback onTap;
 
-  /// 返回最新位置的独立文案。
+  /// 圆形返回按钮的本地化读屏名称。
   final String backToLatestText;
 
   /// 按数量生成新消息提示，未提供时只展示数字。
@@ -132,6 +132,10 @@ class MessageTongueWidget extends StatelessWidget {
       return const SizedBox.shrink();
     }
 
+    if (tongueState.type == TongueType.backToLatest) {
+      return _buildBackToLatestButton(context);
+    }
+
     final colorsTheme = SemanticColorScheme.of(context);
     final text = _actionText ?? _getDisplayText();
     final isMention = tongueState.type == TongueType.atMention;
@@ -142,7 +146,11 @@ class MessageTongueWidget extends StatelessWidget {
 
     return Semantics(
       identifier: _semanticsIdentifier ??
-          (isMention ? 'tim.groupMention.jump' : null),
+          switch (tongueState.type) {
+            TongueType.atMention => 'tim.groupMention.jump',
+            TongueType.unreadMessages => 'tim.chat.jumpToUnread',
+            _ => null,
+          },
       label: _semanticsLabel,
       button: true,
       child: GestureDetector(
@@ -194,25 +202,53 @@ class MessageTongueWidget extends StatelessWidget {
     );
   }
 
-  /// Build leading icon: loading spinner or double arrow
-  ///
-  /// 构建前导图标：加载旋转图标或双箭头
-  Widget _buildLeadingIcon(Color color) {
+  /// 回到最新位置只显示图标，补拉期间保留圆形占位并禁止重复跳转。
+  Widget _buildBackToLatestButton(BuildContext context) {
+    final colors = context.appColors;
+    return Semantics(
+      identifier: 'tim.chat.backToLatest',
+      label: backToLatestText,
+      button: true,
+      enabled: !tongueState.isLoading,
+      child: GestureDetector(
+        onTap: tongueState.isLoading ? null : onTap,
+        child: Container(
+          width: 44,
+          height: 44,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: colors.surface,
+            border: Border.all(color: colors.outline.withValues(alpha: 0.5)),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.1),
+                blurRadius: 9,
+                offset: const Offset(0, 4),
+              ),
+            ],
+          ),
+          child: _buildLeadingIcon(colors.textPrimary, size: 20),
+        ),
+      ),
+    );
+  }
+
+  /// 补拉时以加载动画替代导航图标，位置保持稳定。
+  Widget _buildLeadingIcon(Color color, {double size = 16}) {
     if (tongueState.isLoading) {
       return const CupertinoActivityIndicator(radius: 8);
     }
     return Icon(
       _leadingIcon ??
           (_isUpDirection ? AppIcons.directionIcon2 : AppIcons.directionIcon),
-      size: 16,
+      size: size,
       color: color,
     );
   }
 
   String _getDisplayText() {
     switch (tongueState.type) {
-      case TongueType.backToLatest:
-        return backToLatestText;
       case TongueType.newMessages:
         if (newMessageCountText != null) {
           return newMessageCountText!(tongueState.newMessageCount);
@@ -227,6 +263,7 @@ class MessageTongueWidget extends StatelessWidget {
         return '${tongueState.unreadCount}';
       case TongueType.backToQuote:
         return backToQuoteText ?? '';
+      case TongueType.backToLatest:
       case TongueType.none:
         return '';
     }
