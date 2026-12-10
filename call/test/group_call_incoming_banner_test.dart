@@ -19,6 +19,7 @@ import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
 import 'package:tencent_calls_uikit/src/feature/calling_bell_feature.dart';
 import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
 import 'package:tencent_calls_uikit/src/manager/call_page_router.dart';
+import 'package:tencent_calls_uikit/src/manager/group_call_result_tracker.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/state/group_call_metadata.dart';
 import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
@@ -96,6 +97,66 @@ void main() {
     }
     expect(queried, [['invitee'], ['invitee']]);
   });
+
+  testWidgets('前台铃响只在展开来电页后开启设备，接听信令仍等本人点击', (tester) async {
+    final engine = _Engine();
+    TUICallEngine.instance = engine;
+    final kit = TUICallKitImpl.instance;
+    final global = GlobalState.instance;
+    final originalBanner = global.enableIncomingBanner;
+    final lifecycle = AppLifecycle.instance;
+    final originalLifecycle = lifecycle.currentState.value;
+    final im = TencentImSDKPlugin.v2TIMManager;
+    TencentImSDKPlugin.v2TIMManager = _IMMetrics();
+    final login = LoginStore.shared;
+    final originalAccount = login.loginState.loginUserInfo;
+    final state = CallStore.shared.state;
+    final active = state.activeCall as ValueNotifier<CallInfo>;
+    final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+    final originalCall = active.value;
+    final originalSelf = self.value;
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const permissions = MethodChannel('atomic_x/permission');
+    addTearDown(() async {
+      kit.pageRouter.closeAllPage();
+      kit.enableIncomingBanner(originalBanner);
+      CallManager.instance.invalidateDevicePreparation();
+      messenger.setMockMethodCallHandler(permissions, null);
+      active.value = originalCall;
+      self.value = originalSelf;
+      await login.setSelfInfo(userInfo: originalAccount ?? const UserProfile(userID: ''));
+      TencentImSDKPlugin.v2TIMManager = im;
+      DeviceStore.shared.closeLocalMicrophone();
+      DeviceStore.shared.closeLocalCamera();
+      DeviceStore.shared.setFocus(DeviceFocusOwner.none);
+      lifecycle.didChangeAppLifecycleState(originalLifecycle ?? AppLifecycleState.resumed);
+    });
+    messenger.setMockMethodCallHandler(permissions, (_) async => 'granted');
+    await login.setSelfInfo(userInfo: const UserProfile(userID: 'self'));
+    lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    kit.enableIncomingBanner(true);
+    DeviceStore.shared.setFocus(DeviceFocusOwner.call);
+    DeviceStore.shared.closeLocalMicrophone();
+    DeviceStore.shared.closeLocalCamera();
+    engine.operations.clear();
+
+    await tester.pumpWidget(MaterialApp(
+      navigatorObservers: [Bootloader.instance],
+      home: const Scaffold(body: Text('聊天页')),
+    ));
+    active.value = _Call('', id: 'visible-ringing');
+    self.value = _Participant('self');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.banner);
+    expect(engine.operations, isEmpty);
+
+    await tester.tap(find.bySemanticsIdentifier('call.banner.open'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.calling);
+    expect(engine.operations, ['microphone']);
+  }, variant: const TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}));
 
   testWidgets('主叫满员可打开选人，超时后可连续开启新的选择',
       (tester) async {

@@ -235,6 +235,7 @@ class TUICallKitImpl implements TUICallKit {
       if (Platform.isAndroid) unawaited(_finishCallIfPeerLeft(id));
     },
     onCallBegin: (callId, mediaType, info) {
+      unawaited(CallManager.instance.prepareConnectedCallerDevices(callId));
       _callMessageDeviceTracker.connected(callId);
       if (_otherDeviceAcceptance?.callId == callId) {
         _otherDeviceAcceptance = null;
@@ -464,22 +465,19 @@ class TUICallKitImpl implements TUICallKit {
   /// 共享 Store 的场次回调，负责界面路由、设备准备及结束后的展示清理。
   late CallEventListener callEventListener = CallEventListener(
     onCallStarted: (callId, mediaType) async {
-      await CallManager.instance.prepareCallDevices(
-        callId: callId,
-        mediaType: mediaType,
-        isCalled: false,
-      );
+      pageRouter.prepareVisibleWaitingMedia();
+      await CallManager.instance.prepareConnectedCallerDevices(callId);
       if (GlobalState.instance.enableAITranscriber) {
         aiTranscriberConfigManager.start();
       }
     },
     onCallReceived:
-        (String callId, CallMediaType mediaType, String userData) async {
+        (String callId, CallMediaType mediaType, String userData) {
           // 同场重新邀请表示新的接听机会，清除上一次邀请的跨端结果。
           if (_otherDeviceAcceptance?.callId == callId) {
             _otherDeviceAcceptance = null;
           }
-          CallManager.instance.invalidateDevicePreparation();
+          CallManager.instance.invalidateDevicePreparation(incomingCallId: callId);
           // 来电事件先到时也要清掉旧超时界面，等新场次资料驱动展示。
           if (GlobalState.instance.groupCall.value?.ended == true) {
             CallManager.instance.dismissGroupCallResult();
@@ -525,9 +523,6 @@ class TUICallKitImpl implements TUICallKit {
           // SDK 先通知待接听状态，再补充多人元数据；补齐资料不能把来电横幅强制展开。
           _showPage();
           KeyMetrics.instance.countUV(EventId.received);
-          if (mediaType == CallMediaType.video) {
-            await CallManager.instance.openLocalCameraIfPermitted();
-          }
         },
     onCallEnded: (callId, mediaType, reason, userId) {
       if (_sessionCall?.callId == callId) _sessionCall = null;
@@ -1433,6 +1428,7 @@ class TUICallKitImpl implements TUICallKit {
   /// 回到前台时复核通话截止，并补齐系统来电尚未展示的通话页。
   void _onCallLifecycleChanged() {
     if (!AppLifecycle.instance.isForeground) return;
+    pageRouter.prepareVisibleWaitingMedia();
     _checkDurationLimit();
     if (defaultTargetPlatform != TargetPlatform.iOS) return;
     final state = CallStore.shared.state;
@@ -1453,6 +1449,7 @@ class TUICallKitImpl implements TUICallKit {
   void _subscribeState() {
     final state = CallStore.shared.state;
     state.activeCall.addListener(_syncGroupCall);
+    state.activeCall.addListener(pageRouter.prepareVisibleWaitingMedia);
     state.allParticipants.addListener(_syncGroupCall);
     // 后台唤醒时来电事件可能早于通话监听注册，直接观察 SDK 已写入的场次与本人状态。
     state.activeCall.addListener(voIPDataSyncHandler.handleCallStateChanged);
@@ -1485,6 +1482,9 @@ class TUICallKitImpl implements TUICallKit {
       return;
     }
     final currentRoute = pageRouter.getCurrentPageRoute();
+    if (currentRoute == CallPageType.calling) {
+      pageRouter.prepareVisibleWaitingMedia();
+    }
     final incoming =
         activeCall.inviterId != self.id &&
         self.status == CallParticipantStatus.waiting;

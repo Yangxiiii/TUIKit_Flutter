@@ -23,6 +23,17 @@ export class Permission {
     return Permission.authorize(context, [CAMERA_PERM]);
   }
 
+  /** 等待页只读取当前授权；系统权限请求由发起或接听动作触发。 */
+  static async canUseWaitingDevice(camera: boolean): Promise<boolean> {
+    const bundleInfo = await bundleManager.getBundleInfoForSelf(
+      bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION,
+    );
+    const status = await abilityAccessCtrl.createAtManager().checkAccessToken(
+      bundleInfo.appInfo.accessTokenId, camera ? CAMERA_PERM : MIC_PERM,
+    );
+    return status === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+  }
+
   /** 系统确认本轮没有弹窗时才引导用户去设置。 */
   private static async authorize(
     context: common.UIAbilityContext,

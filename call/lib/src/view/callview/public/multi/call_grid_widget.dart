@@ -88,19 +88,29 @@ class _CallGridWidgetState extends State<CallGridWidget> {
         : null;
   }
 
+  /// 等待页以本地采集状态绘制，接通后使用会控或已加入成员的状态。
+  (bool, bool) _localDeviceStates(CallParticipantInfo self) {
+    final control = _control;
+    if (control != null) return (control.microphoneOn, control.cameraOn);
+    if (self.status == CallParticipantStatus.waiting) {
+      final devices = DeviceStore.shared.state;
+      return (devices.microphoneStatus.value == DeviceStatus.on,
+          devices.cameraStatus.value == DeviceStatus.on);
+    }
+    return (self.isMicrophoneOpened, self.isCameraOpened);
+  }
+
   /// 为本场成员按来源群解析姓名；临时多人通话只使用个人资料。
-  List<GroupCallMember> _members(BuildContext context) =>
-      projectGroupCallMembers(
+  List<GroupCallMember> _members(BuildContext context) {
+    final self = CallStore.shared.state.selfInfo.value;
+    final (microphoneOn, cameraOn) = _localDeviceStates(self);
+    return projectGroupCallMembers(
         snapshot: GlobalState.instance.groupCall.value,
         call: CallStore.shared.state.activeCall.value,
-        self: CallStore.shared.state.selfInfo.value,
+        self: self,
         participants: CallStore.shared.state.allParticipants.value,
-        microphoneOn:
-            _control?.microphoneOn ??
-            CallStore.shared.state.selfInfo.value.isMicrophoneOpened,
-        cameraOn:
-            _control?.cameraOn ??
-            CallStore.shared.state.selfInfo.value.isCameraOpened,
+        microphoneOn: microphoneOn,
+        cameraOn: cameraOn,
         volumes: CallStore.shared.state.speakerVolumes.value,
         resolveName: (id, nickname, fallback) => AppUserAvatarScope.personName(
           context,
@@ -110,6 +120,7 @@ class _CallGridWidgetState extends State<CallGridWidget> {
           groupId: CallStore.shared.state.activeCall.value.chatGroupId,
         ),
       );
+  }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
@@ -119,8 +130,7 @@ class _CallGridWidgetState extends State<CallGridWidget> {
       final call = CallStore.shared.state.activeCall.value;
       final snapshot = GlobalState.instance.groupCall.value;
       final control = _control;
-      final microphoneOn = control?.microphoneOn ?? self.isMicrophoneOpened;
-      final cameraOn = control?.cameraOn ?? self.isCameraOpened;
+      final (microphoneOn, cameraOn) = _localDeviceStates(self);
       final ended = snapshot?.ended ?? false;
       final connected = !ended && self.status == CallParticipantStatus.accept;
       // 录制权限绑定 SDK 发起人；主持权交接不会转移录制入口。

@@ -1,14 +1,15 @@
 import { common } from '@kit.AbilityKit';
 import {
   DeviceStore, CallParticipantInfo, CallInfo, DeviceState,
-  CallMediaType, AudioRoute,
+  CallMediaType, AudioRoute, CallParticipantStatus, CallStore,
 } from '@tencentcloud/atomicxcore';
 import { CallView } from './component/CallView/CallView';
 import { CallKitBundle } from '../common/CallKitBundle';
-import { ViewStateClass } from '../state/ViewState';
+import { ViewStateClass, CallRoute } from '../state/ViewState';
 import { PipManager, PipState } from '../manager/PipManager';
 import { Logger } from '../common/utils/Logger';
 import { Permission } from '../common/utils/Permission';
+import { prepareWaitingCallMedia } from '../common/utils/WaitingCallMedia';
 
 /** 原生回退页面负责权限和首次媒体准备，镜头方向由当前通话共享。 */
 @Component
@@ -103,9 +104,25 @@ export struct CallMainPage {
       return;
     }
 
+    const callId = this.callState_activeCall.callId;
+    const account = this.callState_selfInfo.id;
+    const inviter = this.callState_activeCall.inviterId;
+    const state = CallStore.shared().state;
+    const isCurrent = (): boolean => this.pipUnsubscribe !== null && this.viewState.router === CallRoute.fullView &&
+      state.selfInfo.id === account && state.activeCall.inviterId === inviter &&
+      (callId.length === 0 || state.activeCall.callId === callId);
+    if (this.callState_selfInfo.status === CallParticipantStatus.waiting) {
+      // 原生窗口与 Flutter 全屏共用前台校验，横幅和画中画不启动新采集。
+      DeviceStore.shared().setAudioRoute(mediaType === CallMediaType.video ? AudioRoute.speakerphone : AudioRoute.earpiece);
+      void prepareWaitingCallMedia(context, mediaType, this.viewState.isFrontCamera,
+        (): boolean => isCurrent() && state.selfInfo.status === CallParticipantStatus.waiting,
+        (): boolean => state.selfInfo.status === CallParticipantStatus.none);
+      return;
+    }
+
     Permission.hasPermission(context, mediaType)
       .then((granted: boolean): void => {
-        if (!granted) {
+        if (!granted || !isCurrent()) {
           Logger.warn('CallMainPage: call permission denied, aborting media bootstrap');
           return;
         }

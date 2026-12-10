@@ -176,6 +176,20 @@ class CallPageRouter {
       isManualSwitch: true,
       replaceIncomingBanner: replaceIncomingBanner,
     );
+    // 等首帧才准备本机设备，系统来电预建的页面须等 App 真正回到前台。
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => prepareVisibleWaitingMedia(),
+    );
+  }
+
+  /// 全屏页可见后重新核对场次和前台状态，横幅及小窗不触发默认采集。
+  void prepareVisibleWaitingMedia() {
+    final presentation = _callOverlayEntry;
+    if (_currentPageType != CallPageType.calling || presentation == null) return;
+    unawaited(CallManager.instance.prepareRingingDevices(
+      isVisible: () => identical(presentation, _callOverlayEntry) &&
+          _currentPageType == CallPageType.calling,
+    ));
   }
 
   void showFloatingPage() =>

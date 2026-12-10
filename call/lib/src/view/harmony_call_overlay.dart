@@ -104,6 +104,9 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
   /// 当前展示代次和 SDK 信令标识共同绑定本机设备适配。
   HarmonyGroupControlMedia? _groupMedia;
 
+  /// 被接通会控接管前，按本次原生展示保留本人主动关闭的设备。
+  ({String id, Set<GroupControlDevice> devices})? _disabledRingingDevices;
+
   /// 当前通话中仅显示一个开启确认，超时或换场自动拒绝。
   ({GroupControlDevice device, Completer<bool> response})? _deviceRequest;
 
@@ -192,6 +195,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
     _generation++;
     _poll?.cancel();
     _poll = null;
+    _disabledRingingDevices = null;
     _clearGroupControl();
     _finishRecording(_call);
     if (mounted && _call != null) {
@@ -440,6 +444,9 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
       ],
       media: media,
       confirm: _confirmDeviceOpen,
+      disabledWhileRinging: _disabledRingingDevices?.id == call.id
+          ? _disabledRingingDevices!.devices
+          : const {},
     );
   }
 
@@ -494,7 +501,23 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
   /// 多人本人操作与远端命令共用权限、原生执行及实际结果。
   Future<void> _groupAction(String action) async {
     final controller = _groupControl?.controller;
-    if (controller == null || (action != 'microphone' && action != 'camera')) {
+    final isDevice = action == 'microphone' || action == 'camera';
+    if (controller == null || !isDevice) {
+      final call = _call;
+      if (isDevice && call != null && !call.accepted) {
+        final microphone = action == 'microphone';
+        final device = microphone ? GroupControlDevice.microphone : GroupControlDevice.camera;
+        final devices = _disabledRingingDevices?.id == call.id
+            ? _disabledRingingDevices!.devices
+            : <GroupControlDevice>{};
+        // 发起方点按时用真实开关推导目标，接通后的默认值保留关闭选择。
+        if (microphone ? call.microphone : call.self.cameraOn) {
+          devices.add(device);
+        } else {
+          devices.remove(device);
+        }
+        _disabledRingingDevices = (id: call.id, devices: devices);
+      }
       await _act(action);
       return;
     }

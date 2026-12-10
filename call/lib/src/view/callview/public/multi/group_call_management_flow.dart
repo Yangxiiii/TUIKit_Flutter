@@ -76,9 +76,7 @@ class GroupCallManagementFlow {
       isSelfDeviceOn: (device) => device == GroupControlDevice.microphone
           ? store.selfInfo.value.isMicrophoneOpened
           : store.selfInfo.value.isCameraOpened,
-      closeSelfDevice: (device) => device == GroupControlDevice.microphone
-          ? manager.closeLocalMicrophone()
-          : manager.closeLocalCamera(),
+      closeSelfDevice: manager.closeUnmanagedGroupDevice,
     );
   }
 

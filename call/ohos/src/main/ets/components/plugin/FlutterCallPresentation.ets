@@ -9,6 +9,7 @@ import {
 import { Permission } from '../../common/utils/Permission';
 import { Logger } from '../../common/utils/Logger';
 import { TimerUtil } from '../../common/utils/TimerUtil';
+import { prepareWaitingCallMedia } from '../../common/utils/WaitingCallMedia';
 import { CallingBellFeature } from '../../feature/CallingBellFeature';
 import { CallingVibratorFeature } from '../../feature/CallingVibratorFeature';
 import { CallStatusObserver } from '../../feature/CallStatusObserver';
@@ -28,8 +29,12 @@ export class FlutterCallPresentation {
   private presentationId: string = '';
   /** SDK 当前信令标识只用于记录确认阶段的更新，不参与按钮校验。 */
   private observedSdkCallId: string = '';
-  /** 默认设备仅初始化一次，切换横幅和全屏时保留用户已选择的状态。 */
+  /** 默认设备按展示和等待/接通阶段各准备一次。 */
   private initializedId: string = '';
+  /** 等待中只记录本人操作过的设备，单聊接通时保留其选择。 */
+  private readonly selectedWaitingDevices: Set<string> = new Set<string>();
+  /** 同一展示只等待它自己已经提交的本地采集，换场立即丢弃引用。 */
+  private waitingMedia: Promise<boolean> | null = null;
   /** 原生 SDK 时长暂未更新时，使用接通时间补齐展示，单位为毫秒。 */
   private connectedAt: number = 0;
   /** 无人接听前的主叫群快照，SDK 清空成员后仍可还原头像。 */
@@ -101,15 +106,7 @@ export class FlutterCallPresentation {
     }
     // 弱网提示由共享 Flutter 操作区展示，停止原生 Toast 防止重复提示。
     NetworkQualityToastManager.stop();
-    if (route === CallRoute.fullView && this.initializedId !== this.presentationId && call.mediaType !== undefined) {
-      this.initializedId = this.presentationId;
-      if (this.isGroupCall(state)) {
-        // 多人成员由会控决定开启时机，原生初始化只选择默认音频路由。
-        this.setDefaultAudioRoute(call.mediaType);
-      } else {
-        void this.initializeMedia(this.presentationId, call.mediaType);
-      }
-    }
+    if (route === CallRoute.fullView) this.initializeFullViewMedia(state);
     this.channel.invokeMethod('harmonyPresentationChanged', true);
     return true;
   }
@@ -125,6 +122,8 @@ export class FlutterCallPresentation {
     this.presentationId = '';
     this.observedSdkCallId = '';
     this.initializedId = '';
+    this.selectedWaitingDevices.clear();
+    this.waitingMedia = null;
     this.connectedAt = 0;
     this.outgoingGroup = null;
     this.observedGroupParticipants.clear();
@@ -174,6 +173,8 @@ export class FlutterCallPresentation {
       RouterManager.showCallingView();
       return null;
     }
+    // 后台预建全屏没有权限启动采集，宿主回到前台后的快照重新尝试。
+    if (ViewState().router === CallRoute.fullView) this.initializeFullViewMedia(state);
     if (call.callId.length > 0 && call.callId !== this.observedSdkCallId) {
       Logger.info('Flutter call signaling identifier updated within the same presentation');
       this.observedSdkCallId = call.callId;
@@ -382,6 +383,9 @@ export class FlutterCallPresentation {
           store.state.activeCall.callId !== callId || store.state.selfInfo.status !== CallParticipantStatus.waiting) {
           return;
         }
+        await this.waitingMedia;
+        if (!this.isCurrent(presentationId) || store.state.activeCall.callId !== callId ||
+          store.state.selfInfo.status !== CallParticipantStatus.waiting) return;
         await store.accept();
         if (!this.isCurrent(presentationId)) return;
         CallingBellFeature.shared().stopAll();
@@ -415,6 +419,9 @@ export class FlutterCallPresentation {
         break;
       // 设备切换以原生当前状态为准，关闭设备无需重新请求权限。
       case 'microphone':
+        this.selectedWaitingDevices.add(action);
+        await this.waitingMedia;
+        if (!this.isCurrent(presentationId)) return;
         if (devices.state.microphoneStatus === DeviceStatus.on) {
           devices.closeLocalMicrophone();
         } else if (await Permission.hasPermission(this.context, CallMediaType.audio) && this.isCurrent(presentationId)) {
@@ -443,6 +450,9 @@ export class FlutterCallPresentation {
         await this.audioPicker.select({ sessionType: sessionType });
         break;
       case 'camera':
+        this.selectedWaitingDevices.add(action);
+        await this.waitingMedia;
+        if (!this.isCurrent(presentationId)) return;
         if (devices.state.cameraStatus === DeviceStatus.on) {
           devices.closeLocalCamera();
         } else if (await Permission.requestCameraInCall(this.context) && this.isCurrent(presentationId)) {
@@ -512,6 +522,8 @@ export class FlutterCallPresentation {
   async groupDevice(presentationId: string, callId: string, device: string,
     enabled: boolean | null): Promise<boolean> {
     if (!this.isGroupDeviceCurrent(presentationId, callId, device)) return false;
+    await this.waitingMedia;
+    if (!this.isGroupDeviceCurrent(presentationId, callId, device)) return false;
     const camera = device === 'camera';
     if (enabled === null) {
       return camera ? Permission.requestCameraInCall(this.context) :
@@ -550,14 +562,55 @@ export class FlutterCallPresentation {
       ViewState().router !== CallRoute.none;
   }
 
+  /** 全屏等待期准备本地采集；直接接通时沿用单聊默认值，多人默认值交给会控。 */
+  private initializeFullViewMedia(state: CallState): void {
+    const call = state.activeCall;
+    const self = state.selfInfo;
+    const mediaType = call.mediaType;
+    const id = this.presentationId;
+    const initialization = `${id}:${self.status}`;
+    if (mediaType === undefined || initialization === this.initializedId ||
+      (self.status !== CallParticipantStatus.waiting && self.status !== CallParticipantStatus.accept)) return;
+    this.initializedId = initialization;
+    if (self.status === CallParticipantStatus.accept) {
+      if (this.isGroupCall(state)) {
+        if (!this.audioOutputSelected) this.setDefaultAudioRoute(mediaType);
+      } else {
+        void this.initializeMedia(id, mediaType);
+      }
+      return;
+    }
+    if (!this.audioOutputSelected) this.setDefaultAudioRoute(mediaType);
+    const account = self.id;
+    const callId = call.callId;
+    const inviter = call.inviterId;
+    const store = CallStore.shared();
+    // 主叫的 SDK ID 可稍后回填，展示序号和账号仍须保持一致。
+    const current = (): boolean => this.isCurrent(id) && ViewState().router === CallRoute.fullView &&
+      store.state.selfInfo.status === CallParticipantStatus.waiting && store.state.selfInfo.id === account &&
+      store.state.activeCall.inviterId === inviter && (callId.length === 0 || store.state.activeCall.callId === callId);
+    const operation = prepareWaitingCallMedia(this.context, mediaType, ViewState().isFrontCamera, current,
+      (): boolean => store.state.selfInfo.status === CallParticipantStatus.none);
+    this.waitingMedia = operation;
+    void operation.then((prepared: boolean): void => {
+      if (this.waitingMedia !== operation) return;
+      this.waitingMedia = null;
+      if (!prepared && this.initializedId === initialization) this.initializedId = '';
+    });
+  }
+
   /** 与原生通话页一致，权限成功后设置默认路由，再初始化麦克风和视频预览。 */
   private async initializeMedia(presentationId: string, mediaType: CallMediaType): Promise<void> {
     try {
+      await this.waitingMedia;
       if (!await Permission.hasPermission(this.context, mediaType) || !this.isCurrent(presentationId)) return;
       const devices = DeviceStore.shared();
       if (!this.audioOutputSelected) this.setDefaultAudioRoute(mediaType);
-      await devices.openLocalMicrophone();
-      if (mediaType === CallMediaType.video && this.isCurrent(presentationId)) {
+      if (!this.selectedWaitingDevices.has('microphone') && devices.state.microphoneStatus !== DeviceStatus.on) {
+        await devices.openLocalMicrophone();
+      }
+      if (mediaType === CallMediaType.video && this.isCurrent(presentationId) &&
+        !this.selectedWaitingDevices.has('camera') && devices.state.cameraStatus !== DeviceStatus.on) {
         await devices.openLocalCamera(ViewState().isFrontCamera);
       }
     } catch (error) {

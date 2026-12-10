@@ -26,6 +26,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     int trustedHostEpoch = 0,
     int? connectedAtMs,
     int? deadlineMs,
+    Set<GroupControlDevice> disabledWhileRinging = const {},
     Random? random,
     this.ackTimeout = const Duration(seconds: 8),
   })  : _transport = transport,
@@ -39,6 +40,9 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
         _hostEpoch = trustedHostEpoch,
         _connectedAtMs = connectedAtMs,
         _deadlineMs = deadlineMs,
+        _startMicrophoneOff = disabledWhileRinging.contains(GroupControlDevice.microphone),
+        _startCameraOff = disabledWhileRinging.contains(GroupControlDevice.camera),
+        _selfCameraSelected = disabledWhileRinging.contains(GroupControlDevice.camera),
         sessionId = (newId ?? _randomId)(),
         super(
           GroupControlState(
@@ -136,7 +140,13 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   final Map<GroupControlDevice, bool> _memberPermissions = {};
 
   /// 本次入会本人已选择摄像头状态，迟到的允许策略不能替用户重新打开。
-  bool _selfCameraSelected = false;
+  bool _selfCameraSelected;
+
+  /// 本人在等待阶段主动关闭麦克风时，接通初始化保留关闭状态。
+  final bool _startMicrophoneOff;
+
+  /// 等待期主动关闭的摄像头不参与接通时的默认开启。
+  final bool _startCameraOff;
 
   /// 远端开启同意可能跨多个消息回调，执行中收到同 ID 时等待首个结果。
   final Set<String> _runningCommands = {};
@@ -215,7 +225,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     _publish();
   }
 
-  /// 接通后按默认权限开麦，成员可手动开摄像头，同时向主持同步策略。
+  /// 接通后初始化设备并同步主持策略，本人在未接通时主动关闭的设备保持关闭。
   Future<void> start() async {
     if (_disposed) return;
     if (_hostId == selfId) {
@@ -229,12 +239,15 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     }
     await Future.wait([
       // 同步版本变化时仍按实际麦克风策略校验，允许快照不取消本次开麦。
-      _executeDevice(
-        GroupControlDevice.microphone,
-        true,
-        isCommandCurrent: () => !_muteAll,
-      ),
-      _applyJoinCamera(),
+      if (_startMicrophoneOff || !_media.microphoneOn)
+        _executeDevice(
+          GroupControlDevice.microphone,
+          !_startMicrophoneOff,
+          isCommandCurrent: () => _startMicrophoneOff || !_muteAll,
+        ),
+      _startCameraOff
+          ? _executeDevice(GroupControlDevice.camera, false)
+          : _applyJoinCamera(),
     ]);
   }
 
@@ -884,10 +897,11 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   }
 
   /// 只在已知策略下按视频入会默认值自动开摄像头；手动开启单独按设备权限判断。
-  Future<GroupControlOutcome> _applyJoinCamera() => _executeDevice(
-        GroupControlDevice.camera,
-        video && _known && !_cameraAllClosed && value.canOpenCamera,
-      );
+  Future<GroupControlOutcome> _applyJoinCamera() async {
+    final enabled = video && _known && !_cameraAllClosed && value.canOpenCamera;
+    if (enabled && _media.cameraOn) return _actual(GroupControlStatus.success);
+    return _executeDevice(GroupControlDevice.camera, enabled);
+  }
 
   /// 默认准备、本人操作和远端命令按设备串行，旧版本不能覆盖后发策略。
   Future<GroupControlOutcome> _executeDevice(

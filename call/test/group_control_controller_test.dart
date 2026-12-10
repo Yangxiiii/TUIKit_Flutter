@@ -28,6 +28,7 @@ void main() {
     int epoch = 0,
     bool video = true,
     int? connectedAtMs,
+    Set<GroupControlDevice> disabledWhileRinging = const {},
   }) {
     final device = _Media();
     media[id] = device;
@@ -45,6 +46,7 @@ void main() {
       trustedHostId: trustedHost,
       trustedHostEpoch: epoch,
       connectedAtMs: connectedAtMs,
+      disabledWhileRinging: disabledWhileRinging,
       newId: () => '$id-${++serial}',
       random: Random(1),
       now: () => clock,
@@ -145,6 +147,21 @@ void main() {
       (await lateMember.setSelfDevice(GroupControlDevice.camera, true)).status,
       GroupControlStatus.denied,
     );
+  });
+
+  test('接通和首次策略同步保留等待期间本人关闭的设备', () async {
+    final host = create('host');
+    await host.start();
+    final member = create('a', disabledWhileRinging: {
+      GroupControlDevice.microphone,
+      GroupControlDevice.camera,
+    });
+    await member.start();
+    await flush();
+    expect(member.value.policyKnown, isTrue);
+    expect(member.value.microphoneOn, isFalse);
+    expect(member.value.cameraOn, isFalse);
+    expect(media['a']!.operations.every((operation) => !operation.$2), isTrue);
   });
 
   test('首个握手早于主持端成员事件时重试，随后可控制两个设备', () async {

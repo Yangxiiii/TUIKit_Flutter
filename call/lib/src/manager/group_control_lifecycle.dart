@@ -135,6 +135,8 @@ class GroupControlLifecycle {
         },
       ),
       retrySync: true,
+      disabledWhileRinging: CallManager.instance.disabledRingingDevices(call.callId),
+      waitForRingingDevices: () => CallManager.instance.waitForRingingDevices(call.callId),
     );
   }
 
@@ -149,6 +151,7 @@ class GroupControlLifecycle {
     required List<String> joinedIds,
     required GroupControlMedia media,
     required Future<bool> Function(GroupControlDevice, Duration) confirm,
+    Set<GroupControlDevice> disabledWhileRinging = const {},
   }) {
     if (_transport == null ||
         callId.isEmpty ||
@@ -167,6 +170,7 @@ class GroupControlLifecycle {
       joinedIds: joinedIds,
       media: () => media,
       confirm: confirm,
+      disabledWhileRinging: disabledWhileRinging,
     );
   }
 
@@ -182,6 +186,8 @@ class GroupControlLifecycle {
     required GroupControlMedia Function() media,
     required Future<bool> Function(GroupControlDevice, Duration)? confirm,
     bool retrySync = false,
+    Set<GroupControlDevice> disabledWhileRinging = const {},
+    Future<void> Function()? waitForRingingDevices,
   }) {
     final created =
         _controller?.callId != callId || _controller?.selfId != selfId;
@@ -205,6 +211,7 @@ class GroupControlLifecycle {
             known?.connectedAtMs ??
             (inviterId == selfId && connectedAtMs > 0 ? connectedAtMs : null),
         deadlineMs: known?.deadlineMs,
+        disabledWhileRinging: disabledWhileRinging,
         guard: _guard ?? AppServiceLocator.get<ActionGuard>(),
       );
       GlobalState.instance.groupControlController = _controller;
@@ -216,10 +223,18 @@ class GroupControlLifecycle {
       controller.updateMembers(joinedIds);
     }
     if (created) {
-      unawaited(controller.start());
+      // 快速接通须先等等待页操作返回，避免迟到的默认开启盖过主持关停。
+      unawaited(_start(controller, waitForRingingDevices));
     } else if (retrySync && !controller.value.policyKnown) {
       unawaited(controller.requestSync());
     }
+  }
+
+  /// 等待同场准备完成后才应用接通默认值，离场后旧控制器不会启动。
+  Future<void> _start(GroupControlController controller,
+      Future<void> Function()? waitForRingingDevices) async {
+    if (waitForRingingDevices != null) await waitForRingingDevices();
+    if (identical(_controller, controller)) await controller.start();
   }
 
   /// 保存本端亲自验证的主持链，之后重入不能重新把 SDK 初始主叫当现任主持。
