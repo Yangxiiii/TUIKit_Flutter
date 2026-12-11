@@ -126,6 +126,15 @@ abstract class TUICallKit {
     throw UnimplementedError();
   }
 
+  /// 用户主动拨号时先授权并打开准备页，宿主校验成功才发送邀请。
+  /// [validate] 可核对业务权限，失败信息由关闭准备页后的统一提示展示。
+  Future<void> startOutgoingCall(
+    List<String> ids,
+    CallMediaType mediaType, {
+    CallParams? params,
+    Future<void> Function()? validate,
+  });
+
   /// 使用服务端分配的 [callId] 加入当前通话。
   /// 鸿蒙群入口可传 [mediaType]，以便在加入前申请对应设备权限。
   Future<void> join(String callId, {CallMediaType? mediaType});

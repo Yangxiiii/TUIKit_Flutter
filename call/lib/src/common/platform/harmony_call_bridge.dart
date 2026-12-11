@@ -44,6 +44,10 @@ final class HarmonyCallBridge implements TUIObserver {
   /// 原生成功发起多人通话后，由当前宿主会话发布通话起始消息。
   GroupCallStartedHandler? onGroupCallStarted;
 
+  /// 已接入宿主界面时，聊天和联系人事件沿用同一个本地主叫准备页。
+  Future<void> Function(List<String>, CallMediaType, CallParams)?
+  onOutgoingCall;
+
   /// 仅当前成功登录代次可接收聊天呼叫事件。
   bool _subscribed = false;
 
@@ -52,6 +56,9 @@ final class HarmonyCallBridge implements TUIObserver {
 
   /// 仅成功登录后提供账号，登出开始即撤销原生通话记录的写入资格。
   String? get accountId => _accountId;
+
+  /// 判断准备期是否发生同账号重登，避免旧请求只凭账号一致而放行。
+  int get sessionEpoch => _sessionEpoch;
 
   /// 登录和登出共同递增，迟到的原生登录不能恢复旧账号或订阅。
   int _sessionEpoch = 0;
@@ -211,9 +218,31 @@ final class HarmonyCallBridge implements TUIObserver {
     List<String> userIds,
     CallMediaType mediaType, [
     CallParams? params,
-  ]) => _guard.singleFlight(
+  ]) =>
+      _startCalls(userIds, mediaType, params ?? CallParams(), prepared: false);
+
+  /// 仅向原生请求权限，不查询群属性或发送呼叫。
+  Future<bool> authorizeOutgoingMedia(CallMediaType mediaType) async =>
+      await _channel.invokeMethod<bool>('harmonyAuthorizeOutgoingMedia', {
+        'mediaType': mediaType == CallMediaType.video ? 'video' : 'audio',
+      }) ==
+      true;
+
+  /// 复用准备页的群占用结果，原生继续检查权限、登录代次和本机忙线。
+  Future<void> callsPrepared(
+    List<String> ids,
+    CallMediaType mediaType,
+    CallParams params,
+  ) => _startCalls(ids, mediaType, params, prepared: true);
+
+  Future<void> _startCalls(
+    List<String> ids,
+    CallMediaType mediaType,
+    CallParams params, {
+    required bool prepared,
+  }) => _guard.singleFlight(
     'tim.call.admission',
-    () => _calls(userIds, mediaType, params ?? CallParams()),
+    () => _calls(ids, mediaType, params, prepared: prepared),
   );
 
   /// 有编辑结果时使用保存后的名单，沿用原场次参数重新走通话准入和权限检查。
@@ -240,8 +269,9 @@ final class HarmonyCallBridge implements TUIObserver {
   Future<void> _calls(
     List<String> userIds,
     CallMediaType mediaType,
-    CallParams params,
-  ) async {
+    CallParams params, {
+    bool prepared = false,
+  }) async {
     final account = _accountId;
     final epoch = _sessionEpoch;
     // SDK 去重后最多容纳八位受邀者和主叫，不能把本人计入受邀名单。
@@ -271,7 +301,7 @@ final class HarmonyCallBridge implements TUIObserver {
             ..offlinePushTitle = params.offlinePushTitle
             ..offlinePushDescription = params.offlinePushDescription)
         : null;
-    if (groupId.isNotEmpty) {
+    if (!prepared && groupId.isNotEmpty) {
       // 先检查其他成员的场次，再交给原生校验本机忙线和媒体权限。
       final active = await queryHasActiveGroupCall(groupId);
       _checkSession(epoch);
@@ -420,13 +450,20 @@ final class HarmonyCallBridge implements TUIObserver {
       return;
     }
 
-    // 原生 TUICallKit 自行处理权限、呼叫状态以及通话页面展示。
+    // 宿主先展示准备态；独立桥接调用保持原有原生发起方式。
+    final ids = participants.cast<String>();
+    final callParams = CallParams(
+      chatGroupId: groupId is String ? groupId : '',
+    );
+    if (onOutgoingCall case final start?) {
+      unawaited(start(ids, mediaType, callParams));
+      return;
+    }
     unawaited(
-      calls(
-        participants.cast<String>(),
-        mediaType,
-        CallParams(chatGroupId: groupId is String ? groupId : ''),
-      ).catchError((Object error, StackTrace stackTrace) {
+      calls(ids, mediaType, callParams).catchError((
+        Object error,
+        StackTrace stackTrace,
+      ) {
         _logger.error('HarmonyOS 发起通话失败', error: error, stackTrace: stackTrace);
         // 单聊从事件总线发起呼叫，没有页面调用方负责展示原生忙碌错误。
         if (error is PlatformException && error.code == '-1203') {

@@ -44,7 +44,11 @@ class EventBusHandler extends TUIObserver {
     callParams.chatGroupId = chatGroupId;
     callParams.timeout = timeout;
 
-    TUICallKitImpl.instance.calls(participantIds, mediaType, callParams);
+    TUICallKitImpl.instance.startOutgoingCall(
+      participantIds,
+      mediaType,
+      params: callParams,
+    );
   }
 
   /// 把聊天横幅确认的同场参会账号交给通话层，与本机接通状态一起判断。

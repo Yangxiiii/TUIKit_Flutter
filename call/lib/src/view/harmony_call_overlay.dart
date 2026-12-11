@@ -261,6 +261,12 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
         );
       }
       if (next != _call) {
+        if (TUICallKit.usesNativeHarmonyCallKit &&
+            !next.unanswered &&
+            !next.incoming &&
+            _call?.id != next.id) {
+          TUICallKitImpl.instance.onHarmonyOutgoingCallPresented();
+        }
         setState(() {
           if (_call?.id != next.id) {
             _retryInvitees = null;

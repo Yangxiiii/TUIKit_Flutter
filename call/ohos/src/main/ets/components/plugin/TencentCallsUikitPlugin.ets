@@ -15,6 +15,7 @@ import { CallMediaType, CallParams, CallParticipantStatus, CallStore, CloudRecor
 import { TUICallKit } from '../../TUICallKit';
 import { RouterManager } from '../../manager/RouterManager';
 import { Logger } from '../../common/utils/Logger';
+import { Permission } from '../../common/utils/Permission';
 import { Toast } from '../../common/widgets/Toast';
 import { FlutterCallPresentation } from './FlutterCallPresentation';
 import { HarmonyVideoViewFactory, HARMONY_VIDEO_VIEW } from './HarmonyVideoView';
@@ -211,6 +212,17 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
       case 'harmonyLogout':
         void this.logout(TUICallKit.createInstance(context), result);
         return;
+      case 'harmonyAuthorizeOutgoingMedia': {
+        // 进入 Flutter 准备页之前检查系统权限，不创建场次或初始化原生窗口。
+        const media = call.argument('mediaType') as string | null;
+        if (media !== 'video' && media !== 'audio') {
+          result.error('INVALID_ARGUMENT', '通话媒体类型无效', null);
+          return;
+        }
+        void Permission.hasPermission(context, media === 'video' ? CallMediaType.video : CallMediaType.audio)
+          .then((granted: boolean): void => result.success(granted));
+        return;
+      }
       case 'harmonyCalls':
         this.calls(call, context, result);
         return;

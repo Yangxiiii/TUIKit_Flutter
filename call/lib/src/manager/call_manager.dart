@@ -238,16 +238,37 @@ class CallManager {
 
   /// 统一入口合并重复发起，群及临时多人同样使用 45 秒首次邀请。
   Future<CompletionHandler> calls(
-          List<String> userIdList, CallMediaType callMediaType,
-          [CallParams? params]) =>
-      AppServiceLocator.get<ActionGuard>().singleFlight((
-        'tim.call.admission.start',
-        _accountId
-      ), () => _withAdmission(() => _calls(userIdList, callMediaType, params)));
+    List<String> userIdList,
+    CallMediaType callMediaType, [
+    CallParams? params,
+  ]) => _startCalls(userIdList, callMediaType, params, prepared: false);
+
+  /// 交付主叫准备页已确认的权限和群占用结果，仍在信令入口复核账号、名单和本机忙线。
+  Future<CompletionHandler> callsPrepared(
+    List<String> ids,
+    CallMediaType mediaType,
+    CallParams params,
+  ) => _startCalls(ids, mediaType, params, prepared: true);
+
+  Future<CompletionHandler> _startCalls(
+    List<String> ids,
+    CallMediaType mediaType,
+    CallParams? params, {
+    required bool prepared,
+  }) => AppServiceLocator.get<ActionGuard>().singleFlight(
+    ('tim.call.admission.start', _accountId),
+    () => _withAdmission(
+      () => _calls(ids, mediaType, params, prepared: prepared),
+    ),
+  );
 
   /// 校验账号、权限与群占用，输入去重后按包含本人的容量提交。
-  Future<CompletionHandler> _calls(List<String> userIdList,
-      CallMediaType mediaType, CallParams? params) async {
+  Future<CompletionHandler> _calls(
+    List<String> userIdList,
+    CallMediaType mediaType,
+    CallParams? params, {
+    required bool prepared,
+  }) async {
     final accountId = _accountId;
     if (accountId.isEmpty) return _failure(-1201, 'Not logged in');
     final ids = userIdList.toSet().toList();
@@ -264,7 +285,7 @@ class CallManager {
     final effectiveParams = _copyParams(params ?? CallParams())..timeout = 45;
     final groupId = effectiveParams.chatGroupId;
     final epoch = _deviceEpoch;
-    final denied = await _deniedMediaPermission(mediaType);
+    final denied = prepared ? null : await _deniedMediaPermission(mediaType);
     // 权限弹窗期间的新来电、账号切换和结束不能被旧请求覆盖。
     if (accountId != _accountId) return _failure(-1201, 'Login changed');
     if (epoch != _deviceEpoch || _isBusy) {
@@ -276,7 +297,7 @@ class CallManager {
       }
       return _failure(-1101, 'Media permission denied');
     }
-    if (groupId.isNotEmpty) {
+    if (!prepared && groupId.isNotEmpty) {
       // 选人或授权期间其他成员可能已开通话，写入本次场次前查询同一群。
       final active = await queryHasActiveGroupCall(groupId);
       if (accountId != _accountId) return _failure(-1201, 'Login changed');
@@ -385,6 +406,16 @@ class CallManager {
   bool get _isBusy =>
       _store.state.activeCall.value.mediaType != null ||
       _store.state.selfInfo.value.status != CallParticipantStatus.none;
+
+  /// 仅申请主叫所需的设备权限，不等待联网校验或创建场次。
+  Future<bool> authorizeOutgoingMedia(CallMediaType mediaType) async {
+    final denied = await _deniedMediaPermission(mediaType);
+    if (denied == null) return true;
+    if (denied.status == PermissionStatus.permanentlyDenied) {
+      await showMediaPermissionAlert(denied.type);
+    }
+    return false;
+  }
 
   /// SDK 尚未下发场次 ID 时，仅本场多人主叫可在等待接听阶段继续邀请。
   bool get canInviteInActiveCall {

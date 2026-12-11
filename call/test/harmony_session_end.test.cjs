@@ -427,7 +427,7 @@ function fixture({ acceptUpdatesStatus = true, onAccept } = {}) {
       }) },
       CallMediaType: { audio: 0, video: 1 },
       CallParticipantStatus: { none: 0, waiting: 1, accept: 2 }, LoginEvent: { KICKED_OFFLINE: 0 }, LoginStatus: { UNLOGIN: 0 }, CallDirection: { missed: 1 },
-      CallEndReason: { unknown: 0, hangup: 1, noResponse: 3, offline: 4, otherDeviceAccepted: 7 }, CallEventListener: class {
+      CallEndReason: { unknown: 0, hangup: 1, noResponse: 3, offline: 4, lineBusy: 5, otherDeviceAccepted: 7 }, CallEventListener: class {
         constructor(start, receive, end) { Object.assign(this, { start, receive, end }); }
       },
     },
@@ -442,7 +442,7 @@ function fixture({ acceptUpdatesStatus = true, onAccept } = {}) {
       },
     } },
     Permission: { Permission: { hasPermission: async () => true } },
-    Localized: { setLocalizedContext() {} }, Preferences: { Preferences: resource },
+    Localized: { setLocalizedContext() {}, TUICallKitLocalize: key => key }, Preferences: { Preferences: resource },
     Constants: { Constants: {}, FrameworkConstants: {} }, Logger: { Logger: { info() {}, warn() {} } },
     AVSessionManager: { AVSessionManager: class { start() {} stop() {} } },
     NetworkQualityToastManager: { NetworkQualityToastManager: resource },
@@ -488,9 +488,29 @@ function fixture({ acceptUpdatesStatus = true, onAccept } = {}) {
         method: 'harmonyCalls', argument: key => args[key],
       }, { success: resolve, error: (code, message) => resolve({ code, message }) }));
     },
+    authorizeOutgoing: (mediaType, authorize) => {
+      modules.Permission.Permission.hasPermission = authorize;
+      return new Promise((success, error) => plugin.onMethodCall({
+        method: 'harmonyAuthorizeOutgoingMedia', argument: () => mediaType,
+      }, { success, error }));
+    },
     logout: () => new Promise((success, error) => plugin.onMethodCall({ method: 'harmonyLogout' }, { success, error })),
   };
 }
+
+test('鸿蒙准备页权限通道只申请所选媒体的设备权限', async () => {
+  const f = fixture();
+  const media = [];
+  const authorize = async (_context, type) => {
+    media.push(type);
+    return type === 0;
+  };
+  assert.equal(await f.authorizeOutgoing('audio', authorize), true);
+  assert.equal(await f.authorizeOutgoing('video', authorize), false);
+  await assert.rejects(f.authorizeOutgoing('unknown', authorize), code => code === 'INVALID_ARGUMENT');
+  assert.deepEqual(media, [0, 1]);
+  assert.deepEqual(f.ops, []);
+});
 
 test('鸿蒙发起保留 SDK 忙线码，其他错误仍使用原有失败协议', async () => {
   const f = fixture();
@@ -502,6 +522,15 @@ test('鸿蒙发起保留 SDK 忙线码，其他错误仍使用原有失败协议
       throw Object.assign(new Error('SDK 呼叫失败'), { code: sdkCode });
     }), { code, message: 'SDK 呼叫失败' });
   }
+});
+
+test('鸿蒙单聊对方忙线先关闭真实通话页再显示原忙线文案', () => {
+  const f = fixture();
+  f.state.activeCall.chatGroupId = '';
+  f.state.activeCall.inviteeIds = ['peer'];
+  f.state.activeCall.inviterId = 'self';
+  f.call.end(f.state.activeCall.callId, 1, 5, 'peer');
+  assert.deepEqual(f.ops.slice(-2), ['close', 'TUICallKit.lineBusy']);
 });
 
 test('鸿蒙将另一台设备接听及本机接通分别转发给聊天', () => {
