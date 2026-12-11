@@ -197,19 +197,31 @@ final class RichContentDraftAttachmentBlock extends RichContentDraftBlock {
   }
 }
 
-/// 将复制的有序块转换为输入原文，给媒体分配目标编辑器内的新身份。
+/// 按目标草稿剩余名额恢复有序块，只为实际插入的附件分配新身份。
 String richContentClipboardFragment(
   RichContentDraft draft,
   int Function() nextId,
-  Map<int, RichContentDraftAttachmentBlock> attachments,
-) {
+  Map<int, RichContentDraftAttachmentBlock> attachments, {
+  int remainingMediaCount = RichContentDraft.maxMedia,
+  void Function()? onMediaLimit,
+}) {
   final text = StringBuffer();
+  var available = remainingMediaCount;
+  var truncated = false;
   // 先登记每个令牌对应的附件，输入监听看到新文本时即可按顺序还原。
   for (final block in draft.blocks) {
     switch (block) {
       case RichContentDraftTextBlock():
         text.write(block.text);
       case RichContentDraftAttachmentBlock():
+        // 图片和视频共享名额，文字和普通文件仍按原顺序插入。
+        if (block.attachment.isInlineMedia) {
+          if (available <= 0) {
+            truncated = true;
+            continue;
+          }
+          available--;
+        }
         final id = nextId();
         attachments[id] = RichContentDraftAttachmentBlock(
           id,
@@ -221,6 +233,7 @@ String richContentClipboardFragment(
         text.write(richContentAttachmentToken(id));
     }
   }
+  if (truncated) onMediaLimit?.call();
   return text.toString();
 }
 

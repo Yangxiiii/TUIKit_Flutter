@@ -5,7 +5,6 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../emoji_picker/emoji_manager.dart';
@@ -13,7 +12,6 @@ import '../../emoji_picker/emoji_picker.dart';
 import '../message_clipboard.dart';
 import 'message_clipboard_menu.dart';
 import '../input_keyboard_panel.dart';
-import '../../message_list/utils/rich_content_markdown_format.dart';
 import '../../message_list/widgets/chat_media_placeholder.dart';
 import 'package:app_ui/app_ui.dart'
     show AppIcons, AppColorBuildContext, AppToast;
@@ -633,8 +631,8 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
   /// 键入和工具栏共用一次选人过程，返回前不再打开新页面。
   bool _isMentionPickerShowing = false;
 
-  /// 一次剪贴板写入完成前忽略重复菜单操作，避免同一选区被重复剪切。
-  bool _isWritingClipboard = false;
+  /// 展开的所有正文块共用剪贴板写入状态，切换块时避免重复剪切。
+  final _clipboardSelection = MessageClipboardSelection();
 
   /// 当前格式栏中处于选中状态的 Markdown 标记。
   final Set<String> _activeFormats = {};
@@ -1025,90 +1023,18 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
     _insertText(code, requestFocus: !_showEmojiPanel);
   }
 
-  /// 复用气泡的剪贴板写入。剪切仅在选区未变且快照可恢复时修改草稿。
+  /// 使用当前草稿的附件复制或剪切正文，关闭编辑器后停止写回。
   Future<void> _writeClipboardSelection(
-    _TextEditorBlock block,
     ExtendedEditableTextState editor, {
     required bool cut,
-  }) async {
-    if (_isWritingClipboard || _isClosing) return;
-    final original = block.controller.value;
-    final selection = original.selection;
-    if (!selection.isValid ||
-        selection.isCollapsed ||
-        selection.end > original.text.length) {
-      return;
-    }
-
-    // 选区端点来自显示正文，可能落在隐藏标记内侧。分别补齐复制片段和剩余内容的格式。
-    final parts = splitRichContentMarkdownSelection(
-        original.text, selection.start, selection.end);
-    final copied =
-        CopiedChatMessage.fromEditorSelection(parts.selected, _inlineMedia);
-    final failure = cut ? '剪切失败，请稍后重试' : '复制失败，请稍后重试';
-    if (copied == null) {
-      Toast.error(context, failure);
-      return;
-    }
-
-    _isWritingClipboard = true;
-    var written = false;
-    try {
-      await MessageClipboard.copy(copied, '');
-      // 平台可能降级为纯文本。剪切带格式或附件的内容前确认对应的原始片段仍可粘贴。
-      written = !cut ||
-          (copied.richDraft == null && copied.text == copied.preview) ||
-          identical((await MessageClipboard.read(''))?.message, copied);
-    } on Exception {
-      // 系统拒绝写入时保留草稿和选区，用户可以直接重试。
-    } finally {
-      _isWritingClipboard = false;
-    }
-    // 等待系统剪贴板期间可能切换焦点或继续输入，迟到的操作不能覆盖新选区。
-    if (!mounted ||
-        !editor.mounted ||
-        _isClosing ||
-        !block.focusNode.hasFocus ||
-        block.controller.value != original) {
-      return;
-    }
-    if (!written) {
-      Toast.error(context, failure);
-      return;
-    }
-    editor.clipboardStatus.update();
-    if (cut) {
-      // 直接提交已补齐格式的正文，避免键入格式器重新解释被删除的隐藏标记。
-      var caret = 0;
-      while (caret < selection.start &&
-          caret < parts.remaining.length &&
-          parts.remaining.codeUnitAt(caret) ==
-              original.text.codeUnitAt(caret)) {
-        caret++;
-      }
-      block.controller.value = TextEditingValue(
-        text: parts.remaining,
-        selection: TextSelection.collapsed(offset: caret),
+  }) =>
+      _clipboardSelection.write(
+        editor,
+        attachments: _inlineMedia,
+        conversation: '',
+        cut: cut,
+        isActive: () => mounted && !_isClosing,
       );
-      editor.hideToolbar();
-      return;
-    }
-
-    // 沿用系统复制后的选区交互，移动端的 Android 风格菜单会收起选择手柄。
-    editor.bringIntoView(selection.extent);
-    editor.hideToolbar(false);
-    if (switch (defaultTargetPlatform) {
-      TargetPlatform.iOS ||
-      TargetPlatform.macOS ||
-      TargetPlatform.linux ||
-      TargetPlatform.windows =>
-        false,
-      _ => true,
-    }) {
-      block.controller.selection =
-          TextSelection.collapsed(offset: selection.end);
-    }
-  }
 
   /// 正文可从菜单或系统键盘恢复格式和媒体，标题继续使用纯文本粘贴。
   Future<void> _restoreCopiedMessage(
@@ -1131,15 +1057,28 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
       return;
     }
     final selection = preview ?? original.selection;
-    if (!selection.isValid) return;
+    if (!selection.isValid || selection.end > original.text.length) return;
     final message = copied.message;
     final draft = message.richDraft;
-    final insertion = draft != null
-        ? richContentClipboardFragment(
-            draft, () => _nextBlockId++, _inlineMedia)
-        : message.text.isEmpty
-            ? message.preview
-            : message.text;
+    var insertion = message.text.isEmpty ? message.preview : message.text;
+    if (draft != null) {
+      // 只移除当前块的目标选区，其他正文块的媒体仍占同一条消息的额度。
+      final retainedBody =
+          original.text.replaceRange(selection.start, selection.end, '');
+      insertion = richContentClipboardFragment(
+        draft,
+        () => _nextBlockId++,
+        _inlineMedia,
+        remainingMediaCount: _buildDraft(editedId: block.id, body: retainedBody)
+            .remainingMediaCount,
+        onMediaLimit: () => showMessageClipboardMediaLimit(context),
+      );
+      // 菜单拒绝了全部内容时保留选区，系统预览仍交给后续替换清除。
+      if (insertion.isEmpty && preview == null) {
+        editor?.hideToolbar();
+        return;
+      }
+    }
     // 直接更新目标正文块，保留附件令牌和显式格式，不套用当前工具条样式。
     final next = original.replaced(selection, insertion).copyWith(
           selection: TextSelection.collapsed(
@@ -1150,8 +1089,8 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
         (body) => _buildDraft(editedId: block.id, body: body).byteCount);
     if (draft != null && block.controller.text != original.text) {
       // 输入监听已清理截断的附件；回包可交给宿主，以便收起后继续更新同一草稿。
-      refreshPastedVideoMetadata(
-          insertion, _inlineMedia, widget.onMediaPrepared ?? applyPreparedMedia);
+      refreshPastedVideoMetadata(insertion, _inlineMedia,
+          widget.onMediaPrepared ?? applyPreparedMedia);
     }
     editor?.hideToolbar();
   }
@@ -1692,9 +1631,8 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
                       editor,
                       () => _restoreCopiedMessage(block, editor: editor),
                       onCopy: () =>
-                          _writeClipboardSelection(block, editor, cut: false),
-                      onCut: () =>
-                          _writeClipboardSelection(block, editor, cut: true),
+                          _writeClipboardSelection(editor, cut: false),
+                      onCut: () => _writeClipboardSelection(editor, cut: true),
                     ),
                     onPlatformTextChanged: (before, submitted, applied) {
                       final preview = MessageClipboard.richPreviewSelection(

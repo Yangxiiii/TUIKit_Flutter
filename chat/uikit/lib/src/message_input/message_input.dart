@@ -238,6 +238,9 @@ class MessageInputState extends State<MessageInput>
   /// 普通输入内容是否需要按富文本自定义消息发送。
   bool _inlineRichContentEnabled = false;
 
+  /// 普通正文选区的剪贴板操作，随当前输入栏保留写入状态。
+  final _clipboardSelection = MessageClipboardSelection();
+
   /// 普通输入区格式栏中处于选中状态的 Markdown 标记。
   final Set<String> _activeInlineFormats = {};
 
@@ -471,6 +474,24 @@ class MessageInputState extends State<MessageInput>
     if (preview != null) unawaited(_restoreCopiedMessage(selection: preview));
   }
 
+  /// 使用当前会话的草稿附件复制或剪切正文，展开编辑或切换会话后停止写回。
+  Future<void> _writeClipboardSelection(
+    ExtendedEditableTextState editor, {
+    required bool cut,
+  }) {
+    final conversation = widget.conversationID;
+    return _clipboardSelection.write(
+      editor,
+      attachments: _inlineRichContentAttachments,
+      conversation: conversation,
+      cut: cut,
+      isActive: () =>
+          mounted &&
+          !_isRichContentEditorOpen &&
+          widget.conversationID == conversation,
+    );
+  }
+
   /// 校验系统剪贴板条目后，替换当前选区或系统键盘刚插入的预览文字。
   Future<void> _restoreCopiedMessage({
     ExtendedEditableTextState? editor,
@@ -543,26 +564,36 @@ class MessageInputState extends State<MessageInput>
     return names;
   }
 
-  /// 先登记媒体令牌，再一次性替换选区；草稿监听只看到完整结果。
+  /// 按替换后的媒体名额登记令牌，再一次性提交选区变化。
   void _insertCopiedMessage(
       CopiedChatMessage message, Map<String, Set<String>> mentionNames,
       {TextSelection? selection}) {
     final controller = _textEditingController;
     final current = controller.value;
+    final hasKeyboardPreview = selection != null;
     selection ??= current.selection.isValid
         ? current.selection
         : TextSelection.collapsed(offset: current.text.length);
+    if (selection.end > current.text.length) return;
     final rich = message.richDraft;
     var insertion = message.text.isEmpty ? message.preview : message.text;
     if (rich != null) {
-      setState(() => _inlineRichContentEnabled = true);
+      // 被新内容替换的媒体不再占用名额；系统键盘的预览文字也不计入草稿。
+      final retainedBody =
+          current.text.replaceRange(selection.start, selection.end, '');
       var nextId = _inlineRichContentAttachments.keys
           .fold<int>(0, (max, id) => id > max ? id : max);
       insertion = richContentClipboardFragment(
         rich,
         () => ++nextId,
         _inlineRichContentAttachments,
+        remainingMediaCount: _buildInlineRichContentDraft(body: retainedBody)
+            .remainingMediaCount,
+        onMediaLimit: () => showMessageClipboardMediaLimit(context),
       );
+      // 菜单粘贴没有可插入内容时保留原选区，系统键盘则需要清掉已插入的预览。
+      if (insertion.isEmpty && !hasKeyboardPreview) return;
+      setState(() => _inlineRichContentEnabled = true);
     }
     final mentions = matchCopiedMentions(insertion, mentionNames);
     // SDK 发出正文会裁掉末尾空格；恢复提及的完整选区需要补回这个分隔符。
@@ -4315,6 +4346,8 @@ class MessageInputState extends State<MessageInput>
   }) {
     return _MentionTextField(
       controller: _textEditingController,
+      onCopy: (editor) => _writeClipboardSelection(editor, cut: false),
+      onCut: (editor) => _writeClipboardSelection(editor, cut: true),
       onPaste: (editor) => _restoreCopiedMessage(editor: editor),
       onPlatformTextChanged: _onPlatformTextChanged,
       focusNode: _textEditingFocusNode,
@@ -4436,6 +4469,12 @@ class _MentionTextField extends StatefulWidget {
   /// 输入选区的粘贴回调，应用外继续读取纯文本。
   final Future<void> Function(ExtendedEditableTextState) onPaste;
 
+  /// 将原选区的正文和附件写入聊天剪贴板，保留草稿内容。
+  final Future<void> Function(ExtendedEditableTextState) onCopy;
+
+  /// 确认选区可恢复后交给父输入区删除原片段。
+  final Future<void> Function(ExtendedEditableTextState) onCut;
+
   /// 对照键盘提交值和格式化结果，交给聊天页恢复复制的富文本。
   final void Function(TextEditingValue before, TextEditingValue submitted,
       TextEditingValue applied) onPlatformTextChanged;
@@ -4460,6 +4499,8 @@ class _MentionTextField extends StatefulWidget {
 
   const _MentionTextField({
     required this.controller,
+    required this.onCopy,
+    required this.onCut,
     required this.onPaste,
     required this.onPlatformTextChanged,
     required this.focusNode,
@@ -4642,6 +4683,8 @@ class _MentionTextFieldState extends State<_MentionTextField> {
                               context,
                               editor,
                               () => widget.onPaste(editor),
+                              onCopy: () => widget.onCopy(editor),
+                              onCut: () => widget.onCut(editor),
                             ),
                             scrollController: _scrollController,
                             minLines: 1,

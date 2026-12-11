@@ -5,18 +5,22 @@ import 'dart:ui' as ui;
 import 'package:flutter/rendering.dart';
 
 import 'package:app_ui/app_ui.dart';
+import 'package:atomic_x_core/atomicxcore.dart'
+    show CustomMessagePayload, MessageInfo;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart'
     show EmojiManager, EmojiPicker, EmojiPickerModelItem;
 import 'package:tencent_chat_uikit/src/message_input/src/chat_special_text_span_builder.dart';
+import 'package:tencent_chat_uikit/src/message_input/message_clipboard.dart';
 import 'package:tencent_chat_uikit/src/message_input/message_input.dart';
 import 'package:tencent_chat_uikit/src/message_input/rich_content_draft.dart';
 import 'package:tencent_chat_uikit/src/message_input/rich_content_selection_format.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/rich_content_editor_sheet.dart';
 import 'package:tencent_chat_uikit/src/message_input/utils/image_size_reader.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_markdown_format.dart';
+import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/rich_content_video_preview.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text_field/extended_text_field.dart';
 import 'package:tuikit_atomic_x/base_component/base_component.dart'
@@ -28,6 +32,144 @@ void main() {
     of: find.byType(RichContentVideoPreview),
     matching: find.byIcon(AppIcons.cameraOn),
   );
+
+  testWidgets('普通输入复制和剪切图片，验证剪贴板后可在展开编辑器恢复', (tester) async {
+    const conversation = 'group_test';
+    const imageUrl = 'https://example.com/copy.png';
+    const channel = MethodChannel('tencent_chat_uikit');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final writes = <String>[];
+    var acceptToken = true;
+    String? token;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'writeMessageClipboard') {
+        writes.add(call.arguments['text'] as String);
+        token = acceptToken ? call.arguments['token'] as String : null;
+        return null;
+      }
+      expect(call.method, 'readMessageClipboardToken');
+      return token;
+    });
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      return call.method == 'Clipboard.hasStrings' ? {'value': true} : null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(channel, null);
+      messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+    });
+
+    await _openInlineClipboardInput(tester, conversation, '前');
+    final message = CopiedChatMessage.fromMessage(MessageInfo(
+      messagePayload: CustomMessagePayload(
+        customData: const RichContentMessage([
+          RichImageBlock(imageUrl, 24, 24),
+        ]).toCustomData(),
+      ),
+    ))!;
+    await MessageClipboard.copy(message, conversation);
+    tester.testTextInput.enterText('前${message.preview}');
+    await tester.pumpAndSettle();
+
+    final input = find.byKey(const Key('message_input_text_field'));
+    final controller = tester.widget<ExtendedTextField>(input).controller!;
+    final editor = tester.state<ExtendedEditableTextState>(
+      find.descendant(of: input, matching: find.byType(ExtendedEditableText)),
+    );
+    final source = controller.text;
+    final media = richContentAttachmentTokenPattern.firstMatch(source)!;
+    final selection =
+        TextSelection(baseOffset: media.start, extentOffset: media.end);
+
+    // 三端使用同一菜单语义入口，系统仅收到图片标签，应用内仍可恢复地址。
+    controller.selection = selection;
+    await _tapClipboardMenu(tester, editor, 'copy');
+    expect(controller.text, source);
+    expect(writes.last, '[图片]');
+    final copied = await MessageClipboard.read(conversation);
+    expect(copied?.sameConversation, isTrue);
+    expect(copied?.message.richDraft?.toMessage()?.blocks.single,
+        isA<RichImageBlock>().having((image) => image.url, 'url', imageUrl));
+
+    // 写入成功但回读不到身份时保留图片与原选区，允许在同一菜单重试。
+    acceptToken = false;
+    controller.selection = selection;
+    await _tapClipboardMenu(tester, editor, 'cut');
+    expect(controller.value.text, source);
+    expect(controller.selection, selection);
+    expect(find.text('剪切失败，请稍后重试'), findsOneWidget);
+    AppToast.dismiss();
+    await tester.pumpAndSettle();
+
+    acceptToken = true;
+    await _tapClipboardMenu(tester, editor, 'cut');
+    expect(controller.text, '前');
+    expect(writes, List.filled(4, '[图片]'));
+
+    await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+    await tester.pumpAndSettle();
+    final body = _richBodyFields().first;
+    final expanded = tester.state<ExtendedEditableTextState>(
+      find.descendant(of: body, matching: find.byType(ExtendedEditableText)),
+    );
+    final expandedController =
+        tester.widget<ExtendedTextField>(body).controller!;
+    // 通过编辑手势入口选中正文，创建选择工具栏并用图片替换该选区。
+    expanded.userUpdateTextEditingValue(
+      expandedController.value.copyWith(
+        selection: const TextSelection(baseOffset: 0, extentOffset: 1),
+      ),
+      SelectionChangedCause.longPress,
+    );
+    expanded.clipboardStatus.value = ClipboardStatus.pasteable;
+    await _tapClipboardMenu(tester, expanded, 'paste');
+    expect(
+        richContentAttachmentTokenPattern.allMatches(expandedController.text),
+        hasLength(1));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 500));
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
+
+  testWidgets('普通输入复制纯文字，剪切等待期间继续输入会保留新草稿', (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final writes = <String>[];
+    Completer<void>? pendingWrite;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        writes.add(call.arguments['text'] as String);
+        await pendingWrite?.future;
+      }
+      return null;
+    });
+    addTearDown(() =>
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+
+    const source = '前**正文';
+    await _openInlineClipboardInput(tester, 'c2c_test', source);
+    final input = find.byKey(const Key('message_input_text_field'));
+    final controller = tester.widget<ExtendedTextField>(input).controller!;
+    final editor = tester.state<ExtendedEditableTextState>(
+      find.descendant(of: input, matching: find.byType(ExtendedEditableText)),
+    );
+    final selection = TextSelection(baseOffset: 1, extentOffset: source.length);
+    controller.selection = selection;
+    await _tapClipboardMenu(tester, editor, 'copy');
+    expect(writes, ['**正文']);
+    expect(controller.text, source);
+
+    pendingWrite = Completer<void>();
+    controller.selection = selection;
+    await _tapClipboardMenu(tester, editor, 'cut');
+    expect(writes, ['**正文', '**正文']);
+    expect(controller.text, source);
+    tester.testTextInput.enterText('后续输入');
+    await tester.pump();
+    pendingWrite.complete();
+    await tester.pumpAndSettle();
+    expect(controller.text, '后续输入');
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('长按菜单复制和剪切局部格式时静默写入，聊天内粘贴恢复原样', (tester) async {
     const channel = MethodChannel('tencent_chat_uikit');
@@ -97,6 +239,176 @@ void main() {
   },
       variant: const TargetPlatformVariant(
           {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
+
+  for (final expanded in [false, true]) {
+    testWidgets('${expanded ? '展开' : '普通'}输入粘贴按剩余媒体名额截取并提示', (tester) async {
+      const clipboard = MethodChannel('tencent_chat_uikit');
+      const videoChannel = MethodChannel('tencent_chat_uikit/video_frame');
+      const toastId = 'tim.input.clipboard.media_limit';
+      final messenger = tester.binding.defaultBinaryMessenger;
+      String? token;
+      final preparedVideos = <String>[];
+      messenger.setMockMethodCallHandler(clipboard, (call) async {
+        if (call.method == 'writeMessageClipboard') {
+          token = call.arguments['token'] as String;
+          return null;
+        }
+        expect(call.method, 'readMessageClipboardToken');
+        return token;
+      });
+      messenger.setMockMethodCallHandler(videoChannel, (call) async {
+        if (call.method == 'readVideoMetadata') {
+          preparedVideos.add(call.arguments as String);
+        }
+        return null;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(clipboard, null);
+        messenger.setMockMethodCallHandler(videoChannel, null);
+      });
+
+      final conversation = expanded ? 'group_test' : 'c2c_test';
+      final submissions = <String>[];
+      await tester.pumpWidget(MaterialApp(
+        theme: AppThemeFactory.create(
+          const AppNormalColorScheme(),
+          Brightness.light,
+        ),
+        home: Scaffold(
+          body: Column(children: [
+            const Spacer(),
+            MessageInput(
+              conversationID: conversation,
+              conversationDisplayName: '目标会话',
+              sdkAvailable: false,
+              connectionUnavailable: true,
+              offlineAccountId: 'fixture',
+              onOfflineFailure: (message) => submissions.add(
+                (message.messagePayload as CustomMessagePayload).customData,
+              ),
+              onOfflineFailureHandedOff: (_) {},
+            ),
+          ]),
+        ),
+      ));
+      await tester.tap(find.text('发送给 目标会话'));
+      await tester.pump();
+      tester.testTextInput.enterText('原文');
+      await tester.pump();
+      if (expanded) {
+        await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+        await tester.pumpAndSettle();
+      }
+      final input = find.byKey(
+          Key(expanded ? 'rich_content_text_1' : 'message_input_text_field'));
+      final field = tester.widget<ExtendedTextField>(input);
+      final controller = field.controller!;
+      field.focusNode!.requestFocus();
+      await tester.pump();
+
+      Future<void> paste(List<RichContentBlock> blocks,
+          {bool useMenu = false, TextSelection? selection}) async {
+        final message = CopiedChatMessage.fromMessage(MessageInfo(
+          messagePayload: CustomMessagePayload(
+            customData: RichContentMessage(blocks).toCustomData(),
+          ),
+        ))!;
+        await MessageClipboard.copy(message, conversation);
+        final editor = tester.state<ExtendedEditableTextState>(
+          find.descendant(
+              of: input, matching: find.byType(ExtendedEditableText)),
+        );
+        editor.requestKeyboard();
+        await tester.pump();
+        final target = selection ??
+            TextSelection.collapsed(offset: controller.text.length);
+        controller.selection = target;
+        await tester.pump();
+        if (useMenu) {
+          editor.clipboardStatus.value = ClipboardStatus.pasteable;
+          expect(editor.showToolbar(), isTrue);
+          await tester.pumpAndSettle();
+          await tester
+              .tap(find.bySemanticsIdentifier('tim.input.clipboard.paste'));
+        } else {
+          // 系统键盘先提交可见预览，随后由真实输入回调恢复媒体。
+          tester.testTextInput.updateEditingValue(TextEditingValue(
+            text: controller.text
+                .replaceRange(target.start, target.end, message.preview),
+            selection: TextSelection.collapsed(
+                offset: target.start + message.preview.length),
+          ));
+        }
+        await tester.pumpAndSettle();
+      }
+
+      List<RegExpMatch> tokens() => richContentAttachmentTokenPattern
+          .allMatches(controller.text)
+          .toList();
+      const photoUrl = 'https://example.com/photo';
+      const videoUrl = 'https://example.com/video';
+      RichImageBlock photo(int i) => RichImageBlock('$photoUrl$i.png', 24, 24);
+      RichFileBlock video(int i) =>
+          RichFileBlock('$videoUrl$i.mp4', 'video$i.mp4', 100, 'video/mp4',
+              thumbnailUrl: 'https://example.com/cover.png',
+              width: 24,
+              height: 24);
+      await paste([for (var i = 0; i < 6; i++) photo(i)]);
+      expect(tokens(), hasLength(6));
+      expect(find.bySemanticsIdentifier(toastId), findsNothing);
+
+      // 草稿已有六张图片，新批次只能保留前三个视频，后面的文字和文件继续插入。
+      await paste([
+        for (var i = 0; i < 5; i++) video(i),
+        const RichTextBlock('**尾文**'),
+        const RichFileBlock(
+            'https://example.com/a.pdf', '说明.pdf', 100, 'application/pdf'),
+      ],
+          useMenu: true,
+          selection: const TextSelection(baseOffset: 1, extentOffset: 2));
+      expect(tokens(), hasLength(10), reason: '九个媒体及一个普通文件');
+      expect(controller.text, contains('**尾文**'));
+      expect(preparedVideos, [for (var i = 0; i < 3; i++) '$videoUrl$i.mp4']);
+      expect(find.text('最多只能选择9个'), findsOneWidget);
+      expect(find.bySemanticsIdentifier(toastId), findsOneWidget);
+      AppToast.clear(toastId);
+      await tester.pumpAndSettle();
+
+      // 名额用完时清除系统预览。替换已有的一个媒体时可恰好补回一个。
+      final fullText = controller.text;
+      await paste([video(9)],
+          selection: const TextSelection.collapsed(offset: 1));
+      expect(controller.text, fullText);
+      expect(find.bySemanticsIdentifier(toastId), findsOneWidget);
+      AppToast.clear(toastId);
+      await tester.pumpAndSettle();
+      final previousMedia = tokens().last;
+      await paste([photo(9)],
+          selection: TextSelection(
+            baseOffset: previousMedia.start,
+            extentOffset: previousMedia.end,
+          ));
+      expect(tokens(), hasLength(10));
+      expect(find.bySemanticsIdentifier(toastId), findsNothing);
+
+      if (expanded) {
+        await tester.tap(find.byTooltip('收起富文本编辑器'));
+        await tester.pumpAndSettle();
+      }
+      await tester
+          .tap(find.bySemanticsIdentifier('tim.message_input_toolbar.send'));
+      await tester.pumpAndSettle();
+      final sent = RichContentMessage.tryParse(submissions.single)!;
+      expect(sent.blocks.whereType<RichImageBlock>().map((block) => block.url),
+          [for (var i = 0; i < 5; i++) '$photoUrl$i.png', '${photoUrl}9.png']);
+      expect(sent.blocks.whereType<RichFileBlock>().map((block) => block.name),
+          ['video0.mp4', 'video1.mp4', 'video2.mp4', '说明.pdf']);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(milliseconds: 500));
+    },
+        variant: const TargetPlatformVariant(
+            {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
+  }
 
   testWidgets('剪切富文本时系统只接收纯文本则保留原草稿和选区', (tester) async {
     const channel = MethodChannel('tencent_chat_uikit');
@@ -3066,6 +3378,43 @@ Iterable<InlineSpan> _flattenInlineSpans(InlineSpan span) sync* {
   for (final child in span.children ?? const <InlineSpan>[]) {
     yield* _flattenInlineSpans(child);
   }
+}
+
+/// 打开离线测试会话的普通输入框，剪贴板回归无需登录或发送消息。
+Future<void> _openInlineClipboardInput(
+    WidgetTester tester, String conversation, String text) async {
+  await tester.pumpWidget(MaterialApp(
+    theme:
+        AppThemeFactory.create(const AppNormalColorScheme(), Brightness.light),
+    home: Scaffold(
+      body: Column(children: [
+        const Spacer(),
+        MessageInput(
+          conversationID: conversation,
+          conversationDisplayName: '目标会话',
+          sdkAvailable: false,
+          connectionUnavailable: true,
+          offlineAccountId: 'fixture',
+          onOfflineFailure: (_) {},
+          onOfflineFailureHandedOff: (_) {},
+        ),
+      ]),
+    ),
+  ));
+  await tester.tap(find.text('发送给 目标会话'));
+  await tester.pump();
+  tester.testTextInput.enterText(text);
+  await tester.pumpAndSettle();
+}
+
+/// 用实际选区工具栏的语义标识点击动作，覆盖菜单到剪贴板的完整调用链。
+Future<void> _tapClipboardMenu(WidgetTester tester,
+    ExtendedEditableTextState editor, String action) async {
+  await tester.pump();
+  expect(editor.showToolbar(), isTrue);
+  await tester.pumpAndSettle();
+  await tester.tap(find.bySemanticsIdentifier('tim.input.clipboard.$action'));
+  await tester.pumpAndSettle();
 }
 
 Widget _testApp(
