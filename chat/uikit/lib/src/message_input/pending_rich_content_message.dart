@@ -85,15 +85,21 @@ final class PendingRichContentMessage extends CustomMessagePayload {
     unawaited(send());
   }
 
-  /// 气泡重试合并到同一任务；上传全部完成后只发送一份远端自定义消息。
-  Future<CompletionHandler> send() => _guard.singleFlight(
+  /// 上传全部完成后只发送一份远端自定义消息；已有本机失败行时只移交正式气泡。
+  Future<CompletionHandler> send({
+    bool showLocalMessage = true,
+    void Function()? onHandedOff,
+  }) =>
+      _guard.singleFlight(
         'tim.rich-send:${message.msgID}',
         () async {
           MessageInfo? actualMessage;
           try {
             _checkAccount();
             message.status = MessageStatus.sending;
-            _notify(MessageSendNotifyKey.messageSendBegin, message);
+            if (showLocalMessage) {
+              _notify(MessageSendNotifyKey.messageSendBegin, message);
+            }
             // 上传前阻止缺少媒体尺寸的草稿，不能上传完成后再生成不合规消息。
             if (!_draft.canSubmit) throw StateError('消息内容或媒体尺寸尚未就绪');
             // 按正文顺序上传，阶段结果立即写回任务，后续失败仍能复用成功资源。
@@ -132,7 +138,8 @@ final class PendingRichContentMessage extends CustomMessagePayload {
               sender: _mediaSender,
               onMessageCreated: (actual) {
                 actualMessage = actual;
-                _removePlaceholder();
+                onHandedOff?.call();
+                if (showLocalMessage) _removePlaceholder();
               },
             );
             if (!result.isSuccess) {
@@ -140,13 +147,15 @@ final class PendingRichContentMessage extends CustomMessagePayload {
               if (actualMessage != null) return result;
               throw StateError(result.errorMessage ?? '消息发送失败');
             }
-            _removePlaceholder();
+            if (showLocalMessage) _removePlaceholder();
             return result;
           } on Object catch (error) {
             // SDK 尚未接管时，保留本地内容和上传进度；接管后由真实失败消息走原有重发流程。
             final failed = actualMessage ?? message;
             failed.status = MessageStatus.sendFail;
-            _notify(MessageSendNotifyKey.messageSendFailed, failed);
+            if (showLocalMessage) {
+              _notify(MessageSendNotifyKey.messageSendFailed, failed);
+            }
             return CompletionHandler()
               ..errorCode = -1
               ..errorMessage = error.toString();

@@ -7,6 +7,7 @@ import 'package:atomic_x_core/impl/message/message_input_store_impl.dart'
     show MessageSendNotifyKey;
 import 'package:atomic_x_core/impl/message/message_list_store_impl.dart'
     show MessageSendEventData;
+import '../message_input/offline_failed_message.dart';
 import '../message_input/widget/message_edit_composer.dart';
 import '../message_list/widgets/message_action_sheet.dart';
 import '../message_list/widgets/message_actions_scope.dart';
@@ -68,11 +69,14 @@ class ChatPage extends AppBaseStatefulPage {
   /// 返回当前可见位置，联网后继续围绕此位置补拉。
   final ValueChanged<MessageViewportSnapshot?>? onOfflineViewportChanged;
 
-  /// 本机消息加载或重试提示，显示在只读输入栏上方。
+  /// 本机消息加载或重试提示，显示在输入栏上方。
   final Widget? offlineFooter;
 
   /// 已登录时保留原聊天窗口和输入状态，连接恢复后补拉当前附近的消息。
   final bool connectionUnavailable;
+
+  /// 宿主账号启用离线输入及本机失败气泡；只读历史不传入此值。
+  final String? offlineComposerAccountId;
 
   /// 当前账号在群内被禁言时，关闭底部输入操作并保留草稿。
   final bool sendMuted;
@@ -159,6 +163,7 @@ class ChatPage extends AppBaseStatefulPage {
     this.onOfflineViewportChanged,
     this.offlineFooter,
     this.connectionUnavailable = false,
+    this.offlineComposerAccountId,
     this.sendMuted = false,
     this.showMessageInput = true,
     this.messageHistoryConfig,
@@ -567,6 +572,27 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
 
   // 用于 @ 提及功能的消息输入键
   final GlobalKey<MessageInputState> _messageInputKey = GlobalKey();
+
+  /// 只保存本页尚未交给 SDK 的失败行，冷启动切到在线列表时仍显示原消息。
+  List<OfflineFailedMessage> _offlineFailures = const [];
+
+  /// 本机接受提交后立刻展示失败行，重连流程不会调用它的重发入口。
+  void _addOfflineFailure(OfflineFailedMessage message) {
+    if (!mounted) return;
+    setState(() {
+      _offlineFailures = [..._offlineFailures, message];
+      _scrollToLatestRevision++;
+    });
+  }
+
+  /// SDK 已接管时用正式消息替换本机失败行。
+  void _removeOfflineFailure(String id) {
+    if (!mounted) return;
+    setState(() {
+      _offlineFailures =
+          _offlineFailures.where((message) => message.msgID != id).toList();
+    });
+  }
 
   @override
   void initState() {
@@ -1012,6 +1038,11 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
               scrollToLatestRevision: _scrollToLatestRevision,
               offlineViewport: widget.offlineViewport,
               offlineMessages: widget.offlineMessages,
+              offlineFailures: widget.offlineComposerAccountId != null &&
+                      widget.showMessageInput &&
+                      widget.historySelection == null
+                  ? _offlineFailures
+                  : const [],
               connectionUnavailable: widget.connectionUnavailable,
               onOfflineViewportChanged: widget.onOfflineViewportChanged,
               historyConfig: widget.messageHistoryConfig,
@@ -1114,9 +1145,17 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
                 child: MessageInput(
                   conversationDisplayName:
                       widget.recipientName ?? widget.displayName,
-                  // 在线输入状态持有草稿和 SDK 订阅，切换时独立挂载只读布局。
-                  key: widget.offlineMessages == null ? _messageInputKey : null,
-                  readOnly: widget.offlineMessages != null,
+                  // 普通会话从离线切到在线时保留原输入和本机失败任务。
+                  key: widget.offlineMessages == null ||
+                          widget.offlineComposerAccountId != null
+                      ? _messageInputKey
+                      : null,
+                  readOnly: widget.offlineMessages != null &&
+                      widget.offlineComposerAccountId == null,
+                  sdkAvailable: widget.offlineMessages == null,
+                  offlineAccountId: widget.offlineComposerAccountId,
+                  onOfflineFailure: _addOfflineFailure,
+                  onOfflineFailureHandedOff: _removeOfflineFailure,
                   connectionUnavailable: widget.connectionUnavailable,
                   sendMuted: widget.sendMuted,
                   conversationID: widget.conversation.conversationID,

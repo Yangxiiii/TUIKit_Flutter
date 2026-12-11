@@ -10,9 +10,11 @@ import 'utils/album_video_snapshot.dart';
 
 /// 将相册预览占位、导出失败和可发送文件交给当前会话。
 abstract class AlbumPickerMediaSendListener {
-  /// 将导出的媒体交给发送层，只有确认以文件发送时才执行提示回调。
+  /// 将导出的媒体和确认时的网络状态交给发送层，直传接管后才提示转文件。
   void onSendMessage(MessageInfo messageInfo,
-      {MessageInfo? albumUploadPlaceholder, VoidCallback? onFileFallback});
+      {MessageInfo? albumUploadPlaceholder,
+      VoidCallback? onFileFallback,
+      bool submittedOffline = false});
 
   void onSendPlaceholderMessage(MessageInfo placeholder);
 
@@ -38,6 +40,7 @@ class AlbumPickerMediaSendManager {
     AlbumPickerConfig? config,
     AlbumPickerTheme? theme,
     ValueChanged<ChatMediaKind>? onFileFallback,
+    bool Function()? isOfflineAtConfirmation,
   }) async {
     final sessionKey =
         '${DateTime.now().millisecondsSinceEpoch}_${conversationID.hashCode}';
@@ -47,6 +50,7 @@ class AlbumPickerMediaSendManager {
       listener: listener,
       routeLargeFiles: config?.includeSourceMetadata ?? false,
       onFileFallback: onFileFallback,
+      isOfflineAtConfirmation: isOfflineAtConfirmation,
     );
     _pickerSessions[sessionKey] = session;
 
@@ -106,7 +110,10 @@ class AlbumPickerMediaSendManager {
           sourceSize > kind.nativeLimitBytes;
       final needsFilePlaceholder =
           session.routeLargeFiles && (direct || (sourceSize ?? 0) <= 0);
-      final state = _MediaState(directUpload: direct);
+      final state = _MediaState(
+        directUpload: direct,
+        submittedOffline: session.isOfflineAtConfirmation?.call() ?? false,
+      );
       session.mediaStates[media.id] = state;
 
       final placeholder = _newPlaceholder(
@@ -220,7 +227,8 @@ class AlbumPickerMediaSendManager {
     // 读取封面尺寸需要异步 IO，顺序准备发送以免后选的大文件越过前一条普通视频。
     session.readyToSend = session.readyToSend.then((_) async {
       try {
-        await _sendExportedMedia(media, session, direct, placeholder);
+        await _sendExportedMedia(media, session, direct, placeholder,
+            submittedOffline: state?.submittedOffline ?? false);
       } on Object {
         if (placeholder != null) {
           session.listener.onRemovePlaceholderMessage(placeholder);
@@ -232,7 +240,8 @@ class AlbumPickerMediaSendManager {
 
   /// 普通媒体保留原生消息所需元数据，直传只消费已导出的本地文件。
   Future<void> _sendExportedMedia(AlbumMedia media, _PickerSession session,
-      bool direct, MessageInfo? placeholder) async {
+      bool direct, MessageInfo? placeholder,
+      {required bool submittedOffline}) async {
     final MessagePayload payload;
     if (media.mediaType == AlbumMediaType.image) {
       final size = direct ? null : await ImageSizeReader.read(media.mediaPath);
@@ -272,6 +281,7 @@ class AlbumPickerMediaSendManager {
     session.listener.onSendMessage(
       MessageInfo(messageType: _messageType(media), messagePayload: payload),
       albumUploadPlaceholder: directPlaceholder,
+      submittedOffline: submittedOffline,
       onFileFallback: onFileFallback == null
           ? null
           : () => onFileFallback(_mediaKind(media)),
@@ -317,6 +327,9 @@ class _PickerSession {
 
   /// 本次选择的提示入口，保留原始批次并等待上传层确认分流。
   final ValueChanged<ChatMediaKind>? onFileFallback;
+
+  /// 在原生相册确认时采样网络，导出过程中重连不能把离线提交变成首发。
+  final bool Function()? isOfflineAtConfirmation;
   final Map<int, _MediaState> mediaStates = {};
   final Set<int> processedMediaIds = {};
 
@@ -329,12 +342,16 @@ class _PickerSession {
     required this.listener,
     required this.routeLargeFiles,
     required this.onFileFallback,
+    required this.isOfflineAtConfirmation,
   });
 }
 
 /// 单项导出中的通道、占位和进度，终态到达后由上传层或消息 SDK 接管。
 class _MediaState {
-  _MediaState({required this.directUpload});
+  _MediaState({required this.directUpload, this.submittedOffline = false});
+
+  /// 用户确认时的离线状态，不受导出完成时的连接变化影响。
+  final bool submittedOffline;
 
   /// 确认时原件已超限，后续即使导出变小也继续直传。
   final bool directUpload;

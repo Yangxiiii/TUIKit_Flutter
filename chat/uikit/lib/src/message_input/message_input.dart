@@ -64,6 +64,7 @@ import 'message_clipboard.dart';
 import 'widget/message_clipboard_menu.dart';
 import 'message_text.dart';
 import 'input_keyboard_panel.dart';
+import 'offline_failed_message.dart';
 import 'pending_rich_content_message.dart';
 import 'widget/audio_record_overlay.dart';
 import 'widget/voice_record_preview.dart';
@@ -105,11 +106,23 @@ class MessageInput extends StatefulWidget {
   /// 文件预览沿用消息列表提供的类型图标。
   final ChatFileIconBuilder? fileIconBuilder;
 
-  /// 离线时渲染原输入栏并阻止操作，无需初始化 IM 输入或草稿状态。
+  /// 只读历史只渲染输入栏，不初始化输入或草稿状态。
   final bool readOnly;
 
-  /// 连接断开时保留已挂载的输入和草稿，暂停触摸操作和发送。
+  /// 未连接时，本机提交可生成失败行，但不能交给 SDK 发送。
   final bool connectionUnavailable;
+
+  /// 冷启动缓存窗口可能尚未登录 SDK，此时不读写 SDK 草稿。
+  final bool sdkAvailable;
+
+  /// 宿主当前账号，未提供时保留原有的离线禁用行为。
+  final String? offlineAccountId;
+
+  /// 本机接收断网发送并展示失败行。
+  final ValueChanged<OfflineFailedMessage>? onOfflineFailure;
+
+  /// SDK 接管一次用户手动重发后移除本机失败行。
+  final ValueChanged<String>? onOfflineFailureHandedOff;
 
   /// 宿主确认当前成员被禁言，期间保留输入草稿并关闭全部底部发送入口。
   final bool sendMuted;
@@ -134,6 +147,10 @@ class MessageInput extends StatefulWidget {
     this.fileIconBuilder,
     this.readOnly = false,
     this.connectionUnavailable = false,
+    this.sdkAvailable = true,
+    this.offlineAccountId,
+    this.onOfflineFailure,
+    this.onOfflineFailureHandedOff,
     this.sendMuted = false,
     this.onLocalMessageSent,
     this.onRichContentEditorOpened,
@@ -154,7 +171,9 @@ class MessageInputState extends State<MessageInput>
   static const String _groupConversationIDPrefix = 'group_';
 
   late MessageInputStore _messageInputStore;
-  late ConversationListStore _conversationListStore;
+
+  /// 冷启动离线时只编辑本机输入，登录成功后再接入会话草稿。
+  ConversationListStore? _conversationListStore;
   late MentionTextEditingController _textEditingController;
   final FocusNode _textEditingFocusNode = FocusNode();
 
@@ -314,7 +333,8 @@ class MessageInputState extends State<MessageInput>
   RichContentDraft _richContentDraft = const RichContentDraft();
 
   /// 相册处理回调跟随会话，输入框释放后仍可完成已选媒体的准备。
-  late final RichContentMediaPreparation _mediaPreparation;
+  /// 登录后允许相册结果跨页面交接，未登录时仅回填当前编辑器。
+  RichContentMediaPreparation? _mediaPreparation;
 
   /// 按附件实例记录正在上传的草稿块，避免编辑、收起和重开重复上传。
   final _richContentUploads = Set<RichContentLocalAttachment>.identity();
@@ -368,7 +388,6 @@ class MessageInputState extends State<MessageInput>
     _messageInputStore = MessageInputStore.create(
       conversationID: widget.conversationID,
     );
-    _conversationListStore = ConversationListStore.create();
     _albumPickerListener = _AlbumPickerMediaSendListenerImpl(this);
     AlbumPickerMediaSendManager.shared.restorePlaceholders(
       conversationID: widget.conversationID,
@@ -377,19 +396,8 @@ class MessageInputState extends State<MessageInput>
     _textEditingController.addListener(_onTextChanged);
     _textEditingFocusNode.addListener(_onFocusChanged);
     _titleFocusNode.addListener(_onTitleFocusChanged);
-    final conversationId = widget.conversationID;
-    final (preparation, resumedDraft) = RichContentMediaPreparation.attach(
-      conversationId,
-      _conversationListStore,
-      (original, result) {
-        if (widget.conversationID == conversationId) {
-          _acceptPreparedRichContentMedia(original, result);
-        }
-      },
-    );
-    _mediaPreparation = preparation;
-    _loadDraft(resumedDraft);
     _extractGroupID();
+    if (widget.sdkAvailable) _connectDraftStore();
     _localSendSubscription =
         notificationCenter.addListener<MessageSendEventData>(
       MessageSendNotifyKey.messageSendSuccess,
@@ -402,6 +410,35 @@ class MessageInputState extends State<MessageInput>
         }
       },
     );
+  }
+
+  /// 保留离线启动后已编辑的正文，SDK 草稿到达时不能覆盖它。
+  void _connectDraftStore() {
+    if (_conversationListStore != null) return;
+    final store = ConversationListStore.create();
+    _conversationListStore = store;
+    final conversationId = widget.conversationID;
+    final (preparation, resumedDraft) = RichContentMediaPreparation.attach(
+      conversationId,
+      store,
+      (original, result) {
+        if (widget.conversationID == conversationId) {
+          _acceptPreparedRichContentMedia(original, result);
+        }
+      },
+    );
+    _mediaPreparation = preparation;
+    unawaited(_loadDraft(_draftRevision == 0 ? resumedDraft : null));
+  }
+
+  /// 未登录时直接接收已准备好的本地相册文件，不调用 SDK 草稿服务。
+  void _publishPreparedMedia(RichContentDraftAttachmentBlock original,
+      RichContentDraftAttachmentBlock result) {
+    if (_mediaPreparation case final preparation?) {
+      preparation.publish(original, result);
+    } else if (mounted) {
+      _acceptPreparedRichContentMedia(original, result);
+    }
   }
 
   /// Extract groupID from conversationID for group chats
@@ -563,7 +600,7 @@ class MessageInputState extends State<MessageInput>
     if (rich != null) {
       // 粘贴立即生效，媒体信息返回后通过现有草稿流程更新仍在正文中的附件。
       refreshPastedVideoMetadata(
-          insertion, _inlineRichContentAttachments, _mediaPreparation.publish);
+          insertion, _inlineRichContentAttachments, _publishPreparedMedia);
     }
   }
 
@@ -650,6 +687,9 @@ class MessageInputState extends State<MessageInput>
   @override
   void didUpdateWidget(MessageInput oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!widget.readOnly && widget.sdkAvailable && !oldWidget.sdkAvailable) {
+      _connectDraftStore();
+    }
     if (oldWidget.conversationID != widget.conversationID) {
       _recordingStarter?.cancel();
       _recordPointerHeld = false;
@@ -780,7 +820,7 @@ class MessageInputState extends State<MessageInput>
         !widget.config.enableMention ||
         widget.readOnly ||
         widget.sendMuted ||
-        widget.connectionUnavailable ||
+        (widget.connectionUnavailable && widget.offlineAccountId == null) ||
         _isRichContentEditorOpen ||
         userID.isEmpty) {
       return;
@@ -896,7 +936,7 @@ class MessageInputState extends State<MessageInput>
     _draftSaveTimer?.cancel();
     // 离开时补存草稿，并将仍在导出的附件与同一份快照交给会话处理回调。
     final draft = _currentRichContentDraft;
-    _mediaPreparation.detach(
+    _mediaPreparation?.detach(
         widget.conversationID, draft, _saveDraftImmediately(draft));
     _titleController.dispose();
     _titleFocusNode.dispose();
@@ -914,7 +954,7 @@ class MessageInputState extends State<MessageInput>
     }
     final initialRevision = _draftRevision;
     try {
-      final result = await _conversationListStore.getConversationInfo(
+      final result = await _conversationListStore!.getConversationInfo(
         conversationID: widget.conversationID,
       );
       // 退出页面后控制器可能已销毁；用户已编辑时也不能再回填旧正文。
@@ -925,6 +965,7 @@ class MessageInputState extends State<MessageInput>
       _conversationInfo = result.conversationInfo;
       final draft = _conversationInfo!.draft;
       if (resumedDraft == null &&
+          initialRevision == 0 &&
           _draftRevision == initialRevision &&
           draft != null &&
           draft.isNotEmpty) {
@@ -938,7 +979,10 @@ class MessageInputState extends State<MessageInput>
     } finally {
       _isLoadingDraft = false;
       // 加载期间的用户编辑暂未保存，读取结束后恢复原有防抖保存流程。
-      if (mounted && _draftRevision != initialRevision) _scheduleDraftSave();
+      if (mounted &&
+          (_draftRevision != initialRevision || initialRevision > 0)) {
+        _scheduleDraftSave();
+      }
     }
   }
 
@@ -964,7 +1008,7 @@ class MessageInputState extends State<MessageInput>
   ///
   /// 防抖保存草稿
   void _scheduleDraftSave() {
-    if (_isLoadingDraft) return;
+    if (!widget.sdkAvailable || _isLoadingDraft) return;
 
     _draftSaveTimer?.cancel();
     _draftSaveTimer = Timer(_draftSaveDelay, () {
@@ -981,7 +1025,10 @@ class MessageInputState extends State<MessageInput>
   Future<CompletionHandler>? _saveDraftImmediately(
       [RichContentDraft? snapshot]) {
     // 未成功读取且没有用户编辑时，空输入并不代表用户删除了草稿。
-    if (!_hasLoadedDraft && _draftRevision == 0) return null;
+    final store = _conversationListStore;
+    if (!widget.sdkAvailable ||
+        store == null ||
+        (!_hasLoadedDraft && _draftRevision == 0)) return null;
     final richDraft = snapshot ?? _currentRichContentDraft;
     final hasRichContent = _inlineRichContentEnabled ||
         richDraft.messageMentions.isNotEmpty ||
@@ -992,7 +1039,7 @@ class MessageInputState extends State<MessageInput>
     final draftText = hasRichContent
         ? (richDraft.hasContent ? richDraft.toPersistedString() : '')
         : _textEditingController.text;
-    return _conversationListStore.setConversationDraft(
+    return store.setConversationDraft(
       conversationID: widget.conversationID,
       draft: draftText.isEmpty ? null : draftText,
     );
@@ -1003,7 +1050,8 @@ class MessageInputState extends State<MessageInput>
   /// 清除草稿（发送消息前调用）
   void _clearDraft() {
     _draftSaveTimer?.cancel();
-    _conversationListStore.setConversationDraft(
+    if (!widget.sdkAvailable) return;
+    _conversationListStore?.setConversationDraft(
       conversationID: widget.conversationID,
       draft: null,
     );
@@ -1302,7 +1350,8 @@ class MessageInputState extends State<MessageInput>
   /// 准备表情原图后仍向同一会话发送，保留正文、附件、引用及面板状态。
   Future<void> _sendImageSticker(ChatImageSticker sticker) async {
     final pack = widget.config.imageStickerPack;
-    final account = LoginStore.shared.loginState.loginUserInfo?.userID;
+    final account = widget.offlineAccountId ??
+        LoginStore.shared.loginState.loginUserInfo?.userID;
     final conversation = widget.conversationID;
     if (pack == null ||
         account == null ||
@@ -1315,11 +1364,14 @@ class MessageInputState extends State<MessageInput>
       ('tim.emoji.sticker.send', account, conversation, sticker.id),
       () async {
         try {
+          final submittedOffline = _offlineSubmission;
           final image = await pack.prepareImage(sticker.id);
           // 文件落盘期间可能切换会话、退出账号或收到新的禁言状态。
           if (!mounted ||
               widget.conversationID != conversation ||
-              LoginStore.shared.loginState.loginUserInfo?.userID != account ||
+              (widget.offlineAccountId ??
+                      LoginStore.shared.loginState.loginUserInfo?.userID) !=
+                  account ||
               !_canSendImageSticker) {
             return;
           }
@@ -1330,6 +1382,7 @@ class MessageInputState extends State<MessageInput>
             ),
             includeQuote: false,
             showQueuedMedia: true,
+            submittedOffline: submittedOffline,
           );
         } on Object {
           // 准备失败时还没有可重发的消息，提示后保留用户输入和面板。
@@ -1345,7 +1398,9 @@ class MessageInputState extends State<MessageInput>
 
   /// 校验入口展示和异步落盘后的发送权限。
   bool get _canSendImageSticker =>
-      !widget.readOnly && !widget.connectionUnavailable && !widget.sendMuted;
+      !widget.readOnly &&
+      !widget.sendMuted &&
+      (!widget.connectionUnavailable || widget.offlineAccountId != null);
 
   /// 在普通分类内退格，保留表情和富文本附件令牌的原子性。
   void _deleteEmojiPanelText() {
@@ -1428,13 +1483,16 @@ class MessageInputState extends State<MessageInput>
 
   /// 收起和展开使用同一发送校验，只有图文消息依赖富文本上传器。
   bool _canSubmitRichContentDraft(RichContentDraft draft) =>
+      (_offlineSubmission && draft.canSubmit) ||
       draft.canSendFromEditor(
           canUploadAttachments:
               widget.config.richContentAttachmentUploader != null);
 
   /// 发送当前活动编辑区的草稿；展开编辑器继续负责校验和发送后的关闭行为。
   Future<void> _handleInputSend() async {
-    if (widget.readOnly || widget.connectionUnavailable || widget.sendMuted) {
+    if (widget.readOnly ||
+        widget.sendMuted ||
+        (widget.connectionUnavailable && widget.offlineAccountId == null)) {
       return;
     }
     if (_isRichContentEditorOpen) {
@@ -1535,6 +1593,7 @@ class MessageInputState extends State<MessageInput>
             initialDraft: initialDraft ??= _buildInlineRichContentDraft(),
             canUploadAttachments:
                 widget.config.richContentAttachmentUploader != null,
+            canSubmitOffline: () => _offlineSubmission,
             videoPlayIcon: widget.config.videoPlayIcon,
             imageLoadingPlaceholder: widget.config.imageLoadingPlaceholder,
             videoLoadingPlaceholder: widget.config.videoLoadingPlaceholder,
@@ -1551,7 +1610,7 @@ class MessageInputState extends State<MessageInput>
             quotePreview: _quotedMessage == null
                 ? null
                 : _buildQuoteBlock(_quotedMessage!),
-            onMediaPrepared: _mediaPreparation.publish,
+            onMediaPrepared: _publishPreparedMedia,
             showToolbar: false,
             initialShowFormatting: _showTextFormattingToolbar,
             initialActiveFormats: _activeInlineFormats,
@@ -1621,7 +1680,7 @@ class MessageInputState extends State<MessageInput>
   void _queueRichContentUploads(RichContentDraft draft,
       {bool retryFailed = false}) {
     final uploader = widget.config.richContentAttachmentUploader;
-    if (uploader == null || draft.isMediaOnly) return;
+    if (uploader == null || draft.isMediaOnly || _offlineSubmission) return;
     final conversation = widget.conversationID;
     final account = LoginStore.shared.loginState.loginUserInfo?.userID;
     for (final block
@@ -1858,7 +1917,11 @@ class MessageInputState extends State<MessageInput>
   /// 使用过滤后的正文发送；纯媒体后台逐条发送，图文等全部附件就绪后提交。
   Future<bool> _sendRichContentDraft(RichContentDraft draft) =>
       _runTextSend(() async {
-        if (widget.connectionUnavailable || widget.sendMuted) return false;
+        if (widget.sendMuted ||
+            widget.readOnly ||
+            (widget.connectionUnavailable && !_offlineSubmission)) {
+          return false;
+        }
         final outgoing = draft.withoutOuterBlankLinesForSend();
         if (!_canSubmitRichContentDraft(outgoing)) return false;
         if (outgoing.isMediaOnly) {
@@ -1866,6 +1929,9 @@ class MessageInputState extends State<MessageInput>
         }
         // 只有图文消息需要等远端地址，失败时保留草稿供重试。
         if (!outgoing.canSend) {
+          if (_offlineSubmission && outgoing.canSubmit) {
+            return _recordOfflineRichContent(outgoing, draft);
+          }
           _queueRichContentUploads(draft, retryFailed: true);
           return false;
         }
@@ -1889,6 +1955,43 @@ class MessageInputState extends State<MessageInput>
         if (result.isSuccess) _clearSentRichContentDraft(draft);
         return result.isSuccess;
       });
+
+  /// 图文还没有远端附件地址时冻结本机草稿，只有手动重发才开始上传。
+  bool _recordOfflineRichContent(
+      RichContentDraft outgoing, RichContentDraft original) {
+    final quote = _quotedMessage;
+    final option = _createSendOption(
+      MessageInfo(messageType: MessageType.custom),
+      quotedMessage: quote,
+    );
+    PendingRichContentMessage createTask() => PendingRichContentMessage(
+          draft: outgoing,
+          conversationID: widget.conversationID,
+          option: option,
+          guard: _textSendGuard,
+          store: _messageInputStore,
+          uploader: widget.config.richContentAttachmentUploader,
+          mediaSender: widget.config.mediaSender,
+        );
+    // 首次点击重发才创建上传任务，失败后继续复用已经完成的附件阶段。
+    PendingRichContentMessage? onlineTask;
+    final recorded =
+        _recordOfflineFailure(createTask().message, (handOff) async {
+      final result = await (onlineTask ??= createTask()).send(
+        showLocalMessage: false,
+        onHandedOff: handOff,
+      );
+      if (!result.isSuccess && mounted)
+        Toast.error(context, atomicLocale.sendMessageFail);
+      return result.isSuccess;
+    });
+    if (recorded) {
+      _clearSentRichContentDraft(original);
+      if (quote != null && identical(_quotedMessage, quote))
+        clearQuotedMessage();
+    }
+    return recorded;
+  }
 
   /// 按正文顺序收集独立媒体；整批登记后即可清空编辑器，上传在后台继续。
   bool _queueSeparateRichContentMedia(RichContentDraft draft) {
@@ -2036,6 +2139,7 @@ class MessageInputState extends State<MessageInput>
         listener: _albumPickerListener,
         config: config,
         theme: theme,
+        isOfflineAtConfirmation: () => _offlineSubmission,
         onFileFallback: (kind) {
           // 同一批次合并图片和视频提示，避免并行上传时相互覆盖。
           if (!mounted ||
@@ -2086,7 +2190,7 @@ class MessageInputState extends State<MessageInput>
         }
         return _reserveInlineRichContentMedia(media);
       },
-      publish: _mediaPreparation.publish,
+      publish: _publishPreparedMedia,
     );
   }
 
@@ -2123,6 +2227,58 @@ class MessageInputState extends State<MessageInput>
     return AlbumPickerLanguage.system;
   }
 
+  /// 已知断连时不能让 SDK 收到新提交，恢复网络不会触发本地失败行的重发。
+  bool get _offlineSubmission =>
+      widget.offlineAccountId != null &&
+      widget.onOfflineFailure != null &&
+      (!widget.sdkAvailable || widget.connectionUnavailable);
+
+  /// 冻结失败提交时的内容和账号，确认重发时再读取当前连接和群权限。
+  bool _recordOfflineFailure(
+    MessageInfo message,
+    Future<bool> Function(void Function() handOff) submit, {
+    void Function(MessageInfo)? onRecorded,
+  }) {
+    final account = widget.offlineAccountId;
+    final publish = widget.onOfflineFailure;
+    final remove = widget.onOfflineFailureHandedOff;
+    final conversation = widget.conversationID;
+    if (!mounted || account == null || publish == null || remove == null) {
+      return false;
+    }
+    final failure = OfflineFailedMessage(
+      source: message,
+      accountId: account,
+      onHandedOff: remove,
+      submit: (handOff) async {
+        // 用户确认期间可能换号、切页或收到新的禁言，发送前重新核对。
+        if (!mounted ||
+            widget.offlineAccountId != account ||
+            widget.conversationID != conversation ||
+            widget.sendMuted ||
+            widget.readOnly) {
+          return false;
+        }
+        if (widget.connectionUnavailable ||
+            !widget.sdkAvailable ||
+            LoginStore.shared.loginState.loginUserInfo?.userID != account) {
+          Toast.error(context, atomicLocale.sendMessageFail);
+          return false;
+        }
+        try {
+          return await submit(handOff);
+        } on Object catch (error) {
+          if (mounted) Toast.error(context, atomicLocale.sendMessageFail);
+          debugPrint('本机失败消息重发异常: $error');
+          return false;
+        }
+      },
+    );
+    publish(failure);
+    onRecorded?.call(failure);
+    return true;
+  }
+
   /// 统一组装独立消息的引用和推送选项，再交给对应的发送通道。
   /// 自动发送录音可通过 onMessageCreated 在消息进入聊天列表时关闭浮层。
   /// 批量附件在取得发送名额前显示本地气泡。
@@ -2134,10 +2290,19 @@ class MessageInputState extends State<MessageInput>
       void Function(MessageInfo)? onMessageCreated,
       bool includeQuote = true,
       bool forwardOriginal = false,
-      bool showQueuedMedia = false}) async {
-    // 录音和相册可能在断网或禁言后才返回，提交前重新校验发送状态。
-    if (widget.connectionUnavailable || widget.sendMuted) {
-      if (widget.sendMuted && albumUploadPlaceholder != null) {
+      bool showQueuedMedia = false,
+      bool submittedOffline = false,
+      SendMessageOption? retryOption,
+      VoidCallback? onTransferAccepted}) async {
+    // 只有首次用户提交可生成本地失败行，手动重发不可派生另一条。
+    final failLocally = retryOption == null &&
+        (_offlineSubmission ||
+            (submittedOffline && widget.offlineAccountId != null));
+    if (widget.sendMuted ||
+        widget.readOnly ||
+        (!failLocally &&
+            (!widget.sdkAvailable || widget.connectionUnavailable))) {
+      if (albumUploadPlaceholder != null) {
         _removePlaceholderMessage(albumUploadPlaceholder);
       }
       return CompletionHandler()
@@ -2154,7 +2319,9 @@ class MessageInputState extends State<MessageInput>
     }
 
     // 固定本次回复目标，用户在异步发送中选择另一条消息时保留新引用。
-    final quotedMsg = includeQuote ? _quotedMessage : null;
+    final quotedMsg = retryOption == null
+        ? (includeQuote ? _quotedMessage : null)
+        : retryOption.quotedMessage;
     if (quotedMsg != null) {
       messageInfo.quoteInfo = MessageQuoteInfo(
         msgID: quotedMsg.msgID,
@@ -2166,7 +2333,34 @@ class MessageInputState extends State<MessageInput>
       );
     }
 
-    final option = _createSendOption(messageInfo, quotedMessage: quotedMsg);
+    final option =
+        retryOption ?? _createSendOption(messageInfo, quotedMessage: quotedMsg);
+    if (failLocally) {
+      if (albumUploadPlaceholder != null) {
+        _removePlaceholderMessage(albumUploadPlaceholder);
+      }
+      final recorded = _recordOfflineFailure(messageInfo, (handOff) async {
+        final result = await _sendMessage(
+          messageInfo,
+          retryOption: option,
+          mentions: mentions,
+          forwardOriginal: forwardOriginal,
+          onMessageCreated: (_) => handOff(),
+          onTransferAccepted: handOff,
+        );
+        // 原生提及直接发送同一对象，消息 ID 表示 SDK 已接管。
+        return result.isSuccess ||
+            (mentions.isNotEmpty && messageInfo.msgID.isNotEmpty);
+      }, onRecorded: onMessageCreated);
+      if (recorded) {
+        if (quotedMsg != null && identical(_quotedMessage, quotedMsg)) {
+          clearQuotedMessage();
+        }
+        // 返回本机已接收提交，仅用于消耗原输入，不发布 SDK 发送成功通知。
+        return CompletionHandler();
+      }
+      return CompletionHandler()..errorCode = -1;
+    }
     final conversation = widget.conversationID;
     final input = _messageInputStore;
     Future<CompletionHandler> sendMention() =>
@@ -2198,7 +2392,7 @@ class MessageInputState extends State<MessageInput>
                   conversation: conversation,
                 )
             : null,
-        canStart: showQueuedMedia
+        canStart: showQueuedMedia || retryOption != null
             ? () =>
                 !mounted ||
                 (widget.conversationID == conversation &&
@@ -2206,6 +2400,7 @@ class MessageInputState extends State<MessageInput>
                     !widget.sendMuted)
             : null,
         onMessageCreated: onMessageCreated,
+        onTransferAccepted: onTransferAccepted,
         onRetryFailure: () {
           if (mounted) Toast.error(context, atomicLocale.sendMessageFail);
         },
@@ -2225,7 +2420,9 @@ class MessageInputState extends State<MessageInput>
         } else {
           AppToast.show(failure.message,
               semanticsIdentifier: 'tim.reply.error');
-          if (failure.reset && identical(_quotedMessage, quotedMsg)) {
+          if (retryOption == null &&
+              failure.reset &&
+              identical(_quotedMessage, quotedMsg)) {
             _textEditingController.clear();
             _clearDraft();
             clearQuotedMessage();
@@ -2233,6 +2430,7 @@ class MessageInputState extends State<MessageInput>
         }
       }
     } else if (mounted &&
+        retryOption == null &&
         quotedMsg != null &&
         identical(_quotedMessage, quotedMsg)) {
       clearQuotedMessage();
@@ -3630,8 +3828,11 @@ class MessageInputState extends State<MessageInput>
         ),
       );
     }
-    // 暂停触摸操作，同时保留当前键盘、草稿和输入栏的布局。
-    return IgnorePointer(ignoring: widget.connectionUnavailable, child: input);
+    // 未启用本机失败气泡的宿主继续使用原有离线禁用行为。
+    return IgnorePointer(
+        ignoring:
+            widget.connectionUnavailable && widget.offlineAccountId == null,
+        child: input);
   }
 
   /// 准备可独立挂载的表情面板，发送入口由输入工具栏提供。
@@ -4556,12 +4757,15 @@ class _AlbumPickerMediaSendListenerImpl
 
   @override
   void onSendMessage(MessageInfo messageInfo,
-      {MessageInfo? albumUploadPlaceholder, VoidCallback? onFileFallback}) {
+      {MessageInfo? albumUploadPlaceholder,
+      VoidCallback? onFileFallback,
+      bool submittedOffline = false}) {
     _state
         ._sendMessage(
       messageInfo,
       albumUploadPlaceholder: albumUploadPlaceholder,
       onAlbumFileFallback: onFileFallback,
+      submittedOffline: submittedOffline,
     )
         .then((result) {
       if (!result.isSuccess) {

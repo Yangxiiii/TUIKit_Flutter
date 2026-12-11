@@ -1,4 +1,5 @@
 import '../../chat_display_name.dart';
+import '../../message_input/offline_failed_message.dart';
 import 'message_confirmation.dart';
 import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
@@ -380,12 +381,12 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
     );
   }
 
-  /// 重发只允许 SDK 标记为本人发送的失败消息，展示方向和头像不能授予发送权限。
+  /// 重发仅开放给本机提交或 SDK 标记为本人发送的失败消息。
   bool get _canResend =>
       !config.previewOnly &&
       message.isSentBySelf &&
       message.status == MessageStatus.sendFail &&
-      messageListStore != null &&
+      (messageListStore != null || message is OfflineFailedMessage) &&
       !isInMergedDetailView &&
       !isMultiSelectMode &&
       !selectionOnly;
@@ -405,6 +406,10 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
   /// 本地上传失败恢复同一任务，SDK失败消息校验后由重发器替换旧行。
   Future<void> _handleResendMessage() async {
     if (!_canResend) return;
+    if (message case final OfflineFailedMessage failure) {
+      await failure.retry();
+      return;
+    }
     // 上传前的失败行没有SDK消息ID，先恢复宿主任务，不能调用SDK删除或重发。
     final transfer = config.fileTransfers[message.msgID];
     if (transfer != null) {

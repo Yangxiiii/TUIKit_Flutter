@@ -307,6 +307,7 @@ void main() {
     await handle.truncate(limit + 1);
     await handle.close();
     final listener = _Listener();
+    var offline = true;
 
     messenger.setMockMethodCallHandler(method, (call) async {
       final args = call.arguments as Map;
@@ -350,6 +351,8 @@ void main() {
           {'id': 5, 'mediaType': 1, 'isOriginal': false},
         ],
       });
+      // 回调时已经恢复连接，仍须按点确认时的离线状态处理。
+      offline = false;
       // 压缩占位立即可见，原文件大小不能提前锁定压缩后的上传通道。
       expect(listener.messages, isEmpty);
       expect(listener.placeholders.map((m) => m.messageType), [
@@ -403,7 +406,9 @@ void main() {
       conversationID: 'c2c_peer',
       listener: listener,
       config: const AlbumPickerConfig(includeSourceMetadata: true),
+      isOfflineAtConfirmation: () => offline,
     );
+    expect(listener.offlineSubmissions, List<bool>.filled(4, true));
     final videos = listener.messages
         .map((message) => message.messagePayload as VideoMessagePayload)
         .toList();
@@ -439,14 +444,18 @@ final class _Listener implements AlbumPickerMediaSendListener {
   final messages = <MessageInfo>[];
   final placeholders = <MessageInfo>[];
   final uploadPlaceholders = <MessageInfo?>[];
+  final offlineSubmissions = <bool>[];
   final removed = <MessageInfo>[];
   int preparationFailures = 0;
 
   @override
   void onSendMessage(MessageInfo messageInfo,
-      {MessageInfo? albumUploadPlaceholder, VoidCallback? onFileFallback}) {
+      {MessageInfo? albumUploadPlaceholder,
+      VoidCallback? onFileFallback,
+      bool submittedOffline = false}) {
     messages.add(messageInfo);
     uploadPlaceholders.add(albumUploadPlaceholder);
+    offlineSubmissions.add(submittedOffline);
   }
 
   @override

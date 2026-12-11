@@ -46,6 +46,7 @@ import 'package:tencent_cloud_chat_sdk/models/v2_tim_group_info_result.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_group_at_info.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_group_member_full_info.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_msg_create_info_result.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_message_receipt.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_image.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_custom_elem.dart';
@@ -2455,8 +2456,7 @@ void main() {
           conversation: ConversationInfo(
               conversationID: 'c2c_visual', type: ConversationType.c2c),
           enableSuccessfulDelete: true,
-          messageInputConfig:
-              ChatMessageInputConfig(actionGuard: ActionGuard()),
+          messageInputConfig: ChatMessageInputConfig(actionGuard: ActionGuard()),
           messageListConfig:
               ChatMessageListConfig(isSupportDelete: false, fileTransfers: {
             'failed': ChatFileTransferView(
@@ -2491,6 +2491,100 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  for (final (coldStart, isGroup) in [(false, false), (true, false), (true, true)]) {
+    testWidgets('离线提交保留失败气泡，重连仅允许手动重发（冷启动=$coldStart，群聊=$isGroup）', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      MessageList.clearViewportSnapshots();
+      addTearDown(MessageList.clearViewportSnapshots);
+      final original = TencentImSDKPlugin.v2TIMManager;
+      final sdk = _BannerSdk();
+      sdk.messages.chronologicalHistory = [];
+      TencentImSDKPlugin.v2TIMManager = sdk;
+      addTearDown(() async {
+        await LoginStore.shared.logout();
+        TencentImSDKPlugin.v2TIMManager = original;
+      });
+      Future<void> login() async {
+        final result = await LoginStore.shared
+            .login(sdkAppID: 1, userID: 'guest', userSig: '测试签名');
+        expect(result.isSuccess, isTrue);
+      }
+
+      if (!coldStart) await login();
+      final conversation = ConversationInfo(
+          conversationID: isGroup ? 'group_visual' : 'c2c_visual',
+          type: isGroup ? ConversationType.group : ConversationType.c2c);
+      final guard = ActionGuard();
+
+      Future<void> show(
+          {required bool disconnected, bool cached = false}) async {
+        await tester.pumpWidget(ProviderScope(
+          child: MaterialApp(
+            navigatorObservers: [AppDialog.observer],
+            builder: AppDialog.init(),
+            home: ChatPage(
+              conversation: conversation,
+              displayName: '测试会话',
+              offlineComposerAccountId: 'guest',
+              offlineMessages: cached ? const [] : null,
+              connectionUnavailable: disconnected,
+              messageInputConfig: ChatMessageInputConfig(actionGuard: guard),
+            ),
+          ),
+        ));
+        await tester.pumpAndSettle();
+      }
+
+      await show(disconnected: true, cached: coldStart);
+      final input = find.byType(ExtendedEditableText);
+      await tester
+          .tap(input.evaluate().isEmpty ? find.text('发送给 测试会话') : input);
+      await tester.pumpAndSettle();
+      expect(tester.testTextInput.isVisible, isTrue);
+      tester.testTextInput.enterText('这条消息由用户手动重发');
+      await tester.pumpAndSettle();
+      await tester
+          .tap(find.bySemanticsIdentifier('tim.message_input_toolbar.send'));
+      await tester.pumpAndSettle();
+      final failed = find.byWidgetPredicate((widget) =>
+          widget is Semantics &&
+          (widget.properties.identifier
+                  ?.startsWith('tim.message.retry.oa_offline_') ??
+              false));
+      final confirm =
+          find.bySemanticsIdentifier('tim.message.retry.confirm.confirm');
+      expect(failed, findsOneWidget);
+      expect(sdk.messages.submittedTexts, isEmpty);
+
+      // 离线再次确认不会发出，也不会增加另一条失败气泡。
+      await tester.tap(failed);
+      await tester.pumpAndSettle();
+      await tester.tap(confirm);
+      await tester.pump(AppToast.defaultDuration);
+      await tester.pumpAndSettle();
+      expect(failed, findsOneWidget);
+      expect(sdk.messages.submittedTexts, isEmpty);
+
+      if (coldStart) await login();
+      await show(disconnected: false);
+      expect(failed, findsOneWidget);
+      expect(sdk.messages.submittedTexts, isEmpty);
+
+      await tester.tap(failed);
+      await tester.pumpAndSettle();
+      await tester.tap(confirm);
+      await tester.pumpAndSettle();
+      expect(sdk.messages.submittedTexts, ['这条消息由用户手动重发']);
+      expect(sdk.messages.submittedTargets,
+          [isGroup ? ('', 'visual') : ('visual', '')]);
+      expect(find.text('这条消息由用户手动重发'), findsOneWidget);
+      expect(sdk.messages.deleteCalls, 0);
+      expect(failed, findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
   testWidgets('发送超时提示和原有重发入口可用，已送达不重复发送', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final original = TencentImSDKPlugin.v2TIMManager;
@@ -2512,7 +2606,8 @@ void main() {
             conversationID: 'c2c_visual',
             type: ConversationType.c2c,
           ),
-          messageInputConfig: ChatMessageInputConfig(actionGuard: ActionGuard()),
+          messageInputConfig:
+              ChatMessageInputConfig(actionGuard: ActionGuard()),
         ),
       ),
     ));
@@ -5749,6 +5844,10 @@ final class _Messages implements V2TIMMessageManager {
   List<V2TimMessage>? mergedContents;
   int deleteCalls = 0;
 
+  /// 记录真正提交到 SDK 的文字和单聊账号、群号。
+  final submittedTexts = <String>[];
+  final submittedTargets = <(String, String)>[];
+
   /// 模拟超时后按真实消息 ID 找到已经成功的旧消息。
   V2TimMessage? confirmedSend;
 
@@ -5838,6 +5937,26 @@ final class _Messages implements V2TIMMessageManager {
             return V2TimCallback(code: 0, desc: '');
           }),
         #getHistoryMessageList => _loadHistory(call),
+        #createTextMessage =>
+          Future.value(V2TimValueCallback<V2TimMsgCreateInfoResult>(
+              code: 0,
+              desc: '',
+              data: V2TimMsgCreateInfoResult(
+                  messageInfo: _Message(
+                'offline_retry_${submittedTexts.length}',
+                isSelfOverride: true,
+                text: call.namedArguments[#text] as String,
+                sender: 'guest',
+              )))),
+        #sendMessage => Future<V2TimValueCallback<V2TimMessage>>.sync(() {
+            final message = call.namedArguments[#message] as V2TimMessage;
+            submittedTexts.add(message.textElem!.text!);
+            submittedTargets.add((call.namedArguments[#receiver] as String,
+                call.namedArguments[#groupID] as String));
+            (call.namedArguments[#onSyncMsgID] as void Function(String)?)
+                ?.call(message.msgID!);
+            return V2TimValueCallback(code: 0, desc: '', data: message);
+          }),
         #findMessages => Future.value(
             V2TimValueCallback<List<V2TimMessage>>(code: 0, desc: '', data: [
               if (confirmedSend case final message?

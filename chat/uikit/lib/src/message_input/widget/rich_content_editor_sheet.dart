@@ -478,6 +478,9 @@ final class RichContentEditorSheet extends StatefulWidget {
   /// 宿主是否支持编辑期间上传本地附件及失败重试；远端草稿不依赖此能力。
   final bool canUploadAttachments;
 
+  /// 已准备的本地附件在离线时也能交给输入栏创建失败气泡。
+  final bool Function()? canSubmitOffline;
+
   /// 保留宿主原有播放图标配置入口；展开和普通编辑态均使用视频时长角标。
   final ImageProvider? videoPlayIcon;
 
@@ -549,6 +552,7 @@ final class RichContentEditorSheet extends StatefulWidget {
     required this.onSend,
     this.mentionPicker,
     this.canUploadAttachments = false,
+    this.canSubmitOffline,
     this.videoPlayIcon,
     this.imageLoadingPlaceholder,
     this.videoLoadingPlaceholder,
@@ -676,10 +680,13 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
   Set<String> get activeFormats => Set.unmodifiable(_activeFormats);
 
   /// 纯媒体在本地准备后可发送，图文消息的失败附件可点击发送重试上传。
-  bool get canSend =>
-      !_isSending &&
-      _buildDraft()
-          .canSendFromEditor(canUploadAttachments: widget.canUploadAttachments);
+  bool get canSend {
+    if (_isSending) return false;
+    final draft = _buildDraft();
+    return (widget.canSubmitOffline?.call() == true && draft.canSubmit) ||
+        draft.canSendFromEditor(
+            canUploadAttachments: widget.canUploadAttachments);
+  }
 
   /// 应用编辑状态后同步最新草稿和共享工具条，保证持久化读取更新后的内容。
   void _setEditorState(VoidCallback change) {

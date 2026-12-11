@@ -268,6 +268,7 @@ Future<CompletionHandler> sendChatMedia(
     Future<void> Function()? beforeSend,
     Future<bool> Function()? beforeSubmit,
     void Function(MessageInfo message)? onMessageCreated,
+    VoidCallback? onTransferAccepted,
     VoidCallback? onRetryFailure}) {
   assert((payload == null) == (forward != null));
   final input =
@@ -300,7 +301,7 @@ Future<CompletionHandler> sendChatMedia(
         next is! ImageSendMessagePayload &&
         next is! AudioSendMessagePayload &&
         next is! VideoSendMessagePayload) {
-      if (queued != null) checkCanSend();
+      if (queued != null || canStart != null) checkCanSend();
       return submit();
     }
     return FileUploadQueue.shared.run(() {
@@ -316,12 +317,16 @@ Future<CompletionHandler> sendChatMedia(
         MessageSendNotifyKey.messageSendBegin, (event) {
       if (event.conversationID != conversationID) return;
       // SDK 保留本次推送选项的实例，据此区分同一路径或同一历史原件的并发发送。
-      if ((queued != null || next == null) &&
+      if ((queued != null || next == null || onTransferAccepted != null) &&
           !identical(event.message.offlinePushInfo, option.offlinePushInfo)) {
         return;
       }
       final matches = switch ((next, event.message.messagePayload)) {
         (null, _) => true,
+        (TextSendMessagePayload sent, TextMessagePayload created) =>
+          created.text == sent.text,
+        (FaceSendMessagePayload sent, FaceMessagePayload created) =>
+          created.faceData == sent.data && created.faceIndex == sent.index,
         (CustomSendMessagePayload sent, CustomMessagePayload created) =>
           created.customData == sent.customData &&
               created.extensionInfo == sent.extensionInfo,
@@ -419,6 +424,8 @@ Future<CompletionHandler> sendChatMedia(
           queued._retry = null;
         }
         showLocalMessage(local);
+        // 手动重发的失败行由上传占位接管，不同时保留两张失败卡。
+        onTransferAccepted?.call();
         // 相册的临时文件占位也可能用于压缩准备，只有宿主接管才说明实际转文件。
         if (local.messageType == MessageType.file) onAlbumFileFallback?.call();
       },

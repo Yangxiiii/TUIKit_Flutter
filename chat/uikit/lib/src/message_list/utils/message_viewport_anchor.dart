@@ -1,5 +1,6 @@
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:tencent_chat_uikit/src/third_party/scrollable_positioned_list/scrollable_positioned_list.dart';
+import '../../message_input/offline_failed_message.dart';
 
 /// 用稳定消息标识保存会话离开前的视口位置。
 class MessageViewportAnchor {
@@ -97,7 +98,9 @@ MessageViewportSnapshot? createMessageViewportSnapshot({
   final requestedEnd = anchorIndex + messagesPerSide + 1;
   final end = requestedEnd < messages.length ? requestedEnd : messages.length;
   return (
-    messages: List<MessageInfo>.unmodifiable(messages.sublist(start, end)),
+    messages: List<MessageInfo>.unmodifiable(messages
+        .sublist(start, end)
+        .where((message) => message is! OfflineFailedMessage)),
     anchor: anchor,
     unreadAboveCount: unreadAboveCount,
     unreadBelowCount: unreadBelowCount,
@@ -112,11 +115,12 @@ MessageViewportAnchor? selectMessageViewportAnchor({
   required List<MessageInfo> messages,
   required Iterable<ItemPosition> positions,
 }) {
-  // 过滤已经离开视口、索引越界或缺少稳定 msgID 的位置上报。
+  // 本机失败行没有 SDK 游标，不能作为离线或重连时的历史锚点。
   final visible = positions
       .where((position) =>
           position.index >= 0 &&
           position.index < messages.length &&
+          messages[position.index] is! OfflineFailedMessage &&
           messages[position.index].msgID.isNotEmpty &&
           position.itemTrailingEdge > 0 &&
           position.itemLeadingEdge < 1)

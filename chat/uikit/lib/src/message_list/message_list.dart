@@ -1,5 +1,7 @@
 import 'package:app_ui/app_ui.dart';
 import 'dart:async';
+
+import '../message_input/offline_failed_message.dart';
 import '../navigation/chat_entry_trace.dart';
 import 'utils/calling_message_data_provider.dart';
 import 'utils/conversation_notice.dart';
@@ -195,6 +197,9 @@ class MessageList extends StatefulWidget {
   /// 非空时直接渲染宿主缓存，列表无需创建 SDK 会话。
   final List<MessageInfo>? offlineMessages;
 
+  /// 当前输入栏的本机失败行，重连不将它们写入聊天历史或提交 SDK。
+  final List<OfflineFailedMessage> offlineFailures;
+
   /// 已挂载的列表在断网时继续显示当前消息，恢复后按可见位置补拉。
   final bool connectionUnavailable;
 
@@ -290,6 +295,7 @@ class MessageList extends StatefulWidget {
     this.scrollToLatestRevision = 0,
     this.offlineViewport,
     this.offlineMessages,
+    this.offlineFailures = const [],
     this.connectionUnavailable = false,
     this.onOfflineViewportChanged,
     this.historyConfig,
@@ -460,6 +466,9 @@ class _MessageListState extends State<MessageList>
       if (widget.initialSelection != null && _retainSelection(_messages)) {
         _notifySelectionAfterLayout();
       }
+      if (widget.scrollToLatestRevision != oldWidget.scrollToLatestRevision) {
+        _scrollToBottom(fromInput: true);
+      }
       // 离线只定位已经缓存的目标，沿用同一套高亮和视口规则。
       final target = widget.locateMessage;
       if (target != null && !identical(target, oldWidget.locateMessage)) {
@@ -471,6 +480,9 @@ class _MessageListState extends State<MessageList>
     if (oldWidget.connectionUnavailable && !widget.connectionUnavailable) {
       _reconnectRefreshPending = true;
       unawaited(_groupCallAttributes?.refresh());
+    }
+    if (!identical(oldWidget.offlineFailures, widget.offlineFailures)) {
+      _messages = _visibleMessages(_messages);
     }
     if (!setEquals(oldWidget.config.fileTransfers.keys.toSet(),
         widget.config.fileTransfers.keys.toSet())) {
@@ -504,7 +516,8 @@ class _MessageListState extends State<MessageList>
     final seen = <String>{};
     for (final message in messages) {
       // 在线会控不占消息行，历史恢复与离线输入也统一过滤。
-      if (GroupCallControlMessage.isMessage(message) ||
+      if (message is OfflineFailedMessage ||
+          GroupCallControlMessage.isMessage(message) ||
           widget.config.hiddenMessageIDs.contains(message.msgID) ||
           (widget.offlineMessages != null &&
               message.status == MessageStatus.deleted)) {
@@ -521,6 +534,14 @@ class _MessageListState extends State<MessageList>
         final index = visible.indexWhere((message) =>
             (message.timestamp ?? 0) < (placeholder.timestamp ?? 0));
         visible.insert(index < 0 ? visible.length : index, placeholder);
+      }
+    }
+    if (_navigationState is _NavIdle) {
+      for (final failure in widget.offlineFailures) {
+        if (!seen.add(failure.msgID)) continue;
+        final index = visible.indexWhere(
+            (message) => (message.timestamp ?? 0) <= (failure.timestamp ?? 0));
+        visible.insert(index < 0 ? visible.length : index, failure);
       }
     }
     _localWindow.reconcileRevocations(visible);
@@ -2069,7 +2090,8 @@ class _MessageListState extends State<MessageList>
       if (fromInput) {
         // 输入区触发回底后若本帧弹出了操作菜单，保留原气泡供菜单测量遮挡。
         if (ModalRoute.of(context)?.isCurrent == false) return;
-        if (!widget.connectionUnavailable &&
+        if (widget.offlineMessages == null &&
+            !widget.connectionUnavailable &&
             !isLoading &&
             !_isLoadingNewer &&
             _messageListStore.state.hasNewerMessages.value) {
@@ -2125,7 +2147,10 @@ class _MessageListState extends State<MessageList>
       _windowNotificationScheduled = false;
       if (!mounted) return;
       MessageActionsScope.maybeOf(context)?.onMessagesChanged(_messages);
-      widget.onMessagesChanged?.call(_messages);
+      // 临时失败行没有 SDK 身份，不进入宿主的离线历史快照。
+      widget.onMessagesChanged?.call(_messages
+          .where((message) => message is! OfflineFailedMessage)
+          .toList());
     });
   }
 
