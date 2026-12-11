@@ -19,7 +19,7 @@ class SingleCallControls extends StatelessWidget {
       required this.onSpeaker,
       required this.onCamera,
       required this.onFlip,
-      this.onAudioOutput});
+      this.audioOutputActions});
 
   /// 当前媒体是否为视频。
   final bool video;
@@ -51,8 +51,8 @@ class SingleCallControls extends StatelessWidget {
   /// 切换声音路由。
   final VoidCallback onSpeaker;
 
-  /// 鸿蒙语音或视频通话长按时打开扬声器按钮上方的输出源菜单。
-  final ValueChanged<Rect>? onAudioOutput;
+  /// 鸿蒙浮层提供通话设备指令和输出源菜单。
+  final CallAudioOutputActions? audioOutputActions;
 
   /// 切换本端摄像头。
   final VoidCallback onCamera;
@@ -155,10 +155,11 @@ class SingleCallControls extends StatelessWidget {
     );
     return CallAudioRouteButton(
       identifier: 'call.speaker',
+      connected: accepted,
       speakerOn: speakerOn,
       onSpeaker: onSpeaker,
       buildSpeaker: button,
-      onAudioOutput: onAudioOutput,
+      audioOutputActions: audioOutputActions,
     );
   }
 

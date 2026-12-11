@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_calls_uikit/src/state/group_control_state.dart';
+import 'package:tencent_calls_uikit/src/view/call_presentation_theme.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_controls.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_member.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_members_sheet.dart';
@@ -123,9 +124,18 @@ void main() {
   });
   testWidgets('全员静音确认每次默认禁止自行开麦，复选只改变本次草稿', (tester) async {
     bool? draft;
-    await tester.pumpWidget(
-        _app(GroupMuteAllContent(onChanged: (value) => draft = value)));
-    expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isFalse);
+    await tester.pumpWidget(MaterialApp(
+        theme: AppThemeFactory.create(
+            const AppDarkColorScheme(), Brightness.dark),
+        home: CallPresentationTheme(
+            builder: (_) => Scaffold(
+                body: GroupMuteAllContent(onChanged: (value) => draft = value)))));
+    final checkbox = find.byType(Checkbox);
+    final unchecked = tester.widget<Checkbox>(checkbox);
+    expect(Theme.of(tester.element(checkbox)).brightness, Brightness.light);
+    expect(unchecked.value, isFalse);
+    expect((unchecked.side! as WidgetStateBorderSide).resolve({})?.color,
+        const Color(0xFF5E5E5E));
     expect(draft, isNull);
     await tester.tap(find
         .bySemanticsIdentifier('call.group.muteAllConfirm.allowSelfUnmute'));

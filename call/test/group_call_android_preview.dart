@@ -135,6 +135,7 @@ class _PreviewPageState extends State<_PreviewPage> {
           inviterId: incoming ? 'user1' : 'self',
           selfId: 'self',
           incoming: incoming,
+          outgoingWaiting: !connected && !incoming && !ended,
           ended: ended,
           video: !incoming,
           initialFocusedId: _preview.focused ? 'self' : null,

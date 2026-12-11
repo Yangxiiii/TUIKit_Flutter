@@ -4,7 +4,9 @@ import 'package:app_core/app_core.dart';
 import 'package:app_service/app_service.dart';
 import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
-import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
+import 'package:file/memory.dart';
+import 'package:flutter/foundation.dart'
+    show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -23,6 +25,7 @@ import 'package:tencent_calls_uikit/src/manager/group_call_result_tracker.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/state/group_call_metadata.dart';
 import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
+import 'package:tencent_calls_uikit/src/view/callview/public/controls/call_audio_route_button.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/float/call_compact_widget.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_dots.dart';
 import 'package:tencent_calls_uikit/src/view/component/incoming_banner/incoming_banner_widget.dart';
@@ -30,6 +33,147 @@ import 'package:tencent_calls_uikit/src/view/component/incoming_banner/incoming_
 import 'support/call_fakes.dart';
 
 void main() {
+  testWidgets(
+    '安卓主叫首帧使用本场路由，系统确认前不播放拨号音',
+    (tester) async {
+      TUICallEngine.instance = _Engine();
+      const channel = MethodChannel('tencent_calls_uikit');
+      const outputs = MethodChannel('tencent_calls_uikit/audio_outputs');
+      const paths = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final login = LoginStore.shared;
+      final originalAccount = login.loginState.loginUserInfo;
+      final originalIM = TencentImSDKPlugin.v2TIMManager;
+      final state = CallStore.shared.state;
+      final active = state.activeCall as ValueNotifier<CallInfo>;
+      final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+      final originalCall = active.value;
+      final originalSelf = self.value;
+      final bell = CallingBellFeature.instance;
+      final originalFileSystem = bell.fileSystem;
+      final manager = CallManager.instance;
+      final operations = <String>[];
+      Completer<void>? blockedRead;
+      var output = 'speaker';
+      TencentImSDKPlugin.v2TIMManager = _IMMetrics();
+      bell.fileSystem = MemoryFileSystem()
+        ..file(
+          '/fixture/packages/tencent_calls_uikit/assets/audios/oa_dialing.mp3',
+        ).createSync(recursive: true);
+      messenger.setMockMethodCallHandler(paths, (_) async => '/fixture');
+      messenger.setMockMethodCallHandler(outputs, (_) async => null);
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        switch (call.method) {
+          case 'getCallAudioOutputs':
+            final pending = blockedRead;
+            blockedRead = null;
+            await pending?.future;
+            return {'current': output};
+          case 'selectCallAudioOutput':
+            output = call.arguments as String;
+            operations.add(output);
+          case 'playCallDialingTone':
+          case 'stopCallDialingTone':
+          case 'releaseCallAudioOutput':
+            operations.add(call.method);
+        }
+        return null;
+      });
+      addTearDown(() async {
+        bell.dispose();
+        bell.fileSystem = originalFileSystem;
+        manager.invalidateDevicePreparation();
+        active.value = originalCall;
+        self.value = originalSelf;
+        await login.setSelfInfo(
+          userInfo: originalAccount ?? const UserProfile(userID: ''),
+        );
+        TencentImSDKPlugin.v2TIMManager = originalIM;
+        for (final mock in [channel, outputs, paths]) {
+          messenger.setMockMethodCallHandler(mock, null);
+        }
+      });
+      await login.setSelfInfo(userInfo: const UserProfile(userID: 'self'));
+      bell.init();
+
+      // 回读期间取消或快速接通，迟到的确认都不能开始播放旧拨号音。
+      for (final status in [
+        CallParticipantStatus.none,
+        CallParticipantStatus.accept,
+      ]) {
+        output = 'earpiece';
+        final interrupted = blockedRead = Completer<void>();
+        active.value = FakeCallInfo(
+          mediaType: CallMediaType.audio,
+          inviteeIds: ['peer'],
+        );
+        self.value = FakeParticipant('self');
+        await tester.pump();
+        self.value = FakeParticipant('self', status: status);
+        if (status == CallParticipantStatus.none) {
+          manager.invalidateDevicePreparation();
+        }
+        interrupted.complete();
+        await tester.pump();
+        expect(operations, isEmpty);
+        manager.invalidateDevicePreparation();
+      }
+
+      for (final (media, target, initial, label) in [
+        (CallMediaType.audio, 'earpiece', 'speaker', '扬声器已关'),
+        (CallMediaType.video, 'speaker', 'earpiece', '扬声器已开'),
+      ]) {
+        output = initial;
+        final starting = blockedRead = Completer<void>();
+        active.value = FakeCallInfo(
+          mediaType: media,
+          inviteeIds: media == CallMediaType.audio ? ['peer'] : ['a', 'b'],
+        );
+        self.value = FakeParticipant('self');
+        final ready = manager.initialAndroidAudioReady;
+        expect(ready, isNotNull);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: CallAudioRouteButton(
+                identifier: 'call.speaker',
+                connected: false,
+                speakerOn: initial == 'speaker',
+                onSpeaker: () {},
+                buildSpeaker: (on, _, {onLongPress}) =>
+                    Text(on ? '扬声器已开' : '扬声器已关'),
+              ),
+            ),
+          ),
+        );
+        expect(find.text(label), findsOneWidget);
+        expect(operations, isEmpty);
+
+        // SDK 补齐 ID 时仍沿用首次路由准备，同一场只启动一次拨号音。
+        active.value = FakeCallInfo(callId: 'assigned', mediaType: media);
+        expect(manager.prepareAndroidOutgoingAudio(), same(ready));
+        starting.complete();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        await tester.pumpAndSettle();
+        expect(operations, [target, 'playCallDialingTone']);
+        expect(find.text(label), findsOneWidget);
+
+        self.value = FakeParticipant(
+          'self',
+          status: CallParticipantStatus.accept,
+        );
+        await tester.pump();
+        expect(operations.last, 'stopCallDialingTone');
+        manager.invalidateDevicePreparation();
+        await tester.pumpWidget(const SizedBox.shrink());
+        expect(operations.last, 'releaseCallAudioOutput');
+        operations.clear();
+      }
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.android}),
+  );
+
   testWidgets('主叫和两种被叫状态使用各自的 OA 音频资源', (tester) async {
     expect(CallingBellFeature.defaultRingName(incoming: false, video: true),
         'oa_dialing.mp3');
@@ -346,14 +490,10 @@ void main() {
             name: '测试主叫', status: CallParticipantStatus.waiting),
       ],
     );
-    kit.pageRouter.showCallingPage();
-    await tester.pump();
-    final invitee = find.bySemanticsIdentifier('call.group.member.a');
-    final dots = find.byType(GroupCallDots);
-    expect(find.descendant(of: invitee, matching: dots), findsOneWidget);
-
+    // 从 SDK 已清理的结果快照恢复页面，等待动画单独由共享宫格测试覆盖。
     session.end('ended', CallEndReason.noResponse, isCaller: true);
     CallManager.instance.retainGroupCallResult('ended');
+    kit.pageRouter.showCallingPage();
     await tester.pump();
     final caller = find.bySemanticsIdentifier('call.group.member.self');
     final avatar = find.descendant(
@@ -361,7 +501,10 @@ void main() {
       matching: find.byType(AppUserAvatar),
     );
     expect(find.text('呼叫超时，无人接听'), findsOneWidget);
-    expect(find.descendant(of: caller, matching: dots), findsNothing);
+    expect(
+      find.descendant(of: caller, matching: find.byType(GroupCallDots)),
+      findsNothing,
+    );
     expect(find.descendant(of: caller, matching: find.text('未加入')), findsNothing);
     expect(find.descendant(of: avatar, matching: find.text('主叫')), findsOneWidget);
     expect(find.text('已超时'), findsNWidgets(2));

@@ -66,7 +66,7 @@ class GroupCallMemberTile extends StatelessWidget {
             child: video,
           ),
           if (!showVideo || !member.cameraOn || !member.joined)
-            // 分屏和大画面可为长方形，头像占满卡片，姓名按短边计算字号。
+            // 宫格头像随方形卡片显示，主动放大后按大画面尺寸绘制。
             LayoutBuilder(
                 builder: (context, constraints) => AppUserAvatar(
                       userId: member.id,

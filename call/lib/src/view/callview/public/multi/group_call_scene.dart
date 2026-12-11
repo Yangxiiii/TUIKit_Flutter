@@ -16,6 +16,7 @@ class GroupCallScene extends StatelessWidget {
       required this.inviterId,
       required this.selfId,
       required this.incoming,
+      this.outgoingWaiting = false,
       this.connecting = false,
       this.ended = false,
       required this.video,
@@ -38,6 +39,9 @@ class GroupCallScene extends StatelessWidget {
 
   /// 被叫未接听时使用邀请资料布局。
   final bool incoming;
+
+  /// 主叫仍在等待首位受邀者接听时，宫格展示正在呼叫的成员。
+  final bool outgoingWaiting;
 
   /// 系统接听后在原邀请布局中显示接通过渡。
   final bool connecting;
@@ -62,13 +66,14 @@ class GroupCallScene extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // 通话主画面只显示已加入成员，待接来电和结束结果仍使用各自的邀请名单。
+    // 呼叫和来电阶段展示仍在等待的成员，接通后以实际入会名单绘制宫格。
     final visibleMembers = ended
         ? members
         : members
             .where((member) =>
                 member.joined ||
-                (incoming && member.status == GroupCallMemberStatus.waiting))
+                ((incoming || outgoingWaiting) &&
+                    member.status == GroupCallMemberStatus.waiting))
             .toList(growable: false);
     final inviter =
         visibleMembers.where((member) => member.id == inviterId).firstOrNull;

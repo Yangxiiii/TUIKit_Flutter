@@ -8,12 +8,16 @@ import 'package:flutter/services.dart'
     show MethodChannel, MissingPluginException, PlatformException, rootBundle;
 import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
 import 'package:tencent_calls_uikit/src/common/utils/logger.dart';
+import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:tencent_calls_uikit/src/common/utils/preference.dart';
 import 'package:tencent_rtc_sdk/trtc_cloud.dart';
 import 'package:tencent_rtc_sdk/tx_audio_effect_manager.dart';
 import 'package:tencent_calls_uikit/src/common/platform/call_kit_platform_interface.dart';
+
+/// 区分持有铃声的播放端，取消准备中的铃声时没有播放器需要关闭。
+enum _RingPlayer { android, trtc }
 
 /// 依据本机通话状态控制铃声和振动，停止时作废尚在准备的铃声。
 class CallingBellFeature {
@@ -42,8 +46,8 @@ class CallingBellFeature {
   /// 用于区分异步准备中的铃声，防止上一通结束后开始响铃。
   int _ringGeneration = 0;
 
-  /// 安卓主叫拨号音由原生通信播放器负责，停止时必须使用相同的播放端。
-  bool _usesNativeDialing = false;
+  /// 通道已收到播放请求才登记播放端，准备音频路由期间保持为空。
+  _RingPlayer? _ringPlayer;
 
   /// 由 iOS 系统提示的来电，回到前台或收到迟到的等待事件时也不重新播放。
   String? _silencedIncomingCallId;
@@ -133,6 +137,12 @@ class CallingBellFeature {
     isPlaying = true;
     final generation = ++_ringGeneration;
 
+    // 系统路由与铃声文件并行准备，确认本场实际输出后才能开始安卓拨号音。
+    final incoming = _isCalled();
+    final androidRoute =
+        !incoming && defaultTargetPlatform == TargetPlatform.android && !kIsWeb
+        ? CallManager.instance.prepareAndroidOutgoingAudio()
+        : null;
     final filePath = await _getRingFilePath();
     if (generation != _ringGeneration) return;
     if (filePath.isEmpty) {
@@ -140,10 +150,10 @@ class CallingBellFeature {
       return;
     }
 
-    final incoming = _isCalled();
-    if (!incoming &&
-        defaultTargetPlatform == TargetPlatform.android &&
-        !kIsWeb) {
+    if (androidRoute != null) {
+      final ready = await androidRoute;
+      // 等待期间可能已取消、接通或开始下一通，旧铃声不得重新开始播放。
+      if (!ready || generation != _ringGeneration) return;
       await _startAndroidDialing(filePath, generation);
     } else {
       unawaited(_playByTRTC(filePath, generation));
@@ -170,8 +180,9 @@ class CallingBellFeature {
       isVibrating = false;
       TUICallKitPlatform.instance.stopVibration();
     }
-    if (_usesNativeDialing) {
-      _usesNativeDialing = false;
+    final player = _ringPlayer;
+    _ringPlayer = null;
+    if (player == _RingPlayer.android) {
       try {
         await _channel.invokeMethod<void>('stopCallDialingTone');
       } on PlatformException catch (error) {
@@ -179,14 +190,14 @@ class CallingBellFeature {
       } on MissingPluginException {
         // 旧宿主不持有原生播放器。
       }
-    } else {
+    } else if (player == _RingPlayer.trtc) {
       unawaited(_stopByTRTC());
     }
   }
 
   /// 安卓使用通信音轨跟随听筒选项，原生不可用时在原场次回退到 SDK 播放。
   Future<void> _startAndroidDialing(String filePath, int generation) async {
-    _usesNativeDialing = true;
+    _ringPlayer = _RingPlayer.android;
     try {
       await _channel.invokeMethod<void>('playCallDialingTone', {
         'path': filePath,
@@ -199,7 +210,7 @@ class CallingBellFeature {
       // 旧宿主仍可通过 SDK 播放拨号提示。
     }
     if (generation != _ringGeneration) return;
-    _usesNativeDialing = false;
+    _ringPlayer = null;
     await _playByTRTC(filePath, generation);
   }
 
@@ -275,6 +286,7 @@ class CallingBellFeature {
   Future<void> _playByTRTC(String filePath, int generation) async {
     final trtcCloud = await TRTCCloud.sharedInstance();
     if (generation != _ringGeneration) return;
+    _ringPlayer = _RingPlayer.trtc;
     final audioEffectManager = trtcCloud.getAudioEffectManager();
 
     final param = AudioMusicParam(

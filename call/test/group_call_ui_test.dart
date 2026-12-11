@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_controls.dart';
+import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_dots.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_media.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_member.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_member_tile.dart';
@@ -129,7 +130,7 @@ void main() {
     expect(find.text('暂无匹配成员'), findsOneWidget);
   });
 
-  testWidgets('单人铺满媒体区，底部安全区随系统边距，麦克风紧邻姓名', (tester) async {
+  testWidgets('单人使用方形卡片，底部安全区随系统边距', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -167,7 +168,7 @@ void main() {
       final main = find.bySemanticsIdentifier('call.group.member.self');
       expect(
         tester.getRect(main),
-        Rect.fromLTRB(0, 110, 390, controls.top - 32),
+        const Rect.fromLTWH(0, 220, 195, 195),
       );
       final microphone = find.descendant(
         of: main,
@@ -183,12 +184,8 @@ void main() {
         ),
       );
       expect(microphone, findsOneWidget);
-      expect(tester.getRect(microphone).left - tester.getRect(label).right, 8);
-      expect(tester.getCenter(microphone).dy, tester.getCenter(label).dy);
-      expect(
-        tester.getRect(main).bottom - tester.getRect(microphone).bottom,
-        3,
-      );
+      expect(label, findsOneWidget);
+      expect(tester.getTopLeft(microphone).dy, 225);
       expect(
         find.bySemanticsIdentifier('call.group.thumbnail.self'),
         findsNothing,
@@ -197,7 +194,7 @@ void main() {
     }
   });
 
-  testWidgets('双人等宽分屏，大图和另一名成员缩略图保留原位', (tester) async {
+  testWidgets('双人使用方形宫格，大图和另一名成员缩略图保留原位', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -234,7 +231,7 @@ void main() {
         main,
         focused
             ? const Rect.fromLTWH(0, 110, 390, 340)
-            : const Rect.fromLTWH(4, 114, 189, 428),
+            : const Rect.fromLTWH(0, 220, 195, 195),
       );
       if (focused) {
         final thumbnail = tester.getRect(
@@ -246,7 +243,7 @@ void main() {
         final other = tester.getRect(
           find.bySemanticsIdentifier('call.group.member.1'),
         );
-        expect(other, main.shift(const Offset(193, 0)));
+        expect(other, main.shift(const Offset(195, 0)));
       }
       expect(tester.takeException(), isNull);
     }
@@ -272,10 +269,10 @@ void main() {
       of: card,
       matching: find.byType(AppUserAvatar),
     );
-    expect(tester.getSize(card), const Size(189, 426));
+    expect(tester.getSize(card), const Size.square(195));
     expect(tester.getSize(avatar), tester.getSize(card));
     final initials = find.descendant(of: avatar, matching: find.byType(Text));
-    expect(tester.widget<Text>(initials).style?.fontSize, 63);
+    expect(tester.widget<Text>(initials).style?.fontSize, 65);
 
     await tester.tapAt(tester.getCenter(avatar));
     await tester.pump();
@@ -295,10 +292,52 @@ void main() {
 
     await tester.tapAt(tester.getCenter(avatar));
     await tester.pump();
-    expect(tester.getSize(card), const Size(189, 426));
+    expect(tester.getSize(card), const Size.square(195));
   });
 
-  testWidgets('只显示已加入成员，离场清理大画面，重入按人数恢复分屏', (tester) async {
+  testWidgets('群和多人主叫等待时显示受邀头像，接通后按实际入会名单绘制', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    for (final title in ['群通话', '多人通话']) {
+      for (final video in [false, true]) {
+        for (final outgoingWaiting in [true, false]) {
+          await tester.pumpWidget(_app(GroupCallScene(
+            title: title,
+            status: Text(outgoingWaiting ? '正在呼叫…' : '00:01'),
+            members: [
+              _member(0),
+              _member(1, status: GroupCallMemberStatus.waiting),
+              _member(2, status: GroupCallMemberStatus.rejected),
+            ],
+            inviterId: '0',
+            selfId: '0',
+            incoming: false,
+            outgoingWaiting: outgoingWaiting,
+            video: video,
+            controls: const SizedBox.shrink(),
+            videoBuilder: (_) => const SizedBox.shrink(),
+          )));
+          final invitee = find.bySemanticsIdentifier('call.group.member.1');
+          expect(find.bySemanticsIdentifier('call.group.member.2'), findsNothing);
+          if (outgoingWaiting) {
+            expect(tester.getSize(invitee), const Size.square(195));
+            expect(find.descendant(of: invitee, matching: find.byType(AppUserAvatar)),
+                findsOneWidget);
+            expect(find.descendant(of: invitee, matching: find.text('成员1')),
+                findsOneWidget);
+            expect(find.descendant(of: invitee, matching: find.byType(GroupCallDots)),
+                findsOneWidget);
+          } else {
+            expect(invitee, findsNothing);
+          }
+        }
+      }
+    }
+  });
+
+  testWidgets('接通只显示已加入成员，离场清理大画面，重入恢复方形卡片', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -362,7 +401,7 @@ void main() {
     expect(peer, findsNothing);
 
     await show(GroupCallMemberStatus.joined);
-    expect(tester.getSize(peer).width, 189);
+    expect(tester.getSize(peer), const Size.square(195));
     await tester.tap(self);
     await tester.pump();
     expect(
@@ -372,7 +411,7 @@ void main() {
     await show(GroupCallMemberStatus.left);
     expect(tester.getRect(self), solo);
     await show(GroupCallMemberStatus.joined);
-    expect(tester.getSize(self).width, 189);
+    expect(tester.getSize(self), const Size.square(195));
   });
 
   testWidgets('来电预览只统计呼叫中及已加入成员，且排除本人', (tester) async {
@@ -408,7 +447,7 @@ void main() {
     expect(find.text('+1'), findsOneWidget);
   });
 
-  testWidgets('多人档位间距一致，分屏、宫格和放大每人只有一份视频纹理', (tester) async {
+  testWidgets('多人方形宫格及放大每人只有一份视频纹理', (tester) async {
     final keys = {
       for (var index = 0; index < 9; index++) '$index': GlobalKey(),
     };
@@ -441,14 +480,15 @@ void main() {
         find.bySemanticsIdentifier('call.group.member.1'),
       );
       expect(first.size, second.size);
-      expect(second.left - first.right, closeTo(4, 0.01));
-      expect(first.width, closeTo(count <= 4 ? 189 : 124.67, 0.01));
+      final gap = count <= 4 ? 0 : 4;
+      expect(second.left - first.right, closeTo(gap, 0.01));
+      expect(first.width, closeTo(count <= 4 ? 195 : 124.67, 0.01));
+      expect(first.height, closeTo(first.width, 0.01));
       if (count > 2) {
         final nextRow = tester.getRect(
           find.bySemanticsIdentifier('call.group.member.${count <= 4 ? 2 : 3}'),
         );
-        expect(first.height, closeTo(first.width, 0.01));
-        expect(nextRow.top - first.bottom, closeTo(4, 0.01));
+        expect(nextRow.top - first.bottom, closeTo(gap, 0.01));
         expect(nextRow.left, first.left);
       }
       await tester.tap(find.bySemanticsIdentifier('call.group.member.0'));
@@ -803,9 +843,12 @@ void main() {
     expect(find.bySemanticsIdentifier('call.group.invite'), findsOneWidget);
     final stage = find.bySemanticsIdentifier(RegExp(r'^call.group.member\.'));
     final sceneMenu = find.bySemanticsIdentifier('call.preview.scene');
-    expect(stage, findsOneWidget);
+    expect(stage, findsNWidgets(7));
+    expect(find.byType(GroupCallDots), findsNWidgets(6));
     await tester.tap(sceneMenu);
-    await tester.pumpAndSettle();
+    // 首屏的呼叫圆点循环播放，只等待场景菜单的过渡。
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
     await tester.tap(find.text('五人通话'));
     await tester.pumpAndSettle();
     expect(stage, findsNWidgets(5));

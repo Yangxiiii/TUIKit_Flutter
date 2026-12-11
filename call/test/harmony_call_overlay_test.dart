@@ -451,11 +451,12 @@ void main() {
       expect(selfSubtitle, findsNothing);
 
       if (!scenario.accepted) {
-        expect(
-          find.bySemanticsIdentifier('call.group.member.self'),
-          findsOneWidget,
-        );
-        expect(find.bySemanticsIdentifier('call.group.member.a'), findsNothing);
+        final local = find.bySemanticsIdentifier('call.group.member.self');
+        final invitee = find.bySemanticsIdentifier('call.group.member.a');
+        expect(local, findsOneWidget);
+        expect(find.descendant(of: invitee, matching: find.byType(GroupCallDots)),
+            findsOneWidget);
+        expect(tester.getSize(invitee).height, tester.getSize(invitee).width);
         continue;
       }
 
@@ -535,7 +536,9 @@ void main() {
       find.bySemanticsIdentifier('call.group.member.self'),
       findsOneWidget,
     );
-    expect(find.bySemanticsIdentifier('call.group.member.peer'), findsNothing);
+    final pending = find.bySemanticsIdentifier('call.group.member.peer');
+    expect(find.descendant(of: pending, matching: find.byType(GroupCallDots)),
+        findsOneWidget);
 
     // 原生 SDK 已释放通话，平台快照只保留同一场次的只读结果。
     snapshot = {...snapshot!, 'unanswered': true};
@@ -597,16 +600,18 @@ void main() {
       };
       final actions = <Object?>[];
       final devices = Completer<Map<String, Object?>>();
+      final speakerSelection = Completer<void>();
+      final earpieceSelection = Completer<void>();
       messenger.setMockMethodCallHandler(channel, (call) async {
         if (call.method == 'harmonyPresentationAudioOutputs') return devices.future;
         if (call.method == 'harmonyPresentationAction') {
           final action = call.arguments['action'];
           actions.add(action);
-          snapshot['speaker'] = switch (action) {
-            'speaker' => snapshot['speaker'] != true,
-            'selectSpeaker' => true,
-            _ => false,
-          };
+          if (action == 'selectSpeaker') await speakerSelection.future;
+          if (action == 'selectEarpiece' && speakerSelection.isCompleted) {
+            await earpieceSelection.future;
+          }
+          snapshot['speaker'] = action == 'selectSpeaker';
           return null;
         }
         return snapshot;
@@ -636,15 +641,30 @@ void main() {
       expect(find.bySemanticsIdentifier('call.audio.output.external'), findsOneWidget);
       await tester.tap(earpiece);
       await tester.pump();
-      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
       expect(actions, ['selectEarpiece']);
       expect(earpiece, findsNothing);
       expect(find.text('扬声器已关'), findsOneWidget);
       await tester.tap(speaker);
       await tester.pump();
+      expect(find.text('扬声器已关'), findsOneWidget);
+      expect(snapshot['speaker'], isFalse);
+      expect(actions, ['selectEarpiece', 'selectSpeaker']);
+      // 旧回包仍在等待时可以改回听筒，图标只随原生快照变化。
+      await tester.tap(speaker);
       await tester.pump();
-      expect(actions, ['selectEarpiece', 'speaker']);
+      expect(find.text('扬声器已关'), findsOneWidget);
+      expect(actions, ['selectEarpiece', 'selectSpeaker']);
+      speakerSelection.complete();
+      // 呼叫页的等待圆点持续刷新，以原生快照轮询窗口推进测试。
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(actions, ['selectEarpiece', 'selectSpeaker', 'selectEarpiece']);
       expect(find.text('扬声器已开'), findsOneWidget);
+      earpieceSelection.complete();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('扬声器已关'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   }
@@ -868,7 +888,7 @@ void main() {
     expect(creating, 3);
     expect(actions, ['accept']);
 
-    // 原生名单移除被放大的成员后恢复双人分屏。
+    // 原生名单移除被放大的成员后回到方形宫格。
     snapshot['members'] = [inviter, self, member('waiting', joined: false)];
     await renderGroupFrame();
     expect(joined, findsNothing);
@@ -881,6 +901,10 @@ void main() {
       find.bySemanticsIdentifier(RegExp(r'^call.group.member\.')),
       findsNWidgets(2),
     );
+    final localSize = tester.getSize(
+      find.bySemanticsIdentifier('call.group.member.self'),
+    );
+    expect(localSize.height, localSize.width);
     await tester.tap(find.bySemanticsIdentifier('call.group.microphone'));
     await renderGroupFrame();
     expect(actions, ['accept', 'microphone']);
@@ -1231,7 +1255,7 @@ void main() {
       final action = data['action'] as String;
       actions.add(action);
       if (action == 'microphone') snapshot['microphone'] = false;
-      if (action == 'speaker') snapshot['speaker'] = true;
+      if (action == 'selectSpeaker') snapshot['speaker'] = true;
       if (action == 'end') active = false;
       return null;
     });
@@ -1267,7 +1291,7 @@ void main() {
 
     for (final (control, action) in [
       ('microphone', 'microphone'),
-      ('speaker', 'speaker'),
+      ('speaker', 'selectSpeaker'),
       ('end', 'end'),
     ]) {
       await tester.tap(find.bySemanticsIdentifier('call.$control'));

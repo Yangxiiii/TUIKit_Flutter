@@ -19,6 +19,7 @@ import '../tui_call_kit_impl.dart';
 
 import 'call_presentation_theme.dart';
 import 'callview/public/controls/call_audio_output_menu.dart';
+import 'callview/public/controls/call_audio_route_button.dart';
 import 'callview/public/controls/single_call_controls.dart';
 import 'callview/public/float/call_compact_widget.dart';
 import 'callview/public/float/call_minimize_button.dart';
@@ -107,8 +108,9 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
   /// 当前通话中仅显示一个开启确认，超时或换场自动拒绝。
   ({GroupControlDevice device, Completer<bool> response})? _deviceRequest;
 
-  /// 当前通话的菜单锚点和设备事实，只在长按与当前场次存续时保留。
-  ({Rect anchor, bool external, String? current})? _audioMenu;
+  /// 当前通话的菜单锚点、设备事实及提交入口，换场时一起清除。
+  ({Rect anchor, bool external, String? current, ValueChanged<String> select})?
+      _audioMenu;
 
   @override
   void initState() {
@@ -583,18 +585,12 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
       if (action == 'end' && call.accepted && _isRecordingInitiator(call)) {
         _finishRecording(call, callEnded: false);
       }
-      await _channel.invokeMethod<void>('harmonyPresentationAction', {
-        'id': id,
-        'action': action,
-      });
+      await _sendPresentationAction(id, action);
     } on PlatformException catch (error) {
       debugPrint('Harmony call action $action: ${error.code}');
       if (mounted && _call?.id == id) {
         // 只有仍在原通话时才报告设备操作失败，展示随后回读实际状态。
         final message = switch (action) {
-          'selectExternalAudio' => '暂时无法打开系统音频设备选择',
-          'selectEarpiece' => '暂时无法切换至听筒',
-          'selectSpeaker' => '暂时无法切换至扬声器',
           'speaker' => '暂时无法切换音频输出',
           'camera' => '摄像头切换失败，请重试',
           'microphone' => '麦克风切换失败，请重试',
@@ -612,23 +608,50 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
     if (mounted) await _read();
   }
 
+  /// 原生操作携带展示场次，避免迟到的设备选择作用于下一通电话。
+  Future<void> _sendPresentationAction(String id, String action) =>
+      _channel.invokeMethod<void>('harmonyPresentationAction', {
+        'id': id,
+        'action': action,
+      });
+
+  /// 使用原生的明确目标指令；错误返回给共享按钮，快照仍负责确认实际设备。
+  Future<void> _selectAudioOutput(String callId, String output) async {
+    if (_call?.id != callId || _call?.unanswered != false) return;
+    final action = switch (output) {
+      'speaker' => 'selectSpeaker',
+      'earpiece' => 'selectEarpiece',
+      _ => output,
+    };
+    try {
+      await _sendPresentationAction(callId, action);
+    } finally {
+      if (mounted && _call?.id == callId) await _read();
+    }
+  }
+
   /// 先打开听筒和扬声器选项，再按原生设备查询结果补充外设入口。
-  Future<void> _showAudioMenu(Rect anchor) async {
+  Future<void> _showAudioMenu(
+    Rect anchor,
+    ValueChanged<String> select,
+  ) async {
     final call = _call;
     if (call == null || call.unanswered) return;
-    setState(() => _audioMenu = (anchor: anchor, external: false, current: null));
+    final menu = (anchor: anchor, external: false, current: null, select: select);
+    setState(() => _audioMenu = menu);
     try {
       final data = await _channel.invokeMapMethod<String, Object?>(
         'harmonyPresentationAudioOutputs',
         {'id': call.id},
       );
-      if (!mounted || _call?.id != call.id || _audioMenu?.anchor != anchor) {
+      if (!mounted || _call?.id != call.id || _audioMenu != menu) {
         return;
       }
       setState(() => _audioMenu = (
         anchor: anchor,
         external: data?['external'] == true,
         current: data?['current'] as String?,
+        select: select,
       ));
     } on PlatformException {
       // 设备枚举失败时仍可选择内置路由。
@@ -943,7 +966,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
               onDismiss: () => setState(() => _audioMenu = null),
               onSelect: (action) {
                 setState(() => _audioMenu = null);
-                unawaited(_act(action));
+                menu.select(action);
               },
             ),
           ),
@@ -956,6 +979,10 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
   /// 共享全屏布局仅注入原生状态和腾讯视频层。
   Widget _buildFull(BuildContext context, _HarmonyCallSnapshot call) {
     final recording = GlobalState.instance.groupCallRecording;
+    final CallAudioOutputActions audioOutputActions = (
+      showMenu: _showAudioMenu,
+      select: (output) => _selectAudioOutput(call.id, output),
+    );
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle.light,
       child: Material(
@@ -1016,7 +1043,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
                     unanswered: call.unanswered,
                     onRetry: call.unanswered ? _retryUnanswered : null,
                     onManage: () => _openGroupManagement(context, call),
-                    onAudioOutput: _showAudioMenu,
+                    audioOutputActions: audioOutputActions,
                     showRecording: showRecording,
                     recording: recording.isRecording(call.sdkCallId),
                     recordingScheduled: recording.isScheduled(
@@ -1052,7 +1079,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
                   onSpeaker: () => _act('speaker'),
                   onCamera: () => _act('camera'),
                   onFlip: () => _act('flip'),
-                  onAudioOutput: _showAudioMenu,
+                  audioOutputActions: audioOutputActions,
                 ),
                 hint: _buildHint(context, call),
                 timer: call.accepted

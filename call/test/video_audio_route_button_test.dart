@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -25,6 +27,7 @@ void main() {
           final messenger = tester.binding.defaultBinaryMessenger;
           var current = 'speaker';
           var stalled = false;
+          Completer<void>? nextSelection;
           final selections = <String>[];
           messenger.setMockMethodCallHandler(_events, (_) async => null);
           messenger.setMockMethodCallHandler(
@@ -42,8 +45,11 @@ void main() {
                 };
               case 'selectCallAudioOutput':
                 final requested = call.arguments as String;
-                if (!stalled) current = requested;
                 selections.add(requested);
+                final waiting = nextSelection;
+                nextSelection = null;
+                if (waiting != null) await waiting.future;
+                if (!stalled) current = requested;
             }
             return null;
           });
@@ -101,6 +107,7 @@ void main() {
           // 短按从系统确认的听筒切回扬声器，外设入口再提交具体设备。
           await tester.tap(speaker);
           await tester.pumpAndSettle();
+          expect(find.text('扬声器已开'), findsOneWidget);
           await tester.longPress(speaker);
           await tester.pumpAndSettle();
           await tester.tap(
@@ -111,16 +118,60 @@ void main() {
           await tester.pumpAndSettle();
           expect(selections, ['earpiece', 'speaker', 'device_1']);
           if (!group && !video) {
-            // 平台受理指令但出音设备未变化时，界面必须保留实际路由并提示失败。
-            stalled = true;
-            await tester.longPress(speaker);
+            // 系统回包被阻挡时图标保持实际状态，连点只提交首个和最后一个目标。
+            final firstSelection = nextSelection = Completer<void>();
+            await tester.tap(speaker);
+            await tester.pump();
+            expect(find.text('扬声器已关'), findsOneWidget);
+            expect(current, 'device_1');
+            await tester.pump(const Duration(milliseconds: 100));
+            expect(selections.last, 'speaker');
+            for (var tap = 0; tap < 3; tap++) {
+              await tester.tap(speaker);
+              await tester.pump();
+              expect(find.text('扬声器已关'), findsOneWidget);
+            }
+            expect(selections, ['earpiece', 'speaker', 'device_1', 'speaker']);
+            firstSelection.complete();
             await tester.pumpAndSettle();
-            await tester.tap(earpiece);
+            expect(selections, [
+              'earpiece',
+              'speaker',
+              'device_1',
+              'speaker',
+              'earpiece',
+            ]);
+            expect(current, 'earpiece');
+
+            // 系统受理指令但出音未变时，保留实际图标并提示失败。
+            stalled = true;
+            await tester.tap(speaker);
+            await tester.pump();
+            expect(find.text('扬声器已关'), findsOneWidget);
             for (var attempt = 0; attempt < 8; attempt++) {
               await tester.pump(const Duration(milliseconds: 100));
             }
-            expect(current, 'device_1');
+            expect(current, 'earpiece');
+            expect(find.text('扬声器已关'), findsOneWidget);
             expect(find.text('暂时无法切换音频输出'), findsOneWidget);
+
+            // 通话页关闭后即使旧回包恢复，等待中的下一次点击也不能落到系统。
+            await tester.pump(const Duration(seconds: 3));
+            stalled = false;
+            final closingSelection = nextSelection = Completer<void>();
+            final previous = selections.length;
+            await tester.tap(speaker);
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 100));
+            expect(selections, hasLength(previous + 1));
+            expect(selections.last, 'speaker');
+            await tester.tap(speaker);
+            await tester.pump();
+            final submitted = selections.length;
+            await tester.pumpWidget(const SizedBox());
+            closingSelection.complete();
+            await tester.pump();
+            expect(selections, hasLength(submitted));
           }
           await tester.pumpWidget(const SizedBox());
           await tester.pumpAndSettle(const Duration(seconds: 3));
@@ -154,8 +205,13 @@ void main() {
               onAccept: null,
               onMicrophone: () {},
               onCamera: () {},
-              onSpeaker: () => taps++,
-              onAudioOutput: anchors.add,
+              onSpeaker: () {},
+              audioOutputActions: (
+                showMenu: (anchor, _) => anchors.add(anchor),
+                select: (_) async {
+                  taps++;
+                },
+              ),
               onFlip: null,
             ),
           ),

@@ -429,6 +429,181 @@ void main() {
     });
   });
 
+  group('多人语音被叫默认使用听筒', () {
+    const channel = MethodChannel('tencent_calls_uikit');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final lifecycle = AppLifecycle.instance;
+    late AppLifecycleState? originalLifecycle;
+    late List<AudioRoute> routes;
+    late Future<String?> Function() readOutput;
+    late Completer<bool> voipAudio;
+    late List<String> systemActions;
+
+    void incoming({
+      String groupId = 'group',
+      List<String> invitees = const ['self'],
+      CallMediaType media = CallMediaType.audio,
+    }) {
+      store.state.activeCall.value = FakeCallInfo(
+        callId: 'incoming',
+        chatGroupId: groupId,
+        inviterId: 'peer',
+        inviteeIds: invitees,
+        mediaType: media,
+      );
+      store.state.selfInfo.value = FakeParticipant('self');
+    }
+
+    void connected() {
+      store.state.selfInfo.value = FakeParticipant(
+        'self',
+        status: CallParticipantStatus.accept,
+      );
+    }
+
+    Future<void> drainRoute() => Future<void>.delayed(Duration.zero);
+
+    setUp(() {
+      originalLifecycle = lifecycle.currentState.value;
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      routes = [];
+      systemActions = [];
+      readOutput = () async => 'speaker';
+      voipAudio = Completer<bool>();
+      incoming();
+      store.operation = () async {
+        connected();
+        return CompletionHandler();
+      };
+      manager = CallManager.testing(
+        store: store,
+        accountId: () => account,
+        requestPermission: (_) async => null,
+        setAudioRoute: routes.add,
+      );
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        switch (call.method) {
+          case 'getCallAudioOutputs':
+            return {'current': await readOutput()};
+          case 'joinIncomingVoIP':
+            return true;
+          case 'confirmVoIPAnswer':
+            systemActions.add(call.method);
+          case 'waitForVoIPAudio':
+            systemActions.add(call.method);
+            return voipAudio.future;
+        }
+        return null;
+      });
+    });
+
+    tearDown(() {
+      messenger.setMockMethodCallHandler(channel, null);
+      debugDefaultTargetPlatformOverride = null;
+      lifecycle.didChangeAppLifecycleState(
+        originalLifecycle ?? AppLifecycleState.resumed,
+      );
+    });
+
+    test('群语音接通只设置一次听筒，手动开启后不会被接通事件覆盖', () async {
+      expect(await manager.accept(), isTrue);
+      await drainRoute();
+      await manager.prepareConnectedCallDevices('incoming');
+      expect(routes, [AudioRoute.earpiece]);
+
+      await manager.selectBuiltInAudioRoute(AudioRoute.speakerphone);
+      await manager.prepareConnectedCallDevices('incoming');
+      expect(routes, [AudioRoute.earpiece, AudioRoute.speakerphone]);
+    });
+
+    for (final invitees in [
+      const ['self', 'other'],
+      const ['self'],
+    ]) {
+      test('临时多人语音接通使用听筒，受邀人数为 ${invitees.length}', () async {
+        incoming(groupId: '', invitees: invitees);
+        if (invitees.length == 1) {
+          // 单受邀人时，来电场景标记由业务层同步为多人展示状态。
+          GlobalState.instance.groupCallSession.begin(
+            callId: 'incoming',
+            groupId: '',
+            groupName: '',
+            inviterId: 'peer',
+            mediaType: CallMediaType.audio,
+            memberIds: ['peer', 'self'],
+          );
+        }
+        store.operation = () async => CompletionHandler();
+        expect(await manager.accept(), isTrue);
+        expect(routes, isEmpty);
+        connected();
+        await manager.prepareConnectedCallDevices('incoming');
+        expect(routes, [AudioRoute.earpiece]);
+      });
+    }
+
+    test('已有蓝牙或有线设备出音时保留当前路由', () async {
+      readOutput = () async => 'device_7';
+      expect(await manager.accept(), isTrue);
+      await drainRoute();
+      expect(routes, isEmpty);
+    });
+
+    for (final fromSystem in [true, false]) {
+      test('iOS 群语音从${fromSystem ? '系统' : '应用'}接听，等音频激活再关闭外放', () async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        expect(await manager.accept(fromSystem: fromSystem), isTrue);
+        await manager.prepareConnectedCallDevices('incoming');
+        expect(systemActions, ['confirmVoIPAnswer', 'waitForVoIPAudio']);
+        expect(routes, isEmpty);
+
+        voipAudio.complete(true);
+        await drainRoute();
+        expect(routes, [AudioRoute.earpiece]);
+      });
+    }
+
+    test('回读期间手动开启扬声器，迟到的默认动作应失效', () async {
+      final output = Completer<String?>();
+      readOutput = () => output.future;
+      expect(await manager.accept(), isTrue);
+      await manager.selectBuiltInAudioRoute(AudioRoute.speakerphone);
+      output.complete('speaker');
+      await drainRoute();
+      expect(routes, [AudioRoute.speakerphone]);
+    });
+
+    test('等系统音频期间结束并换场，旧接通结果不设置新场次路由', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      expect(await manager.accept(fromSystem: true), isTrue);
+      manager.invalidateDevicePreparation();
+      store.state.activeCall.value = FakeCallInfo(
+        callId: 'new-call',
+        mediaType: CallMediaType.audio,
+      );
+      voipAudio.complete(true);
+      await drainRoute();
+      expect(routes, isEmpty);
+    });
+
+    test('iOS 系统接听信令失败，不设置默认出音', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      store.operation = () async => CompletionHandler()..errorCode = -3301;
+      expect(await manager.accept(fromSystem: true), isFalse);
+      expect(systemActions, isEmpty);
+      expect(routes, isEmpty);
+    });
+
+    test('接听群视频通话沿用原有出音', () async {
+      incoming(media: CallMediaType.video);
+      expect(await manager.accept(), isTrue);
+      await drainRoute();
+      expect(routes, isEmpty);
+    });
+  });
+
   test('切换内置出音先同步 SDK，避免系统听筒被旧扬声器路由覆盖', () async {
     const channel = MethodChannel('tencent_calls_uikit');
     final messenger =
@@ -457,14 +632,145 @@ void main() {
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
-    await manager.selectMobileAudioOutput('earpiece');
+    await manager.selectMobileAudioOutput('earpiece', connected: false);
     expect(current, 'earpiece');
-    await manager.selectMobileAudioOutput('speaker');
+    await manager.selectMobileAudioOutput('speaker', connected: false);
     expect(current, 'speaker');
-    await manager.selectMobileAudioOutput('device_1');
+    await manager.selectMobileAudioOutput('device_1', connected: false);
     expect(current, 'device_1');
     expect(sdkSelections, [AudioRoute.earpiece, AudioRoute.speakerphone]);
     expect(systemSelections, ['earpiece', 'speaker', 'device_1']);
+  });
+
+  group('安卓接通后切换内置音频输出', () {
+    const channel = MethodChannel('tencent_calls_uikit');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    late List<AudioRoute> sdkSelections;
+    late List<String> systemSelections;
+    late String Function() readOutput;
+
+    setUp(() {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      sdkSelections = [];
+      systemSelections = [];
+      readOutput = () => 'speaker';
+      manager = CallManager.testing(
+        store: store,
+        accountId: () => account,
+        setAudioRoute: sdkSelections.add,
+      );
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        switch (call.method) {
+          case 'getCallAudioOutputs':
+            return {'current': readOutput()};
+          case 'selectCallAudioOutput':
+            systemSelections.add(call.arguments as String);
+          case 'releaseCallAudioOutput':
+            break;
+          default:
+            fail('意外的音频通道方法：${call.method}');
+        }
+        return null;
+      });
+    });
+
+    tearDown(() {
+      messenger.setMockMethodCallHandler(channel, null);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    test('SDK 路由稍晚生效时，不再向系统提交同一目标', () async {
+      var reads = 0;
+      readOutput = () => ++reads == 1 ? 'speaker' : 'earpiece';
+
+      await manager.selectMobileAudioOutput('earpiece', connected: true);
+
+      expect(sdkSelections, [AudioRoute.earpiece]);
+      expect(systemSelections, isEmpty);
+      expect(reads, 2);
+    });
+
+    test('SDK 路由未生效时，系统可以接管并仍能选择外设', () async {
+      await manager.selectMobileAudioOutput('earpiece', connected: true);
+      await manager.selectMobileAudioOutput('device_1', connected: true);
+
+      expect(sdkSelections, [AudioRoute.earpiece]);
+      expect(systemSelections, ['earpiece', 'device_1']);
+    });
+
+    test('等待路由时通话已结束，弃用延迟的系统切换', () async {
+      readOutput = () {
+        manager.invalidateDevicePreparation();
+        return 'speaker';
+      };
+
+      await manager.selectMobileAudioOutput('earpiece', connected: true);
+
+      expect(sdkSelections, [AudioRoute.earpiece]);
+      expect(systemSelections, isEmpty);
+    });
+
+    test('安卓等待接听时仍提交系统路由供拨号音使用', () async {
+      readOutput = () => fail('等待接听时不等待系统回读');
+
+      await manager.selectMobileAudioOutput('earpiece', connected: false);
+
+      expect(sdkSelections, [AudioRoute.earpiece]);
+      expect(systemSelections, ['earpiece']);
+    });
+
+    test('安卓主叫先确认 SDK 路由，去重系统提交并保留实际出音的耳机', () async {
+      store.state.selfInfo.value = FakeParticipant('self');
+      for (final (output, sdkRoute) in [
+        ('speaker', AudioRoute.earpiece),
+        ('device_1', null),
+        ('device_2', null),
+      ]) {
+        store.state.activeCall.value = FakeCallInfo(
+          mediaType: CallMediaType.audio,
+          inviteeIds: ['peer'],
+        );
+        var reads = 0;
+        readOutput = () => ++reads > 1 ? 'earpiece' : output;
+        final preparation = manager.prepareAndroidOutgoingAudio();
+        expect(manager.prepareAndroidOutgoingAudio(), same(preparation));
+        expect(await preparation, isTrue);
+        expect(sdkSelections, [?sdkRoute]);
+        expect(systemSelections, isEmpty);
+        manager.invalidateDevicePreparation();
+        sdkSelections.clear();
+      }
+    });
+
+    test('安卓主叫准备期间手动选路或换场，不写回默认路由', () async {
+      store.state.activeCall.value = FakeCallInfo(
+        mediaType: CallMediaType.audio,
+        inviteeIds: ['peer'],
+      );
+      store.state.selfInfo.value = FakeParticipant('self');
+      final first = manager.prepareAndroidOutgoingAudio();
+      manager.preserveAudioRouteSelection();
+      expect(await first, isTrue);
+      expect(sdkSelections, isEmpty);
+
+      manager.invalidateDevicePreparation();
+      final next = manager.prepareAndroidOutgoingAudio();
+      manager.invalidateDevicePreparation();
+      expect(await next, isFalse);
+      expect(sdkSelections, isEmpty);
+      expect(systemSelections, isEmpty);
+    });
+
+    test('iOS 接通后仍由原生会话处理内置输出', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      readOutput = () => fail('iOS 原生提交前不等待系统回读');
+
+      await manager.selectMobileAudioOutput('earpiece', connected: true);
+
+      expect(sdkSelections, [AudioRoute.earpiece]);
+      expect(systemSelections, ['earpiece']);
+    });
   });
 
   test('镜头翻转沿用本场方向，发起或加入新视频通话时恢复前置', () async {

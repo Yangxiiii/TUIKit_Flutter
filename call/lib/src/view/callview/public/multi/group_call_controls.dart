@@ -24,7 +24,7 @@ class GroupCallControls extends StatelessWidget {
     this.speakerOn = false,
     this.video = false,
     this.onSpeaker,
-    this.onAudioOutput,
+    this.audioOutputActions,
     this.canOpenMicrophone = true,
     this.canOpenCamera = true,
     this.microphonePending = false,
@@ -59,8 +59,8 @@ class GroupCallControls extends StatelessWidget {
   /// 视频场次可使用系统通话设备选择器，即使本机镜头已关闭。
   final bool video;
 
-  /// 鸿蒙语音或视频通话长按时打开中间扬声器按钮上方的输出源菜单。
-  final ValueChanged<Rect>? onAudioOutput;
+  /// 鸿蒙浮层提供通话设备指令和输出源菜单。
+  final CallAudioOutputActions? audioOutputActions;
 
   /// 已知策略只限制开启；成员仍可关闭已经开启的本人设备。
   final bool canOpenMicrophone, canOpenCamera;
@@ -247,10 +247,11 @@ class GroupCallControls extends StatelessWidget {
     }
     return CallAudioRouteButton(
       identifier: 'call.group.speaker',
+      connected: connected,
       speakerOn: speakerOn,
       onSpeaker: select,
       buildSpeaker: button,
-      onAudioOutput: onAudioOutput,
+      audioOutputActions: audioOutputActions,
     );
   }
 

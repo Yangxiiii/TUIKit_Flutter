@@ -5,6 +5,51 @@ const test = require('node:test');
 const vm = require('node:vm');
 const ts = require('typescript');
 
+test('群语音及临时多人语音接通使用听筒，同场快照保留后续手动外放', async () => {
+  const source = fs.readFileSync(
+    path.join(__dirname, '../ohos/src/main/ets/components/plugin/FlutterCallPresentation.ets'),
+    'utf8',
+  );
+  const view = { router: 1, temporaryMulti: false };
+  const routes = [];
+  const modules = {
+    '@tencentcloud/atomicxcore': {
+      AudioRoute: { earpiece: 1, speakerphone: 2 },
+      CallMediaType: { audio: 'audio', video: 'video' },
+      CallParticipantStatus: { accept: 'accept' },
+      DeviceStore: { shared: () => ({ setAudioRoute: (target) => routes.push(target) }) },
+    },
+    '../../state/ViewState': { ViewState: () => view },
+  };
+  const exports = {};
+  const js = ts.transpile(source, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 });
+  vm.runInNewContext(js, { exports, require: (name) => modules[name] ?? {} });
+  for (const [chatGroupId, inviteeIds, temporaryMulti, mediaType, expected] of [
+    ['group', ['self'], false, 'audio', 1],
+    ['', ['self', 'other'], false, 'audio', 1],
+    ['', ['self'], true, 'audio', 1],
+    ['group', ['self'], false, 'video', 2],
+  ]) {
+    const presentation = new exports.FlutterCallPresentation({ invokeMethod() {} }, {}, false);
+    presentation.presentationId = '1';
+    view.temporaryMulti = temporaryMulti;
+    const state = {
+      selfInfo: { id: 'self', status: 'accept' },
+      activeCall: { callId: 'incoming', inviterId: 'peer', chatGroupId, inviteeIds, mediaType },
+    };
+    routes.length = 0;
+    presentation.initializeFullViewMedia(state);
+    presentation.initializeFullViewMedia(state);
+    assert.deepEqual(routes, [expected]);
+
+    // 放大通话页前已有手动选择时，接通阶段也保留该路由。
+    presentation.initializedId = '';
+    presentation.audioOutputSelected = true;
+    presentation.initializeFullViewMedia(state);
+    assert.deepEqual(routes, [expected]);
+  }
+});
+
 test('视频路由会话只为同场创建一次，并在下一通前销毁', async () => {
   const source = fs.readFileSync(
     path.join(__dirname, '../ohos/src/main/ets/manager/AVSessionManager.ets'),

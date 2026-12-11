@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 
 import '../state/group_control_state.dart';
+import 'callview/public/controls/call_audio_route_button.dart';
 import 'callview/public/hint/timer_widget.dart';
 import 'callview/public/multi/group_call_control_feedback.dart';
 import 'callview/public/multi/group_call_controls.dart';
@@ -127,7 +128,7 @@ class HarmonyGroupCallView extends StatefulWidget {
     this.unanswered = false,
     this.onRetry,
     this.onManage,
-    this.onAudioOutput,
+    this.audioOutputActions,
     this.recording = false,
     this.recordingScheduled = false,
     this.recordingPending = false,
@@ -173,8 +174,8 @@ class HarmonyGroupCallView extends StatefulWidget {
   /// 从当前群通话打开共享成员管理页。
   final VoidCallback? onManage;
 
-  /// 将扬声器按钮位置传给鸿蒙系统输出源菜单。
-  final ValueChanged<Rect>? onAudioOutput;
+  /// 浮层提供按当前展示场次执行的设备选择和菜单定位。
+  final CallAudioOutputActions? audioOutputActions;
 
   /// 由浮层按当前场次和原发起人身份计算，上一段收尾时仍显示入口。
   final bool showRecording;
@@ -250,6 +251,9 @@ class _HarmonyGroupCallViewState extends State<HarmonyGroupCallView> {
       inviterId: widget.group.inviterId,
       selfId: widget.selfId,
       incoming: widget.incoming,
+      outgoingWaiting: !widget.accepted &&
+          widget.group.inviterId == widget.selfId &&
+          !widget.incoming,
       ended: widget.unanswered,
       onManage: widget.onManage,
       video: widget.video,
@@ -312,7 +316,7 @@ class _HarmonyGroupCallViewState extends State<HarmonyGroupCallView> {
         onAccept: () => widget.onAction('accept'),
         onMicrophone: () => widget.onAction('microphone'),
         onSpeaker: () => widget.onAction('speaker'),
-        onAudioOutput: widget.onAudioOutput,
+        audioOutputActions: widget.audioOutputActions,
         onRetry: widget.onRetry,
         onCamera: () => widget.onAction('camera'),
         onFlip: () => widget.onAction('flip'),

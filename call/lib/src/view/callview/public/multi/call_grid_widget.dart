@@ -194,6 +194,7 @@ class _CallGridWidgetState extends State<CallGridWidget> {
         inviterId: inviterId,
         selfId: self.id,
         incoming: incoming,
+        outgoingWaiting: waiting && call.inviterId == self.id,
         connecting: connecting,
         ended: ended,
         video: call.mediaType == CallMediaType.video,

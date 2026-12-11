@@ -9,19 +9,32 @@ import '../../../../common/platform/call_audio_output.dart';
 import '../../../../manager/call_manager.dart';
 import 'call_audio_output_menu.dart';
 
+/// 鸿蒙浮层定位输出菜单，按钮把菜单和短按的选择交给同一条切换流程。
+typedef CallAudioOutputActions = ({
+  /// 按按钮坐标展示菜单，选择后回传原菜单动作。
+  void Function(Rect anchor, ValueChanged<String> onSelect) showMenu,
+
+  /// 接收明确的系统设备目标或打开外设面板的请求，失败时返回原生异常。
+  Future<void> Function(String id) select,
+});
+
 /// 单聊与群聊共用通话输出按钮，鸿蒙继续使用自己的通话浮层定位菜单。
 class CallAudioRouteButton extends StatefulWidget {
   const CallAudioRouteButton({
     super.key,
     required this.identifier,
+    required this.connected,
     required this.speakerOn,
     required this.onSpeaker,
     required this.buildSpeaker,
-    this.onAudioOutput,
+    this.audioOutputActions,
   });
 
   /// 单聊和群聊的扬声器有不同的语义标识。
   final String identifier;
+
+  /// 接通后可先确认 SDK 路由，等待阶段仍让系统切换拨号音的输出。
+  final bool connected;
 
   /// 系统路由暂不可用时沿用 SDK 的扬声器状态。
   final bool speakerOn;
@@ -33,8 +46,8 @@ class CallAudioRouteButton extends StatefulWidget {
   final Widget Function(bool, VoidCallback, {VoidCallback? onLongPress})
   buildSpeaker;
 
-  /// 鸿蒙通话浮层接收按钮坐标并负责展示菜单。
-  final ValueChanged<Rect>? onAudioOutput;
+  /// 鸿蒙浮层提供菜单定位与原生设备指令，共用按钮的选择顺序。
+  final CallAudioOutputActions? audioOutputActions;
 
   @override
   State<CallAudioRouteButton> createState() => _CallAudioRouteButtonState();
@@ -48,6 +61,9 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
   /// 系统当前的设备结果，同时驱动扬声器状态和菜单选中项。
   CallAudioOutput? _output;
 
+  /// 首次系统查询结束后恢复实际设备或 SDK 状态，兼容缺少原生通道的旧宿主。
+  bool _showInitialSpeaker = true;
+
   /// 系统原生选择器及设备插拔触发更新，操作区卸载时解除监听。
   StreamSubscription<CallAudioOutput>? _routes;
 
@@ -57,23 +73,32 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
   /// 外设列表仅在本次菜单打开期间存在。
   bool _showExternalDevices = false;
 
-  /// 系统未确认前串行处理短按和菜单选择，避免两条切换请求互相覆盖。
-  bool _switching = false;
+  /// 本场最后一次设备选择。短按目标仅供连点计算，图标和菜单以实际设备为准。
+  ({String id, int epoch, bool fromShortTap})? _requestedOutput;
 
   /// 部分设备请求成功后异步完成系统切换，等待期间持续回读实际路由。
   static const _routeCheckInterval = Duration(milliseconds: 100);
   static const _routeChecks = 6;
+
   /// 蓝牙建立通话音频链路通常比内置设备慢，预留更长的系统回读窗口。
   static const _externalRouteChecks = 30;
 
   bool get _speakerOn => switch (_output?.current) {
     'speaker' => true,
-    null => widget.speakerOn,
+    null => _initialSpeaker ?? widget.speakerOn,
     _ => false,
   };
 
+  /// 安卓主叫从本场初始目标起步，得到系统设备后由实际回读驱动。
+  bool? get _initialSpeaker =>
+      _showInitialSpeaker &&
+          !widget.connected &&
+          defaultTargetPlatform == TargetPlatform.android
+      ? CallManager.instance.initialAndroidSpeaker
+      : null;
+
   bool get _usesMobileMenu =>
-      widget.onAudioOutput == null && CallAudioOutput.supported;
+      widget.audioOutputActions == null && CallAudioOutput.supported;
 
   @override
   void initState() {
@@ -110,23 +135,36 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
   @override
   void didUpdateWidget(CallAudioRouteButton oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (_usesMobileMenu && oldWidget.speakerOn != widget.speakerOn) {
+    if (_usesMobileMenu &&
+        _requestedOutput == null &&
+        oldWidget.speakerOn != widget.speakerOn) {
       unawaited(_refresh());
     }
   }
 
   /// 只回读系统值。通话切走后丢弃迟到的结果，避免覆盖下一场。
   Future<CallAudioOutput?> _refresh() async {
-    final epoch = CallManager.instance.sessionEpoch;
+    final manager = CallManager.instance;
+    final epoch = manager.sessionEpoch;
+    final initial = _output == null && _initialSpeaker != null;
     try {
+      // 第一次回读可能赶在默认路由前，先等待同场准备再展示真实设备和菜单。
+      if (initial) {
+        await manager.initialAndroidAudioReady;
+        if (!mounted || manager.sessionEpoch != epoch) return null;
+      }
       final result = await CallAudioOutput.read();
-      if (!mounted || CallManager.instance.sessionEpoch != epoch) return null;
+      if (!mounted || manager.sessionEpoch != epoch) return null;
       setState(() => _output = result);
       return result;
     } on PlatformException {
       return null;
     } on MissingPluginException {
       return null;
+    } finally {
+      if (initial && mounted && manager.sessionEpoch == epoch) {
+        setState(() => _showInitialSpeaker = false);
+      }
     }
   }
 
@@ -149,34 +187,94 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
     unawaited(_refresh());
   }
 
-  /// 等原生确认目标设备实际生效。用户在等待接听选择后，接通流程须沿用该路由。
-  Future<void> _select(String id) async {
-    if (_switching) return;
+  /// 连点只替换尚未发送的目标，已交给系统的选择完成后再提交最后一次选择。
+  void _requestOutput(String id, {bool fromShortTap = false}) {
+    if (!mounted) return;
+    final start = _requestedOutput == null;
+    _requestedOutput = (
+      id: id,
+      epoch: CallManager.instance.sessionEpoch,
+      fromShortTap: fromShortTap,
+    );
+    if (start) unawaited(_applyOutputRequests());
+  }
+
+  /// 回包只收尾同场的最后一次意图，旧选择失败时由新的目标接续。
+  Future<void> _applyOutputRequests() async {
     final manager = CallManager.instance;
-    final epoch = manager.sessionEpoch;
+    while (mounted && _requestedOutput != null) {
+      final request = _requestedOutput!;
+      final success =
+          manager.sessionEpoch == request.epoch &&
+          await _select(request.id, request.epoch);
+      if (!mounted) return;
+
+      // 中间点按已经被覆盖；只在最终目标改变时重新执行设备切换。
+      final latest = _requestedOutput;
+      if (latest == null ||
+          latest.id != request.id ||
+          latest.epoch != request.epoch) {
+        continue;
+      }
+      _requestedOutput = null;
+      if (!success && manager.sessionEpoch == request.epoch) {
+        final message = widget.audioOutputActions == null || latest.fromShortTap
+            ? '暂时无法切换音频输出'
+            : switch (request.id) {
+                'speaker' => '暂时无法切换至扬声器',
+                'earpiece' => '暂时无法切换至听筒',
+                _ => '暂时无法打开系统音频设备选择',
+              };
+        AppToast.show(message, context: context);
+      }
+    }
+  }
+
+  /// 原生提交后等实际路由生效；鸿蒙由浮层回读设备，其余移动端使用系统设备通道。
+  Future<bool> _select(String id, int epoch) async {
+    final manager = CallManager.instance;
+    final actions = widget.audioOutputActions;
     bool isCurrent() => mounted && manager.sessionEpoch == epoch;
-    _switching = true;
     try {
-      await manager.selectMobileAudioOutput(id);
+      if (actions == null) {
+        await manager.selectMobileAudioOutput(id, connected: widget.connected);
+      } else {
+        await actions.select(id);
+        // 鸿蒙外设由系统面板继续选择，打开面板后即可处理下一次输入。
+        if (id == 'selectExternalAudio') return true;
+      }
+
+      // 系统更新可能晚于通道回包，保留针对内置设备和蓝牙的原有确认窗口。
       final checks = id == 'speaker' || id == 'earpiece'
           ? _routeChecks
           : _externalRouteChecks;
       for (var attempt = 0; attempt < checks && isCurrent(); attempt++) {
         if (attempt > 0) await Future<void>.delayed(_routeCheckInterval);
-        if (!isCurrent()) return;
-        if ((await _refresh())?.current == id) return;
+        if (!isCurrent()) break;
+        if (actions != null) {
+          if (widget.speakerOn == (id == 'speaker')) return true;
+        } else if ((await _refresh())?.current == id) {
+          return true;
+        }
       }
     } on PlatformException {
       // 内置切换已提交给 SDK，辅助系统指令失败时仍以实际路由确认结果。
-      if (isCurrent() && (await _refresh())?.current == id) return;
+      return actions == null &&
+          isCurrent() &&
+          (await _refresh())?.current == id;
     } on MissingPluginException {
       // 原生插件不可用时保持当前选中项，统一显示失败。
-    } finally {
-      _switching = false;
     }
-    if (mounted && manager.sessionEpoch == epoch) {
-      AppToast.show('暂时无法切换音频输出', context: context);
-    }
+    return false;
+  }
+
+  /// 菜单选择提交明确的目标，而不是根据可能滞后的路由反转状态。
+  void _selectMenuOutput(String action) {
+    _requestOutput(switch (action) {
+      'selectSpeaker' => 'speaker',
+      'selectEarpiece' => 'earpiece',
+      _ => action,
+    });
   }
 
   /// 外设展开时保持菜单锚点，选中具体设备后才提交系统指令。
@@ -187,24 +285,18 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
         setState(() => _showExternalDevices = action == 'selectExternalAudio');
       default:
         _menu.hide();
-        unawaited(
-          _select(switch (action) {
-            'selectSpeaker' => 'speaker',
-            'selectEarpiece' => 'earpiece',
-            _ => action,
-          }),
-        );
+        _selectMenuOutput(action);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final selectOutput = widget.onAudioOutput;
-    if (selectOutput != null) {
+    final actions = widget.audioOutputActions;
+    if (actions != null) {
       return widget.buildSpeaker(
-        widget.speakerOn,
-        widget.onSpeaker,
-        onLongPress: () => selectOutput(_buttonRect()),
+        _speakerOn,
+        _toggleSpeaker,
+        onLongPress: () => actions.showMenu(_buttonRect(), _selectMenuOutput),
       );
     }
     if (!_usesMobileMenu) {
@@ -230,14 +322,30 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
           onDismiss: _menu.hide,
         );
       },
-      child: widget.buildSpeaker(_speakerOn, () {
-        if (_output == null) {
-          widget.onSpeaker();
-          return;
-        }
-        unawaited(_select(_speakerOn ? 'earpiece' : 'speaker'));
-      }, onLongPress: _showMenu),
+      child: widget.buildSpeaker(
+        _speakerOn,
+        _toggleSpeaker,
+        onLongPress: _showMenu,
+      ),
     );
+  }
+
+  /// 连点从同场上一短按目标反转，实际路由迟到时也能保留最终选择。
+  void _toggleSpeaker() {
+    if (widget.audioOutputActions == null &&
+        _output == null &&
+        _initialSpeaker == null) {
+      widget.onSpeaker();
+      return;
+    }
+    final request = _requestedOutput;
+    final speakerOn =
+        request != null &&
+            request.fromShortTap &&
+            request.epoch == CallManager.instance.sessionEpoch
+        ? request.id == 'speaker'
+        : _speakerOn;
+    _requestOutput(speakerOn ? 'earpiece' : 'speaker', fromShortTap: true);
   }
 
   /// 保留 iOS 自带的投送与系统路由入口，由原生控件接收点击并显示选择器。
