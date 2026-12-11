@@ -7,9 +7,10 @@ import 'package:flutter/material.dart';
 import 'package:tuikit_atomic_x/base_component/base_component.dart';
 import 'package:tencent_chat_uikit/src/message_input/src/chat_special_text_span_builder.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text/extended_text.dart';
+import '../../conversation_list/conversation_preview.dart';
 import '../../message_list/utils/message_utils.dart';
 
-/// 引用预览栏。单聊回复在输入行上方展示单行摘要，原生引用保留媒体预览。
+/// 在回复输入区显示单行引用摘要，原生引用可同时展示媒体缩略图。
 class QuotePreviewBar extends StatelessWidget {
   /// 用户当前选择回复的原消息。
   final MessageInfo quotedMessage;
@@ -56,7 +57,7 @@ class QuotePreviewBar extends StatelessWidget {
         ),
         child: Row(
           children: [
-            // 关闭动作固定在左侧，任意消息类型的摘要都只占一行。
+            // 关闭动作固定在左侧，摘要使用剩余宽度。
             Semantics(
               identifier: 'tim.reply.cancel',
               label: '取消回复',
@@ -73,13 +74,15 @@ class QuotePreviewBar extends StatelessWidget {
             const SizedBox(width: 4),
             Expanded(
               child: ExtendedText(
-                '$prefix$summary',
+                // 原文换行会让单行摘要直接裁去后文，展开成空格后由宽度决定是否省略。
+                singleLineConversationPreview('$prefix$summary'),
                 specialTextSpanBuilder: ChatSpecialTextSpanBuilder(
                   colorScheme: colors,
                   onTapUrl: (_) {},
                 ),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
+                ellipsis: chatDisplayEllipsis,
                 style: FontScheme.caption2Regular.copyWith(
                   color: appColors.chatMessageSecondary,
                 ),
@@ -182,9 +185,9 @@ class QuotePreviewBar extends StatelessWidget {
 
     final contentText = _getContentSummary(locale);
     final displayText = '$prefix$contentText';
-    // 使用共用解析器将ZDEmoji令牌显示为行内图片，原文用于引用与发送。
+    // 只整理预览里的换行，并保留 ZDEmoji 令牌供行内表情解析。
     return ExtendedText(
-      displayText,
+      singleLineConversationPreview(displayText),
       specialTextSpanBuilder: ChatSpecialTextSpanBuilder(
         colorScheme: colors,
         onTapUrl: (_) {},
@@ -192,6 +195,7 @@ class QuotePreviewBar extends StatelessWidget {
       style: textStyle,
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
+      ellipsis: chatDisplayEllipsis,
     );
   }
 

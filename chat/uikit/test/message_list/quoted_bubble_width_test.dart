@@ -1,11 +1,69 @@
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tencent_chat_uikit/src/message_input/widget/quote_preview_bar.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/quote_message_preview.dart';
+import 'package:tencent_chat_uikit/src/third_party/extended_text/src/extended/rendering/paragraph.dart';
+import 'package:tencent_chat_uikit/src/third_party/extended_text/src/extended/widgets/rich_text.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 
 void main() {
+  testWidgets('带换行的引用摘要只在实际溢出时省略', (tester) async {
+    final longTail = List.filled(30, '末尾内容').join('');
+    for (final (original, displayed, overflows) in [
+      ('甲\r\n乙', '甲 乙', false),
+      ('甲\r\n乙\r丙\n$longTail', '甲 乙 丙 $longTail', true),
+    ]) {
+      final payload = TextMessagePayload(text: original);
+      final message = MessageInfo(
+        status: MessageStatus.sendSuccess,
+        messageType: MessageType.text,
+        messagePayload: payload,
+      );
+      final quote = MessageQuoteInfo(
+        msgID: 'source',
+        status: MessageStatus.sendSuccess,
+        messageType: MessageType.text,
+        messagePayload: payload,
+      );
+      await tester.pumpWidget(MaterialApp(
+        theme: AppThemeFactory.create(
+            const AppNormalColorScheme(), Brightness.light),
+        home: Scaffold(
+          body: MediaQuery(
+            data: const MediaQueryData(textScaler: TextScaler.linear(1.6)),
+            child: SizedBox(
+              width: 160,
+              child: Column(children: [
+                QuotePreviewBar(
+                    quotedMessage: message, onClose: () {}, compactReply: true),
+                QuotePreviewBar(quotedMessage: message, onClose: () {}),
+                QuoteMessagePreview(
+                    quoteInfo: quote, compactIdentifier: 'test.quote'),
+                QuoteMessagePreview(quoteInfo: quote),
+              ]),
+            ),
+          ),
+        ),
+      ));
+
+      final summaries = tester
+          .renderObjectList<ExtendedRenderParagraph>(
+              find.byType(ExtendedRichText))
+          .toList();
+      expect(summaries.map((summary) => summary.maxLines), [1, 1, 1, 2]);
+      for (final summary in summaries) {
+        expect(summary.text.toPlainText(), displayed);
+        expect(summary.overflow, TextOverflow.ellipsis);
+        expect(summary.ellipsis, '...');
+        expect(summary.didExceedMaxLines, overflows);
+      }
+      expect(payload.text, original);
+      expect(tester.takeException(), isNull);
+    }
+  });
+
   for (final (platform, isGroup, screenWidth, textScale) in [
     (TargetPlatform.android, false, 390.0, 1.0),
     (TargetPlatform.iOS, true, 390.0, 1.0),
@@ -129,8 +187,8 @@ void main() {
         expect(summary, findsOneWidget);
         final summaryTextFinder = find.descendant(
             of: summary,
-            matching: find.byWidgetPredicate((widget) =>
-                widget is ExtendedText && widget.data == longText));
+            matching: find.byWidgetPredicate(
+                (widget) => widget is ExtendedText && widget.data == longText));
         final summaryText = tester.widget<ExtendedText>(summaryTextFinder);
         expect(summaryText.maxLines, 1);
         expect(summaryText.overflow, TextOverflow.ellipsis);

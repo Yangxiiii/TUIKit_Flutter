@@ -9,6 +9,7 @@ import 'package:tencent_chat_uikit/src/message_input/src/chat_special_text_span_
 import 'package:tencent_chat_uikit/src/third_party/extended_text/extended_text.dart';
 
 import '../../chat_display_name.dart';
+import '../../conversation_list/conversation_preview.dart';
 import '../message_reply_config.dart';
 
 /// 在气泡内显示引用摘要或缩略图，点击后定位到原消息。
@@ -74,15 +75,19 @@ class QuoteMessagePreview extends StatelessWidget {
                 ),
               ),
             ),
-            child: ExtendedText(text,
-                specialTextSpanBuilder: ChatSpecialTextSpanBuilder(
-                  colorScheme: colors,
-                  onTapUrl: (_) {},
-                  spaceMessageEmoji: true,
-                ),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: FontScheme.caption2Regular.copyWith(color: foreground)),
+            child: ExtendedText(
+              // 将原文换行视为摘要内的空格，让单行末尾按可用宽度省略。
+              singleLineConversationPreview(text),
+              specialTextSpanBuilder: ChatSpecialTextSpanBuilder(
+                colorScheme: colors,
+                onTapUrl: (_) {},
+                spaceMessageEmoji: true,
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              ellipsis: chatDisplayEllipsis,
+              style: FontScheme.caption2Regular.copyWith(color: foreground),
+            ),
           ),
         ),
       );
@@ -337,9 +342,11 @@ class QuoteMessagePreview extends StatelessWidget {
           ],
         );
       default:
-        // 使用共用解析器将ZDEmoji令牌显示为行内图片，原文用于引用与发送。
+        // 历史引用沿用两行预算，由可用宽度换行并决定是否省略，表情仍按令牌渲染。
         return ExtendedText(
-          _getContentSummary(context, payload, locale),
+          singleLineConversationPreview(
+            _getContentSummary(context, payload, locale),
+          ),
           specialTextSpanBuilder: ChatSpecialTextSpanBuilder(
             colorScheme: colors,
             onTapUrl: (_) {},
@@ -348,6 +355,7 @@ class QuoteMessagePreview extends StatelessWidget {
           style: textStyle,
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
+          ellipsis: chatDisplayEllipsis,
         );
     }
   }
