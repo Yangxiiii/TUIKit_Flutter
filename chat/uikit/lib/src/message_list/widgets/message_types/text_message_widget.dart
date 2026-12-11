@@ -313,6 +313,13 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
           mention,
           style: style,
           highlightedUserId: highlightedUserId,
+          displayName: chatMentionDisplayName(
+            context,
+            mention,
+            widget.message.conversationType == ConversationType.group
+                ? widget.message.to
+                : null,
+          ),
           recognizer: tap,
         ));
         // 回执紧跟个人提及，全体提及不占回执空间。

@@ -2186,7 +2186,8 @@ class MessageInputState extends State<MessageInput>
         }
         // 相册返回前若已展开，使用展开态当前草稿复查名额并预留。
         if (_isRichContentEditorOpen) {
-          return _richContentEditorKey.currentState?.beginMediaPreparation(media);
+          return _richContentEditorKey.currentState
+              ?.beginMediaPreparation(media);
         }
         return _reserveInlineRichContentMedia(media);
       },
@@ -4084,7 +4085,8 @@ class MessageInputState extends State<MessageInput>
           quotedMessage: reply,
           onClose: clearQuotedMessage,
           compactReply: widget.replyConfig != null,
-          summaryOverride: widget.replyConfig?.previewSummary?.call(reply),
+          summaryOverride:
+              widget.replyConfig?.previewSummary?.call(context, reply),
         ),
       );
 

@@ -6,9 +6,17 @@ import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart' hide IconButton;
 import 'package:flutter_svg/flutter_svg.dart';
 
+import '../../chat_display_name.dart';
+
+/// 显示 SDK 的已读、未读成员及分页状态，姓名按当前聊天资料解析。
 class MessageReadReceiptView extends StatefulWidget {
+  /// 当前消息绑定的回执名单与分页操作。
   final MessageActionStore messageActionStore;
+
+  /// 来源窗口，用于继续读取当前消息的回执。
   final MessageListStore messageListStore;
+
+  /// 用原群 ID 隔离本条消息的成员群昵称。
   final MessageInfo message;
 
   const MessageReadReceiptView({
@@ -520,7 +528,18 @@ class _MessageReadReceiptViewState extends State<MessageReadReceiptView> {
     );
   }
 
+  /// 回执快照只决定名单归属，姓名和头像占位文字使用同一个最新名称。
   Widget _buildUserRow(GroupMember member, SemanticColorScheme colorsTheme) {
+    final groupId = widget.message.conversationType == ConversationType.group
+        ? widget.message.to
+        : null;
+    final name = chatPersonDisplayName(
+      context,
+      member.userID,
+      groupId: groupId,
+      nickname: member.nickname,
+      groupNickname: member.nameCard,
+    );
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
       child: Row(
@@ -528,17 +547,13 @@ class _MessageReadReceiptViewState extends State<MessageReadReceiptView> {
           Avatar.image(
             userID: member.userID,
             url: member.avatarURL,
-            name: (member.nickname?.isNotEmpty ?? false)
-                ? member.nickname!
-                : member.userID,
+            name: name,
             size: AvatarSize.s,
           ),
           const SizedBox(width: 12),
           Expanded(
             child: Text(
-              (member.nickname?.isNotEmpty ?? false)
-                  ? member.nickname!
-                  : member.userID,
+              name,
               style: FontScheme.caption2Medium.copyWith(
                 color: colorsTheme.textColorPrimary,
               ),

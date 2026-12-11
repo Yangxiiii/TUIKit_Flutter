@@ -229,6 +229,9 @@ final class RichContentBody extends StatelessWidget {
       mentions: message == null
           ? const []
           : MessageMentions.read(message!, text, index),
+      mentionGroupId: source?.conversationType == ConversationType.group
+          ? source?.to
+          : null,
       onMentionTap:
           _selectionOnly || config.previewOnly ? null : config.onMentionTap,
       enableLinkTap: !_selectionOnly && !config.previewOnly,

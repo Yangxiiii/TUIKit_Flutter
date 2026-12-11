@@ -11,6 +11,9 @@ import '../../utils/rich_content_markdown_parser.dart';
 import '../../utils/rich_content_markdown_span.dart';
 import 'chat_mention_span.dart';
 
+/// 展示令牌关联原始提及坐标和当次渲染的名称，不能用新名字重新计算坐标。
+typedef _MarkdownMention = ({MentionInfo mention, String displayName});
+
 /// 在聊天气泡的文字块中展示 Markdown，不创建独立滚动区域。
 class RichContentMarkdown extends StatelessWidget {
   /// 原始 Markdown 文本，由富文本消息的文字块提供。
@@ -34,6 +37,9 @@ class RichContentMarkdown extends StatelessWidget {
   /// 已按当前块原文验证的提及定位。
   final List<MentionInfo> mentions;
 
+  /// 有确切来源群时才为结构化提及读取该群的昵称。
+  final String? mentionGroupId;
+
   /// 仅接收端群聊传入当前账号，用于标出匹配该账号的个人提及。
   final String? highlightedMentionUserId;
 
@@ -52,6 +58,7 @@ class RichContentMarkdown extends StatelessWidget {
     this.hasLeadingTitle = false,
     this.enableLinkTap = true,
     this.mentions = const [],
+    this.mentionGroupId,
     this.highlightedMentionUserId,
     this.onMentionTap,
     this.buildMentionReceipt,
@@ -109,11 +116,14 @@ class RichContentMarkdown extends StatelessWidget {
     while (data.contains(prefix)) {
       prefix += '\uE512';
     }
-    final mentionsByToken = <String, MentionInfo>{};
+    final mentionsByToken = <String, _MarkdownMention>{};
     var display = data;
     for (final (index, mention) in mentions.indexed.toList().reversed) {
       final token = '$prefix$index\uE511';
-      mentionsByToken[token] = mention;
+      mentionsByToken[token] = (
+        mention: mention,
+        displayName: chatMentionDisplayName(context, mention, mentionGroupId),
+      );
       display =
           display.replaceRange(mention.startIndex, mention.endIndex - 1, token);
     }
@@ -212,7 +222,8 @@ final class _ChatMarkdownBody extends MarkdownBody {
   /// 仅遍历 Markdown 的块级容器，让嵌套列表和引用中的列表也使用自然宽度。
   Widget _fitListMarkers(Widget block) {
     // Markdown 为列表行生成固定宽度的标记列，保留正文的弹性布局及基线设置。
-    if (block case Row(children: [final SizedBox gutter, final Flexible body])) {
+    if (block
+        case Row(children: [final SizedBox gutter, final Flexible body])) {
       final marker = gutter.child;
       return Row(
         mainAxisSize: block.mainAxisSize,
@@ -292,7 +303,8 @@ final class _ChatParagraphSyntax extends md.ParagraphSyntax {
   final bool _hasLeadingTitle;
 
   /// 已在同一行闭合且后面没有冒号的方括号标签只属于行内内容。
-  static final _inlineBracketLabel = RegExp(r'^ {0,3}\[(?:\\.|[^\]\\])*\](?!:)');
+  static final _inlineBracketLabel =
+      RegExp(r'^ {0,3}\[(?:\\.|[^\]\\])*\](?!:)');
 
   @override
   bool canParse(md.BlockParser parser) {
@@ -314,7 +326,8 @@ final class _ChatParagraphSyntax extends md.ParagraphSyntax {
           parser.lines.length == (_hasLeadingTitle ? 3 : 1)) {
         // 单行聊天正文原有的缩进是输入空格；围栏代码和多行缩进代码仍走块级解析。
         final unindented =
-            parseRichContentMarkdown(parser.current.content.trim()).singleOrNull;
+            parseRichContentMarkdown(parser.current.content.trim())
+                .singleOrNull;
         if (unindented is md.Element && unindented.tag == 'p') continue;
       }
       return false;
@@ -417,7 +430,7 @@ class _InlineFormatBuilder extends MarkdownElementBuilder {
   });
 
   /// 当前文字块从展示令牌到已校验身份的映射。
-  final Map<String, MentionInfo> mentions;
+  final Map<String, _MarkdownMention> mentions;
 
   /// 当前接收者 ID。段落拆分或嵌套格式不会改变提及对象。
   final String? highlightedMentionUserId;
@@ -481,7 +494,7 @@ class _InlineFormattedText extends StatefulWidget {
   });
 
   /// 当前消息块中的定位令牌及成员 ID。
-  final Map<String, MentionInfo> mentions;
+  final Map<String, _MarkdownMention> mentions;
 
   /// 当前接收者 ID，按令牌绑定的成员身份匹配。
   final String? highlightedMentionUserId;
@@ -526,7 +539,7 @@ class _InlineFormattedTextState extends State<_InlineFormattedText> {
     ));
   }
 
-  /// 将当前节点内的令牌恢复成原名；提及点击优先于父链接。
+  /// 按令牌渲染成员名称；提及点击优先于父链接，原文坐标仍来自消息。
   TextSpan? _mentionSpan(
       String text, TextStyle style, GestureRecognizer? inherited) {
     final pattern = RegExp(widget.mentions.keys.map(RegExp.escape).join('|'));
@@ -538,7 +551,7 @@ class _InlineFormattedTextState extends State<_InlineFormattedText> {
         spans.add(_ordinarySpan(
             text.substring(offset, match.start), style, inherited));
       }
-      final mention = widget.mentions[match[0]!]!;
+      final (:mention, :displayName) = widget.mentions[match[0]!]!;
       final open = widget.onMentionTap;
       final tap = !mention.isAtAll && open != null
           ? (TapGestureRecognizer()
@@ -550,6 +563,7 @@ class _InlineFormattedTextState extends State<_InlineFormattedText> {
         mention,
         style: style,
         highlightedUserId: widget.highlightedMentionUserId,
+        displayName: displayName,
         recognizer: tap,
       ));
       // 无论提及处于何种嵌套格式，全体提及都没有个人回执。

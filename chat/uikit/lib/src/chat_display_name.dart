@@ -17,7 +17,7 @@ String formatChatDisplayLabel(String label) => label
 /// 一组连续的中文省略号对应一个英文省略号。
 final _chineseEllipsis = RegExp(r'…+');
 
-/// 按宿主当前群的显示策略解析提示中的人物，参数保留消息已有的姓名资料。
+/// 按宿主当前群的显示策略解析人物，参数保留消息已有的姓名资料。
 typedef ChatGroupNoticeNameResolver = String Function(
   BuildContext context,
   String userId, {
@@ -27,7 +27,7 @@ typedef ChatGroupNoticeNameResolver = String Function(
   String? fallback,
 });
 
-/// 让群消息正文的系统提示共享宿主名称规则，其他会话仍使用 UIKit 的默认显示。
+/// 让聊天窗口的署名、引用和系统提示共享宿主群名称规则。
 final class ChatGroupNoticeNameScope extends InheritedWidget {
   const ChatGroupNoticeNameScope({
     required this.groupId,
@@ -91,6 +91,51 @@ final class ChatGroupNoticeNameScope extends InheritedWidget {
       groupId != oldWidget.groupId || resolveName != oldWidget.resolveName;
 }
 
+/// 以用户 ID 读取当前账号的聊天展示名；明确属于本群时才套用群显示策略。
+/// 已格式化的历史快照仅在个人和群资料都缺失时使用，不能混入新姓名。
+String chatPersonDisplayName(
+  BuildContext context,
+  String? userId, {
+  String? groupId,
+  String? realName,
+  String? nickname,
+  String? groupNickname,
+  String? fallback,
+  String? snapshot,
+}) {
+  final group = groupId?.isNotEmpty == true ? groupId : null;
+  if (snapshot != null) {
+    // 老消息可能只存文字，缺 ID 时不能将姓名误关联给其他用户。
+    if (userId == null || userId.isEmpty) return snapshot;
+    final scope = AppUserAvatarScope.maybeOf(context);
+    final person = scope?.personalProfile(userId);
+    final member = group == null ? null : scope?.groupProfile(group, userId);
+    if (person?.realName == null &&
+        person?.nickname == null &&
+        member == null) {
+      return snapshot;
+    }
+  }
+  if (group != null) {
+    return ChatGroupNoticeNameScope.personName(
+      context,
+      userId,
+      groupId: group,
+      realName: realName,
+      nickname: nickname,
+      groupNickname: groupNickname,
+      fallback: fallback,
+    );
+  }
+  return AppUserAvatarScope.personName(
+    context,
+    userId,
+    realName: realName,
+    nickname: nickname,
+    fallback: fallback,
+  );
+}
+
 /// 通过宿主个人资料展示消息作者，群昵称只在所属群的消息中生效。
 String chatSenderDisplayName(
   BuildContext context,
@@ -111,7 +156,7 @@ String chatSenderDisplayName(
       fallback: showUserId ? sender.userID : null,
     );
   }
-  final name = AppUserAvatarScope.personName(
+  final name = chatPersonDisplayName(
     context,
     sender.userID,
     nickname: sender.nickname,
@@ -134,11 +179,18 @@ String chatConversationDisplayName(
       OaAnnouncementMessage.fromMessage(conversation.lastMessage) != null) {
     return conversation.title ?? fallback ?? '';
   }
-  return AppUserAvatarScope.personName(
+  final userId = id.substring(4);
+  final person = AppUserAvatarScope.maybeOf(context)?.personalProfile(userId);
+  // 两项都已清空时不能让 SDK 会话标题重新带回历史昵称。
+  final knownEmpty = person != null &&
+      (person.realName?.isEmpty == true || person.nickname?.isEmpty == true) &&
+      (person.realName?.trim().isEmpty ?? true) &&
+      (person.nickname?.trim().isEmpty ?? true);
+  return chatPersonDisplayName(
     context,
-    id.substring(4),
+    userId,
     realName: realName,
     nickname: nickname,
-    fallback: conversation.title ?? fallback ?? id.substring(4),
+    fallback: knownEmpty ? fallback : conversation.title ?? fallback,
   );
 }

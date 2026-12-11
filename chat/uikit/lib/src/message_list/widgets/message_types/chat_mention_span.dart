@@ -17,17 +17,40 @@ String? incomingGroupMentionUserId(MessageInfo? message) {
   return LoginStore.shared.loginState.loginUserInfo?.userID;
 }
 
+/// 只替换已与群和成员 ID 绑定的展示名；缺资料期间保留发送时的可读名称。
+String chatMentionDisplayName(
+    BuildContext context, MentionInfo mention, String? groupId) {
+  if (mention.isAtAll || groupId == null || groupId.isEmpty) {
+    return mention.displayName;
+  }
+  return chatPersonDisplayName(context, mention.userID,
+      groupId: groupId, snapshot: mention.displayName);
+}
+
 /// 普通正文和 Markdown 共用同一提及外观，胶囊保留个人名片的点击入口。
 InlineSpan buildChatMentionSpan(
   BuildContext context,
   MentionInfo mention, {
   required TextStyle style,
   required String? highlightedUserId,
+  String? displayName,
   TapGestureRecognizer? recognizer,
 }) {
   final colors = context.appColors;
-  final label = '@${formatChatDisplayLabel(mention.displayName)}';
+  final original = '@${formatChatDisplayLabel(mention.displayName)}';
+  final label =
+      '@${formatChatDisplayLabel(displayName ?? mention.displayName)}';
   if (mention.isAtAll || mention.userID != highlightedUserId) {
+    // 显示跨度可以改变长度，原消息里的提及和坐标仍由 actualText 记录。
+    if (label != original) {
+      return SpecialTextSpan(
+        text: label,
+        actualText: original,
+        start: mention.startIndex,
+        style: TextStyle(color: colors.chatMention),
+        recognizer: recognizer,
+      );
+    }
     return TextSpan(
       text: label,
       style: TextStyle(color: colors.chatMention),
@@ -35,9 +58,9 @@ InlineSpan buildChatMentionSpan(
     );
   }
 
-  // 胶囊跟随正文缩放，并为拖选复制提供可读的提及名称。
+  // 胶囊显示最新名称，但复制仍保留原消息中的提及文字。
   return ExtendedWidgetSpan(
-    actualText: label,
+    actualText: original,
     start: mention.startIndex,
     alignment: PlaceholderAlignment.middle,
     style: const TextStyle(fontSize: 16),

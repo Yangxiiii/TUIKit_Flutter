@@ -7,6 +7,29 @@ typedef ChatMessageReplyView = ({
   Map<String, List<String>> replies,
 });
 
+/// 为已确认身份的引用摘要附上渲染信息，原文本仍用于历史兼容，不写入消息。
+final class ChatQuotePersonText extends TextMessagePayload {
+  ChatQuotePersonText({
+    required super.text,
+    required this.userId,
+    required this.prefix,
+    this.realName,
+    this.nickname,
+  });
+
+  /// 摘要中被展示的人，不一定是所引用消息的发送者。
+  final String userId;
+
+  /// 不随资料变化的业务类型标识。
+  final String prefix;
+
+  /// 当前资料不完整时可用的实名快照。
+  final String? realName;
+
+  /// 尚未查到资料时可用的昵称快照。
+  final String? nickname;
+}
+
 /// 宿主提供跨端回复协议和页面跳转，UIKit 继续持有原消息窗口与定位逻辑。
 final class ChatMessageReplyConfig {
   const ChatMessageReplyConfig({
@@ -50,7 +73,8 @@ final class ChatMessageReplyConfig {
   )? sendMentionReply;
 
   /// 宿主提供业务卡片的引用摘要，返回空值时沿用 UIKit 默认预览。
-  final String? Function(MessageInfo message)? previewSummary;
+  final String? Function(BuildContext context, MessageInfo message)?
+      previewSummary;
 
   /// SDK 原始扩展字段只在 UIKit 边界取出，宿主无需读取可变的内部消息对象。
   static String? cloudDataOf(MessageInfo message) =>

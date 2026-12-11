@@ -1,13 +1,15 @@
 import 'package:tencent_chat_uikit/src/message_list/utils/big_file_message.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
-import 'package:app_ui/app_ui.dart'
-    show AppColorBuildContext, AppUserAvatarScope;
+import 'package:app_ui/app_ui.dart' show AppColorBuildContext;
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:tuikit_atomic_x/base_component/base_component.dart';
 import 'package:tencent_chat_uikit/src/message_input/src/chat_special_text_span_builder.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text/extended_text.dart';
+
+import '../../chat_display_name.dart';
+import '../message_reply_config.dart';
 
 /// 在气泡内显示引用摘要或缩略图，点击后定位到原消息。
 class QuoteMessagePreview extends StatelessWidget {
@@ -51,7 +53,7 @@ class QuoteMessagePreview extends StatelessWidget {
       final sender = _getSenderName(context);
       final payload = quoteInfo.messagePayload;
       final summary = available && payload != null
-          ? _getContentSummary(payload, locale)
+          ? _getContentSummary(context, payload, locale)
           : quoteInfo.status == MessageStatus.revoked
               ? '此消息已撤回'
               : locale.quotedMessageNotFound;
@@ -279,7 +281,8 @@ class QuoteMessagePreview extends StatelessWidget {
               // 文本标签）一起渲染时——缩略图本身就是内容摘要，同时显示两者会形成视觉干扰。
               if (thumbnail == null) ...[
                 const SizedBox(height: 2),
-                _buildContentWidget(payload, colors, locale, foreground),
+                _buildContentWidget(
+                    context, payload, colors, locale, foreground),
               ],
             ],
           ),
@@ -292,8 +295,8 @@ class QuoteMessagePreview extends StatelessWidget {
     );
   }
 
-  Widget _buildContentWidget(MessagePayload payload, SemanticColorScheme colors,
-      AppLocalizedText locale, Color foreground) {
+  Widget _buildContentWidget(BuildContext context, MessagePayload payload,
+      SemanticColorScheme colors, AppLocalizedText locale, Color foreground) {
     final textStyle = FontScheme.caption2Regular.copyWith(
       color: foreground,
     );
@@ -336,7 +339,7 @@ class QuoteMessagePreview extends StatelessWidget {
       default:
         // 使用共用解析器将ZDEmoji令牌显示为行内图片，原文用于引用与发送。
         return ExtendedText(
-          _getContentSummary(payload, locale),
+          _getContentSummary(context, payload, locale),
           specialTextSpanBuilder: ChatSpecialTextSpanBuilder(
             colorScheme: colors,
             onTapUrl: (_) {},
@@ -353,7 +356,7 @@ class QuoteMessagePreview extends StatelessWidget {
   String _getSenderName(BuildContext context) {
     final sender = quoteInfo.sender;
     final userId = sender.userID.trim();
-    final name = AppUserAvatarScope.personName(
+    final name = chatPersonDisplayName(
       context,
       userId,
       nickname: sender.nickname?.trim() == userId ? null : sender.nickname,
@@ -367,8 +370,18 @@ class QuoteMessagePreview extends StatelessWidget {
   }
 
   /// 原生引用复用正文中的表情令牌，非文本内容按已有类型摘要展示。
-  String _getContentSummary(MessagePayload payload, AppLocalizedText locale) {
+  String _getContentSummary(
+      BuildContext context, MessagePayload payload, AppLocalizedText locale) {
     switch (payload) {
+      case ChatQuotePersonText p:
+        // 名片持有人与消息作者是不同身份。资料未取得时保留原来已截断的摘要。
+        if (!p.text.startsWith(p.prefix)) return p.text;
+        final name = chatPersonDisplayName(context, p.userId,
+            groupId: groupId,
+            realName: p.realName,
+            nickname: p.nickname,
+            snapshot: p.text.substring(p.prefix.length));
+        return '${p.prefix}$name';
       case TextMessagePayload p:
         return p.text;
       case ImageMessagePayload _:
