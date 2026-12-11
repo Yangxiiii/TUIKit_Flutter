@@ -379,8 +379,12 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
                                   ? .45
                                   : 1,
                               duration: const Duration(milliseconds: 180),
-                              child: Icon(AppIcons.voice,
-                                  size: 20, color: colors.textPrimary)),
+                              // 仅反转己方声波，图标槽和时长继续沿用原来的布局。
+                              child: Transform.flip(
+                                flipX: widget.isSelf,
+                                child: Icon(AppIcons.voice,
+                                    size: 20, color: colors.textPrimary),
+                              )),
                         const SizedBox(width: 8),
                         Text('$duration″', style: labelStyle),
                       ],

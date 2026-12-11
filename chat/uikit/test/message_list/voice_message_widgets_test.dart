@@ -112,6 +112,8 @@ void main() {
         final voice = find.byIcon(AppIcons.voice);
         final duration = find.text('60″');
         expect(voice, findsOneWidget);
+        expect(tester.renderObject(voice).getTransformTo(null).entry(0, 0),
+            isSelf ? -1.0 : 1.0);
         expect(
             tester.getCenter(voice).dx,
             isSelf
@@ -187,6 +189,8 @@ void main() {
       final origin = tester.getTopLeft(recordBubble);
       expect(tester.getCenter(icon) - origin, iconOffset);
       expect(tester.getCenter(duration) - origin, labelOffset);
+      expect(tester.renderObject(icon).getTransformTo(null).entry(0, 0),
+          isSelf ? -1.0 : 1.0);
       expect(
           find.bySemanticsIdentifier('chat.voice.unheard.voice'), findsNothing);
       expect(find.text('转文字'), findsNothing);
