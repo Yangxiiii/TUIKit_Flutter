@@ -7,7 +7,7 @@ import 'package:tencent_chat_uikit/src/message_list/message_list_config.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/merged_message_detail_page.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text/extended_text.dart';
 
-/// 展示原合并消息摘要，并从统一详情Sheet查看或再次转发内层消息。
+/// 展示合并消息摘要，并从统一详情 Sheet 查看原包的内层消息。
 class MergedMessageWidget extends StatefulWidget {
   /// 原合并消息的标题、摘要及下载载荷。
   final MessageInfo message;
@@ -53,12 +53,14 @@ class MergedMessageWidget extends StatefulWidget {
   State<MergedMessageWidget> createState() => _MergedMessageWidgetState();
 }
 
-/// 根据真实合并载荷呈现三条摘要，并协调原包详情面板的生命周期。
+/// 呈现三条摘要，可由宿主修正历史文案，不改变原包详情入口。
 class _MergedMessageWidgetState extends State<MergedMessageWidget> {
   @override
   Widget build(BuildContext context) {
     final colors = SemanticColorScheme.of(context);
     final mergedInfo = (widget.message.messagePayload as MergedMessagePayload?);
+    Widget renderSummary(List<String>? lines) =>
+        _buildAbstractList(context, lines ?? mergedInfo?.abstractList, colors);
 
     return GestureDetector(
       onTap: widget.messageListStore == null
@@ -93,16 +95,12 @@ class _MergedMessageWidgetState extends State<MergedMessageWidget> {
                 overflow: TextOverflow.ellipsis,
               ),
             ),
-            // 回执与时间由外层MessageItem统一展示，卡片内部只保留真实摘要。
+            // 回执与时间由外层统一展示。历史摘要修正仍使用同一套卡片排版。
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _buildAbstractList(context, mergedInfo?.abstractList, colors),
-                ],
-              ),
+              child: widget.config.mergedSummaryBuilder
+                      ?.call(widget.message, renderSummary) ??
+                  renderSummary(null),
             ),
           ],
         ),

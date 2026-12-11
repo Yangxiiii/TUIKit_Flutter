@@ -20,6 +20,12 @@ typedef ChatImagePreviewToolbarBuilder = Widget? Function(
   VoidCallback? locate,
 );
 
+/// 宿主可修正记录摘要的显示。返回空或用空值调用 render 时，沿用原包摘要。
+typedef ChatMergedSummaryBuilder = Widget? Function(
+  MessageInfo message,
+  Widget Function(List<String>? summary) render,
+);
+
 /// 宿主接管表情写入和条目渲染，UIKit 继续管理既有表情选择入口。
 final class ChatMessageReactionConfig {
   const ChatMessageReactionConfig({
@@ -97,6 +103,9 @@ abstract class MessageListConfigProtocol {
 
   /// 宿主统一转发入口；为空时保留UIKit默认流程。
   ChatForwardHandler? get forwardHandler;
+
+  /// 只替换卡片摘要的显示内容，不改写消息负载。
+  ChatMergedSummaryBuilder? get mergedSummaryBuilder;
 
   /// 合并记录使用同一回复投影，但解析范围只限包内消息。
   Map<String, MessageQuoteInfo> Function(List<MessageInfo>)?
@@ -299,6 +308,10 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
 
   @override
   final ChatForwardHandler? forwardHandler;
+
+  /// 未接入时直接展示合并包已有摘要，不额外加载子消息。
+  @override
+  final ChatMergedSummaryBuilder? mergedSummaryBuilder;
 
   /// 合并转发或预览复用聊天的回复投影，仅传入当前记录内的消息。
   @override
@@ -548,6 +561,7 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
     this.onGroupInfoOperatorTap,
     this.onPhoneViewPersonTap,
     this.forwardHandler,
+    this.mergedSummaryBuilder,
     this.mergedReplyQuotes,
     this.localDeleteHandler,
     this.onMentionTap,

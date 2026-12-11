@@ -95,6 +95,7 @@ class _MergedMessageDetailPageState extends State<MergedMessageDetailPage> {
         fileIconBuilder: widget.config?.fileIconBuilder,
         customContentBuilder: widget.config?.customContentBuilder,
         useStandaloneCardLayout: widget.config?.useStandaloneCardLayout,
+        mergedSummaryBuilder: widget.config?.mergedSummaryBuilder,
         mergedReplyQuotes: widget.config?.mergedReplyQuotes,
         alignment: widget.config?.alignment,
         isShowLeftAvatar: widget.config?.isShowLeftAvatar,
