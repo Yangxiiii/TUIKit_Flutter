@@ -73,7 +73,7 @@ export 'src/message_list/utils/message_viewport_anchor.dart'
 export 'src/third_party/scrollable_positioned_list/scrollable_positioned_list.dart'
     show ScrollablePositionedList;
 export 'src/message_list/widgets/merged_message_detail_page.dart'
-    show MergedMessageDetailPage;
+    show ChatRecordPreviewLayout, MergedMessageDetailPage;
 export 'src/navigation/chat_uikit_navigation.dart';
 export 'src/navigation/chat_entry_trace.dart';
 export 'src/pages/chat_page.dart';

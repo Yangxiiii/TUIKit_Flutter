@@ -10,6 +10,67 @@ import 'package:tencent_chat_uikit/src/third_party/scrollable_positioned_list/sc
 import '../utils/message_location_highlight.dart';
 import 'message_location_widgets.dart';
 
+/// 记录与名片预览共用的满高页面，负责标题栏、关闭动作及系统安全区留白。
+final class ChatRecordPreviewLayout extends StatelessWidget {
+  const ChatRecordPreviewLayout({
+    super.key,
+    required this.title,
+    required this.closeIdentifier,
+    required this.child,
+  });
+
+  /// 当前预览的标题，长标题限制在一行。
+  final String title;
+
+  /// 区分查看已发记录与展开待转发内容的关闭入口。
+  final String closeIdentifier;
+
+  /// 调用方提供的只读内容，自行管理滚动和引用定位。
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = SemanticColorScheme.of(context);
+    // Sheet 已处理底部安全区，内容高度另外为顶部安全区及页边距留白。
+    final media = MediaQueryData.fromView(View.of(context));
+    return SizedBox(
+      height: media.size.height - media.padding.top - media.padding.bottom - 12,
+      child: Scaffold(
+        primary: false,
+        backgroundColor: context.appColors.surface,
+        appBar: AppBar(
+          primary: false,
+          toolbarHeight: 48,
+          backgroundColor: context.appColors.surface,
+          surfaceTintColor: Colors.transparent,
+          scrolledUnderElevation: 0,
+          elevation: 0,
+          leading: Semantics(
+              identifier: closeIdentifier,
+              label: '关闭预览',
+              button: true,
+              child: GestureDetector(
+                onTap: AppDialog.dismiss,
+                child: Center(
+                  child: Icon(AppIcons.close, color: colors.textColorPrimary),
+                ),
+              )),
+          title: Text(
+            title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: FontScheme.body4Medium.copyWith(
+              color: colors.textColorPrimary,
+            ),
+          ),
+          centerTitle: true,
+        ),
+        body: child,
+      ),
+    );
+  }
+}
+
 /// 统一展示已发送合并记录和待转发记录，只允许内容预览与包内引用定位。
 class MergedMessageDetailPage extends StatefulWidget {
   /// 已发送记录的原始合并载荷；直接展示待转发消息时为空。
@@ -205,50 +266,15 @@ class _MergedMessageDetailPageState extends State<MergedMessageDetailPage> {
     final colors = SemanticColorScheme.of(context);
     final mergedInfo = widget.message?.messagePayload as MergedMessagePayload?;
     final title = widget.title ?? mergedInfo?.title ?? _getDefaultTitle();
-    // 高度由同一组件管理，两个入口及嵌套预览都只预留一次系统安全区。
-    final media = MediaQueryData.fromView(View.of(context));
-
-    final preview = SizedBox(
-      height: media.size.height - media.padding.top - media.padding.bottom - 12,
-      child: Scaffold(
-        // 记录组件已预留系统安全区，内层不再增加顶部安全区占位。
-        primary: false,
-        backgroundColor: context.appColors.surface,
-        appBar: AppBar(
-          primary: false,
-          toolbarHeight: 48,
-          backgroundColor: context.appColors.surface,
-          surfaceTintColor: Colors.transparent,
-          scrolledUnderElevation: 0,
-          elevation: 0,
-          leading: Semantics(
-              identifier: widget.messages == null
-                  ? 'tim.forward.merged.close'
-                  : 'tim.forward.preview.close',
-              label: '关闭预览',
-              button: true,
-              child: GestureDetector(
-                onTap: AppDialog.dismiss,
-                child: Center(
-                  child: Icon(AppIcons.close, color: colors.textColorPrimary),
-                ),
-              )),
-          title: Text(
-            title,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: FontScheme.body4Medium.copyWith(
-              color: colors.textColorPrimary,
-            ),
-          ),
-          centerTitle: true,
-        ),
-        body: _buildBody(colors),
-      ),
-    );
     return MessageLocationInteraction(
       onInteraction: _locationHighlight.onUserInteraction,
-      child: preview,
+      child: ChatRecordPreviewLayout(
+        title: title,
+        closeIdentifier: widget.messages == null
+            ? 'tim.forward.merged.close'
+            : 'tim.forward.preview.close',
+        child: _buildBody(colors),
+      ),
     );
   }
 
