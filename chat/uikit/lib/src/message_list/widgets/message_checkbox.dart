@@ -45,7 +45,8 @@ class MessageCheckbox extends StatelessWidget {
               color: isEnabled
                   ? (isSelected
                       ? colors.buttonColorPrimaryDefault
-                      : colors.strokeColorPrimary)
+                      : context.appColors.uncheckedCircleOutline ??
+                          colors.strokeColorPrimary)
                   : colors.textColorDisable,
               width: 1.5,
             ),

@@ -50,6 +50,7 @@ class _GroupMuteAllContentState extends State<GroupMuteAllContent> {
                     child: Checkbox(
                         value: _allowSelfUnmute,
                         shape: const CircleBorder(),
+                        side: context.uncheckedCircleSide,
                         materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                         onChanged: (value) {
                           if (value == null) return;

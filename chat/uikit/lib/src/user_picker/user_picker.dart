@@ -531,6 +531,7 @@ class _UserPickerState extends State<UserPicker> {
     );
   }
 
+  /// 固定项沿用禁用实心标记，可选空圈跟随项目主题。
   Widget _buildCheckBox(bool isSelected, bool isDisabled) {
     Color backgroundColor;
     Color borderColor;
@@ -543,7 +544,8 @@ class _UserPickerState extends State<UserPicker> {
       borderColor = colorsTheme.checkboxColorSelected;
     } else {
       backgroundColor = colorsTheme.bgColorOperate;
-      borderColor = colorsTheme.textColorDisable;
+      borderColor = context.appColors.uncheckedCircleOutline ??
+          colorsTheme.textColorDisable;
     }
 
     return Container(
