@@ -12,10 +12,13 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.RelativeLayout;
 
+import androidx.annotation.StringRes;
+
 import com.tencent.cloud.tuikit.flutter.tuichatkit.R;
 import com.tencent.cloud.tuikit.flutter.tuichatkit.videorecorder.config.VideoRecorderConfigInternal;
 import com.tencent.cloud.tuikit.flutter.tuichatkit.videorecorder.utils.VideoRecorderResourceUtils;
 
+/** 布局本地媒体预览及返回、确认操作，并将操作转交当前预览页面。 */
 public class PreviewCommonCtrlView extends RelativeLayout {
 
     private final static int COMMON_FUNCTION_ICON_SIZE_DP = 28;
@@ -24,6 +27,8 @@ public class PreviewCommonCtrlView extends RelativeLayout {
     private final String TAG = PreviewCommonCtrlView.class.getSimpleName() + "_" + hashCode();
     private final Context mContext;
     private final EditType mEditType;
+    /** 由录像入口决定确认动作是选入相册还是发送。 */
+    @StringRes private final int mConfirmText;
 
     private ViewTreeObserver.OnGlobalLayoutListener mOnGlobalLayoutListener;
     private RelativeLayout mOperationLayout;
@@ -45,9 +50,15 @@ public class PreviewCommonCtrlView extends RelativeLayout {
     private CommonMediaEditListener mCommonMediaEditListener;
 
     public PreviewCommonCtrlView(Context context, EditType editType, boolean isRecordFile) {
+        this(context, editType, isRecordFile, R.string.video_recorder_send);
+    }
+
+    /** 使用调用方的确认文案，保留共用预览的确认回调。 */
+    PreviewCommonCtrlView(Context context, EditType editType, boolean isRecordFile, @StringRes int confirmText) {
         super(context);
         mContext = context;
         mEditType = editType;
+        mConfirmText = confirmText;
     }
 
     @Override
@@ -92,7 +103,7 @@ public class PreviewCommonCtrlView extends RelativeLayout {
             }
         });
 
-        initSendBtn();
+        initConfirmButton();
         adjustPreviewLayout();
         setMediaView(mMediaView);
         mOnGlobalLayoutListener = this::adjustFunctionButtonLayout;
@@ -120,13 +131,13 @@ public class PreviewCommonCtrlView extends RelativeLayout {
         adjustPreviewLayout();
     }
 
-    private void initSendBtn() {
+    private void initConfirmButton() {
         Button button = mRootView.findViewById(R.id.send_btn);
         button.setBackground(
                 VideoRecorderResourceUtils.getDrawable(mContext, R.drawable.video_edit_send_button,
                         VideoRecorderConfigInternal.getInstance().getThemeColor()));
         button.setGravity(Gravity.CENTER);
-        button.setText(VideoRecorderResourceUtils.getString(R.string.video_recorder_send));
+        button.setText(mConfirmText);
 
         button.setOnClickListener(view -> {
             showOperationView(false);

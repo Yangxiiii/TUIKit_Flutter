@@ -10,6 +10,16 @@
 
     <application>
         <activity
+            android:name="com.tencent.cloud.tuikit.flutter.tuichatkit.videorecorder.view.AlbumVideoCaptureActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="io.trtc.tuikit.action.CAPTURE_ALBUM_VIDEO" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <activity
             android:name="com.tencent.cloud.tuikit.flutter.tuichatkit.videorecorder.view.VideoRecorderBridgeActivity"
             android:exported="false"
             android:launchMode="singleTop"

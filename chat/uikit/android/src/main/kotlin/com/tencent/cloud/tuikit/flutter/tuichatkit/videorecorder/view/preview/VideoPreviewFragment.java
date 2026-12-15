@@ -20,6 +20,7 @@ import com.tencent.cloud.tuikit.flutter.tuichatkit.videorecorder.core.VideoPrevi
 import com.tencent.cloud.tuikit.flutter.tuichatkit.videorecorder.view.preview.PreviewCommonCtrlView.CommonMediaEditListener;
 import com.tencent.cloud.tuikit.flutter.tuichatkit.videorecorder.view.preview.PreviewCommonCtrlView.EditType;
 
+/** 在录制页内回放本地视频，确认后将成片路径交还当前录像调用方。 */
 public class VideoPreviewFragment extends Fragment {
     private final String TAG = VideoPreviewFragment.class.getSimpleName() + "_" + hashCode();
     private final Context mContext;
@@ -77,12 +78,18 @@ public class VideoPreviewFragment extends Fragment {
         mVideoPreviewCore.stopPreview();
     }
 
+    /** 安装回放画面，并将预览操作接到当前录制流程。 */
     public void initView() {
-        mPreviewCommonCtrlView = new PreviewCommonCtrlView(mContext, EditType.VIDEO, mIsRecordFile);
+        // 相册仍保留原有选集，当前确认只交接录制文件。
+        boolean returnToAlbum = requireActivity().getIntent()
+                .getBooleanExtra(VideoRecorderConstants.PARAM_NAME_RETURN_TO_ALBUM, false);
+        int confirmText = returnToAlbum ? R.string.video_recorder_done : R.string.video_recorder_send;
+        mPreviewCommonCtrlView = new PreviewCommonCtrlView(mContext, EditType.VIDEO, mIsRecordFile, confirmText);
         mPreviewCommonCtrlView.setMediaAspectRatio(mAspectRatio);
         ((RelativeLayout) mRootView.findViewById(R.id.edit_common_ctrl_view_container))
                 .addView(mPreviewCommonCtrlView, new RelativeLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
         previewVideo(mEditFilePath);
+        // 返回录像页供用户重录，确认后才向调用方返回成片。
         mPreviewCommonCtrlView.setCommonMediaEditListener(new CommonMediaEditListener() {
             @Override
             public void onGenerateMedia() {
