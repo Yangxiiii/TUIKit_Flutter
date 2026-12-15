@@ -1,5 +1,5 @@
 import { AlbumImageEditGeometry as Geometry, CropHandle } from './AlbumImageEditGeometry';
-import { EditorCrop, EditorPoint, EditorStroke } from './AlbumImageRenderer';
+import { EditorCrop, EditorPoint, EditorStroke, EditorText } from './AlbumImageRenderer';
 
 const FULL_FRAME: EditorCrop = { x: 0, y: 0, width: 1, height: 1 };
 /// 给裁剪把手预留可点击区域，避开系统屏幕边缘的返回手势。
@@ -9,6 +9,7 @@ interface EditSnapshot {
   crop: EditorCrop;
   turns: number;
   strokes: EditorStroke[];
+  texts: EditorText[];
 }
 
 interface CropDrag {
@@ -25,10 +26,23 @@ interface PinchStart {
   view: EditorCrop;
 }
 
-/// 管理单次编辑的裁剪草稿、触摸手势和撤销记录，保存前始终保留源图片。
+interface TextDrag {
+  index: number;
+  start: EditorPoint;
+  preview?: EditorText;
+}
+
+export interface EditorTextPlacement {
+  /// 进入输入前的原图中心和字号比例，软键盘改变画布尺寸时仍沿用这组值。
+  center: EditorPoint;
+  turns: number;
+  fontScale: number;
+}
+
+/// 管理裁剪、笔迹及文字图层的手势和撤销记录，保存前始终保留源图片。
 export class AlbumImageEditSession {
-  /// 已应用的编辑，只有一笔完成或裁剪确认才进入历史记录。
-  current: EditSnapshot = { crop: FULL_FRAME, turns: 0, strokes: [] };
+  /// 已应用的编辑，一次确认或完整手势最多产生一条撤销记录。
+  current: EditSnapshot = { crop: FULL_FRAME, turns: 0, strokes: [], texts: [] };
   /// 编辑中的笔迹，触摸抬起才成为可撤销的一笔。
   draftStroke?: EditorStroke;
   /// 进入裁剪时从已应用值开始，取消不会影响笔迹与撤销历史。
@@ -36,9 +50,9 @@ export class AlbumImageEditSession {
   /// 当前裁剪草稿的顺时针旋转次数，应用后才写入历史。
   draftTurns: number = 0;
 
-  /// 历史快照只保存已完成的操作，旧笔迹在快照间共享。
+  /// 历史快照只保存已完成的操作，未修改的笔迹和文字图层在快照间共享。
   private undo: EditSnapshot[] = [];
-  /// 撤销后的操作在新笔迹或新裁剪提交前仍可重做。
+  /// 撤销后的操作在新的修改提交前仍可重做。
   private redo: EditSnapshot[] = [];
   /// 连续擦除使用单独的预览集合，抬起时才记为一次操作。
   private erasing?: EditorStroke[];
@@ -46,6 +60,8 @@ export class AlbumImageEditSession {
   private drag?: CropDrag;
   /// 双指缩放以首次测得的中心和间距为基准。
   private pinch?: PinchStart;
+  /// 拖动时只更新预览，抬起后记录一次移动。
+  private textDrag?: TextDrag;
   /// 记录照片在画布中的平移和缩放，仅当前工具使用。
   private zoomedView?: EditorCrop;
   private photoWidth: number = 1;
@@ -83,6 +99,113 @@ export class AlbumImageEditSession {
 
   strokes(): EditorStroke[] {
     return this.erasing ?? this.current.strokes;
+  }
+
+  /// 编辑画布显示正在移动的文字，导出继续读取已确认快照。
+  texts(): EditorText[] {
+    const drag = this.textDrag;
+    if (drag?.preview === undefined) {
+      return this.current.texts;
+    }
+    const texts = [...this.current.texts];
+    texts[drag.index] = drag.preview;
+    return texts;
+  }
+
+  /// 以当前取景范围为准记录新文字位置和字号，忽略随后软键盘造成的缩放。
+  textPlacement(): EditorTextPlacement {
+    const frame = this.visibleFrame();
+    const view = this.view();
+    const center = this.sourcePoint(view, { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 });
+    return { center, turns: this.current.turns, fontScale: Math.min(0.18, 22 / Math.min(view.width, view.height)) };
+  }
+
+  /// 输入确认后提交新增或重编。空白输入和完全相同的重编不进入历史。
+  confirmText(value: string, color: string, background: boolean, index: number,
+    placement: EditorTextPlacement = this.textPlacement()): void {
+    const text = value.trim();
+    if (text.length === 0) {
+      return;
+    }
+    const previous = this.current.texts[index];
+    if (previous?.text === text && previous.color === color && previous.background === background) {
+      return;
+    }
+    // 重编复用原来的位置、方向和字号，只替换输入面板能修改的属性。
+    const layer: EditorText = {
+      text, color, background,
+      center: previous?.center ?? placement.center,
+      turns: previous?.turns ?? placement.turns,
+      fontScale: previous?.fontScale ?? placement.fontScale,
+    };
+    const texts = [...this.current.texts];
+    if (previous === undefined) {
+      texts.push(layer);
+    } else {
+      texts[index] = layer;
+    }
+    this.commitTexts(texts);
+  }
+
+  /// 删除已有文字并留下可撤销记录。
+  deleteText(index: number): void {
+    if (this.current.texts[index] !== undefined) {
+      this.commitTexts(this.current.texts.filter((_, i) => i !== index));
+    }
+  }
+
+  /// 仅在图片可见范围内寻找文字，返回对应的原图坐标。
+  textPoint(point: EditorPoint): EditorPoint | undefined {
+    return this.contains(this.visibleFrame(), point) ? this.sourcePoint(this.view(), point) : undefined;
+  }
+
+  /// 在文字上按下后接管单指手势，短按打开编辑，拖动保留原来的抓取偏移。
+  beginTextDrag(index: number, point: EditorPoint): void {
+    this.textDrag = { index, start: point };
+  }
+
+  /// 超过触碰容差才开始移动。进入拖动后按原图坐标计算偏移，边缘限制文字中心。
+  moveText(point: EditorPoint): boolean {
+    const drag = this.textDrag;
+    if (drag === undefined) {
+      return false;
+    }
+    if (drag.preview === undefined && Math.hypot(point.x - drag.start.x, point.y - drag.start.y) < 5) {
+      return true;
+    }
+    const original = this.current.texts[drag.index];
+    const view = this.view();
+    const start = this.sourcePoint(view, drag.start);
+    const end = this.sourcePoint(view, point);
+    const crop = Geometry.sourceCrop(this.current.crop, this.current.turns);
+    drag.preview = {
+      text: original.text, color: original.color, background: original.background,
+      turns: original.turns, fontScale: original.fontScale,
+      center: {
+        x: Geometry.clamp(original.center.x + end.x - start.x, crop.x, crop.x + crop.width),
+        y: Geometry.clamp(original.center.y + end.y - start.y, crop.y, crop.y + crop.height),
+      },
+    };
+    return true;
+  }
+
+  /// 单击返回待重编图层，移动只在坐标确有变化时入栈，取消丢弃草稿。
+  endTextDrag(cancelled: boolean): number {
+    const drag = this.textDrag;
+    this.textDrag = undefined;
+    if (cancelled || drag === undefined) {
+      return -1;
+    }
+    if (drag.preview === undefined) {
+      return drag.index;
+    }
+    const previous = this.current.texts[drag.index];
+    if (previous.center.x !== drag.preview.center.x || previous.center.y !== drag.preview.center.y) {
+      const texts = [...this.current.texts];
+      texts[drag.index] = drag.preview;
+      this.commitTexts(texts);
+    }
+    return -1;
   }
 
   canUndo(): boolean {
@@ -132,7 +255,7 @@ export class AlbumImageEditSession {
     if (apply && crop !== undefined && (this.draftTurns !== this.current.turns ||
       Math.hypot(crop.x - previous.x, crop.y - previous.y, crop.width - previous.width,
         crop.height - previous.height) > 0.00001)) {
-      this.commit({ crop, turns: this.draftTurns, strokes: this.current.strokes });
+      this.commit({ crop, turns: this.draftTurns, strokes: this.current.strokes, texts: this.current.texts });
     }
     this.draftCrop = undefined;
     this.zoomedView = undefined;
@@ -191,10 +314,9 @@ export class AlbumImageEditSession {
   touchEnd(cancelled: boolean): void {
     if (!cancelled) {
       if (this.draftStroke !== undefined) {
-        this.commit({ crop: this.current.crop, turns: this.current.turns,
-          strokes: [...this.current.strokes, this.draftStroke] });
+        this.commitStrokes([...this.current.strokes, this.draftStroke]);
       } else if (this.erasing !== undefined && this.erasing.length !== this.current.strokes.length) {
-        this.commit({ crop: this.current.crop, turns: this.current.turns, strokes: this.erasing });
+        this.commitStrokes(this.erasing);
       }
     }
     this.draftStroke = undefined;
@@ -258,7 +380,17 @@ export class AlbumImageEditSession {
     this.erasing = this.erasing?.filter((stroke: EditorStroke) => !Geometry.hits(stroke, point, width, height));
   }
 
-  /// 提交新操作后清空重做分支，历史条目共享已完成的笔迹。
+  /// 笔迹只替换涂鸦层，裁剪与文字沿用当前快照。
+  private commitStrokes(strokes: EditorStroke[]): void {
+    this.commit({ crop: this.current.crop, turns: this.current.turns, strokes, texts: this.current.texts });
+  }
+
+  /// 文字只替换文字层，裁剪与笔迹沿用当前快照。
+  private commitTexts(texts: EditorText[]): void {
+    this.commit({ crop: this.current.crop, turns: this.current.turns, strokes: this.current.strokes, texts });
+  }
+
+  /// 提交新操作后清空重做分支，历史条目共享未修改的图层。
   private commit(snapshot: EditSnapshot): void {
     this.undo.push(this.current);
     this.redo = [];

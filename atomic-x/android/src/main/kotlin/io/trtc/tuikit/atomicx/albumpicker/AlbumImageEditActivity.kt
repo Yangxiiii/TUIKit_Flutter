@@ -53,6 +53,7 @@ internal class AlbumImageEditActivity : AppCompatActivity(), ImageEditListener {
                     finishWithError("无法读取图片")
                 } else {
                     val editView = ImageEditView(this, bitmap, this)
+                    AlbumPreviewBrushPalette(editView)
                     editor = editView
                     setContentView(editView)
                 }

@@ -1,11 +1,11 @@
 import { image } from '@kit.ImageKit';
 import { AlbumImageEditGeometry as Geometry } from './AlbumImageEditGeometry';
 import { AlbumImageEditSession } from './AlbumImageEditSession';
-import { AlbumImageRenderer, EditorCrop } from './AlbumImageRenderer';
+import { AlbumImageRenderer, EditorCrop, EditorPoint } from './AlbumImageRenderer';
 
 /// 将编辑草稿绘制到界面画布，裁剪辅助线只用于交互预览。
 export class AlbumImageEditCanvas {
-  /// 先按当前裁剪和旋转显示照片及笔迹，再在裁剪模式绘制框线。
+  /// 先按当前裁剪和旋转显示照片、笔迹及文字，再在裁剪模式绘制框线。
   static paint(context: CanvasRenderingContext2D, bitmap: image.PixelMap, session: AlbumImageEditSession,
     stageWidth: number, stageHeight: number): void {
     const turns = session.turns();
@@ -32,12 +32,34 @@ export class AlbumImageEditCanvas {
     if (draft !== undefined) {
       AlbumImageRenderer.drawStroke(context, draft, width, height);
     }
+    for (const text of session.texts()) {
+      AlbumImageRenderer.drawText(context, text, width, height);
+    }
     context.restore();
 
     const crop = session.draftCrop;
     if (crop !== undefined) {
       AlbumImageEditCanvas.drawCropFrame(context, Geometry.project(view, crop), stageWidth, stageHeight);
     }
+  }
+
+  /// 先命中最上层文字，使用与绘制相同的字号及文字矩形。
+  static hitText(context: CanvasRenderingContext2D, session: AlbumImageEditSession, point: EditorPoint): number {
+    const source = session.textPoint(point);
+    if (source === undefined) {
+      return -1;
+    }
+    const view = session.view();
+    const rotated = session.turns() % 2 !== 0;
+    const width = rotated ? view.height : view.width;
+    const height = rotated ? view.width : view.height;
+    const texts = session.current.texts;
+    for (let index = texts.length - 1; index >= 0; index--) {
+      if (AlbumImageRenderer.hitsText(context, texts[index], source, width, height)) {
+        return index;
+      }
+    }
+    return -1;
   }
 
   /// 暗化框外区域，用三分线和高对比角点帮助定位可拖动位置。

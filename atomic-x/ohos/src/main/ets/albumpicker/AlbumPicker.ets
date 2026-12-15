@@ -57,6 +57,8 @@ function buildAlbumPicker(options: AlbumPickerDialogOptions) {
     if (options.sourcePath !== undefined) {
       AlbumImageEditor({
         sourcePath: options.sourcePath,
+        redBrushFirst: true,
+        allowText: true,
         onCancel: options.onCancel,
         onSave: options.onEditSave,
         onToast: options.onEditToast,

@@ -3,22 +3,24 @@ import { drawing } from '@kit.ArkGraphics2D';
 import { image } from '@kit.ImageKit';
 import { AlbumImageEditCanvas } from './AlbumImageEditCanvas';
 import { AlbumImageEditGeometry as Geometry } from './AlbumImageEditGeometry';
-import { AlbumImageEditSession } from './AlbumImageEditSession';
+import { AlbumImageEditSession, EditorTextPlacement } from './AlbumImageEditSession';
 import { AlbumImageRenderer, EditorPoint } from './AlbumImageRenderer';
+import { AlbumEditorSwatch, AlbumTextInputPanel } from './AlbumTextInputPanel';
 
-interface Swatch {
-  label: string;
-  value: string;
-}
+const RED_PEN: AlbumEditorSwatch = { label: '红色', value: '#F44336' };
 
-const PEN_COLORS: Swatch[] = [
+const PEN_COLORS: AlbumEditorSwatch[] = [
   { label: '白色', value: '#FFFFFF' }, { label: '黑色', value: '#171717' },
-  { label: '红色', value: '#F44336' }, { label: '橙色', value: '#FF9800' },
+  RED_PEN, { label: '橙色', value: '#FF9800' },
   { label: '黄色', value: '#FDD835' }, { label: '绿色', value: '#29BA68' },
   { label: '青色', value: '#2DD4CF' }, { label: '蓝色', value: '#287AF1' },
   { label: '紫色', value: '#864DE3' }, { label: '洋红', value: '#EA5DA8' },
   { label: '灰色', value: '#969696' },
 ];
+
+// 独立图片预览将已有红色移到首位，发送相册仍沿用原有色序。
+const PREVIEW_PEN_COLORS: AlbumEditorSwatch[] =
+  [RED_PEN, ...PEN_COLORS.filter((swatch: AlbumEditorSwatch) => swatch !== RED_PEN)];
 
 // 保留原始图标的透明度，将各库的单色图标统一染白以适配深色工具栏。
 const TOOLBAR_ICON_FILTER = drawing.ColorFilter.createBlendModeColorFilter(
@@ -35,11 +37,15 @@ function albumEditorButton() {
   .backgroundColor(Color.Transparent)
 }
 
-/// 承载相册里的裁剪与涂鸦交互，确认只生成图片副本，由相册接管文件。
+/// 承载相册裁剪、涂鸦及独立预览中的文字编辑，确认只生成图片副本。
 @Component
 export struct AlbumImageEditor {
   /// 本次编辑的沙盒路径或已授权的图库 URI，挂载期间保持不变。
   @Prop sourcePath: string = '';
+  /// 独立图片预览使用红色起笔，发送相册采用原有默认色。
+  @Prop redBrushFirst: boolean = false;
+  /// 文字工具只在独立图片预览开放，发送相册继续使用原工具栏。
+  @Prop allowText: boolean = false;
   /// 关闭编辑页并返回相册预览。
   onCancel: () => void = () => {};
   /// 接收保存成功的沙盒 PNG 绝对路径。
@@ -53,6 +59,7 @@ export struct AlbumImageEditor {
   @State private cropping: boolean = false;
   /// 橡皮擦只影响涂鸦，选取新颜色时恢复画笔。
   @State private eraser: boolean = false;
+  /// 同一次编辑保留最后选色，新编辑按入口重置。
   @State private penColor: string = PEN_COLORS[0].value;
   @State private canUndo: boolean = false;
   @State private canRedo: boolean = false;
@@ -61,6 +68,12 @@ export struct AlbumImageEditor {
   @State private loadFailed: boolean = false;
   /// 导出期间保持位图可用，并屏蔽会改变当前快照的操作。
   @State private saving: boolean = false;
+  /// 打开文字输入期间画布保留挂载，取消不会改动图层或撤销记录。
+  @State private enteringText: boolean = false;
+  /// -1 表示新增，其余为当前正编辑的文字图层位置。
+  private textIndex: number = -1;
+  /// 新输入开始时记录位置和字号，键盘弹出后保持这一组几何值。
+  private textPlacement?: EditorTextPlacement;
 
   private session: AlbumImageEditSession = new AlbumImageEditSession();
   private context: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
@@ -75,6 +88,7 @@ export struct AlbumImageEditor {
 
   aboutToAppear(): void {
     this.active = true;
+    this.penColor = this.brushPalette()[0].value;
     void this.load();
   }
 
@@ -83,6 +97,10 @@ export struct AlbumImageEditor {
     if (!this.saving) {
       this.releaseBitmap();
     }
+  }
+
+  private brushPalette(): AlbumEditorSwatch[] {
+    return this.redBrushFirst ? PREVIEW_PEN_COLORS : PEN_COLORS;
   }
 
   /// 读取授权的图库文件或编辑稿，位图只在当前编辑页存活时使用。
@@ -113,7 +131,7 @@ export struct AlbumImageEditor {
     this.bitmap = undefined;
   }
 
-  /// 区域变化时重算居中缩放，保留使用原图比例坐标的裁剪及笔迹。
+  /// 区域变化时重算居中缩放，保留使用原图比例坐标的裁剪、笔迹与文字。
   private updateCanvas(): void {
     if (this.stageWidth > 0 && this.stageHeight > 0) {
       this.session.resize(this.stageWidth, this.stageHeight, this.imageWidth, this.imageHeight);
@@ -127,12 +145,13 @@ export struct AlbumImageEditor {
     this.paint();
   }
 
-  /// 一指编辑或平移，两指缩放时取消当前未提交笔迹。
+  /// 单指按当前工具绘制、裁剪或移动文字，两指缩放前清除未提交手势。
   private touch(event: TouchEvent): void {
-    if (!this.ready || this.saving) {
+    if (!this.ready || this.saving || this.enteringText) {
       return;
     }
     if (event.touches.length > 1 && event.type !== TouchType.Up && event.type !== TouchType.Cancel) {
+      this.session.endTextDrag(true);
       const first = event.touches[0];
       const second = event.touches[1];
       this.session.zoom({ x: first.x, y: first.y }, { x: second.x, y: second.y });
@@ -142,17 +161,61 @@ export struct AlbumImageEditor {
 
     const finger = event.changedTouches[0];
     if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-      this.session.touchEnd(event.type === TouchType.Cancel);
+      const cancelled = event.type === TouchType.Cancel;
+      const textIndex = this.session.endTextDrag(cancelled);
+      this.session.touchEnd(cancelled);
+      if (textIndex >= 0) {
+        this.openText(textIndex);
+      }
       this.refreshHistory();
     } else if (finger !== undefined) {
       const point: EditorPoint = { x: finger.x, y: finger.y };
       if (event.type === TouchType.Down) {
-        this.session.touchDown(point, this.drawing, this.eraser, this.penColor);
+        // 只有闲置工具状态才将文字收到的点按或拖动交给图层。
+        const index = this.allowText && !this.drawing && !this.cropping ?
+          AlbumImageEditCanvas.hitText(this.context, this.session, point) : -1;
+        if (index >= 0) {
+          this.session.beginTextDrag(index, point);
+        } else {
+          this.session.touchDown(point, this.drawing, this.eraser, this.penColor);
+        }
       } else if (event.type === TouchType.Move) {
-        this.session.touchMove(point);
+        if (!this.session.moveText(point)) {
+          this.session.touchMove(point);
+        }
       }
       this.paint();
     }
+  }
+
+  /// 新文字从红色开始，已有文字由输入面板读取已确认的图层属性。
+  private openText(index: number): void {
+    this.textIndex = index;
+    this.textPlacement = index < 0 ? this.session.textPlacement() : undefined;
+    this.drawing = false;
+    this.enteringText = true;
+  }
+
+  @Builder
+  private textPanel() {
+    AlbumTextInputPanel({
+      colors: PREVIEW_PEN_COLORS,
+      initialText: this.session.current.texts[this.textIndex]?.text ?? '',
+      initialColor: this.session.current.texts[this.textIndex]?.color ?? RED_PEN.value,
+      initialBackground: this.session.current.texts[this.textIndex]?.background ?? false,
+      editing: this.textIndex >= 0,
+      onCancel: () => { this.enteringText = false; },
+      onDelete: () => {
+        this.session.deleteText(this.textIndex);
+        this.enteringText = false;
+        this.refreshHistory();
+      },
+      onConfirm: (value: string, color: string, background: boolean) => {
+        this.session.confirmText(value, color, background, this.textIndex, this.textPlacement);
+        this.enteringText = false;
+        this.refreshHistory();
+      },
+    })
   }
 
   private paint(): void {
@@ -179,7 +242,7 @@ export struct AlbumImageEditor {
     let path: string;
     try {
       path = await AlbumImageRenderer.save(bitmap, Geometry.sourceCrop(edit.crop, edit.turns),
-        edit.strokes, cacheDir, edit.turns);
+        edit.strokes, cacheDir, edit.turns, edit.texts);
     } catch (_) {
       if (this.active) {
         this.onToast('保存失败，请重试');
@@ -278,7 +341,7 @@ export struct AlbumImageEditor {
         .enabled(!this.saving).onClick(() => { this.eraser = !this.eraser; })
       Scroll() {
         Row({ space: 12 }) {
-          ForEach(PEN_COLORS, (swatch: Swatch) => {
+          ForEach(this.brushPalette(), (swatch: AlbumEditorSwatch) => {
             Button()
               .id(`atomic.album.editor.color.${swatch.value.slice(1).toLowerCase()}`)
               .type(ButtonType.Circle)
@@ -292,7 +355,7 @@ export struct AlbumImageEditor {
                 this.penColor = swatch.value;
                 this.eraser = false;
               })
-          }, (swatch: Swatch) => swatch.value)
+          }, (swatch: AlbumEditorSwatch) => swatch.value)
         }.padding({ left: 6, right: 12 })
       }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).layoutWeight(1)
     }.width('100%').height(48)
@@ -310,6 +373,12 @@ export struct AlbumImageEditor {
         .backgroundColor(this.drawing ? '#4079AEFF' : Color.Transparent)
         .opacity(this.ready && !this.saving ? 1 : 0.4)
         .enabled(this.ready && !this.saving).onClick(() => { this.drawing = !this.drawing; })
+      if (this.allowText) {
+        Button('插入文本').albumEditorButton().width(76)
+          .id('atomic.album.editor.insert_text')
+          .enabled(this.ready && !this.saving)
+          .onClick(() => this.openText(-1))
+      }
       Button() {
         this.toolbarIcon($r('app.media.album_picker_ic_edit_crop'))
       }.albumEditorButton()
@@ -376,21 +445,27 @@ export struct AlbumImageEditor {
   }
 
   build() {
-    Column() {
-      // 裁剪模式扩大取景空间，退出后恢复通用的撤销和重做栏。
-      if (!this.cropping) {
-        this.header()
-      }
-      // 编辑画布始终独立于图库授权组件，并随上下工具栏调整空间。
-      this.canvas()
-      // 涂鸦调色板随工具展开，裁剪使用单独的底部操作栏。
-      if (this.cropping) {
-        this.cropActions()
-      } else {
-        if (this.drawing) {
-          this.palette()
+    Stack() {
+      Column() {
+        // 裁剪模式扩大取景空间，退出后恢复通用的撤销和重做栏。
+        if (!this.cropping) {
+          this.header()
         }
-        this.editorActions()
+        this.canvas()
+        // 涂鸦调色板随工具展开，裁剪使用单独的底部操作栏。
+        if (this.cropping) {
+          this.cropActions()
+        } else {
+          if (this.drawing) {
+            this.palette()
+          }
+          this.editorActions()
+        }
+      }.width('100%').height('100%')
+        .accessibilityLevel(this.enteringText ? 'no-hide-descendants' : 'auto')
+      // 文字面板独占键盘与点击，下面的画布留作取景参照。
+      if (this.enteringText) {
+        this.textPanel()
       }
     }.width('100%').height('100%').backgroundColor('#161616')
   }

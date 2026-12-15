@@ -19,6 +19,29 @@ export interface EditorStroke {
   width: number;
 }
 
+export interface EditorText {
+  /// 原图比例坐标中的文字中心。
+  center: EditorPoint;
+  /// 每个换行符开始一行，超出图片有效宽度时继续折行。
+  text: string;
+  /// 无底色时为文字色，有底色时为文字背景色。
+  color: string;
+  background: boolean;
+  /// 插入时的图片方向，用于抵消当时的旋转，使新增文字正向显示。
+  turns: number;
+  /// 字号与原图短边之比，供预览、命中判断和原尺寸导出共用。
+  fontScale: number;
+}
+
+interface EditorTextLayout {
+  lines: string[];
+  width: number;
+  height: number;
+  size: number;
+  lineHeight: number;
+  padding: number;
+}
+
 export interface EditorCrop {
   /// 裁剪左边与原图左边的距离占比。
   x: number;
@@ -118,9 +141,84 @@ export class AlbumImageRenderer {
     context.stroke();
   }
 
-  /// 将原图比例坐标的裁剪和笔迹渲染到沙盒 PNG，按顺时针 90° 的倍数旋转结果。
+  /// 文字有底色时使用与色块对比清楚的黑字或白字，沿用安卓的亮度判断。
+  static textForeground(color: string, background: boolean): string {
+    if (!background) {
+      return color;
+    }
+    const rgb = Number.parseInt(color.slice(1), 16);
+    const luminance = ((rgb >> 16) & 0xff) * 0.299 + ((rgb >> 8) & 0xff) * 0.587 + (rgb & 0xff) * 0.114;
+    return luminance > 150 ? '#000000' : '#FFFFFF';
+  }
+
+  /// 依据原图尺寸折行并测量每行，画布缩放时文字与底色整体按同一比例绘制。
+  private static layoutText(context: CanvasRenderer, layer: EditorText, width: number,
+    height: number): EditorTextLayout {
+    const size = layer.fontScale * Math.min(width, height);
+    const lineHeight = size * 1.3;
+    const padding = size / 4;
+    const maxWidth = (layer.turns % 2 === 0 ? width : height) * 0.78;
+    context.font = `${size}px sans-serif`;
+    const lines: string[] = [];
+    let longest = 0;
+    // 显式换行始终保留，过宽的行按字符续排，中文和无空格文本不会超出画面。
+    for (const paragraph of layer.text.split('\n')) {
+      let line = '';
+      for (const character of Array.from(paragraph)) {
+        if (line.length > 0 && context.measureText(line + character).width > maxWidth) {
+          lines.push(line);
+          longest = Math.max(longest, context.measureText(line).width);
+          line = '';
+        }
+        line += character;
+      }
+      lines.push(line);
+      longest = Math.max(longest, context.measureText(line).width);
+    }
+    return { lines, width: longest + padding * 2, height: lines.length * lineHeight + padding * 2,
+      size, lineHeight, padding };
+  }
+
+  /// 在预览和导出中按同一中心、方向和字体绘制文字。
+  static drawText(context: CanvasRenderer, layer: EditorText, width: number, height: number): void {
+    context.save();
+    const layout = AlbumImageRenderer.layoutText(context, layer, width, height);
+    context.translate(layer.center.x * width, layer.center.y * height);
+    context.rotate(-layer.turns * Math.PI / 2);
+    if (layer.background) {
+      context.fillStyle = layer.color;
+      context.beginPath();
+      context.roundRect(-layout.width / 2, -layout.height / 2, layout.width, layout.height, layout.padding);
+      context.fill();
+    }
+    // 每行在同一底色内居中，字号和行高不随画布方向发生单独变化。
+    context.textAlign = 'center';
+    context.textBaseline = 'middle';
+    context.fillStyle = AlbumImageRenderer.textForeground(layer.color, layer.background);
+    for (let index = 0; index < layout.lines.length; index++) {
+      const y = (index + 0.5) * layout.lineHeight + layout.padding - layout.height / 2;
+      context.fillText(layout.lines[index], 0, y);
+    }
+    context.restore();
+  }
+
+  /// 命中框以实际渲染文字和底色为准，将照片方向的点换回文字的阅读方向。
+  static hitsText(context: CanvasRenderer, layer: EditorText, point: EditorPoint, width: number,
+    height: number): boolean {
+    context.save();
+    const layout = AlbumImageRenderer.layoutText(context, layer, width, height);
+    context.restore();
+    const dx = (point.x - layer.center.x) * width;
+    const dy = (point.y - layer.center.y) * height;
+    const horizontal = layer.turns % 2 === 0 ? dx : dy;
+    const vertical = layer.turns % 2 === 0 ? dy : dx;
+    const margin = Math.max(4, layout.size * 0.15);
+    return Math.abs(horizontal) <= layout.width / 2 + margin && Math.abs(vertical) <= layout.height / 2 + margin;
+  }
+
+  /// 将原图比例坐标的裁剪、笔迹和文字渲染到独立 PNG，并按顺时针 90° 的倍数旋转结果。
   static async save(pixelMap: image.PixelMap, crop: EditorCrop, strokes: EditorStroke[],
-    cacheDir: string, turns: number = 0): Promise<string> {
+    cacheDir: string, turns: number = 0, texts: EditorText[] = []): Promise<string> {
     const size = (await pixelMap.getImageInfo()).size;
     const width = size.width;
     const height = size.height;
@@ -142,6 +240,9 @@ export class AlbumImageRenderer {
     context.drawImage(pixelMap, 0, 0, width, height);
     for (const stroke of strokes) {
       AlbumImageRenderer.drawStroke(context, stroke, width, height);
+    }
+    for (const text of texts) {
+      AlbumImageRenderer.drawText(context, text, width, height);
     }
 
     // 导出使用独立文件，回写失败时保留原图与在编辑页上的现有操作。

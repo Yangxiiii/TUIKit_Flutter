@@ -1,5 +1,6 @@
 package io.trtc.tuikit.atomicx.albumpicker
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
@@ -15,11 +16,13 @@ import io.trtc.tuikit.albumpickercore.api.AlbumPickerStore
 import io.trtc.tuikit.albumpickercore.api.AlbumMediaModel
 import io.trtc.tuikit.albumpickercore.api.CompressQuality
 
-/// 承载腾讯相册界面，在确认时读取原图开关并分流可直接复制的媒体。
+/// 承载腾讯相册界面，协调录像入口及确认时的原件导出。
 class AlbumPickerHostActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "AlbumPickerHostActivity"
+        /** 仅在同一个应用内查找聊天录像组件，Atomic X 可继续独立使用。 */
+        private const val ACTION_CAPTURE_ALBUM_VIDEO = "io.trtc.tuikit.action.CAPTURE_ALBUM_VIDEO"
         var currentInstance: AlbumPickerHostActivity? = null
     }
 
@@ -49,6 +52,24 @@ class AlbumPickerHostActivity : AppCompatActivity() {
         picker.initialize(config = config, theme = theme, listener = listener)
         AlbumPickerHandler.pendingCameraPrompt?.takeIf { config.showsCameraItem }
             ?.let { installCameraPermission(picker, it) }
+    }
+
+    /// 保留 SDK 的录像请求编号和输出地址，让应用内成片仍由原相册回调接收。
+    @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
+    override fun startActivityForResult(intent: Intent, requestCode: Int, options: Bundle?) {
+        if (intent.action == MediaStore.ACTION_VIDEO_CAPTURE && intent.hasExtra(MediaStore.EXTRA_OUTPUT)) {
+            // 仅改派相册录像，保留 SDK 对拍照、选集与相机权限的处理。
+            val inAppCapture = Intent(intent)
+                .setComponent(null)
+                .setAction(ACTION_CAPTURE_ALBUM_VIDEO)
+                .setPackage(packageName)
+            val recorder = inAppCapture.resolveActivity(packageManager)
+            if (recorder != null) {
+                super.startActivityForResult(inAppCapture.setComponent(recorder), requestCode, options)
+                return
+            }
+        }
+        super.startActivityForResult(intent, requestCode, options)
     }
 
     /** 透传其他网格操作，继续由 SDK 负责相机选项和拍摄结果交付。 */
