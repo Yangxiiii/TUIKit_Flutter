@@ -885,6 +885,49 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
     }
   }
 
+  /// 宿主弹窗让出系统返回后，按设备确认、菜单、多人子路由和全屏的顺序处理。
+  @override
+  Future<bool> didPopRoute() async {
+    final call = _call;
+    if (call == null ||
+        call.banner ||
+        _compact ||
+        AppDialog.hasInteractiveOverlay) {
+      return false;
+    }
+    if (_deviceRequest case final request?) {
+      if (!request.response.isCompleted) request.response.complete(false);
+      return true;
+    }
+    if (_audioMenu != null) {
+      setState(() => _audioMenu = null);
+      return true;
+    }
+    final navigator = _groupNavigator.currentState;
+    if (navigator?.canPop() == true) return navigator!.maybePop();
+    return _minimize(call);
+  }
+
+  /// 左上角按钮和系统返回共用当前展示场次的应用内小窗。
+  bool _minimize(_HarmonyCallSnapshot shown) {
+    final current = _call;
+    if (!mounted ||
+        current == null ||
+        current.id != shown.id ||
+        current.self.id != shown.self.id ||
+        (shown.sdkCallId.isNotEmpty && current.sdkCallId != shown.sdkCallId) ||
+        current.unanswered != shown.unanswered ||
+        current.banner ||
+        _compact ||
+        _deviceRequest != null ||
+        _audioMenu != null ||
+        _groupNavigator.currentState?.canPop() == true) {
+      return false;
+    }
+    setState(() => _compact = true);
+    return true;
+  }
+
   @override
   Widget build(BuildContext context) {
     final call = _call;
@@ -1100,13 +1143,11 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
                 showMinimize: true,
                 showInvite: !call.incoming,
                 inviteEnabled: call.canInviteInActiveCall || call.unanswered,
-                onMinimize: () => setState(() => _compact = true),
+                onMinimize: () => _minimize(call),
                 onInvite: () => unawaited(_pickGroupInvitees(context, call)),
               )
             else
-              CallMinimizeButton(
-                onPressed: () => setState(() => _compact = true),
-              ),
+              CallMinimizeButton(onPressed: () => _minimize(call)),
           ],
         ),
       ),

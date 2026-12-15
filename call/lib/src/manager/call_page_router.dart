@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 import 'dart:io';
 import 'package:app_ui/app_ui.dart';
+import 'call_full_screen_route.dart';
 import '../state/global_state.dart';
 import '../state/group_control_state.dart';
 import '../tui_call_kit.dart' show GroupCallPickerContact;
@@ -58,6 +59,24 @@ class CallPageRouter {
   /// 每次浮层关闭后换键，防止同一帧的新浮层继承上一场的导航栈。
   GlobalKey<NavigatorState> _callNavigatorKey = GlobalKey<NavigatorState>();
   final NavigatorState? Function() _navigatorGetter;
+
+  /// 告知 Android 宿主是否应将当前返回留给上方的通话导航栈。
+  final ValueChanged<bool>? _setHostCallHandlesBack;
+
+  /// 跟随通话导航栈换代，返回提交时核对原来位于最上层的通话子路由。
+  late _CallTopRouteObserver _callRoutes =
+      _CallTopRouteObserver(_updateHostBackAvailability);
+
+  /// 仅记录当前全屏路由，换场或关闭时随浮层一起清除。
+  CallFullScreenRoute? _callingRoute;
+
+  /// 按显示顺序保留宿主权限提示，来电横幅插在提示下方，离场只清理本场提示。
+  final _permissionAlerts = <({
+    OverlayState host,
+    OverlayEntry entry,
+    OverlayEntry? coveredCall,
+    VoidCallback dismiss,
+  })>[];
   final AndroidPipFeature pipController = AndroidPipFeature();
 
   CallPageType _currentPageType = CallPageType.none;
@@ -119,8 +138,148 @@ class CallPageRouter {
 
   NavigatorState? get callNavigator => _callNavigatorKey.currentState;
 
-  CallPageRouter({required NavigatorState? Function() navigatorGetter})
-      : _navigatorGetter = navigatorGetter;
+  CallPageRouter({
+    required NavigatorState? Function() navigatorGetter,
+    ValueChanged<bool>? setHostCallHandlesBack,
+  }) : _navigatorGetter = navigatorGetter,
+       _setHostCallHandlesBack = setHostCallHandlesBack;
+
+  /// 宿主 Navigator 的路由绘制在通话 OverlayEntry 下方，应用公共弹窗才覆盖通话层。
+  bool get _hostDialogIsAboveCall => AppDialog.hasInteractiveOverlay;
+
+  /// 全屏通话与选人页共用内层导航，其他展示形态沿用宿主返回。
+  bool get _usesCallBack =>
+      _currentPageType == CallPageType.calling ||
+      _currentPageType == CallPageType.invite;
+
+  /// 呼叫前打开的权限提示在横幅和小窗期间仍能操作，全屏通话会遮住它。
+  bool get _hostPermissionExposed =>
+      _callOverlayEntry == null ||
+      _currentPageType == CallPageType.floating ||
+      _currentPageType == CallPageType.banner;
+
+  /// 仅宿主浮层最上方且可见的权限提示参与通话返回。
+  VoidCallback? get _visiblePermissionAlert {
+    final alert = _permissionAlerts.where((item) => item.host.mounted).lastOrNull;
+    if (_hostPermissionExposed ||
+        identical(_callOverlayEntry, alert?.coveredCall)) {
+      return alert?.dismiss;
+    }
+    return null;
+  }
+
+  bool get _fullScreenExposed =>
+      _currentPageType == CallPageType.calling &&
+      _visiblePermissionAlert == null &&
+      !_hostDialogIsAboveCall;
+
+  /// 捕获当前最上层全屏场次，供返回提交时复核缩小资格。
+  VoidCallback? _prepareFullScreenBack() {
+    final route = _callingRoute;
+    if (!_fullScreenExposed ||
+        route == null ||
+        !route.isCurrent ||
+        route.willHandlePopInternally) {
+      return null;
+    }
+    return route.prepareMinimize?.call();
+  }
+
+  /// Android 手势在开始时绑定通话和上层页面，提交只操作当时的返回目标。
+  VoidCallback? preparePredictiveBack() {
+    final permissionAlert = _visiblePermissionAlert;
+    if (_hostDialogIsAboveCall) {
+      if (!_usesCallBack && permissionAlert == null) return null;
+      // 本次手势由公共弹窗处理，暂不可缩小的通话也不能让底层路由同时接管。
+      _setHostCallHandlesBack?.call(true);
+      scheduleMicrotask(_updateHostBackAvailability);
+      // 公共弹窗结束或换成新弹窗后，旧手势不走系统的普通返回兜底。
+      return AppDialog.prepareBack() ?? () {};
+    }
+
+    // 权限提示是独立浮层，手势期间被替换时不关闭后来打开的提示。
+    if (permissionAlert != null) {
+      return () {
+        if (!_hostDialogIsAboveCall &&
+            identical(_visiblePermissionAlert, permissionAlert)) {
+          permissionAlert();
+        }
+      };
+    }
+
+    final type = _currentPageType;
+    final top = _callRoutes.top;
+    final presentation = _callOverlayEntry;
+    if (top == null || presentation == null || !_usesCallBack) {
+      return null;
+    }
+    if (top == _callingRoute && !top.willHandlePopInternally) {
+      return _prepareFullScreenBack();
+    }
+    final historyRevision =
+        top is CallFullScreenRoute ? top.localHistoryRevision : null;
+    // 固定原浮层、子路由和页内菜单，提交前再核对实际顶层。
+    return () {
+      if (identical(_callOverlayEntry, presentation) &&
+          _currentPageType == type &&
+          identical(_callRoutes.top, top) &&
+          (top is! CallFullScreenRoute ||
+              (top.willHandlePopInternally &&
+                  top.localHistoryRevision == historyRevision)) &&
+          _visiblePermissionAlert == null) {
+        unawaited(handleBack());
+      }
+    };
+  }
+
+  /// 系统返回先处理现有上层页面，仅由当前全屏页面决定是否缩小。
+  Future<bool> handleBack() async {
+    if (_hostDialogIsAboveCall) return false;
+    final permissionAlert = _visiblePermissionAlert;
+    if (permissionAlert != null) {
+      permissionAlert();
+      return true;
+    }
+    final type = _currentPageType;
+    final navigator = callNavigator;
+    if (navigator == null || !_usesCallBack) return false;
+    final route = _callingRoute;
+    if (type == CallPageType.calling && route?.isActive != true) return false;
+    // 选人、管理页、弹窗和页内历史项先按内层 Navigator 的顺序回退。
+    if (type == CallPageType.invite ||
+        route?.isCurrent == false ||
+        route?.willHandlePopInternally == true) {
+      final handled = await navigator.maybePop();
+      if (handled &&
+          type == CallPageType.invite &&
+          navigator == callNavigator &&
+          route?.isCurrent == true) {
+        _currentPageType = _pageTypeBeforeInvite;
+        _pageTypeBeforeInvite = CallPageType.none;
+        _callOverlayEntry?.markNeedsBuild();
+        _updateHostBackAvailability();
+      }
+      return handled;
+    }
+    final action = _prepareFullScreenBack();
+    if (action == null) return false;
+    action();
+    return true;
+  }
+
+  /// 当前通话可接收返回时，避免被遮挡的 Android 页面抢到预测性返回。
+  void _updateHostBackAvailability() {
+    final route = _callingRoute;
+    _setHostCallHandlesBack?.call(
+      _visiblePermissionAlert != null ||
+          _currentPageType == CallPageType.invite ||
+          (_currentPageType == CallPageType.calling &&
+              (route?.prepareMinimize?.call() != null ||
+                  (route?.isActive == true &&
+                      (route?.isCurrent == false ||
+                          route?.willHandlePopInternally == true)))),
+    );
+  }
 
   /// 只在可操作的通话页获取本人同意，到期只关闭该指令自己的弹窗。
   Future<bool> confirmGroupDeviceOpen(
@@ -380,8 +539,13 @@ class CallPageRouter {
         AppLifecycleState.detached) {
       return;
     }
-    if (replaceIncomingBanner && _currentPageType == CallPageType.banner) {
-      // 横幅由内层导航管理，换键后首帧直接使用完整通话路由。
+    // 宿主路由重建后，旧 Overlay 的提示不能作为新横幅的插入位置。
+    final firstAlert =
+        _permissionAlerts.where((item) => item.host == overlay).firstOrNull;
+    if (_currentPageType == CallPageType.banner &&
+        (replaceIncomingBanner ||
+            (pageType == CallPageType.calling && firstAlert != null))) {
+      // 系统接听可绕过应用内横幅，重建全屏浮层以免沿用权限提示下方的层级。
       _removeCallOverlay();
       _shouldAnimateRect = false;
     }
@@ -407,7 +571,12 @@ class CallPageRouter {
       _callOverlayEntry = OverlayEntry(
         builder: (_) => CallPresentationTheme(builder: _buildCallNavigator),
       );
-      overlay.insert(_callOverlayEntry!);
+      // 先处理已有权限提示，关闭后原横幅即可响应展开、接听和拒绝。
+      overlay.insert(
+        _callOverlayEntry!,
+        below: pageType == CallPageType.banner ? firstAlert?.entry : null,
+      );
+      _updateHostBackAvailability();
       return;
     }
 
@@ -424,6 +593,7 @@ class CallPageRouter {
       // 小窗口 → 全屏：立即更新页面类型并重建覆盖层，然后导航路由。
       _shouldAnimateRect = true;
       _currentPageType = targetPageType;
+      _updateHostBackAvailability();
       _callOverlayEntry?.markNeedsBuild();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _navigateToPage(targetPageType, navigatorKey);
@@ -446,6 +616,7 @@ class CallPageRouter {
       _shouldAnimateRect =
           !_isSmallWindow(previousPageType) || !_isSmallWindow(targetPageType);
       _currentPageType = targetPageType;
+      _updateHostBackAvailability();
       _callOverlayEntry?.markNeedsBuild();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _navigateToPage(targetPageType, navigatorKey);
@@ -468,6 +639,7 @@ class CallPageRouter {
         _currentPageType = _pageTypeBeforeInvite;
         _pageTypeBeforeInvite = CallPageType.none;
         _callOverlayEntry?.markNeedsBuild();
+        _updateHostBackAvailability();
         return;
       }
     }
@@ -477,10 +649,19 @@ class CallPageRouter {
 
   void _removeCallOverlay() {
     _cancelDeviceOpen?.call();
+    final presentation = _callOverlayEntry;
+    if (presentation != null) {
+      for (final alert in _permissionAlerts.toList()) {
+        if (identical(alert.coveredCall, presentation)) alert.dismiss();
+      }
+    }
     _callOverlayEntry?.remove();
     _callOverlayEntry = null;
     _callNavigatorKey = GlobalKey<NavigatorState>();
+    _callRoutes = _CallTopRouteObserver(_updateHostBackAvailability);
     _currentPageType = CallPageType.none;
+    _callingRoute = null;
+    _updateHostBackAvailability();
   }
 
   /// 帧末切页只操作发起切换的原浮层，避免旧场次的动画跳转覆盖新来电。
@@ -523,18 +704,29 @@ class CallPageRouter {
   }
 
   /// 在通话主题内建立导航和小窗外壳，子路由及内嵌弹窗均继承同一配色。
-  Widget _buildCallNavigator(BuildContext _) {
+  Widget _buildCallNavigator(BuildContext context) {
+    final theme = Theme.of(context);
     return _CallOverlayLayout(
       rectGetter: _getPageRect,
       borderRadiusGetter: _getPageBorderRadius,
       isAnimatingGetter: () => _shouldAnimateRect,
       showCompactSurface: _showsCompactCard,
-      child: Navigator(
-        key: _callNavigatorKey,
-        initialRoute: _getRouteName(_currentPageType),
-        onGenerateRoute: (settings) {
-          return _buildRoute(settings);
-        },
+      child: Theme(
+        // 安卓子页保留普通转场，同一次系统手势由通话路由统一提交。
+        data: theme.copyWith(
+          pageTransitionsTheme: PageTransitionsTheme(
+            builders: {
+              ...theme.pageTransitionsTheme.builders,
+              TargetPlatform.android: const FadeForwardsPageTransitionsBuilder(),
+            },
+          ),
+        ),
+        child: Navigator(
+          key: _callNavigatorKey,
+          initialRoute: _getRouteName(_currentPageType),
+          observers: [_callRoutes],
+          onGenerateRoute: _buildRoute,
+        ),
       ),
     );
   }
@@ -604,11 +796,17 @@ class CallPageRouter {
 
     switch (settings.name) {
       case '/calling':
-        page = CallMainWidget(
-          callPageType: CallPageType.calling,
-          callbacks: _buildCallPageCallbacks(),
+        final callbacks = _buildCallPageCallbacks();
+        return _callingRoute = CallFullScreenRoute(
+          settings: settings,
+          isExposed: () => _fullScreenExposed,
+          onLocalHistoryChanged: _updateHostBackAvailability,
+          builder: (_) => CallMainWidget(
+            callPageType: CallPageType.calling,
+            callbacks: callbacks,
+            onBackAvailabilityChanged: _updateHostBackAvailability,
+          ),
         );
-        break;
       case '/floating':
         page = CallMainWidget(
           callPageType: CallPageType.floating,
@@ -654,8 +852,7 @@ class CallPageRouter {
         page = const SizedBox.shrink();
     }
 
-    final bool noAnimation =
-        settings.name == '/calling' || settings.name == '/pip';
+    final bool noAnimation = settings.name == '/pip';
 
     final bool isFloating = settings.name == '/floating';
 
@@ -718,9 +915,23 @@ class CallPageRouter {
   Future<void> showMediaPermissionAlert(PermissionType type) async {
     final overlay = _navigatorGetter()?.overlay;
     if (overlay == null || !overlay.mounted) return;
+    final presentation = _callOverlayEntry;
     final camera = type == PermissionType.camera;
     final goSettings = await _showPermissionAlert(overlay, camera: camera);
-    if (goSettings && !await Permission.openAppSettings() && overlay.mounted) {
+    if (!goSettings || !overlay.mounted) return;
+
+    // 呼叫前的提示属于宿主页；通话中弹出的提示仍须核对原场次的浮层。
+    if (presentation == null
+        ? !_hostPermissionExposed
+        : !identical(presentation, _callOverlayEntry)) {
+      return;
+    }
+
+    // 以点击时的浮层为准，设置跳转失败后不向新通话补弹指引。
+    final current = _callOverlayEntry;
+    if (!await Permission.openAppSettings() &&
+        overlay.mounted &&
+        identical(current, _callOverlayEntry)) {
       await _showPermissionAlert(overlay, camera: camera, settingsFailed: true);
     }
   }
@@ -728,16 +939,7 @@ class CallPageRouter {
   /// 使用公共基础弹窗保留权限类型及设置失败的独立文案，关闭后释放 OverlayEntry。
   Future<bool> _showPermissionAlert(OverlayState overlay,
       {required bool camera, bool settingsFailed = false}) {
-    final completer = Completer<bool>();
-    late OverlayEntry entry;
-    void finish(bool result) {
-      entry.remove();
-      entry.dispose();
-      if (!completer.isCompleted) completer.complete(result);
-    }
-
-    // 权限提示单独插入宿主浮层，需在同样的通话主题下读取颜色。
-    Widget buildAlert(BuildContext context) {
+    Widget buildAlert(BuildContext context, ValueChanged<bool> finish) {
       if (!settingsFailed) {
         return Material(
           color: context.appColors.scrim.withValues(alpha: .7),
@@ -772,11 +974,69 @@ class CallPageRouter {
       );
     }
 
+    final navigator = _usesCallBack ? callNavigator : null;
+    if (navigator != null) {
+      // 全屏和选人页共用弹窗路由，通话换场销毁导航栈时按取消结束。
+      late final DialogRoute<bool> route;
+      route = DialogRoute<bool>(
+        context: navigator.context,
+        barrierDismissible: false,
+        barrierColor: Colors.transparent,
+        useSafeArea: false,
+        builder: (context) => buildAlert(context, (result) {
+          if (route.isCurrent) navigator.pop(result);
+        }),
+      );
+      return Future.any<bool?>([navigator.push(route), route.completed])
+          .then((result) => result ?? false);
+    }
+
+    // 呼叫前及小窗仍在宿主上展示整屏提示，记录插入时实际覆盖的通话层。
+    final completer = Completer<bool>();
+    late final OverlayEntry entry;
+    final coveredCall = _callOverlayEntry;
+    late final VoidCallback dismiss;
+    void finish(bool result) {
+      if (completer.isCompleted) return;
+      _permissionAlerts.removeWhere((alert) => identical(alert.dismiss, dismiss));
+      entry.remove();
+      entry.dispose();
+      completer.complete(result);
+      _updateHostBackAvailability();
+    }
+
+    dismiss = () => finish(false);
+    // 遮罩阻止触摸，读屏也应只允许操作当前提示。
     entry = OverlayEntry(
-      builder: (_) => CallPresentationTheme(builder: buildAlert),
+      builder: (_) => BlockSemantics(
+        child: CallPresentationTheme(
+          builder: (context) => buildAlert(context, finish),
+        ),
+      ),
     );
     overlay.insert(entry);
+    _permissionAlerts.add(
+      (host: overlay, entry: entry, coveredCall: coveredCall, dismiss: dismiss),
+    );
+    _updateHostBackAvailability();
     return completer.future;
+  }
+}
+
+/// 记录单个通话导航栈的顶层路由，浮层拆除后停止参与下一场返回。
+final class _CallTopRouteObserver extends NavigatorObserver {
+  _CallTopRouteObserver(this._onTopChanged);
+
+  /// 顶层子页变化时，更新宿主页的预测性返回资格。
+  final VoidCallback _onTopChanged;
+
+  /// 预测性返回开始和提交时均使用实际顶层路由实例。
+  Route<dynamic>? top;
+
+  @override
+  void didChangeTop(Route<dynamic> topRoute, Route<dynamic>? previousTopRoute) {
+    top = topRoute;
+    _onTopChanged();
   }
 }
 

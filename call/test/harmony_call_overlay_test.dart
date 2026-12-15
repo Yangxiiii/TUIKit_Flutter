@@ -28,7 +28,119 @@ class _TestTimManager extends V2TIMManager {
   }) async => V2TimCallback(code: 0, desc: '');
 }
 
+/// 在宿主 Router 实际挂载后处理返回，记录通话让出的系统事件。
+class _HarmonyTestRouter extends RouterDelegate<Object> with ChangeNotifier {
+  _HarmonyTestRouter(this.page);
+
+  /// 保留底层聊天及滚动状态，避免返回测试重建页面。
+  final Widget page;
+
+  /// 只有通话和公共弹窗都未处理时才增加。
+  int backs = 0;
+
+  @override
+  Widget build(BuildContext context) => Navigator(
+    pages: [MaterialPage<void>(child: page)],
+    onDidRemovePage: (_) {},
+  );
+
+  @override
+  Future<bool> popRoute() async {
+    backs++;
+    return true;
+  }
+
+  @override
+  Future<void> setNewRoutePath(Object configuration) async {}
+}
+
 void main() {
+  testWidgets('鸿蒙宿主只在全屏通话处理返回并保留底层滚动位置', (tester) async {
+    const channel = MethodChannel('tencent_calls_uikit/harmony_presentation');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final scroll = ScrollController(initialScrollOffset: 180);
+    addTearDown(scroll.dispose);
+    Map<String, Object?>? snapshot;
+    messenger.setMockMethodCallHandler(channel, (_) async => snapshot);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    final router = _HarmonyTestRouter(
+      Scaffold(
+        body: ListView(
+          controller: scroll,
+          children: const [SizedBox(height: 1200, child: Text('原聊天页'))],
+        ),
+      ),
+    );
+    addTearDown(router.dispose);
+    final wrapDialog = AppDialog.init();
+    await tester.pumpWidget(
+      MaterialApp.router(
+        routerDelegate: router,
+        backButtonDispatcher: RootBackButtonDispatcher(),
+        builder: (context, child) =>
+            wrapDialog(context, HarmonyCallOverlay(child: child!)),
+      ),
+    );
+    await tester.pump();
+    final originalOffset = scroll.offset;
+    snapshot = {
+      'id': 'same-call',
+      'accepted': true,
+      'duration': 27,
+      'self': {'id': 'self', 'name': '本人', 'avatar': ''},
+      'peer': {'id': 'peer', 'name': '对端', 'avatar': ''},
+    };
+    Future<void> nativeChanged(bool active) async {
+      await messenger.handlePlatformMessage(
+        channel.name,
+        const StandardMethodCodec().encodeMethodCall(
+          MethodCall('harmonyPresentationChanged', active),
+        ),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await nativeChanged(true);
+    final minimize = find.bySemanticsIdentifier('call.minimize');
+    final restore = find.bySemanticsIdentifier('call.restore');
+    expect(minimize, findsOneWidget);
+    unawaited(AppDialog.showAlert(
+      title: '公共弹窗优先返回',
+      cancelText: '取消',
+      confirmText: '确定',
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('公共弹窗优先返回').hitTestable(), findsOneWidget);
+    expect(await tester.binding.handlePopRoute(), isTrue);
+    await tester.pumpAndSettle();
+    expect(find.text('公共弹窗优先返回'), findsNothing);
+    expect(minimize, findsOneWidget);
+
+    expect(await tester.binding.handlePopRoute(), isTrue);
+    await tester.pumpAndSettle();
+    expect(restore, findsOneWidget);
+    expect(scroll.offset, originalOffset);
+    expect(find.text('00:27'), findsOneWidget);
+    expect(router.backs, 0);
+    expect(await tester.binding.handlePopRoute(), isTrue);
+    expect(router.backs, 1);
+
+    await tester.tap(find.text('00:27'));
+    await tester.pumpAndSettle();
+    expect(minimize, findsOneWidget);
+    expect(find.text('00:27'), findsOneWidget);
+    snapshot = null;
+    await nativeChanged(false);
+    expect(restore, findsNothing);
+    expect(minimize, findsNothing);
+    expect(await tester.binding.handlePopRoute(), isTrue);
+    expect(router.backs, 2);
+    expect(scroll.offset, originalOffset);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('鸿蒙群通话复用选人和管理路由，接听前隐藏被叫入口', (tester) async {
     await AppServiceLocator.registerOrReplace(ActionGuard());
     final sdk = TencentImSDKPlugin.v2TIMManager;

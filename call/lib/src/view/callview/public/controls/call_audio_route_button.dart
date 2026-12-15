@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import '../../../../common/platform/call_audio_output.dart';
 import '../../../../manager/call_manager.dart';
+import '../../../../manager/call_full_screen_route.dart';
 import 'call_audio_output_menu.dart';
 
 /// 鸿蒙浮层定位输出菜单，按钮把菜单和短按的选择交给同一条切换流程。
@@ -57,6 +58,9 @@ class CallAudioRouteButton extends StatefulWidget {
 class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
   /// 使用 Flutter 的浮层生命周期，通话页收起或关闭时自动移除菜单。
   final _menu = OverlayPortalController();
+
+  /// 全屏返回先关闭音频菜单，下一次返回才允许缩小通话。
+  LocalHistoryEntry? _menuHistory;
 
   /// 系统当前的设备结果，同时驱动扬声器状态和菜单选中项。
   CallAudioOutput? _output;
@@ -115,6 +119,9 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
 
   @override
   void dispose() {
+    final history = _menuHistory;
+    _menuHistory = null;
+    history?.remove();
     unawaited(_routes?.cancel());
     super.dispose();
   }
@@ -212,8 +219,32 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
     final overlay = Overlay.of(context);
     _anchor = _buttonRect(ancestor: overlay.context.findRenderObject());
     _showExternalDevices = false;
+    final route = ModalRoute.of(context);
+    if (route is CallFullScreenRoute && _menuHistory == null) {
+      late final LocalHistoryEntry history;
+      history = LocalHistoryEntry(
+        impliesAppBarDismissal: false,
+        onRemove: () {
+          if (_menuHistory != history) return;
+          _menuHistory = null;
+          _menu.hide();
+        },
+      );
+      route.addLocalHistoryEntry(history);
+      _menuHistory = history;
+    }
     _menu.show();
     unawaited(_refresh());
+  }
+
+  /// 关闭浮层时一并移除返回历史，避免下一次返回命中已经关闭的菜单。
+  void _hideMenu() {
+    final history = _menuHistory;
+    if (history == null) {
+      _menu.hide();
+    } else {
+      history.remove();
+    }
   }
 
   /// 连点只替换尚未发送的目标，已交给系统的选择完成后再提交最后一次选择。
@@ -327,7 +358,7 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
       case 'back':
         setState(() => _showExternalDevices = action == 'selectExternalAudio');
       default:
-        _menu.hide();
+        _hideMenu();
         _selectMenuOutput(action);
     }
   }
@@ -362,7 +393,7 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
               ? _buildSystemPicker(context)
               : null,
           onSelect: _onMenuSelection,
-          onDismiss: _menu.hide,
+          onDismiss: _hideMenu,
         );
       },
       child: widget.buildSpeaker(

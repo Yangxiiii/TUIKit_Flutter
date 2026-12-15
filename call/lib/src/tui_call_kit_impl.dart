@@ -732,6 +732,8 @@ class TUICallKitImpl implements TUICallKit {
     fcmDataSyncHandler = FcmDataSyncHandler();
     pageRouter = CallPageRouter(
       navigatorGetter: () => Bootloader.instance.navigator,
+      setHostCallHandlesBack: (handlesBack) =>
+          Bootloader.instance.setCallHandlesBack(handlesBack),
     );
     _groupControlLifecycle = GroupControlLifecycle(
       confirmDeviceOpen: pageRouter.confirmGroupDeviceOpen,

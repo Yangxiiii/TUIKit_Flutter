@@ -6,7 +6,7 @@ import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:file/memory.dart';
 import 'package:flutter/foundation.dart'
-    show debugDefaultTargetPlatformOverride;
+    show debugDefaultTargetPlatformOverride, defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -29,6 +29,7 @@ import 'package:tencent_calls_uikit/src/view/callview/public/controls/call_audio
 import 'package:tencent_calls_uikit/src/view/callview/public/float/call_compact_widget.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_dots.dart';
 import 'package:tencent_calls_uikit/src/view/component/incoming_banner/incoming_banner_widget.dart';
+import 'package:tuikit_atomic_x/permission/permission.dart';
 
 import 'support/call_fakes.dart';
 
@@ -449,6 +450,456 @@ void main() {
     }
   });
 
+  testWidgets('安卓视频尚不可缩小时，预测性返回只关闭音频菜单', (tester) async {
+    final (router, host, hostPage) = await _mountBackHost(tester);
+    await _showBackTestCall(tester, router, '', CallMediaType.video);
+    final minimize = find.bySemanticsIdentifier('call.minimize');
+    final calling = ModalRoute.of(tester.element(minimize))!;
+    expect(hostPage.popDisposition, RoutePopDisposition.pop);
+
+    // 主叫视频还没有 SDK 场次 ID，音频菜单仍须先于底层页面处理返回。
+    await tester.longPress(find.bySemanticsIdentifier('call.speaker'));
+    await tester.pumpAndSettle();
+    expect(calling.willHandlePopInternally, isTrue);
+    expect(hostPage.popDisposition, RoutePopDisposition.doNotPop);
+
+    expect(await _sendPredictiveBack(tester, 'startBackGesture'), isTrue);
+    await _sendPredictiveBack(tester, 'cancelBackGesture');
+    await tester.pumpAndSettle();
+    expect(calling.willHandlePopInternally, isTrue);
+
+    expect(await _sendPredictiveBack(tester, 'startBackGesture'), isTrue);
+    await _sendPredictiveBack(tester, 'commitBackGesture');
+    await tester.pumpAndSettle();
+    expect(calling.willHandlePopInternally, isFalse);
+    expect(router.getCurrentPageRoute(), CallPageType.calling);
+    expect(host.canPop(), isTrue);
+    expect(find.text('原聊天页'), findsOneWidget);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('安卓旧场次弹窗上的预测性返回不会缩小新通话', (tester) async {
+    final (router, _, _) = await _mountBackHost(tester);
+    await _showBackTestCall(tester, router, 'old-audio', CallMediaType.audio);
+    final navigator = router.callNavigator!;
+    unawaited(navigator.push(DialogRoute<void>(
+      context: navigator.context,
+      builder: (_) => const AlertDialog(content: Text('旧通话确认')),
+    )));
+    await tester.pumpAndSettle();
+    expect(find.text('旧通话确认'), findsOneWidget);
+
+    // 通话结束后才收到旧手势的提交，系统回调必须继续归属旧弹窗。
+    expect(await _sendPredictiveBack(tester, 'startBackGesture'), isTrue);
+    router.closeAllPage();
+    await _showBackTestCall(tester, router, 'new-audio', CallMediaType.audio);
+    await _sendPredictiveBack(tester, 'commitBackGesture');
+    await tester.pumpAndSettle();
+    expect(router.getCurrentPageRoute(), CallPageType.calling);
+    expect(find.bySemanticsIdentifier('call.minimize'), findsOneWidget);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('被通话遮住的宿主弹窗不抢走全屏返回', (tester) async {
+    final (router, host, _) = await _mountBackHost(tester);
+    const dialogAction = Key('hostDialogAction');
+    final hiddenDialog = DialogRoute<void>(
+      context: host.context,
+      builder: (_) => AlertDialog(
+        actions: [
+          TextButton(
+            key: dialogAction,
+            onPressed: () {},
+            child: const Text('底层弹窗'),
+          ),
+        ],
+      ),
+    );
+    unawaited(host.push(hiddenDialog));
+    await tester.pumpAndSettle();
+    expect(find.byKey(dialogAction).hitTestable(), findsOneWidget);
+
+    // 通话全屏盖住已经打开的宿主弹窗，返回让它随原业务页重新露出。
+    await _showBackTestCall(tester, router, 'cover-dialog', CallMediaType.audio);
+    expect(find.byKey(dialogAction).hitTestable(), findsNothing);
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      await tester.dragFrom(const Offset(5, 250), const Offset(650, 0));
+    } else {
+      expect(await _sendPredictiveBack(tester, 'startBackGesture'), isTrue);
+      await _sendPredictiveBack(tester, 'commitBackGesture');
+    }
+    await tester.pumpAndSettle();
+    expect(router.getCurrentPageRoute(), CallPageType.floating);
+    expect(hiddenDialog.isActive, isTrue);
+    expect(find.byKey(dialogAction).hitTestable(), findsOneWidget);
+  }, variant: TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}));
+
+  testWidgets('媒体权限提示先于来电横幅处理点击和返回', (tester) async {
+    final (router, _, chat) = await _mountBackHost(tester);
+    await _receiveCallOverPermission(tester, router);
+    final prompt = find.bySemanticsIdentifier('call.permission.cancel');
+    // 权限提示会屏蔽下层读屏节点，直接从组件树取得三个按钮的真实位置。
+    final actions = ['open', 'accept', 'reject'].map(
+      (action) => find.byWidgetPredicate(
+        (widget) => widget is Semantics &&
+            widget.properties.identifier == 'call.banner.$action',
+      ),
+    );
+
+    // 横幅仍显示，但遮罩下方的三个入口都不能接收点击。
+    expect(find.byType(IncomingBannerContent), findsOneWidget);
+    expect(prompt.hitTestable(), findsOneWidget);
+    for (final action in actions) {
+      expect(action.hitTestable(), findsNothing);
+      await tester.tapAt(tester.getCenter(action));
+      await tester.pumpAndSettle();
+      expect(router.getCurrentPageRoute(), CallPageType.banner);
+      expect(prompt.hitTestable(), findsOneWidget);
+    }
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      expect(await _sendPredictiveBack(tester, 'startBackGesture'), isTrue);
+      await _sendPredictiveBack(tester, 'cancelBackGesture');
+      await tester.pumpAndSettle();
+      expect(prompt.hitTestable(), findsOneWidget);
+      expect(await _sendPredictiveBack(tester, 'startBackGesture'), isTrue);
+      await _sendPredictiveBack(tester, 'commitBackGesture');
+    } else {
+      expect(await tester.binding.handlePopRoute(), isTrue);
+    }
+    await tester.pumpAndSettle();
+
+    // 只关闭权限提示，保留同一个来电和原聊天路由。
+    expect(prompt, findsNothing);
+    expect(chat.isCurrent, isTrue);
+    expect(router.getCurrentPageRoute(), CallPageType.banner);
+    for (final action in actions) {
+      expect(action.hitTestable(), findsOneWidget);
+    }
+    await tester.tap(actions.first);
+    await tester.pumpAndSettle();
+    expect(router.getCurrentPageRoute(), CallPageType.calling);
+  }, variant: TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}));
+
+  testWidgets('来电横幅出现后原权限提示仍可打开设置', (tester) async {
+    final (router, _, chat) = await _mountBackHost(tester);
+    var opens = 0;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('atomic_x/permission'),
+      (method) async {
+        if (method.method != 'openAppSettings') return 'granted';
+        opens++;
+        return true;
+      },
+    );
+    await _receiveCallOverPermission(tester, router);
+    await tester.tap(find.bySemanticsIdentifier('call.permission.confirm'));
+    await tester.pumpAndSettle();
+    expect(opens, 1);
+    expect(find.bySemanticsIdentifier('call.permission.confirm'), findsNothing);
+    expect(
+      find.bySemanticsIdentifier('call.banner.open').hitTestable(),
+      findsOneWidget,
+    );
+    expect(chat.isCurrent, isTrue);
+  }, variant: TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}));
+
+  testWidgets('来电结束只移除横幅，原媒体权限提示仍可取消', (tester) async {
+    final (router, _, chat) = await _mountBackHost(tester);
+    await _receiveCallOverPermission(tester, router);
+    router.closeAllPage();
+    await tester.pumpAndSettle();
+    expect(find.byType(IncomingBannerContent), findsNothing);
+    final cancel = find.bySemanticsIdentifier('call.permission.cancel');
+    expect(cancel.hitTestable(), findsOneWidget);
+    await tester.tap(cancel);
+    await tester.pumpAndSettle();
+    expect(cancel, findsNothing);
+    expect(chat.isCurrent, isTrue);
+  }, variant: TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}));
+
+  testWidgets('iOS 系统接听不受应用内权限提示遮挡', (tester) async {
+    final (router, _, chat) = await _mountBackHost(tester);
+    await _receiveCallOverPermission(tester, router);
+
+    // 系统接听直接更新 SDK 状态，不经过被遮挡的横幅按钮。
+    final self =
+        CallStore.shared.state.selfInfo as ValueNotifier<CallParticipantInfo>;
+    self.value = _Participant('self', status: CallParticipantStatus.accept);
+    await tester.pumpAndSettle();
+    expect(router.getCurrentPageRoute(), CallPageType.calling);
+    final minimize = find.bySemanticsIdentifier('call.minimize');
+    expect(minimize.hitTestable(), findsOneWidget);
+    final cancel = find.bySemanticsIdentifier('call.permission.cancel');
+    expect(cancel.hitTestable(), findsNothing);
+    await tester.tap(minimize);
+    await tester.pumpAndSettle();
+    expect(cancel.hitTestable(), findsOneWidget);
+    await tester.tap(cancel);
+    await tester.pumpAndSettle();
+    expect(router.getCurrentPageRoute(), CallPageType.floating);
+    expect(chat.isCurrent, isTrue);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('被全屏盖住的媒体权限提示保留在原业务页', (tester) async {
+    final (router, _, _) = await _mountBackHost(tester);
+    var dismissed = false;
+    unawaited(
+      router.showMediaPermissionAlert(PermissionType.camera).then((_) {
+        dismissed = true;
+      }),
+    );
+    await tester.pumpAndSettle();
+    final permission = find.bySemanticsIdentifier('call.permission.cancel');
+    expect(permission.hitTestable(), findsOneWidget);
+    await _showBackTestCall(tester, router, 'call-over-permission', CallMediaType.audio);
+    expect(permission.hitTestable(), findsNothing);
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      await tester.dragFrom(const Offset(5, 250), const Offset(650, 0));
+    } else {
+      expect(await _sendPredictiveBack(tester, 'startBackGesture'), isTrue);
+      await _sendPredictiveBack(tester, 'commitBackGesture');
+    }
+    await tester.pumpAndSettle();
+    expect(router.getCurrentPageRoute(), CallPageType.floating);
+    expect(dismissed, isFalse);
+
+    // 缩小后宿主权限提示重新露出，下一次返回只关闭该提示并保留小窗。
+    expect(permission.hitTestable(), findsOneWidget);
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      expect(await _sendPredictiveBack(tester, 'startBackGesture'), isTrue);
+      await _sendPredictiveBack(tester, 'commitBackGesture');
+    } else {
+      expect(await tester.binding.handlePopRoute(), isTrue);
+    }
+    await tester.pumpAndSettle();
+    expect(dismissed, isTrue);
+    expect(router.getCurrentPageRoute(), CallPageType.floating);
+  }, variant: TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}));
+
+  for (final useAppDialog in [true, false]) {
+    testWidgets(
+      '安卓选人页上方的${useAppDialog ? '公共弹窗' : '媒体权限提示'}单独返回',
+      (tester) async {
+        final (router, _, _) = await _mountBackHost(tester, dialogs: useAppDialog);
+        await _showBackTestCall(tester, router, 'call-with-picker', CallMediaType.audio);
+        final picker = MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('通话选人页')),
+        );
+        unawaited(router.callNavigator!.push(picker));
+        await tester.pumpAndSettle();
+        final Finder prompt;
+        if (useAppDialog) {
+          unawaited(AppDialog.showAlert(
+            title: '选人上方的公共弹窗',
+            cancelText: '取消',
+            confirmText: '确定',
+          ));
+          prompt = find.text('选人上方的公共弹窗');
+        } else {
+          unawaited(router.showMediaPermissionAlert(PermissionType.camera));
+          prompt = find.bySemanticsIdentifier('call.permission.cancel');
+        }
+        await tester.pumpAndSettle();
+        expect(prompt.hitTestable(), findsOneWidget);
+
+        expect(await _sendPredictiveBack(tester, 'startBackGesture'), isTrue);
+        await _sendPredictiveBack(tester, 'cancelBackGesture');
+        await tester.pumpAndSettle();
+        expect(prompt.hitTestable(), findsOneWidget);
+        expect(picker.isActive, isTrue);
+
+        expect(await _sendPredictiveBack(tester, 'startBackGesture'), isTrue);
+        await _sendPredictiveBack(tester, 'commitBackGesture');
+        await tester.pumpAndSettle();
+        expect(prompt, findsNothing);
+        expect(picker.isCurrent, isTrue);
+
+        // 单独返回选人页时才露出全屏通话，底层聊天无需退出。
+        expect(await _sendPredictiveBack(tester, 'startBackGesture'), isTrue);
+        await _sendPredictiveBack(tester, 'commitBackGesture');
+        await tester.pumpAndSettle();
+        expect(picker.isActive, isFalse);
+        expect(router.getCurrentPageRoute(), CallPageType.calling);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+  }
+
+  testWidgets('安卓公共弹窗消失后的旧手势不缩小通话或关闭新弹窗', (tester) async {
+    final (router, _, _) = await _mountBackHost(tester, dialogs: true);
+    await _showBackTestCall(tester, router, 'call-during-global-dialog', CallMediaType.audio);
+    for (final replaceDialog in [false, true]) {
+      unawaited(AppDialog.showAlert(
+        title: '手势起始弹窗',
+        cancelText: '取消',
+        confirmText: '确定',
+      ));
+      await tester.pumpAndSettle();
+      expect(await _sendPredictiveBack(tester, 'startBackGesture'), isTrue);
+      unawaited(AppDialog.dismiss());
+      await tester.pumpAndSettle();
+      if (replaceDialog) {
+        unawaited(AppDialog.showAlert(
+          title: '后来打开的弹窗',
+          cancelText: '取消',
+          confirmText: '确定',
+        ));
+        await tester.pumpAndSettle();
+      }
+      await _sendPredictiveBack(tester, 'commitBackGesture');
+      await tester.pumpAndSettle();
+      expect(router.getCurrentPageRoute(), CallPageType.calling);
+      if (replaceDialog) {
+        expect(find.text('后来打开的弹窗').hitTestable(), findsOneWidget);
+        unawaited(AppDialog.dismiss());
+        await tester.pumpAndSettle();
+      }
+    }
+
+    // 视频尚未获得场次 ID 时，底层聊天也不得与公共弹窗同时返回。
+    router.closeAllPage();
+    await _showBackTestCall(tester, router, '', CallMediaType.video);
+    unawaited(AppDialog.showAlert(
+      title: '暂不可缩小时的公共弹窗',
+      cancelText: '取消',
+      confirmText: '确定',
+    ));
+    await tester.pumpAndSettle();
+    expect(await _sendPredictiveBack(tester, 'startBackGesture'), isTrue);
+    await _sendPredictiveBack(tester, 'commitBackGesture');
+    await tester.pumpAndSettle();
+    expect(find.text('暂不可缩小时的公共弹窗'), findsNothing);
+    expect(find.text('原聊天页', skipOffstage: false), findsOneWidget);
+    expect(router.getCurrentPageRoute(), CallPageType.calling);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('安卓音频菜单重开后保留新菜单', (tester) async {
+    final (router, _, _) = await _mountBackHost(tester);
+    await _showBackTestCall(tester, router, 'call-with-reopened-menu', CallMediaType.audio);
+    final speaker = find.bySemanticsIdentifier('call.speaker');
+    final menu = find.bySemanticsIdentifier('call.audio.output.speaker');
+    await tester.longPress(speaker);
+    await tester.pumpAndSettle();
+    expect(menu.hitTestable(), findsOneWidget);
+    expect(await _sendPredictiveBack(tester, 'startBackGesture'), isTrue);
+    await tester.tapAt(const Offset(300, 150));
+    await tester.pumpAndSettle();
+    expect(menu, findsNothing);
+    await tester.longPress(speaker);
+    await tester.pumpAndSettle();
+    await _sendPredictiveBack(tester, 'commitBackGesture');
+    await tester.pumpAndSettle();
+    expect(menu.hitTestable(), findsOneWidget);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('安卓拒绝悬浮权限保留全屏，换场后忽略旧授权结果', (tester) async {
+    TUICallEngine.instance = _Engine();
+    await AppServiceLocator.registerOrReplace(ActionGuard());
+    // 前面的来电用例可能留下群快照，这里使用单聊状态验证权限。
+    GlobalState.instance.clearGroupCall();
+    final kit = TUICallKitImpl.instance;
+    final state = CallStore.shared.state;
+    final active = state.activeCall as ValueNotifier<CallInfo>;
+    final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+    final originalCall = active.value;
+    final originalSelf = self.value;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const permissions = MethodChannel('atomic_x/permission');
+    Completer<Map<String, String>>? pendingRequest;
+    var requests = 0;
+    var overlayGranted = false;
+    var deniedStatus = 'denied';
+    messenger.setMockMethodCallHandler(permissions, (method) async {
+      if (method.method == 'checkPermissionStatus') {
+        final permission = (method.arguments as Map)['permission'];
+        return permission != 'systemAlertWindow' || overlayGranted
+            ? 'granted'
+            : 'denied';
+      }
+      final requested = (method.arguments as Map)['permissions'] as List;
+      if (requested.contains('systemAlertWindow')) {
+        requests++;
+        return pendingRequest?.future ?? {'systemAlertWindow': deniedStatus};
+      }
+      return {for (final item in requested) item: 'granted'};
+    });
+    await kit.enableFloatWindow(true);
+    addTearDown(() {
+      kit.pageRouter.closeAllPage();
+      kit.enableFloatWindow(false);
+      active.value = originalCall;
+      self.value = originalSelf;
+      messenger.setMockMethodCallHandler(permissions, null);
+    });
+    await tester.pumpWidget(MaterialApp(
+      navigatorObservers: [Bootloader.instance],
+      home: const Scaffold(body: Text('原聊天页')),
+    ));
+
+    // SDK 在旧权限回执之前结束原通话，并马上展示新通话。
+    Future<void> show(String id) async {
+      active.value = FakeCallInfo(
+        callId: id,
+        mediaType: CallMediaType.audio,
+        inviteeIds: ['peer'],
+      );
+      self.value = FakeParticipant('self');
+      kit.pageRouter.showCallingPage();
+      await tester.pumpAndSettle();
+    }
+
+    await show('call-before-permission');
+    expect(await AppLifecycle.instance.didPopRoute(), isTrue);
+    await tester.pumpAndSettle();
+    expect(requests, 1);
+    expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.calling);
+    expect(find.bySemanticsIdentifier('call.restore'), findsNothing);
+
+    pendingRequest = Completer<Map<String, String>>();
+    expect(await AppLifecycle.instance.didPopRoute(), isTrue);
+    await tester.pump();
+    expect(requests, 2);
+    kit.pageRouter.closeAllPage();
+    await show('call-after-permission');
+    pendingRequest.complete({'systemAlertWindow': 'granted'});
+    await tester.pumpAndSettle();
+    expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.calling);
+    expect(find.bySemanticsIdentifier('call.restore'), findsNothing);
+
+    overlayGranted = true;
+    expect(await AppLifecycle.instance.didPopRoute(), isTrue);
+    await tester.pumpAndSettle();
+    expect(requests, 2);
+    expect(find.bySemanticsIdentifier('call.restore'), findsOneWidget);
+    expect(find.text('原聊天页'), findsOneWidget);
+    expect(active.value.callId, 'call-after-permission');
+
+    // 系统要求手动开启时，指引在通话上方并能单独返回。
+    await tester.tap(find.bySemanticsIdentifier('call.restore'));
+    await tester.pumpAndSettle();
+    overlayGranted = false;
+    pendingRequest = null;
+    deniedStatus = 'permanentlyDenied';
+    expect(await AppLifecycle.instance.didPopRoute(), isTrue);
+    await tester.pumpAndSettle();
+    final permissionPrompt = find.bySemanticsIdentifier('app.permission.cancel');
+    expect(permissionPrompt.hitTestable(), findsOneWidget);
+    expect(await AppLifecycle.instance.didPopRoute(), isTrue);
+    await tester.pumpAndSettle();
+    expect(permissionPrompt, findsNothing);
+    expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.calling);
+
+    // 系统指引等待操作时换场，销毁旧导航栈后新场仍能独立缩小。
+    expect(await AppLifecycle.instance.didPopRoute(), isTrue);
+    await tester.pumpAndSettle();
+    expect(permissionPrompt.hitTestable(), findsOneWidget);
+    kit.pageRouter.closeAllPage();
+    overlayGranted = true;
+    await show('call-after-permission-prompt');
+    expect(permissionPrompt, findsNothing);
+    expect(await AppLifecycle.instance.didPopRoute(), isTrue);
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsIdentifier('call.restore'), findsOneWidget);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
   testWidgets('超时结果可缩小和恢复，新来电替换旧结果小窗', (tester) async {
     TUICallEngine.instance = _Engine();
     await AppServiceLocator.registerOrReplace(ActionGuard());
@@ -473,6 +924,12 @@ void main() {
       navigatorObservers: [Bootloader.instance],
       home: const Scaffold(body: Text('首页')),
     ));
+    final host = Bootloader.instance.navigator!;
+    final hostPage = MaterialPageRoute<void>(
+      builder: (_) => const Scaffold(body: Text('原聊天页')),
+    );
+    unawaited(host.push(hostPage));
+    await tester.pumpAndSettle();
     final session = state.groupCallSession;
     session.begin(
       callId: 'ended',
@@ -529,8 +986,42 @@ void main() {
     expect(find.text('呼叫超时，无人接听'), findsOneWidget);
     expect(invite, findsOneWidget);
 
-    await tester.tap(minimize);
+    // 当前通话的弹窗先返回，全屏仍沿用同一个结果场次。
+    final navigator = kit.pageRouter.callNavigator!;
+    unawaited(showDialog<void>(
+      context: navigator.context,
+      useRootNavigator: false,
+      builder: (_) => const AlertDialog(content: Text('通话弹窗')),
+    ));
     await tester.pumpAndSettle();
+    expect(await AppLifecycle.instance.didPopRoute(), isTrue);
+    await tester.pumpAndSettle();
+    expect(find.text('通话弹窗'), findsNothing);
+    expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.calling);
+
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      await tester.dragFrom(const Offset(5, 250), const Offset(650, 0));
+    } else {
+      // 系统预测性返回取消时保留全屏，再提交时只缩小通话。
+      final back = PredictiveBackEvent.fromMap({
+        'touchOffset': [5.0, 250.0],
+        'progress': 0.0,
+        'swipeEdge': 0,
+      });
+      final lifecycle = AppLifecycle.instance;
+      expect(host.canPop(), isTrue);
+      expect(hostPage.popDisposition, RoutePopDisposition.doNotPop);
+      expect(lifecycle.handleStartBackGesture(back), isTrue);
+      lifecycle.handleCancelBackGesture();
+      await tester.pump();
+      expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.calling);
+      expect(lifecycle.handleStartBackGesture(back), isTrue);
+      lifecycle.handleCommitBackGesture();
+    }
+    await tester.pumpAndSettle();
+    expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.floating);
+    expect(find.text('原聊天页'), findsOneWidget);
+    expect(find.text('首页'), findsNothing);
     // SDK 先通知等待状态，再发送来电事件；旧结果小窗不能阻挡新横幅。
     active.value = _Call('new-group');
     self.value = _Participant('self');
@@ -1125,6 +1616,102 @@ void main() {
     await tester.tap(find.bySemanticsIdentifier('call.banner.open'));
     expect((accepts, rejects, expands), (1, 1, 1));
   });
+}
+
+/// 搭建可返回的宿主聊天页，复用真实通话路由及测试 SDK。
+Future<(CallPageRouter, NavigatorState, MaterialPageRoute<void>)> _mountBackHost(
+  WidgetTester tester, {
+  bool dialogs = false,
+}) async {
+  TUICallEngine.instance = _Engine();
+  await AppServiceLocator.registerOrReplace(ActionGuard());
+  GlobalState.instance.clearGroupCall();
+  final kit = TUICallKitImpl.instance;
+  final state = CallStore.shared.state;
+  final active = state.activeCall as ValueNotifier<CallInfo>;
+  final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+  final originalCall = active.value;
+  final originalSelf = self.value;
+  final messenger = tester.binding.defaultBinaryMessenger;
+  const permissions = MethodChannel('atomic_x/permission');
+  messenger.setMockMethodCallHandler(permissions, (_) async => 'granted');
+  await kit.enableFloatWindow(true);
+  addTearDown(() {
+    kit.pageRouter.closeAllPage();
+    kit.enableFloatWindow(false);
+    active.value = originalCall;
+    self.value = originalSelf;
+    messenger.setMockMethodCallHandler(permissions, null);
+  });
+  await tester.pumpWidget(MaterialApp(
+    navigatorObservers: [Bootloader.instance, if (dialogs) AppDialog.observer],
+    builder: dialogs ? AppDialog.init() : null,
+    home: const Scaffold(body: Text('首页')),
+  ));
+  final host = Bootloader.instance.navigator!;
+  final chat = MaterialPageRoute<void>(
+    builder: (_) => const Scaffold(body: Text('原聊天页')),
+  );
+  unawaited(host.push(chat));
+  await tester.pumpAndSettle();
+  return (kit.pageRouter, host, chat);
+}
+
+/// 先在聊天页展示摄像头权限提示，再通过真实来电回调展示语音横幅。
+Future<void> _receiveCallOverPermission(
+  WidgetTester tester,
+  CallPageRouter router,
+) async {
+  final im = TencentImSDKPlugin.v2TIMManager;
+  TencentImSDKPlugin.v2TIMManager = _IMMetrics();
+  addTearDown(() => TencentImSDKPlugin.v2TIMManager = im);
+  unawaited(router.showMediaPermissionAlert(PermissionType.camera));
+  await tester.pumpAndSettle();
+  final kit = TUICallKitImpl.instance;
+  kit.enableIncomingBanner(true);
+  addTearDown(() => kit.enableIncomingBanner(false));
+  final state = CallStore.shared.state;
+  const id = 'incoming-over-permission';
+  (state.activeCall as ValueNotifier<CallInfo>).value = _Call('', id: id);
+  (state.selfInfo as ValueNotifier<CallParticipantInfo>).value = _Participant('self');
+  kit.callEventListener.onCallReceived!(id, CallMediaType.audio, '');
+  await tester.pumpAndSettle();
+  expect(router.getCurrentPageRoute(), CallPageType.banner);
+}
+
+/// 通过 SDK 状态展示指定单聊，允许视频等待页尚未取得场次标识。
+Future<void> _showBackTestCall(
+  WidgetTester tester,
+  CallPageRouter router,
+  String id,
+  CallMediaType media,
+) async {
+  final state = CallStore.shared.state;
+  (state.activeCall as ValueNotifier<CallInfo>).value = FakeCallInfo(
+    callId: id,
+    mediaType: media,
+    inviteeIds: ['peer'],
+  );
+  (state.selfInfo as ValueNotifier<CallParticipantInfo>).value =
+      FakeParticipant('self');
+  router.showCallingPage();
+  await tester.pumpAndSettle();
+}
+
+/// 发送 Android 系统消息，覆盖 Flutter 对宿主和通话观察器的实际分发。
+Future<Object?> _sendPredictiveBack(WidgetTester tester, String method) async {
+  final channel = SystemChannels.backGesture;
+  final reply = Completer<ByteData?>();
+  final event = method == 'startBackGesture'
+      ? {'touchOffset': [5.0, 250.0], 'swipeEdge': 0, 'progress': 0.0}
+      : null;
+  await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+    channel.name,
+    channel.codec.encodeMethodCall(MethodCall(method, event)),
+    reply.complete,
+  );
+  final data = await reply.future;
+  return data == null ? null : channel.codec.decodeEnvelope(data);
 }
 
 class _Call extends FakeCallInfo {
