@@ -8,6 +8,7 @@ import '../emoji_picker/emoji_manager.dart';
 import '../message_list/utils/rich_content_markdown_parser.dart';
 import '../message_list/utils/rich_content_markdown_format.dart';
 import '../message_list/utils/rich_content_message.dart';
+import '../message_list/widgets/message_types/rich_video_frame_image.dart';
 import 'mention/mention_info.dart';
 import 'message_input_config.dart';
 import 'rich_content_draft.dart';
@@ -65,6 +66,17 @@ final class CopiedChatMessage {
           ? _localMediaDraft(payload)
           : RichContentDraft.fromMessage(rich),
       List.unmodifiable(message.atUserList),
+    );
+  }
+
+  /// 复制图文气泡选中的片段，系统预览不包含附件地址，聊天可还原所选附件。
+  static CopiedChatMessage fromRichSelection(
+      RichContentMessage content, String visibleText) {
+    return CopiedChatMessage._(
+      _previewWithEmojiLabels(visibleText),
+      '',
+      RichContentDraft.fromMessage(content),
+      const [],
     );
   }
 
@@ -243,7 +255,8 @@ void refreshPastedVideoMetadata(
     final url = block.remoteUrl;
     if (url == null || !isValidRichContentUrl(url)) continue;
     // 同一次粘贴中重复出现的视频共用一次读取，写回时仍逐块核对原附件身份。
-    final metadata = requests.putIfAbsent(url, () => _readVideoMetadata(url));
+    final metadata = requests.putIfAbsent(
+        url, () => _readVideoMetadata(url, block.attachment.localPath));
     unawaited(metadata.then((data) {
       if (data == null) return;
       final original = block.attachment;
@@ -285,12 +298,26 @@ void refreshPastedVideoMetadata(
 }
 
 /// 仅读取媒体头，平台失败或超时后沿用原消息中的预览信息。
-Future<Map<String, Object?>?> _readVideoMetadata(String url) async {
+Future<Map<String, Object?>?> _readVideoMetadata(
+    String url, String localPath) async {
   const channel = MethodChannel('tencent_chat_uikit/video_frame');
+  Future<Map<String, Object?>?> read() async {
+    try {
+      return await channel.invokeMapMethod<String, Object?>(
+          'readVideoMetadata', url);
+    } on PlatformException catch (error) {
+      // 鸿蒙旧系统只读取已有文件；远端草稿继续使用原消息提供的预览信息。
+      if (error.code != RichVideoFrameImage.remoteRequiresCache ||
+          localPath.isEmpty) {
+        rethrow;
+      }
+      return channel.invokeMapMethod<String, Object?>(
+          'readLocalVideoMetadata', localPath);
+    }
+  }
+
   try {
-    return await channel
-        .invokeMapMethod<String, Object?>('readVideoMetadata', url)
-        .timeout(const Duration(seconds: 8));
+    return await read().timeout(const Duration(seconds: 8));
   } on PlatformException {
     return null;
   } on MissingPluginException {

@@ -366,17 +366,32 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
       return Image.file(
         File(widget.video.snapshotLocalPath!),
         fit: BoxFit.cover,
-        errorBuilder: (context, error, stackTrace) => _buildPlaceholder(),
+        errorBuilder: (context, error, stackTrace) => _buildLocalCover(),
       );
     }
     if (widget.video.snapshotUrl case final url?) {
       return Image(
         image: CachedNetworkImageProvider(url),
         fit: BoxFit.cover,
-        errorBuilder: (context, error, stackTrace) => _buildPlaceholder(),
+        errorBuilder: (context, error, stackTrace) => _buildLocalCover(),
       );
     }
-    return _buildPlaceholder();
+    return _buildLocalCover();
+  }
+
+  /// 鸿蒙旧版在现有下载完成后从同一文件提取封面，避免重复请求。
+  Widget _buildLocalCover() {
+    if (defaultTargetPlatform != TargetPlatform.ohos) {
+      return _buildPlaceholder();
+    }
+    return Image(
+      image: RichVideoFrameImage.local(
+          File(widget.video.localPath!).absolute.path),
+      fit: BoxFit.cover,
+      frameBuilder: (_, child, frame, synchronous) =>
+          synchronous || frame != null ? child : _buildPlaceholder(),
+      errorBuilder: (_, error, stackTrace) => _buildPlaceholder(),
+    );
   }
 
   /// 自动播放启动期间显示等待或错误提示；常规播放时由控件提供状态。
