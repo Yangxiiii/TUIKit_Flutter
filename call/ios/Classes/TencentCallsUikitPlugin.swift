@@ -15,6 +15,9 @@ public class TencentCallsUikitPlugin: NSObject, FlutterPlugin, VoIPDataSyncHandl
 
     /// 选中的音频路由属于通话，结束后归还给系统和 SDK。
     private let audioOutput = CallAudioOutput()
+
+    /// 复用已经接通的场次通知，使锁屏、小窗和全屏共用同一音频会话生命周期。
+    private let connectedAudioSession = ConnectedCallAudioSession()
     
     init(channel: FlutterMethodChannel, voipActionChannel: FlutterMethodChannel) {
         voIPDataSyncHandler = VoIPDataSyncHandler.shared
@@ -93,8 +96,10 @@ public class TencentCallsUikitPlugin: NSObject, FlutterPlugin, VoIPDataSyncHandl
             }
             result(nil)
         case "observeSystemPhoneDuring":
-            // Flutter 以实际接通场次注册，传空值表示已结束或登出。
-            voIPDataSyncHandler.observeSystemPhone(during: call.arguments as? String)
+            // 两个原生观察共用接通场次。结束或登出时 Flutter 传空值。
+            let callID = call.arguments as? String
+            voIPDataSyncHandler.observeSystemPhone(during: callID)
+            connectedAudioSession.trackConnectedCall(callID?.isEmpty == false ? callID : nil)
             result(nil)
         case "waitForVoIPAudio":
             // 等待同一场 VoIP 的系统音频回执，通话已结束或 ID 无效时不准备设备。

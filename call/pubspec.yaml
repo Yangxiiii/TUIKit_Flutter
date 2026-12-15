@@ -16,6 +16,7 @@ dependencies:
     path: ../../../packages/app_service
   json_annotation: ^4.12.0
   rtc_room_engine: any
+  rtc_room_engine_impl: any
   atomic_x_core: any
   flutter:
     sdk: flutter

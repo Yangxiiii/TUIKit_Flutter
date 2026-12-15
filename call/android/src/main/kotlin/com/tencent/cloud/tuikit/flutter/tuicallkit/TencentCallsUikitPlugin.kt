@@ -67,15 +67,14 @@ class TencentCallsUikitPlugin: FlutterPlugin, MethodCallHandler {
   override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
     observeSystemPhoneDuring(null)
     dialingTone.stop()
-    callAudioOutput.onCancel(null)
     callAudioEvents.setStreamHandler(null)
-    runCatching { callAudioOutput.release() }
+    callAudioOutput.close()
     channel.setMethodCallHandler(null)
   }
 
   override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
     when (call.method) {
-      "getCallAudioOutputs", "selectCallAudioOutput", "releaseCallAudioOutput" -> handleAudioOutput(call, result)
+      "getCallAudioOutputs", "selectCallAudioOutput", "releaseCallAudioOutput" -> callAudioOutput.handle(call, result)
       "playCallDialingTone" -> playDialingTone(call, result)
       "stopCallDialingTone" -> {
         dialingTone.stop()
@@ -108,26 +107,6 @@ class TencentCallsUikitPlugin: FlutterPlugin, MethodCallHandler {
       result.success(null)
     } catch (error: Exception) {
       result.error("CALL_DIALING_TONE_FAILED", "无法播放通话拨号音", null)
-    }
-  }
-
-  /** 原生设备缺失、系统拒绝及权限异常统一回报 Flutter，菜单继续显示系统现状。 */
-  private fun handleAudioOutput(call: MethodCall, result: MethodChannel.Result) {
-    try {
-      when (call.method) {
-        "getCallAudioOutputs" -> result.success(callAudioOutput.snapshot())
-        "selectCallAudioOutput" -> {
-          val id = call.arguments as? String ?: throw IllegalArgumentException()
-          callAudioOutput.select(id)
-          result.success(null)
-        }
-        "releaseCallAudioOutput" -> {
-          callAudioOutput.release()
-          result.success(null)
-        }
-      }
-    } catch (error: Exception) {
-      result.error("CALL_AUDIO_OUTPUT_FAILED", "无法操作通话音频设备", null)
     }
   }
 

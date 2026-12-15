@@ -51,9 +51,12 @@ class CallAudioOutput {
 
   const CallAudioOutput._(this.current, this.devices);
 
-  /// 系统回报的输出标识，未获得系统状态时为空。
+  /// 系统回报的输出标识。iOS 无法枚举的外部输出为 external，无输出时为空。
   final String? current;
 
   /// 当前可选择的外设及其系统名称，内置设备保留在菜单主层。
   final List<({String id, String label})> devices;
+
+  /// 会话重配期间只替换展示用的输出标识，设备列表仍使用当次系统回报。
+  CallAudioOutput withCurrent(String id) => CallAudioOutput._(id, devices);
 }

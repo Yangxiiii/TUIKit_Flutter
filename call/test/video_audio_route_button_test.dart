@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,7 +12,8 @@ import 'support/repository_assets.dart';
 const _channel = MethodChannel('tencent_calls_uikit');
 const _events = MethodChannel('tencent_calls_uikit/audio_outputs');
 
-Widget _app(Widget child) => MaterialApp(
+Widget _app(Widget child, {ThemeData? theme}) => MaterialApp(
+  theme: theme,
   builder: (_, content) =>
       DefaultAssetBundle(bundle: RepositoryAssets(), child: content!),
   home: Scaffold(body: Center(child: child)),
@@ -29,6 +31,22 @@ void main() {
           var stalled = false;
           Completer<void>? nextSelection;
           final selections = <String>[];
+          // 替身没有真实 SDK 路由事件，安卓达到确认期限后才提交系统切换。
+          Future<void> waitForSdkOutput() async {
+            await tester.pump();
+            if (defaultTargetPlatform == TargetPlatform.android) {
+              // 分帧推动首次回读、等待回执、再次回读和兜底四个异步阶段。
+              for (var frame = 0; frame < 10; frame++) {
+                await tester.pump(const Duration(milliseconds: 100));
+              }
+            }
+          }
+
+          Future<void> settleOutput() async {
+            await waitForSdkOutput();
+            await tester.pumpAndSettle();
+          }
+
           messenger.setMockMethodCallHandler(_events, (_) async => null);
           messenger.setMockMethodCallHandler(
             SystemChannels.platform_views,
@@ -99,14 +117,14 @@ void main() {
           await tester.longPress(speaker);
           await tester.pumpAndSettle();
           await tester.tap(earpiece);
-          await tester.pumpAndSettle();
+          await settleOutput();
           expect(selections, ['earpiece']);
           expect(earpiece, findsNothing);
           expect(find.text('扬声器已关'), findsOneWidget);
 
           // 短按从系统确认的听筒切回扬声器，外设入口再提交具体设备。
           await tester.tap(speaker);
-          await tester.pumpAndSettle();
+          await settleOutput();
           expect(find.text('扬声器已开'), findsOneWidget);
           await tester.longPress(speaker);
           await tester.pumpAndSettle();
@@ -124,7 +142,7 @@ void main() {
             await tester.pump();
             expect(find.text('扬声器已关'), findsOneWidget);
             expect(current, 'device_1');
-            await tester.pump(const Duration(milliseconds: 100));
+            await waitForSdkOutput();
             expect(selections.last, 'speaker');
             for (var tap = 0; tap < 3; tap++) {
               await tester.tap(speaker);
@@ -133,7 +151,7 @@ void main() {
             }
             expect(selections, ['earpiece', 'speaker', 'device_1', 'speaker']);
             firstSelection.complete();
-            await tester.pumpAndSettle();
+            await settleOutput();
             expect(selections, [
               'earpiece',
               'speaker',
@@ -148,6 +166,7 @@ void main() {
             await tester.tap(speaker);
             await tester.pump();
             expect(find.text('扬声器已关'), findsOneWidget);
+            await waitForSdkOutput();
             for (var attempt = 0; attempt < 8; attempt++) {
               await tester.pump(const Duration(milliseconds: 100));
             }
@@ -162,7 +181,7 @@ void main() {
             final previous = selections.length;
             await tester.tap(speaker);
             await tester.pump();
-            await tester.pump(const Duration(milliseconds: 100));
+            await waitForSdkOutput();
             expect(selections, hasLength(previous + 1));
             expect(selections.last, 'speaker');
             await tester.tap(speaker);
@@ -184,6 +203,155 @@ void main() {
       );
     }
   }
+
+  testWidgets(
+    '安卓音频回读延迟期间，扬声器按压仍逐帧扩展，实际出音确认后才更新文案',
+    (tester) async {
+      const splashColor = Color(0xFFFF00FF);
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final heldRead = Completer<Map<String, Object>>();
+      var current = 'speaker';
+      var shouldHold = false;
+      var didHold = false;
+      messenger.setMockMethodCallHandler(_events, (_) async => null);
+      messenger.setMockMethodCallHandler(_channel, (call) async {
+        expect(call.method, 'getCallAudioOutputs');
+        if (shouldHold && !didHold) {
+          didHold = true;
+          return heldRead.future;
+        }
+        return {'current': current};
+      });
+      await tester.pumpWidget(
+        _app(
+          SingleCallControls(
+            video: false,
+            incoming: false,
+            accepted: true,
+            microphoneOn: true,
+            speakerOn: true,
+            cameraOn: false,
+            onEnd: () {},
+            onAccept: () {},
+            onMicrophone: () {},
+            onSpeaker: () {},
+            onCamera: () {},
+            onFlip: () {},
+          ),
+          theme: ThemeData(
+            splashFactory: InkRipple.splashFactory,
+            splashColor: splashColor,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final button = find.bySemanticsIdentifier('call.speaker');
+      final ink = Material.of(tester.element(button)) as RenderObject;
+      // 读取按钮 Material 实际绘制的墨水半径，避免仅检查点击回调。
+      double splashRadius() {
+        final canvas = TestRecordingCanvas();
+        ink.paint(TestRecordingPaintingContext(canvas), Offset.zero);
+        final circle = canvas.invocations
+            .map((item) => item.invocation)
+            .firstWhere(
+              (item) =>
+                  item.memberName == #drawCircle &&
+                  (item.positionalArguments[2] as Paint).color.withAlpha(255) ==
+                      splashColor,
+            );
+        return circle.positionalArguments[1] as double;
+      }
+
+      shouldHold = true;
+      await tester.tap(button);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+      final firstRadius = splashRadius();
+      await tester.pump(const Duration(milliseconds: 64));
+      expect(splashRadius(), greaterThan(firstRadius));
+      expect(didHold, isTrue);
+      expect(heldRead.isCompleted, isFalse);
+      expect(find.text('扬声器已开'), findsOneWidget);
+
+      await tester.pump(const Duration(milliseconds: 420));
+      current = 'earpiece';
+      heldRead.complete({'current': current});
+      await messenger.handlePlatformMessage(
+        _events.name,
+        const StandardMethodCodec().encodeSuccessEnvelope({
+          'current': 'earpiece',
+        }),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('扬声器已关'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.android}),
+  );
+
+  testWidgets(
+    'iOS 音频会话短暂无输出时保留听筒，实际切换后才更新图标',
+    (tester) async {
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(_events, (_) async => null);
+      messenger.setMockMethodCallHandler(_channel, (_) async {
+        return {'current': 'earpiece', 'devices': []};
+      });
+      await tester.pumpWidget(
+        _app(
+          SingleCallControls(
+            video: true,
+            incoming: false,
+            accepted: true,
+            microphoneOn: true,
+            speakerOn: true,
+            cameraOn: false,
+            onEnd: () {},
+            onAccept: () {},
+            onMicrophone: () {},
+            onSpeaker: () {},
+            onCamera: () {},
+            onFlip: () {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // SDK 仍报扬声器开启，系统空快照到达时应保留已确认的听筒。
+      expect(find.text('扬声器已关'), findsOneWidget);
+      await messenger.handlePlatformMessage(
+        _events.name,
+        const StandardMethodCodec().encodeSuccessEnvelope({'devices': []}),
+        (_) {},
+      );
+      await tester.pump();
+      expect(find.text('扬声器已关'), findsOneWidget);
+
+      await messenger.handlePlatformMessage(
+        _events.name,
+        const StandardMethodCodec().encodeSuccessEnvelope({
+          'current': 'speaker',
+        }),
+        (_) {},
+      );
+      await tester.pump();
+      expect(find.text('扬声器已开'), findsOneWidget);
+
+      // 系统投送是实际路由变化，即使没有可点选的外部设备也要关闭外放图标。
+      await messenger.handlePlatformMessage(
+        _events.name,
+        const StandardMethodCodec().encodeSuccessEnvelope({
+          'current': 'external',
+        }),
+        (_) {},
+      );
+      await tester.pump();
+      expect(find.text('扬声器已关'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: const TargetPlatformVariant({TargetPlatform.iOS}),
+  );
 
   testWidgets('鸿蒙视频显示中间扬声器，点按切换，长按锚定输出源菜单', (tester) async {
     final semantics = tester.ensureSemantics();

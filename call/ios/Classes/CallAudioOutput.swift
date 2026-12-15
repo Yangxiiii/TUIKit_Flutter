@@ -1,4 +1,134 @@
 import AVFoundation
+import TXLiteAVSDK_Professional
+
+/// 只在已接通的通话内处理 LiteAV 的音频会话重配，麦克风采集仍由通话 SDK 启停。
+final class ConnectedCallAudioSession: NSObject, TXLiveAudioSessionDelegate {
+    private let session = AVAudioSession.sharedInstance()
+
+    /// Flutter 在主线程更新场次，LiteAV 可在音频线程同步调用代理。
+    private let lock = NSRecursiveLock()
+
+    /// 已接通场次来自 Flutter 通话状态，切场时取消上一场待执行的停用。
+    private var callID: String?
+
+    /// SDK 切麦会短暂请求停用会话；若随后没有恢复请求，仍按原参数停用。
+    private var pendingDeactivation: (id: UUID, options: AVAudioSession.SetActiveOptions)?
+
+    /// 真机上停用、类别重配和恢复相继发生，给同一次重配预留合并时间。
+    private static let reconfigurationWindow: TimeInterval = 0.15
+
+    /// 接通后安装代理，离场归还给 SDK，并补交结束时仍未完成的停用。
+    func trackConnectedCall(_ id: String?) {
+        lock.lock()
+        let previous = callID
+        callID = id
+        if previous != id {
+            let pending = pendingDeactivation
+            pendingDeactivation = nil
+            if id == nil, let pending {
+                deactivate(with: pending.options)
+            }
+        }
+        lock.unlock()
+
+        if previous == nil, id != nil {
+            TXLiveBase.setAudioSessionDelegate(self)
+            NSLog("通话音频会话代理已启用")
+        } else if previous != nil, id == nil {
+            TXLiveBase.setAudioSessionDelegate(nil)
+        }
+    }
+
+    /// SDK 未传选项时沿用系统默认的激活或停用行为。
+    func setActive(_ active: Bool) throws {
+        try setActive(active, with: [])
+    }
+
+    /// 接通后合并紧邻的停用与恢复，真正的停用保留 SDK 原选项。
+    func setActive(_ active: Bool, with options: AVAudioSession.SetActiveOptions) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        // 系统中断由系统处理。这里只合并 SDK 在同一个通话会话中相邻的停用和恢复。
+        if active || callID == nil || session.category != .playAndRecord {
+            let resumedDuringReconfiguration = active && pendingDeactivation != nil
+            pendingDeactivation = nil
+            try session.setActive(active, options: options)
+            if resumedDuringReconfiguration {
+                NSLog("通话音频会话已合并停用和恢复")
+            }
+            return
+        }
+
+        let id = UUID()
+        pendingDeactivation = (id, options)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.reconfigurationWindow) { [weak self] in
+            self?.finishDeactivation(id)
+        }
+    }
+
+    /// 延迟到期后再次核对请求，避免恢复或换场后又关闭系统出音。
+    private func finishDeactivation(_ id: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let pending = pendingDeactivation, pending.id == id else { return }
+        pendingDeactivation = nil
+        deactivate(with: pending.options)
+    }
+
+    /// 延后执行已经无法通过原 SDK 回调返回错误，记录原生失败供排查。
+    private func deactivate(with options: AVAudioSession.SetActiveOptions) {
+        do {
+            try session.setActive(false, options: options)
+        } catch {
+            NSLog("通话音频会话停用失败：%@", String(describing: error))
+        }
+    }
+
+    /// 兼容只提交会话类别的 LiteAV 调用。
+    func setCategory(_ category: String) throws {
+        try configureCategory(category, mode: nil, options: nil)
+    }
+
+    /// 保留类别切换附带的外设和混音选项。
+    func setCategory(_ category: String, with options: AVAudioSession.CategoryOptions) throws {
+        try configureCategory(category, mode: nil, options: options)
+    }
+
+    /// SDK 同时提交模式和选项时，对有效的配置一次性应用。
+    func setCategory(_ category: String, mode: String, options: AVAudioSession.CategoryOptions) throws {
+        try configureCategory(category, mode: mode, options: options)
+    }
+
+    /// 保留已有的通话类别，避免关闭麦克风时降为纯播放并短暂切成外放。
+    private func configureCategory(
+        _ value: String, mode: String?, options: AVAudioSession.CategoryOptions?
+    ) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let category = AVAudioSession.Category(rawValue: value)
+        let requestedMode = mode.map(AVAudioSession.Mode.init(rawValue:))
+        if callID != nil, session.category == .playAndRecord {
+            // 切麦时 LiteAV 也会请求 SoloAmbient，它与纯播放一样会把听筒改为外放。
+            if category == .playback || category == .soloAmbient {
+                NSLog("通话音频会话保留录放类别，跳过 %@", category.rawValue)
+                return
+            }
+            // 重复写入相同配置可能重设用户显式选择的内置输出，可直接沿用。
+            if category == .playAndRecord,
+               (requestedMode ?? session.mode) == session.mode,
+               (options ?? []) == session.categoryOptions { return }
+        }
+
+        // 其余模式和选项仍按 SDK 的对应重载提交，保留外设和系统会话协商。
+        if let requestedMode, let options {
+            try session.setCategory(category, mode: requestedMode, options: options)
+        } else if let options {
+            try session.setCategory(category, options: options)
+        } else {
+            try session.setCategory(category)
+        }
+    }
+}
 
 /// 在腾讯的通话会话上切换本机出音设备，通过系统当前输出确认结果。
 final class CallAudioOutput {
@@ -29,7 +159,8 @@ final class CallAudioOutput {
                 let port = input.flatMap { active in devices.first { $0.uid == active.uid } }
                     ?? devices.first { $0.uid == output.uid }
                     ?? devices.first { $0.portName == output.portName }
-                if let port { result["current"] = id(for: port) }
+                // 投送等系统输出可能没有可选设备标识，仍应报为外部输出。
+                result["current"] = port.map { id(for: $0) } ?? "external"
             }
         }
         return result

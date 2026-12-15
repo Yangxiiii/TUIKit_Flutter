@@ -21,7 +21,10 @@ import '../state/group_call_metadata.dart';
 import '../state/group_control_state.dart';
 import 'call_peer_organization.dart';
 import 'group_control_controller.dart';
-import 'package:rtc_room_engine/rtc_room_engine.dart' show TUICallEngine;
+import 'package:rtc_room_engine/rtc_room_engine.dart'
+    show TUIAudioPlaybackDevice, TUICallEngine;
+import 'package:rtc_room_engine_impl/rtc_room_engine_impl.dart'
+    show CallEngineNative;
 
 /// 统一校验通话入口、权限及设备操作，SDK 负责信令与通话状态。
 class CallManager {
@@ -196,8 +199,11 @@ class CallManager {
   /// 仅在接通后的两秒内处理设备状态乱序，之后由 SDK 和用户决定。
   static const _connectedCameraHandoff = Duration(seconds: 2);
 
-  /// 限制单次系统路由查询耗时，也供安卓等待 SDK 路由生效后回读。
+  /// 限制单次系统路由查询耗时，也用于拨号音初始路由的回读间隔。
   static const _audioRouteProbeWindow = Duration(milliseconds: 100);
+
+  /// 接通后系统回调实测最迟约 670 毫秒，先留出确认时间再做原生兜底。
+  static const _androidRouteConfirmation = Duration(milliseconds: 750);
 
   /// 安卓主叫的拨号音和等待页共用同一次初始路由，随场次代次失效。
   ({bool speaker, Future<bool> ready})? _androidOutgoingAudio;
@@ -205,11 +211,26 @@ class CallManager {
   /// SDK 未及时生效时，原生接管的默认路由也需要在离场时归还。
   bool _ownsInitialAndroidAudio = false;
 
+  /// 安卓离场清理排在旧 SDK 请求之后，下一场的出音选择等归还完成再提交。
+  Future<void>? _androidAudioCleanup;
+
   /// 等待页首帧在系统回读前使用本场目标，避免展示上一通的扬声器状态。
   bool? get initialAndroidSpeaker => _androidOutgoingAudio?.speaker;
 
   /// 按钮和主叫拨号音使用同一份系统确认结果。
   Future<bool>? get initialAndroidAudioReady => _androidOutgoingAudio?.ready;
+
+  /// 本场 iOS 主叫语音在 SDK 发起前选定默认设备，确认结果由按钮和拨号音共用。
+  ({String? external, Future<bool>? ready})? _iosOutgoingVoice;
+
+  /// 已调用系统通道兜底时，离场时归还本场持有的音频会话设置。
+  bool _ownsInitialIosAudio = false;
+
+  /// iOS 上一场归还系统路由期间，新呼叫要等归还后再查询外设。
+  Future<void>? _iosAudioCleanup;
+
+  /// 等系统确认前，语音主叫首帧显示本场默认的非外放状态。
+  bool get hasIosOutgoingVoiceRoute => _iosOutgoingVoice != null;
 
   /// 系统接听成功后由现有音频激活流程恢复设备。
   String? _systemAudioCallId;
@@ -231,14 +252,34 @@ class CallManager {
     _ringingDevicePreparation = null;
     _ringingDeviceCallId = null;
     _androidOutgoingAudio = null;
-    if ((_ownsInitialAndroidAudio || _selectedDevices.contains('speaker')) &&
-        CallAudioOutput.supported) {
-      // 原生仅释放本通话菜单拥有的设置，旧路由不能遗留到下一场。
-      unawaited(CallAudioOutput.release().catchError((Object error) {
-        debugPrint('Call audio output cleanup: $error');
+    _iosOutgoingVoice = null;
+    final android = defaultTargetPlatform == TargetPlatform.android;
+    final releaseSystemOutput =
+        (_ownsInitialAndroidAudio ||
+            _ownsInitialIosAudio ||
+            _selectedDevices.contains('speaker')) &&
+        CallAudioOutput.supported;
+    if (android) {
+      CallEngineNative.discardQueuedAndroidPlayback();
+      final submitted = CallEngineNative.androidPlaybackSubmitted;
+      if (releaseSystemOutput || submitted != null) {
+        final cleanup = _finishAndroidAudioOutput(submitted, releaseSystemOutput);
+        _androidAudioCleanup = cleanup;
+        unawaited(cleanup.whenComplete(() {
+          if (identical(_androidAudioCleanup, cleanup)) {
+            _androidAudioCleanup = null;
+          }
+        }));
+      }
+    } else if (releaseSystemOutput) {
+      final cleanup = _releaseAudioOutput();
+      _iosAudioCleanup = cleanup;
+      unawaited(cleanup.whenComplete(() {
+        if (identical(_iosAudioCleanup, cleanup)) _iosAudioCleanup = null;
       }));
     }
     _ownsInitialAndroidAudio = false;
+    _ownsInitialIosAudio = false;
     _selectedDevices.clear();
     _ringingDeviceChoices.clear();
     _ringingDeviceChanges.clear();
@@ -250,6 +291,26 @@ class CallManager {
     _pendingIncomingGroupVoiceRoute = null;
     _isFrontCamera = true;
     _joiningCallId = null;
+  }
+
+  /// 等已开始的 SDK 路由指令返回，本场使用过系统设备菜单时再归还设备。
+  Future<void> _finishAndroidAudioOutput(
+    Future<void>? submitted,
+    bool releaseSystemOutput,
+  ) async {
+    final previous = _androidAudioCleanup;
+    if (previous != null) await previous;
+    if (submitted != null) await submitted;
+    if (releaseSystemOutput) await _releaseAudioOutput();
+  }
+
+  /// 旧宿主没有设备通道时仍可完成 SDK 的离场流程。
+  Future<void> _releaseAudioOutput() async {
+    try {
+      await CallAudioOutput.release();
+    } catch (error) {
+      debugPrint('Call audio output cleanup: $error');
+    }
   }
 
   void bindPageManager(CallPageRouter pageManager) {
@@ -334,6 +395,19 @@ class CallManager {
     // 只有通过准入才开启新代次，展示快照不改变 SDK 有效会话。
     invalidateDevicePreparation();
     final requestEpoch = _deviceEpoch;
+    if (defaultTargetPlatform == TargetPlatform.iOS && CallAudioOutput.supported) {
+      bool current() =>
+          requestEpoch == _deviceEpoch && accountId == _accountId && !_isBusy;
+      // 上一场归还音频会话后再发起，避免恢复设置覆盖新场次的语音或视频路由。
+      final cleanup = _iosAudioCleanup;
+      if (cleanup != null) await cleanup;
+      if (!current()) return _failure(-1203, 'Call changed');
+      if (mediaType == CallMediaType.audio) {
+        // SDK 发起时可能立刻激活本机音频，先为本场选择听筒或保留正在出音的耳机。
+        await _selectInitialIosVoiceOutput(current);
+      }
+      if (!current()) return _failure(-1203, 'Call changed');
+    }
     final temporary = GroupCallMetadata.isTemporaryMulti(effectiveParams.userData);
     final isGroup = effectiveParams.chatGroupId.isNotEmpty || ids.length > 1 || temporary;
     final onStarted = onGroupCallStarted;
@@ -377,6 +451,11 @@ class CallManager {
       return _failure(-1203, 'Call changed');
     }
     if (result.errorCode != 0) {
+      if (_iosOutgoingVoice != null) {
+        // 失败的呼叫没有后续等待页，立即清理本场的拨号音和系统路由准备。
+        _iosOutgoingVoice = null;
+        if (_ownsInitialIosAudio) invalidateDevicePreparation();
+      }
       if (isGroup) {
         // 重呼失败可以恢复原结果，已经越过原截止时间的结果不能重新出现。
         final resultExpired = previousExpiration != null &&
@@ -1275,11 +1354,17 @@ class CallManager {
 
   /// 内置设备先提交 SDK，安卓接通后仅在实际路由未生效时请求系统切换。
   /// 等待阶段的拨号音和 SDK 枚举之外的外设仍由系统路由处理。
+  /// 安卓调用方可撤销已被后续点按替换的目标，已交给系统的操作仍按原顺序结束。
   Future<void> selectMobileAudioOutput(
     String id, {
     required bool connected,
+    bool Function()? isRequested,
   }) async {
     final epoch = _deviceEpoch;
+    bool isCurrent() => epoch == _deviceEpoch && (isRequested?.call() ?? true);
+    final cleanup = _androidAudioCleanup;
+    if (cleanup != null) await cleanup;
+    if (!isCurrent()) return;
     final route = switch (id) {
       'speaker' => AudioRoute.speakerphone,
       'earpiece' => AudioRoute.earpiece,
@@ -1295,18 +1380,52 @@ class CallManager {
     } else {
       preserveAudioRouteSelection();
     }
-    if (epoch != _deviceEpoch) return;
-
-    if (confirmSdkOutput) {
-      // SDK 的设备状态是提交值，以系统实际通信设备确认，避免同一次操作重复改路由。
-      if (await _readCurrentAudioOutput() == id || epoch != _deviceEpoch) return;
-      await Future<void>.delayed(_audioRouteProbeWindow);
-      if (epoch != _deviceEpoch) return;
-      if (await _readCurrentAudioOutput() == id || epoch != _deviceEpoch) return;
+    if (!isCurrent()) return;
+    if (confirmSdkOutput && await _waitForAndroidAudioOutput(id, isCurrent)) {
+      return;
     }
+    if (!isCurrent()) return;
 
     // 同场仍未切到目标时保留原生降级，兼容设备接管和旧系统的路由差异。
     await CallAudioOutput.select(id);
+  }
+
+  /// 优先消费系统切换回执。旧安卓的内置路由可能没有回调，超时后再回读一次。
+  Future<bool> _waitForAndroidAudioOutput(
+    String id,
+    bool Function() isCurrent,
+  ) async {
+    final confirmed = Completer<bool>();
+    Future<bool> waitForEvent(Duration duration) =>
+        confirmed.future.timeout(duration, onTimeout: () => false);
+    final subscription = CallAudioOutput.changes.listen(
+      (output) {
+        if (output.current == id && !confirmed.isCompleted) {
+          confirmed.complete(true);
+        }
+      },
+      onError: (Object _) {
+        // 旧宿主无法订阅时仍可用回读确认路由。
+      },
+    );
+    try {
+      // 首次回读覆盖订阅前已经生效的切换，回执覆盖 SDK 与系统之间的延迟。
+      if (await _readCurrentAudioOutput() == id) return true;
+      if (!isCurrent()) return false;
+      if (await waitForEvent(_audioRouteProbeWindow)) return true;
+
+      // 旧安卓没有通信设备切换回调，保留原有的短间隔回读，但回读不符时继续等待。
+      if (!isCurrent()) return false;
+      if (await _readCurrentAudioOutput() == id) return true;
+      if (!isCurrent()) return false;
+      if (await waitForEvent(_androidRouteConfirmation - _audioRouteProbeWindow)) {
+        return true;
+      }
+      return isCurrent() && await _readCurrentAudioOutput() == id;
+    } finally {
+      // 取消订阅不影响当前回执，避免等待原生事件通道退出后才提交最终目标。
+      unawaited(subscription.cancel());
+    }
   }
 
   /// 查询实际出音设备，旧插件或查询超时时由调用方沿用 SDK 路由。
@@ -1322,6 +1441,84 @@ class CallManager {
       return null;
     } on TimeoutException {
       return null;
+    }
+  }
+
+  /// iOS 在设备 Store 取得通话焦点前直接提交 SDK 路由，随后以系统回读确认结果。
+  Future<void> _selectInitialIosVoiceOutput(bool Function() current) async {
+    final output = await _readCurrentAudioOutput();
+    if (!current()) return;
+    final external = _isExternalAudioOutput(output) ? output : null;
+    _iosOutgoingVoice = (external: external, ready: null);
+    if (external != null) return;
+    try {
+      final override = _setAudioRouteOverride;
+      if (override != null) {
+        override(AudioRoute.earpiece);
+      } else if (_storeOverride == null) {
+        await TUICallEngine.instance.selectAudioPlaybackDevice(
+          TUIAudioPlaybackDevice.earpiece,
+        );
+      }
+    } catch (error) {
+      // SDK 未接受初始路由时仍发起邀请，拨号音等待本场实际出音确认。
+      AppServiceLocator.maybeGet<AppLogger>()?.warning(
+        'iOS 主叫提交默认听筒失败', error: error,
+      );
+    }
+  }
+
+  /// 系统已在使用耳机或投送时保留该输出，内置设备仍按本场默认值处理。
+  bool _isExternalAudioOutput(String? id) =>
+      id != null && id != 'speaker' && id != 'earpiece';
+
+  /// 当前 iOS 主叫语音共用一次实际出音确认，其余场景沿用原拨号音流程。
+  Future<bool>? prepareIosOutgoingVoiceAudio() {
+    final pending = _iosOutgoingVoice;
+    if (pending == null) return null;
+    final existing = pending.ready;
+    if (existing != null) return existing;
+    final epoch = _deviceEpoch;
+    final ready = _confirmIosOutgoingVoiceOutput(pending.external, () =>
+        epoch == _deviceEpoch &&
+        _iosOutgoingVoice != null &&
+        !_selectedDevices.contains('speaker'));
+    _iosOutgoingVoice = (external: pending.external, ready: ready);
+    return ready;
+  }
+
+  /// SDK 启动可能重配会话，等系统确认听筒或外设后才允许播放拨号音。
+  Future<bool> _confirmIosOutgoingVoiceOutput(
+    String? previousExternal,
+    bool Function() current,
+  ) async {
+    bool ready(String? id) => id == 'earpiece' || _isExternalAudioOutput(id);
+    try {
+      if (!current()) return false;
+      final output = await CallAudioOutput.read().timeout(_audioRouteProbeWindow);
+      if (!current()) return false;
+      // SDK 未保留原出音时优先恢复仍可选的耳机，其余情况交给系统选择听筒。
+      final restoreExternal = previousExternal != null &&
+          output.devices.any((device) => device.id == previousExternal);
+      if (_isExternalAudioOutput(output.current) ||
+          (!restoreExternal && output.current == 'earpiece')) {
+        return true;
+      }
+      final target = restoreExternal ? previousExternal : 'earpiece';
+      _ownsInitialIosAudio = true;
+      await CallAudioOutput.select(target).timeout(_audioRouteProbeWindow);
+      if (!current()) return false;
+      if (ready(await _readCurrentAudioOutput())) return current();
+      await Future<void>.delayed(_audioRouteProbeWindow);
+      if (!current()) return false;
+      final confirmed = await _readCurrentAudioOutput();
+      return current() && ready(confirmed);
+    } on Exception catch (error) {
+      // 无法确认设备时跳过该次拨号音，呼叫信令和接通后的音频继续由 SDK 处理。
+      AppServiceLocator.maybeGet<AppLogger>()?.warning(
+        'iOS 主叫确认初始出音失败', error: error,
+      );
+      return false;
     }
   }
 
@@ -1361,7 +1558,10 @@ class CallManager {
     bool matches(String? output) =>
         output == target || (output?.startsWith('device_') ?? false);
     try {
-      // 上一通结束时可能还在处理路由恢复，首次回读用于识别仍在使用的外设。
+      // 上一通归还路由后再确认当前外设，避免把上一通的出音作为拨号音目标。
+      final cleanup = _androidAudioCleanup;
+      if (cleanup != null) await cleanup;
+      if (!current()) return false;
       final original = await _readCurrentAudioOutput();
       if (!current()) return false;
       if (selected() || (original?.startsWith('device_') ?? false)) return true;
@@ -1558,7 +1758,16 @@ class CallManager {
 
   /// 将扬声器或听筒目标提交给当前通话的 SDK 设备管理器。
   Future<void> setAudioRoute(AudioRoute route) async {
+    final epoch = _deviceEpoch;
+    final cleanup = _androidAudioCleanup;
+    if (cleanup != null) await cleanup;
+    if (epoch != _deviceEpoch) return;
     (_setAudioRouteOverride ?? DeviceStore.shared.setAudioRoute)(route);
+    // DeviceStore 立即更新提交状态；等待后台 FFI 返回后才能开始系统路由确认。
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      final submitted = CallEngineNative.androidPlaybackSubmitted;
+      if (submitted != null) await submitted;
+    }
   }
 
   /// 主动加入后按真实媒体类型补查权限，设备初始化由接通后的会控负责。
@@ -1623,6 +1832,8 @@ class CallManager {
       try {
         if (defaultTargetPlatform == TargetPlatform.android) {
           await prepareAndroidOutgoingAudio();
+        } else if (hasIosOutgoingVoiceRoute) {
+          await prepareIosOutgoingVoiceAudio();
         } else {
           await setAudioRoute(
             mediaType == CallMediaType.audio
@@ -1976,6 +2187,8 @@ class CallManager {
       if (defaultTargetPlatform == TargetPlatform.android &&
           _store.state.activeCall.value.inviterId == self.id) {
         await prepareAndroidOutgoingAudio();
+      } else if (hasIosOutgoingVoiceRoute) {
+        await prepareIosOutgoingVoiceAudio();
       } else {
         await setAudioRoute(
           mediaType == CallMediaType.audio

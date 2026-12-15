@@ -67,6 +67,9 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
   /// 系统原生选择器及设备插拔触发更新，操作区卸载时解除监听。
   StreamSubscription<CallAudioOutput>? _routes;
 
+  /// 回读期间若收到新系统事件，事件中的设备优先于可能迟到的旧快照。
+  int _routeEvents = 0;
+
   /// 打开时记录圆钮位置，菜单切换到外设列表后仍锚定原按钮。
   Rect _anchor = Rect.zero;
 
@@ -89,13 +92,17 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
     _ => false,
   };
 
-  /// 安卓主叫从本场初始目标起步，得到系统设备后由实际回读驱动。
-  bool? get _initialSpeaker =>
-      _showInitialSpeaker &&
-          !widget.connected &&
-          defaultTargetPlatform == TargetPlatform.android
-      ? CallManager.instance.initialAndroidSpeaker
-      : null;
+  /// 主叫从本场初始目标起步，得到系统设备后由实际回读驱动。
+  bool? get _initialSpeaker {
+    if (!_showInitialSpeaker) return null;
+    return switch (defaultTargetPlatform) {
+      TargetPlatform.android when !widget.connected =>
+        CallManager.instance.initialAndroidSpeaker,
+      TargetPlatform.iOS when CallManager.instance.hasIosOutgoingVoiceRoute =>
+        false,
+      _ => null,
+    };
+  }
 
   bool get _usesMobileMenu =>
       widget.audioOutputActions == null && CallAudioOutput.supported;
@@ -123,13 +130,32 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
     _routes = CallAudioOutput.changes.listen(
       (result) {
         if (mounted && CallManager.instance.sessionEpoch == epoch) {
-          setState(() => _output = result);
+          _routeEvents++;
+          _showOutput(result);
         }
       },
       onError: (Object error) {
         // 路由观察不可用时仍可在打开菜单及切换后读取设备。
       },
     );
+  }
+
+  /// iOS 音频会话重配期间可能暂报空设备，继续显示同场最后一次确认的路由。
+  void _showOutput(CallAudioOutput result) {
+    final previous = _output;
+    final known = previous?.current;
+    final output =
+        defaultTargetPlatform == TargetPlatform.iOS &&
+            result.current == null &&
+            known != null
+        ? result.withCurrent(known)
+        : result;
+    if (previous != null &&
+        previous.current == output.current &&
+        listEquals(previous.devices, output.devices)) {
+      return;
+    }
+    setState(() => _output = output);
   }
 
   @override
@@ -150,12 +176,15 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
     try {
       // 第一次回读可能赶在默认路由前，先等待同场准备再展示真实设备和菜单。
       if (initial) {
-        await manager.initialAndroidAudioReady;
+        await (defaultTargetPlatform == TargetPlatform.iOS
+            ? manager.prepareIosOutgoingVoiceAudio()
+            : manager.initialAndroidAudioReady);
         if (!mounted || manager.sessionEpoch != epoch) return null;
       }
+      final eventsBeforeRead = _routeEvents;
       final result = await CallAudioOutput.read();
       if (!mounted || manager.sessionEpoch != epoch) return null;
-      setState(() => _output = result);
+      if (eventsBeforeRead == _routeEvents) _showOutput(result);
       return result;
     } on PlatformException {
       return null;
@@ -234,10 +263,24 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
   Future<bool> _select(String id, int epoch) async {
     final manager = CallManager.instance;
     final actions = widget.audioOutputActions;
-    bool isCurrent() => mounted && manager.sessionEpoch == epoch;
+    final androidConnected =
+        actions == null &&
+        widget.connected &&
+        defaultTargetPlatform == TargetPlatform.android;
+    bool isCurrent() =>
+        mounted &&
+        manager.sessionEpoch == epoch &&
+        (!androidConnected || _requestedOutput?.id == id);
     try {
+      // 安卓请求被后续点按替换时跳过未执行的兜底，已提交的系统请求仍按顺序收尾。
       if (actions == null) {
-        await manager.selectMobileAudioOutput(id, connected: widget.connected);
+        await manager.selectMobileAudioOutput(
+          id,
+          connected: widget.connected,
+          isRequested: androidConnected ? isCurrent : null,
+        );
+        if (!isCurrent()) return false;
+        if (androidConnected && _output?.current == id) return true;
       } else {
         await actions.select(id);
         // 鸿蒙外设由系统面板继续选择，打开面板后即可处理下一次输入。

@@ -112,6 +112,7 @@ test('菜单切换系统输出，通话结束后恢复原有音频会话', async
   const earpiece = 1;
   const defaultDevice = 1000;
   const ops = [];
+  const microphoneOps = [];
   let current = speaker;
   let external = false;
   let active = true;
@@ -133,7 +134,15 @@ test('菜单切换系统输出，通话结束后恢复原有音频会话', async
     },
   };
   const devices = {
-    state: { currentAudioRoute: speaker },
+    state: { currentAudioRoute: speaker, microphoneStatus: 'on' },
+    closeLocalMicrophone() {
+      microphoneOps.push('close');
+      this.state.microphoneStatus = 'off';
+    },
+    async openLocalMicrophone() {
+      microphoneOps.push('open');
+      this.state.microphoneStatus = 'on';
+    },
     // 模拟 SDK 接受调用，但其状态仍旧，只有系统 API 才改变实际输出。
     setAudioRoute: (target) => ops.push(['sdk', target]),
   };
@@ -161,11 +170,14 @@ test('菜单切换系统输出，通话结束后恢复原有音频会话', async
     '@tencentcloud/atomicxcore': {
       AudioRoute: { earpiece, speakerphone: speaker },
       CallMediaType: { audio: 'audio', video: 'video' },
-      CallStore: { shared: () => ({ state: { activeCall: call } }) },
+      CallParticipantStatus: { accept: 'accept', waiting: 'waiting', none: 'none' },
+      CallStore: { shared: () => ({ state: { activeCall: call, selfInfo: { status: 'accept' } } }) },
+      DeviceStatus: { on: 'on' },
       DeviceStore: { shared: () => devices },
     },
     '../../common/utils/Logger': { Logger: { info() {}, warn() {} } },
-    '../../state/ViewState': { CallRoute: { none: 0 }, ViewState: () => ({ router: 1 }) },
+    '../../common/utils/Permission': { Permission: { hasPermission: async () => true } },
+    '../../state/ViewState': { CallRoute: { none: 0, fullView: 1 }, ViewState: () => ({ router: 1 }) },
   };
   const exports = {};
   const js = ts.transpile(source, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 });
@@ -176,6 +188,13 @@ test('菜单切换系统输出，通话结束后恢复原有音频会话', async
   await presentation.action('1', 'selectEarpiece');
   assert.deepEqual(ops, [['sdk', earpiece], ['system', earpiece]]);
   assert.equal(presentation.audioOutputs('1').get('current'), 'earpiece');
+  assert.equal(presentation.isSpeakerActive('audio'), false);
+
+  // 本端关闭和重开采集后，输出仍从系统听筒读取，麦克风动作不提交路由。
+  await presentation.action('1', 'microphone');
+  await presentation.action('1', 'microphone');
+  assert.deepEqual(microphoneOps, ['close', 'open']);
+  assert.deepEqual(ops, [['sdk', earpiece], ['system', earpiece]]);
   assert.equal(presentation.isSpeakerActive('audio'), false);
 
   call.mediaType = 'video';

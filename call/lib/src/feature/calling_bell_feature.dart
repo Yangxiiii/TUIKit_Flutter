@@ -137,12 +137,16 @@ class CallingBellFeature {
     isPlaying = true;
     final generation = ++_ringGeneration;
 
-    // 系统路由与铃声文件并行准备，确认本场实际输出后才能开始安卓拨号音。
+    // 系统路由与铃声文件并行准备，主叫须按本场确认的设备播放拨号音。
     final incoming = _isCalled();
-    final androidRoute =
-        !incoming && defaultTargetPlatform == TargetPlatform.android && !kIsWeb
-        ? CallManager.instance.prepareAndroidOutgoingAudio()
-        : null;
+    final manager = CallManager.instance;
+    final outgoingRoute = incoming || kIsWeb
+        ? null
+        : switch (defaultTargetPlatform) {
+            TargetPlatform.android => manager.prepareAndroidOutgoingAudio(),
+            TargetPlatform.iOS => manager.prepareIosOutgoingVoiceAudio(),
+            _ => null,
+          };
     final filePath = await _getRingFilePath();
     if (generation != _ringGeneration) return;
     if (filePath.isEmpty) {
@@ -150,10 +154,12 @@ class CallingBellFeature {
       return;
     }
 
-    if (androidRoute != null) {
-      final ready = await androidRoute;
+    if (outgoingRoute != null) {
+      final ready = await outgoingRoute;
       // 等待期间可能已取消、接通或开始下一通，旧铃声不得重新开始播放。
       if (!ready || generation != _ringGeneration) return;
+    }
+    if (outgoingRoute != null && defaultTargetPlatform == TargetPlatform.android) {
       await _startAndroidDialing(filePath, generation);
     } else {
       unawaited(_playByTRTC(filePath, generation));
