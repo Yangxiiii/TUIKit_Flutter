@@ -14,6 +14,7 @@ import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.d
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_action_sheet.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_actions_scope.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/file_message_widget.dart';
+import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/rich_message_selectable_attachment.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/rich_message_text_selection.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text/src/extended/rendering/paragraph.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text/src/extended/widgets/rich_text.dart';
@@ -26,7 +27,7 @@ void main() {
     TargetPlatform.ohos,
   });
 
-  testWidgets('普通和图文气泡长按自动折出的第二行只复制该显示行', (tester) async {
+  testWidgets('普通和图文气泡长按折行中的任意一行都默认全选', (tester) async {
     SharedPreferences.setMockInitialValues({});
     String? copied;
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -115,10 +116,10 @@ void main() {
       expect(find.byType(AdaptiveTextSelectionToolbar), findsOneWidget);
       await tester.tap(find.bySemanticsIdentifier('tim.message.action.copy'));
       await tester.pumpAndSettle();
-      expect(copied, text.substring(first, last + 1));
+      expect(copied, text);
       expect(_selectionHandles, findsNothing);
 
-      // 平台复制只读默认选中的这一行，选择工具条与消息菜单分别关闭。
+      // 平台复制也读取默认全选，选择工具条与消息菜单分别关闭。
       final toolbarCopy =
           find.bySemanticsIdentifier('tim.message.selectionToolbar.copy');
       final selectAll =
@@ -130,7 +131,7 @@ void main() {
       expect(selectAll.hitTestable(), findsOneWidget);
       await tester.tap(toolbarCopy);
       await tester.pumpAndSettle();
-      expect(copied, text.substring(first, last + 1));
+      expect(copied, text);
       expect(find.byType(AdaptiveTextSelectionToolbar), findsNothing);
       expect(_selectionHandles, findsNothing);
       expect(find.byType(MessageActionSheet), findsOneWidget);
@@ -151,23 +152,10 @@ void main() {
       await tester.longPressAt(glyphs[first + 1]);
       await tester.pumpAndSettle();
       // 从系统手柄实际命中区域开始拖动，验证遮罩未拦截手柄。
-      Future<void> dragHandle(Finder handle, Offset delta) async {
-        final target = find.descendant(
-          of: handle,
-          matching: find.byWidgetPredicate((widget) =>
-              widget is RawGestureDetector &&
-              widget.gestures.containsKey(PanGestureRecognizer)),
-        );
-        final gesture = await tester.startGesture(tester.getCenter(target));
-        await gesture.moveBy(delta);
-        await gesture.up();
-        await tester.pumpAndSettle();
-      }
-
-      await dragHandle(_selectionHandles.first,
-          Offset(glyphs[first + 3].dx - glyphs[first].dx, 0));
-      await dragHandle(_selectionHandles.last,
-          Offset(glyphs[last - 3].dx - glyphs[last].dx, 0));
+      await _dragHandle(
+          tester, _selectionHandles.first, glyphs[first + 3] - glyphs.first);
+      await _dragHandle(
+          tester, _selectionHandles.last, glyphs[last - 3] - glyphs.last);
       expect(find.byType(MessageActionSheet), findsOneWidget);
       await tester.tap(find.bySemanticsIdentifier('tim.message.action.copy'));
       await tester.pumpAndSettle();
@@ -179,8 +167,10 @@ void main() {
       await tester.pumpAndSettle();
       final target = glyphs[last + 3];
       final charWidth = glyphs[first + 1].dx - glyphs[first].dx;
-      await dragHandle(_selectionHandles.last,
-          target - glyphs[last] - Offset(charWidth - 1, 0));
+      await _dragHandle(
+          tester, _selectionHandles.first, glyphs[first] - glyphs.first);
+      await _dragHandle(tester, _selectionHandles.last,
+          target - glyphs.last - Offset(charWidth - 1, 0));
       expect(find.byType(MessageActionSheet), findsOneWidget);
       await tester.tap(find.bySemanticsIdentifier('tim.message.action.copy'));
       await tester.pumpAndSettle();
@@ -196,6 +186,118 @@ void main() {
       expect(_selectionHandles, findsNothing);
     }
   }, variant: mobilePlatforms);
+
+  for (final video in [false, true]) {
+    testWidgets('收起菜单后可用两端手柄单独复制${video ? '视频' : '图片'}', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      const channel = MethodChannel('tencent_chat_uikit');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      String? preview;
+      String? token;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'writeMessageClipboard') {
+          final arguments = call.arguments as Map;
+          preview = arguments['text'] as String;
+          token = arguments['token'] as String;
+          return null;
+        }
+        return token;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      const conversation = 'c2c_media_range';
+      const before = '前面的正文';
+      const after = '后面的正文';
+      const image =
+          RichImageBlock('https://example.test/selection.png', 96, 60);
+      const movie = RichFileBlock(
+          'https://example.test/selection.mp4', '片段.mp4', 1024, 'video/mp4',
+          width: 96, height: 60, videoDuration: 3);
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(body: Builder(builder: (context) {
+          return MessageActionsScope(
+            config: null,
+            onMessagesChanged: (_) {},
+            showActions: _showMenu(context),
+            showSelectionActions: _showSelectionMenu(context),
+            child: Center(
+              child: MessageBubble(
+                message: MessageInfo(
+                  msgID: 'media_range',
+                  conversationType: ConversationType.c2c,
+                  messageType: MessageType.custom,
+                  messagePayload: CustomMessagePayload(
+                    customData: const RichContentMessage([
+                      RichTextBlock(before),
+                      image,
+                      movie,
+                      RichTextBlock(after),
+                    ]).toCustomData(),
+                  ),
+                  status: MessageStatus.sendSuccess,
+                ),
+                conversationID: conversation,
+                isSelf: false,
+                maxWidth: 300,
+                messageListStore: null,
+                config: const ChatMessageListConfig(isSupportCopy: true),
+              ),
+            ),
+          );
+        })),
+      ));
+      // 测试中的远端媒体保持占位，只等待面板与选区绘制，不等待下载结束。
+      await _pumpMediaSelection(tester);
+
+      Finder textBlock(String text) => find.byWidgetPredicate(
+          (widget) => widget is RichText && widget.text.toPlainText() == text);
+      final first = textBlock(before);
+      final last = textBlock(after);
+      final media = find.byType(RichMessageSelectableAttachment);
+      final selected = video ? media.last : media.first;
+      final other = video ? media.first : media.last;
+      final endPoint = tester.getCenter(selected);
+      // 从媒体开始长按同样全选，两个原附件都应显示独立的高亮。
+      await tester.longPressAt(endPoint);
+      await _pumpMediaSelection(tester);
+      for (final block in [selected, other]) {
+        expect(
+            tester
+                .renderObject<RenderRichMessageAttachment>(block)
+                .getSelectedContent(),
+            isNotNull);
+      }
+      final sheet = find.byType(MessageActionSheet);
+      await tester.dragFrom(const Offset(760, 180), const Offset(0, 60));
+      await _pumpMediaSelection(tester);
+      expect(sheet, findsNothing);
+      expect(_selectionHandles, findsNWidgets(2));
+
+      // 两个手柄从首尾文字移到同一媒体块，复制结果只包含原附件。
+      await _dragHandle(tester, _selectionHandles.first,
+          endPoint - tester.getRect(first).centerLeft,
+          media: true);
+      await _dragHandle(tester, _selectionHandles.last,
+          endPoint - tester.getRect(last).centerRight,
+          media: true);
+      expect(
+          tester
+              .renderObject<RenderRichMessageAttachment>(other)
+              .getSelectedContent(),
+          isNull);
+      await tester
+          .tap(find.bySemanticsIdentifier('tim.message.selectionToolbar.copy'));
+      await _pumpMediaSelection(tester);
+      expect(preview, video ? '[视频]' : '[图片]');
+      final restored = await MessageClipboard.read(conversation);
+      final block = restored!.message.richDraft!.toMessage()!.blocks.single;
+      if (video) {
+        final file = block as RichFileBlock;
+        expect((file.url, file.videoDuration), (movie.url, 3));
+      } else {
+        expect((block as RichImageBlock).url, image.url);
+      }
+    }, variant: mobilePlatforms);
+  }
 
   for (final (offline, text) in [
     (false, null),
@@ -397,7 +499,7 @@ void main() {
       expect(tester.getRect(bubble), originalBounds);
       expect(copy, findsNothing);
 
-      // 保持底部消息面板，在原复制入口核对默认选中的显示行。
+      // 保持底部消息面板，在原复制入口核对默认选中的全部正文。
       await tester.longPressAt(from);
       await tester.pumpAndSettle();
       expect(find.byType(MessageActionSheet), findsOneWidget);
@@ -411,7 +513,7 @@ void main() {
       expect(menuCopy, findsOneWidget);
       await tester.tap(menuCopy);
       await tester.pumpAndSettle();
-      expect(copied, '前缀甲乙丙丁后缀');
+      expect(copied, '前缀甲乙丙丁后缀\n第二行结束');
       expect(highlight, findsNothing);
     }, variant: mobilePlatforms);
 
@@ -432,8 +534,8 @@ void main() {
           }
           return token;
         });
-        addTearDown(() =>
-            messenger.setMockMethodCallHandler(chatClipboard, null));
+        addTearDown(
+            () => messenger.setMockMethodCallHandler(chatClipboard, null));
         tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
           SystemChannels.platform,
           (call) async {
@@ -508,7 +610,7 @@ void main() {
             find.bySemanticsIdentifier('tim.chat.message.rich-selection');
         final bounds = tester.getRect(bubble);
         expect(find.byType(RichMessageTextSelection), findsOneWidget);
-        // 离线图文允许选文字，附件仍由原约束拦截点击。
+        // 离线图文允许选择附件，附件预览仍由原约束拦截点击。
         expect(
           find.ancestor(
             of: find.byType(FileMessageWidget),
@@ -548,7 +650,7 @@ void main() {
         );
         await tester.tap(copy);
         await tester.pumpAndSettle();
-        expect(copied, '重点\n结尾');
+        expect(copied, '重点\n附件.pdf\n结尾');
 
         final hold = await tester.startGesture(start);
         await tester.pump(kLongPressTimeout + const Duration(milliseconds: 20));
@@ -556,18 +658,20 @@ void main() {
         expect(_selectionHandles, findsNWidgets(2));
         await hold.up();
         await tester.pumpAndSettle();
-        // 菜单获取焦点后仍选中长按所在显示行，另一正文块不受影响。
-        if (!offline) expect(paragraphFor('开头').selections, isNotEmpty);
+        // 长按默认覆盖所有文字和夹在中间的附件。
+        expect(paragraphFor('开头').selections, isNotEmpty);
         expect(paragraphFor('重点').selections, isNotEmpty);
-        expect(paragraphFor('结尾').selections, isEmpty);
+        expect(paragraphFor('结尾').selections, isNotEmpty);
         final menuCopy = find.bySemanticsIdentifier('tim.message.action.copy');
         expect(menuCopy, findsOneWidget);
         await tester.tap(menuCopy);
         await tester.pumpAndSettle();
-        expect(copied, offline ? ' 重点' : '开头 重点');
+        final fullPreview =
+            offline ? '开头\n \n 重点\n附件.pdf\n结尾 后记' : '开头 重点\n附件.pdf\n结尾 后记';
+        expect(copied, fullPreview);
         expect(paragraphFor('重点').selections, isEmpty);
 
-        // 全选可跨 Markdown 块，夹在中间的附件仍不进入剪贴板。
+        // 平台工具条全选的范围和底部菜单复制的范围一致。
         await tester.longPressAt(start);
         await tester.pumpAndSettle();
         await tester.tap(find
@@ -577,13 +681,14 @@ void main() {
           final selected = paragraphFor('重点');
           expect(selected.text.toPlainText(), '开头\n \n 重点');
           expect(
-              selected.selections.single.textInside(selected.text.toPlainText()),
+              selected.selections.single
+                  .textInside(selected.text.toPlainText()),
               '开头\n \n 重点');
         }
         await tester.tap(
             find.bySemanticsIdentifier('tim.message.selectionToolbar.copy'));
         await tester.pumpAndSettle();
-        expect(copied, offline ? '开头\n \n 重点\n结尾 后记' : '开头 重点\n结尾 后记');
+        expect(copied, fullPreview);
         expect(find.byType(AdaptiveTextSelectionToolbar), findsNothing);
 
         if (find.byType(MessageActionSheet).evaluate().isNotEmpty) {
@@ -591,7 +696,8 @@ void main() {
           await tester.pumpAndSettle();
         }
         // 长按文件卡片使用整条消息的复制入口，系统只接收可见文件名。
-        await tester.longPressAt(tester.getCenter(find.byType(FileMessageWidget)));
+        await tester
+            .longPressAt(tester.getCenter(find.byType(FileMessageWidget)));
         await tester.pumpAndSettle();
         final whole = find.bySemanticsIdentifier('tim.message.action.copy');
         expect(whole, findsOneWidget);
@@ -604,7 +710,12 @@ void main() {
         expect(blocks.map((block) => block.runtimeType),
             [RichTextBlock, RichFileBlock, RichTextBlock]);
         final file = blocks[1] as RichFileBlock;
-        expect((file.url, file.name, file.size, file.mimeType), (
+        expect((
+          file.url,
+          file.name,
+          file.size,
+          file.mimeType
+        ), (
           'https://example.test/demo.pdf',
           '附件.pdf',
           1024,
@@ -623,16 +734,44 @@ ShowMessageActions _showMenu(BuildContext context) =>
         );
 
 ShowMessageSelectionActions _showSelectionMenu(BuildContext context) =>
-    (_, __, ___, items, ____, clearSelection) => MessageActionSheet.show(
+    (_, __, ___, items, ____, clearSelection, keepSelection) =>
+        MessageActionSheet.show(
           context,
           items: items,
           onBounds: (_) {},
           keepSelectionGesture: true,
-          onUserDragUp: clearSelection,
+          onDismissByDrag: (origin) {
+            if (origin != null) keepSelection();
+          },
         );
 
 // 系统手柄为 Flutter 私有组件，使用组件名称定位后按真实命中坐标拖动。
 final _selectionHandles = find.byWidgetPredicate(
     (widget) => widget.runtimeType.toString() == '_SelectionHandleOverlay');
+
+/// 从手柄真实触摸区域开始拖动，覆盖浮层遮罩与当前平台手柄样式。
+Future<void> _dragHandle(WidgetTester tester, Finder handle, Offset delta,
+    {bool media = false}) async {
+  final target = find.descendant(
+    of: handle,
+    matching: find.byWidgetPredicate((widget) =>
+        widget is RawGestureDetector &&
+        widget.gestures.containsKey(PanGestureRecognizer)),
+  );
+  final gesture = await tester.startGesture(tester.getCenter(target));
+  await gesture.moveBy(delta);
+  await gesture.up();
+  if (media) {
+    await _pumpMediaSelection(tester);
+  } else {
+    await tester.pumpAndSettle();
+  }
+}
+
+/// 等待手柄和面板动画，媒体占位仍可持续绘制。
+Future<void> _pumpMediaSelection(WidgetTester tester) async {
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 350));
+}
 
 final class _RichSelectionStore extends Fake implements MessageListStore {}

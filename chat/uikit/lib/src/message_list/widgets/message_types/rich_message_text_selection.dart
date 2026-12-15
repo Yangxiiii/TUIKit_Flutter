@@ -1,23 +1,34 @@
 import 'dart:async';
-import 'dart:ui' show BoxHeightStyle;
 
 import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
+import '../../../message_input/message_clipboard.dart';
+import '../../../message_input/rich_content_draft.dart';
+import '../../utils/rich_content_message.dart';
 import 'message_text_selection.dart';
+import 'rich_message_selectable_attachment.dart';
 
 /// 让 Flutter 在原图文段落间建立选区，长按时同时展示消息菜单。
 class RichMessageTextSelection extends StatefulWidget {
   const RichMessageTextSelection({
     super.key,
     required this.onOpenMenu,
+    required this.content,
+    required this.conversationId,
     required this.child,
   });
 
-  /// 长按打开菜单，复制读取实时选区，上滑清除选区。
+  /// 长按打开菜单，滑动收起后允许继续拖选。
   final MessageSelectionMenu onOpenMenu;
+
+  /// 整条内容全选时复用原始 Markdown 和有序附件。
+  final RichContentMessage content;
+
+  /// 当前聊天剪贴板的会话归属。
+  final String conversationId;
 
   /// 原 Markdown 正文和按原顺序插入的附件。
   final Widget child;
@@ -28,7 +39,10 @@ class RichMessageTextSelection extends StatefulWidget {
 }
 
 /// 协调长按、系统样式手柄及菜单生命周期，正文仍由原 Markdown 组件绘制。
-class _RichMessageTextSelectionState extends State<RichMessageTextSelection> {
+class _RichMessageTextSelectionState extends State<RichMessageTextSelection>
+    with
+        AutomaticKeepAliveClientMixin,
+        MessageSelectionOverlayVisibility<RichMessageTextSelection> {
   final _contentKey = GlobalKey();
   final _selection = _RichMessageSelectionDelegate();
   final _startLink = LayerLink();
@@ -37,7 +51,7 @@ class _RichMessageTextSelectionState extends State<RichMessageTextSelection> {
   /// 将工具条跟随到气泡避让后的位置。
   final _toolbarLink = LayerLink();
 
-  /// 长按移动超过四个逻辑像素后才将默认选行切换为跨段拖选。
+  /// 长按移动达到四个逻辑像素后才从默认全选切换为跨段拖选。
   static const double _stationarySlop = 4;
 
   /// 记录气泡内按下点，面板避让抬高气泡时仍可用原触点作为选词锚点。
@@ -56,40 +70,99 @@ class _RichMessageTextSelectionState extends State<RichMessageTextSelection> {
   /// 菜单打开期间禁止同一气泡发起另一次长按，即使选区已清除。
   bool _menuOpen = false;
 
+  /// 附件加载或重新排版时合并端点更新，避免在布局阶段插入手柄。
+  bool _handleUpdateScheduled = false;
+
   RenderBox get _content =>
       _contentKey.currentContext!.findRenderObject()! as RenderBox;
 
+  /// 滑动使气泡暂时离开屏幕时，保留选区供滚回后继续操作。
+  @override
+  bool get wantKeepAlive => _handleEndpoints != null;
+
+  @override
+  SelectionOverlay? get messageSelectionOverlay => _handles;
+
+  @override
+  RenderBox? get messageSelectionBox =>
+      _contentKey.currentContext?.findRenderObject() as RenderBox?;
+
+  @override
+  List<Offset> get messageSelectionHandlePoints {
+    final endpoints = _handleEndpoints;
+    return endpoints == null
+        ? const []
+        : [endpoints.start.localPosition, endpoints.end.localPosition];
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _selection.addListener(_scheduleHandleUpdate);
+  }
+
   @override
   void dispose() {
+    _selection.removeListener(_scheduleHandleUpdate);
     _handles?.dispose();
     _selection.dispose();
     super.dispose();
   }
 
-  String? _selectedText() =>
-      mounted ? _selection.getSelectedContent()?.plainText : null;
+  /// 附件尺寸异步变化时，在布局结束后沿用同一选区更新手柄位置。
+  void _scheduleHandleUpdate() {
+    if (_handleUpdateScheduled || !_selection.value.hasSelection) return;
+    _handleUpdateScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _handleUpdateScheduled = false;
+      if (mounted && _selection.value.hasSelection) _updateHandles();
+    });
+  }
 
-  /// 长按识别后按原字形选中显示行，立即打开菜单并将手柄置于遮罩上方。
+  /// 复制调度前快照附件和可见文字，使关闭面板后仍能读取这次选区。
+  Future<void> Function()? _readCopy() {
+    if (!mounted) return null;
+    final parts = _selection.selectedBlocks;
+    if (parts.isEmpty) return null;
+    final text = parts.map((part) => part.text).join('\n');
+    if (!parts.any((part) => part.attachment != null)) {
+      return () => copySelectedMessageText(context, text);
+    }
+    // 整条复制保留源 Markdown，局部复制只把可见文字和所选原附件写入草稿。
+    final selection = _selection.getSelection();
+    final allSelected = selection != null &&
+        selection.startOffset == 0 &&
+        selection.endOffset == _selection.contentLength;
+    final content = allSelected
+        ? widget.content
+        : RichContentMessage([
+            for (final part in parts)
+              part.attachment ?? RichTextBlock(escapeMarkdown(part.text)),
+          ]);
+    final copied = CopiedChatMessage.fromRichSelection(content, text);
+    final conversationId = widget.conversationId;
+    return () => copySelectedMessageText(context, text,
+        content: copied, conversationId: conversationId);
+  }
+
+  /// 长按识别后全选图文内容，立即打开菜单并将手柄置于遮罩上方。
   Future<void> _startLongPress(LongPressStartDetails details) async {
     if (_menuOpen) return;
     _menuOpen = true;
     unawaited(HapticFeedback.selectionClick());
-    final touch = details.globalPosition;
-    _pressOrigin = _content.globalToLocal(touch);
-    final line = _richTextLineAt(_content, touch);
-    if (line != null) {
-      // Flutter 会将片段外的坐标吸到整段首尾，端点略向行内收避免选中后续折行。
-      final inset = (line.width / 4).clamp(0.0, 0.5);
-      _moveEdge(true, Offset(line.left + inset, touch.dy));
-      _moveEdge(false, Offset(line.right - inset, touch.dy));
-    }
+    _pressOrigin = _content.globalToLocal(details.globalPosition);
+    _selection.dispatchSelectionEvent(const SelectAllSelectionEvent());
+    var keepSelection = false;
     try {
-      final menu = widget.onOpenMenu(_selectedText, _clearSelection);
+      final menu = widget.onOpenMenu(_readCopy, _clearSelection, () {
+        keepSelection = true;
+        hideMessageSelectionForScroll();
+      });
       _updateHandles();
       await menu;
     } finally {
       _menuOpen = false;
-      _clearSelection();
+      if (!keepSelection) _clearSelection();
     }
   }
 
@@ -101,7 +174,7 @@ class _RichMessageTextSelectionState extends State<RichMessageTextSelection> {
     _handles = null;
     _handlePosition = null;
     _selection.dispatchSelectionEvent(const ClearSelectionEvent());
-    if (_handleEndpoints != null) setState(() => _handleEndpoints = null);
+    _setHandleEndpoints(null);
   }
 
   /// 长按后继续移动沿用 Flutter 的整词拖选，手柄微调仍按单字符更新。
@@ -148,7 +221,11 @@ class _RichMessageTextSelectionState extends State<RichMessageTextSelection> {
   /// 将工具条锚定在纠正后的正文端点，全选沿用 Flutter 的跨块选区。
   void _showToolbar() {
     final overlay = _handles;
-    if (overlay == null || _handleEndpoints == null) return;
+    if (overlay == null ||
+        _handleEndpoints == null ||
+        !canShowMessageSelectionControls) {
+      return;
+    }
     showMessageSelectionToolbar(
       context: context,
       overlay: overlay,
@@ -170,7 +247,7 @@ class _RichMessageTextSelectionState extends State<RichMessageTextSelection> {
           ],
         );
       },
-      readSelection: _selectedText,
+      readCopy: _readCopy,
       clearSelection: _clearSelection,
       selectAll: () {
         _selection.dispatchSelectionEvent(const SelectAllSelectionEvent());
@@ -226,7 +303,7 @@ class _RichMessageTextSelectionState extends State<RichMessageTextSelection> {
         start == null ||
         end == null) {
       _handles?.hide();
-      if (_handleEndpoints != null) setState(() => _handleEndpoints = null);
+      _setHandleEndpoints(null);
       return;
     }
 
@@ -240,7 +317,7 @@ class _RichMessageTextSelectionState extends State<RichMessageTextSelection> {
       end = _correctWrappedEndpoint(end, forward ? rects.last : rects.first);
     }
     final handleEndpoints = (start: start, end: end);
-    setState(() => _handleEndpoints = handleEndpoints);
+    _setHandleEndpoints(handleEndpoints);
     final endpoints = [
       TextSelectionPoint(start.localPosition, null),
       TextSelectionPoint(end.localPosition, null),
@@ -271,12 +348,21 @@ class _RichMessageTextSelectionState extends State<RichMessageTextSelection> {
       ..lineHeightAtStart = start.lineHeight
       ..endHandleType = end.handleType
       ..lineHeightAtEnd = end.lineHeight
-      ..selectionEndpoints = endpoints
-      ..showHandles();
+      ..selectionEndpoints = endpoints;
+    syncMessageSelectionHandles();
+  }
+
+  /// 拖选和清理均在端点状态更新后通知列表是否需要保活当前气泡。
+  void _setHandleEndpoints(
+      ({SelectionPoint start, SelectionPoint end})? value) {
+    if (_handleEndpoints == value) return;
+    setState(() => _handleEndpoints = value);
+    updateKeepAlive();
   }
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     final endpoints = _handleEndpoints;
     return GestureDetector(
       excludeFromSemantics: true,
@@ -298,8 +384,10 @@ class _RichMessageTextSelectionState extends State<RichMessageTextSelection> {
           ),
           if (endpoints != null) ...[
             messageSelectionAnchor(Offset.zero, _toolbarLink),
-            messageSelectionAnchor(endpoints.start.localPosition, _startLink),
-            messageSelectionAnchor(endpoints.end.localPosition, _endLink),
+            if (messageSelectionAnchors.start)
+              messageSelectionAnchor(endpoints.start.localPosition, _startLink),
+            if (messageSelectionAnchors.end)
+              messageSelectionAnchor(endpoints.end.localPosition, _endLink),
           ],
         ],
       ),
@@ -343,43 +431,16 @@ class _RichMessageSelectionDelegate extends StaticSelectionContainerDelegate {
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  @override
-  SelectedContent? getSelectedContent() {
-    final parts = [
-      for (final block in selectables)
-        if (block.getSelectedContent() case final content?
-            when content.plainText.isNotEmpty)
-          content.plainText,
-    ];
-    return parts.isEmpty ? null : SelectedContent(plainText: parts.join('\n'));
-  }
-}
-
-/// 以实际字形范围确定显示行，合并同一行中由 Markdown 拆出的样式片段。
-Rect? _richTextLineAt(RenderObject content, Offset touch) {
-  Rect? line;
-  void visit(RenderObject child) {
-    if (child is RenderParagraph && child.registrar != null) {
-      // 只有已注册的正文参与行范围，附件及回执在布局层已移出选区。
-      final boxes = child.getBoxesForSelection(
-        TextSelection(
-          baseOffset: 0,
-          extentOffset:
-              child.text.toPlainText(includeSemanticsLabels: false).length,
-        ),
-        boxHeightStyle: BoxHeightStyle.max,
-      );
-      final transform = child.getTransformTo(null);
-      for (final box in boxes) {
-        final rect = MatrixUtils.transformRect(transform, box.toRect());
-        if (rect.top <= touch.dy && touch.dy < rect.bottom && !rect.isEmpty) {
-          line = line?.expandToInclude(rect) ?? rect;
-        }
-      }
-    }
-    child.visitChildren(visit);
-  }
-
-  visit(content);
-  return line;
+  /// 按 Flutter 排序后的选区读出文字与原附件，重复媒体仍按每次出现分别处理。
+  List<({String text, RichContentBlock? attachment})> get selectedBlocks => [
+        for (final selectable in selectables)
+          if (selectable.getSelectedContent() case final selected?
+              when selected.plainText.isNotEmpty)
+            (
+              text: selected.plainText,
+              attachment: selectable is RenderRichMessageAttachment
+                  ? selectable.block
+                  : null,
+            ),
+      ];
 }

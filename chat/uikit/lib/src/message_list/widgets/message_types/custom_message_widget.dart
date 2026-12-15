@@ -11,6 +11,8 @@ import 'dart:math' as math;
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:tuikit_atomic_x/base_component/base_component.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:tencent_chat_uikit/src/message_list/message_list_config.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
@@ -20,10 +22,12 @@ import '../../utils/big_file_message.dart';
 import 'chat_mention_span.dart';
 import 'file_message_widget.dart';
 import 'message_text_selection.dart';
+import 'rich_message_selectable_attachment.dart';
 import 'rich_message_text_selection.dart';
 import 'rich_video_frame_image.dart';
 import 'rich_content_video_preview.dart';
 import '../../utils/rich_content_media_viewer.dart';
+import '../../../image_viewer/image_element.dart';
 import '../../message_history_config.dart';
 import '../chat_media_placeholder.dart';
 import '../image_viewer_manager.dart';
@@ -42,7 +46,11 @@ class CustomMessageWidget extends StatelessWidget {
 
   /// 复用消息列表的对齐和圆角配置，使图文消息与普通聊天气泡一致。
   final MessageListConfigProtocol config;
+
+  /// 普通自定义卡片的点击由调用方接管，图文附件仍使用各自的预览入口。
   final VoidCallback? onTap;
+
+  /// 宿主允许消息操作时提供整条消息菜单，图文选区使用同一套动作。
   final VoidCallback? onLongPress;
 
   /// 图文正文的拖选权限由气泡提供，长按时同步展示同一条消息的菜单。
@@ -367,7 +375,7 @@ class CustomMessageWidget extends StatelessWidget {
           isSelf: isSelf,
           receipt: receipt,
           localPreview: localPreview,
-          onTextSelectionMenu: hasText ? onTextSelectionMenu : null,
+          onTextSelectionMenu: onTextSelectionMenu,
           selectionOnly: selectionOnly,
           mediaRadius: detail == null ? 8 : 0,
         ),

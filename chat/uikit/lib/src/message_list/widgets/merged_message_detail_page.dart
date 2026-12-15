@@ -71,7 +71,7 @@ final class ChatRecordPreviewLayout extends StatelessWidget {
   }
 }
 
-/// 统一展示已发送合并记录和待转发记录，只允许内容预览与包内引用定位。
+/// 展示已发送合并记录和待转发内容，媒体预览可使用宿主提供的操作。
 class MergedMessageDetailPage extends StatefulWidget {
   /// 已发送记录的原始合并载荷；直接展示待转发消息时为空。
   final MessageInfo? message;
@@ -85,8 +85,11 @@ class MergedMessageDetailPage extends StatefulWidget {
   /// 供消息组件读取来源资料与媒体能力，预览集合始终取自当前记录。
   final MessageListStore messageListStore;
 
-  /// 沿用来源布局与媒体预览配置，操作能力在详情内统一关闭。
+  /// 沿用来源布局与媒体预览配置，详情列表关闭气泡层的写操作。
   final MessageListConfigProtocol? config;
+
+  /// 转发确认页按当前待发内容设置媒体操作，已发送的记录从来源配置取得。
+  final ChatImagePreviewToolbarBuilder? previewToolbar;
 
   const MergedMessageDetailPage({
     super.key,
@@ -95,7 +98,8 @@ class MergedMessageDetailPage extends StatefulWidget {
     this.config,
   })  : message = message,
         messages = null,
-        title = null;
+        title = null,
+        previewToolbar = null;
 
   /// 直接展示调用方持有的消息，撤回筛选与来源状态仍由调用方负责。
   const MergedMessageDetailPage.preview({
@@ -104,6 +108,7 @@ class MergedMessageDetailPage extends StatefulWidget {
     required String title,
     required this.messageListStore,
     this.config,
+    this.previewToolbar,
   })  : messages = messages,
         title = title,
         message = null;
@@ -139,10 +144,17 @@ class _MergedMessageDetailPageState extends State<MergedMessageDetailPage> {
     if (mounted) setState(() {});
   });
 
-  /// 复用来源消息布局与媒体能力；只读详情不提供发送、长按菜单或回执操作。
+  /// 复用来源消息布局和媒体工具栏，详情列表只限制气泡菜单和回执。
   ChatMessageListConfig _recordConfig({bool isGroup = false}) =>
       ChatMessageListConfig(
         previewOnly: widget.config?.previewOnly ?? false,
+        imagePreviewToolbar: widget.previewToolbar ??
+            (switch (widget.config) {
+              final ChatMessageListConfig config when widget.message != null =>
+                config.mergedImagePreviewToolbar,
+              _ => null,
+            }) ??
+            widget.config?.imagePreviewToolbar,
         enableReadReceipt: false,
         isSupportCopy: false,
         isSupportDelete: false,

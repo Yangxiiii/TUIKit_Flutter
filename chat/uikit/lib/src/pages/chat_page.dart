@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:ui' show FlutterView;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart'
+    show computeHitSlop, kLongPressTimeout, kPrimaryButton;
 import '../message_input/widget/message_edit_limit_dialog.dart';
 import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/impl/message/message_input_store_impl.dart'
@@ -248,6 +250,24 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
   /// 消息操作面板可能在同页浮层或独立路由，权限失效时关闭对应实例。
   ({VoidCallback close, bool inPage})? _messageActions;
 
+  /// 仅列表滚动收起菜单时保留清理句柄，下一次其他聊天操作会释放选区。
+  VoidCallback? _retainedMessageSelection;
+
+  /// 整段消息列表滚动期间屏蔽根浮层，包含松手后的惯性阶段。
+  final _selectionScrolling = ValueNotifier(false);
+
+  /// 以消息列表的显示区域区分聊天背景拖动和其他区域的手势。
+  final _selectionViewport = GlobalKey();
+
+  /// 跟踪选区保留后的单次触摸，在确认是点击后清理，不拦截子控件手势。
+  ({
+    int id,
+    Offset origin,
+    Duration time,
+    double slop,
+    VoidCallback clear
+  })? _selectionTap;
+
   /// 操作面板独立构建，通过此状态同步打开后发生的置顶权限变更。
   late final _stickyActionVisibility = ValueNotifier(_canModifySticky);
 
@@ -292,6 +312,18 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
         if (mounted && _messageActions == actions) actions.close();
       });
     }
+    if (_retainedMessageSelection case final selection?
+        when (widget.messageListConfig.previewOnly &&
+                !oldWidget.messageListConfig.previewOnly) ||
+            widget.conversation.conversationID !=
+                oldWidget.conversation.conversationID) {
+      // 等消息树更新后再清理保留的浮层，避免在重建期间修改气泡状态。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _retainedMessageSelection == selection) {
+          _clearRetainedMessageSelection();
+        }
+      });
+    }
   }
 
   @override
@@ -299,6 +331,7 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_sendTimeouts.cancel());
     _pageInteractions.dispose();
+    _selectionScrolling.dispose();
     _keyboardDismissTicker?.dispose();
     _editRevision++;
     // 路由菜单由 Navigator 回收，同页选区浮层仍须在页面销毁时主动清理。
@@ -310,7 +343,76 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
     super.dispose();
   }
 
-  /// 编排操作面板和气泡避让，正文菜单上滑时清除当前选区。
+  /// 关闭滑动留存的选区，清理前先释放页面持有的句柄。
+  void _clearRetainedMessageSelection() {
+    final selection = _retainedMessageSelection;
+    _retainedMessageSelection = null;
+    _selectionTap = null;
+    selection?.call();
+  }
+
+  /// 手势起点必须在消息列表视口中，面板和输入栏的拖动不保留选区。
+  bool _messageListContains(Offset point) {
+    final box = _selectionViewport.currentContext?.findRenderObject();
+    return box is RenderBox &&
+        box.attached &&
+        box.hasSize &&
+        (Offset.zero & box.size).contains(box.globalToLocal(point));
+  }
+
+  /// 直接观察指针，输入框、导航栏和消息里的按钮仍由它们自己的点击处理。
+  void _trackSelectionTap(PointerDownEvent event) {
+    final clear = _retainedMessageSelection;
+    if (clear == null ||
+        _selectionTap != null ||
+        (event.buttons & kPrimaryButton) == 0) {
+      return;
+    }
+    _selectionTap = (
+      id: event.pointer,
+      origin: event.position,
+      time: event.timeStamp,
+      slop: computeHitSlop(
+          event.kind, MediaQuery.maybeGestureSettingsOf(context)),
+      clear: clear,
+    );
+  }
+
+  /// 越过拖动阈值即放弃点击，回到起点的滑动也不会误清选区。
+  void _moveSelectionTap(PointerMoveEvent event) {
+    if (_selectionTap case final tap?
+        when tap.id == event.pointer &&
+            (event.position - tap.origin).distance > tap.slop) {
+      _selectionTap = null;
+    }
+  }
+
+  /// 只清理触摸开始时的选区，长按新气泡建立的选区由新菜单持有。
+  void _finishSelectionTap(PointerUpEvent event) {
+    final tap = _selectionTap;
+    if (tap == null || tap.id != event.pointer) return;
+    _selectionTap = null;
+    if (tap.clear == _retainedMessageSelection &&
+        event.timeStamp - tap.time < kLongPressTimeout &&
+        (event.position - tap.origin).distance <= tap.slop) {
+      _clearRetainedMessageSelection();
+    }
+  }
+
+  /// 仅观察消息列表本身的滚动，内嵌媒体等子控件的通知不会恢复外层手柄。
+  bool _trackSelectionScroll(ScrollNotification notification) {
+    if (notification.depth == 0) {
+      if (notification is ScrollStartNotification) {
+        _selectionScrolling.value = true;
+        _selectionTap = null;
+      } else if (notification is ScrollEndNotification) {
+        _selectionScrolling.value = false;
+      }
+    }
+    return false;
+  }
+
+  /// 编排操作面板和气泡避让，滑动只关闭面板，正文选区继续由气泡持有。
   Future<void> _showActions(
     MessageInfo message,
     GlobalKey bubble,
@@ -318,9 +420,17 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
     List<MessageMenuItem> original,
     void Function(EmojiPickerModelItem)? reaction, {
     VoidCallback? clearTextSelection,
+    VoidCallback? keepTextSelection,
   }) {
     Future<void> open() async {
       if (!mounted || widget.messageListConfig.previewOnly) return;
+      // 切换目标时清理上条选区，同一气泡重新长按时选区已由气泡刷新。
+      if (_retainedMessageSelection == clearTextSelection) {
+        _retainedMessageSelection = null;
+        _selectionTap = null;
+      } else {
+        _clearRetainedMessageSelection();
+      }
       // 长按始终进入操作面板，先退出旧多选；只有面板中的明确点击才能重新进入多选。
       _multiSelectState?.onCancel();
       // 先收起普通输入面板，消息操作与普通草稿互不替换。
@@ -353,12 +463,21 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
         context,
         items: items,
         keepSelectionGesture: clearTextSelection != null,
-        onUserDragUp: clearTextSelection,
+        onSelectionExit: clearTextSelection,
         onSheetOpened: (close) => _messageActions = (
           close: close,
           inPage: clearTextSelection != null,
         ),
-        onDismissByBackgroundDrag: _overlay.clear,
+        onDismissByDrag: (origin) {
+          _overlay.clear();
+          if (origin != null &&
+              _messageListContains(origin) &&
+              clearTextSelection != null &&
+              keepTextSelection != null) {
+            _retainedMessageSelection = clearTextSelection;
+            keepTextSelection();
+          }
+        },
         stickyActionVisibility: _stickyActionVisibility,
         recallExpiresAt:
             widget.messageRecallConfig == null || message.timestamp == null
@@ -1024,98 +1143,103 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
         behavior: HitTestBehavior.translucent,
         child: Column(
           children: [
-            MessageList(
-              floatingMessageAction:
-                  widget.floatingMessageActionBuilder?.call(context, (target) {
-                if (mounted) setState(() => _locateMessage = target);
-              }),
-              backgroundColor: backgroundColorOf(pageContext),
-              initialSelection:
-                  _selectionAtWindowChange ?? widget.historySelection,
-              localMessagesLoader: widget.localMessagesLoader,
-              prepareEntryViewport: widget.prepareEntryViewport,
-              startAtLatest: true,
-              scrollToLatestRevision: _scrollToLatestRevision,
-              offlineViewport: widget.offlineViewport,
-              offlineMessages: widget.offlineMessages,
-              offlineFailures: widget.offlineComposerAccountId != null &&
-                      widget.showMessageInput &&
-                      widget.historySelection == null
-                  ? _offlineFailures
-                  : const [],
-              connectionUnavailable: widget.connectionUnavailable,
-              onOfflineViewportChanged: widget.onOfflineViewportChanged,
-              historyConfig: widget.messageHistoryConfig,
-              aggregateMessages: widget.aggregateMessages,
-              // 多选切换保持同一列表State，避免重新加载时丢失选择与阅读位置。
-              key: ValueKey((
-                widget.conversation.conversationID,
-                widget.offlineMessages != null
-              )),
-              overlayController: _overlay,
-              conversationID: widget.conversation.conversationID,
-              config: widget.messageListConfig,
-              replyConfig: widget.messageReplyConfig,
-              locateMessage: _locateMessage ?? widget.message,
-              pageInteractions: _pageInteractions,
-              onMessagesChanged: (messages) {
-                widget.messageStickyConfig?.onMessagesChanged(messages);
-                widget.onMessageWindowChanged?.call(messages);
-              },
-              onMessagesDeleted: widget.messageStickyConfig?.onMessagesDeleted,
-              onMessageVisible: widget.onMessageVisible,
-              onInitialMessagesLoaded: widget.onInitialMessagesLoaded,
-              groupMentionConversations: widget.groupMentionConversations,
-              onInitialLoadFinished: () {
-                widget.onInitialLoadFinished?.call();
-                widget.messageStickyConfig?.onInitialLoadFinished?.call();
-              },
-              onUserClick:
-                  widget.offlineMessages == null && widget.showMessageInput
-                      ? _onUserClick
-                      : null,
-              // 头像长按只在正常输入窗口插入提及，避免干扰编辑、选消息或通知浏览。
-              onUserLongPress: widget.offlineMessages != null ||
-                      !widget.showMessageInput ||
-                      _editingMessage != null ||
-                      widget.historySelection != null
-                  ? null
-                  : (String userID, String displayName) {
-                      _messageInputKey.currentState?.insertMention(
-                        userID: userID,
-                        displayName: displayName,
-                      );
-                    },
-              // 选历史消息时只操作消息，单聊输入区开放通话才允许气泡回拨。
-              onCallMessageClick: widget.offlineMessages == null &&
-                      widget.historySelection == null &&
-                      widget.conversation.type == ConversationType.c2c &&
-                      widget.showMessageInput &&
-                      (widget.messageInputConfig.isShowAudioCall ||
-                          widget.messageInputConfig.isShowVideoCall)
-                  ? _onCallMessageClick
-                  : null,
-              onQuoteMessage: (MessageInfo message) {
-                _messageInputKey.currentState?.setQuotedMessage(message);
-              },
-              onMultiSelectStateChanged: (state) {
-                if (state?.isActive == true &&
-                    _multiSelectState?.isActive != true) {
-                  _messageInputKey.currentState?.collapseAllPanels();
-                  FocusScope.of(context).unfocus();
-                }
-                setState(() {
-                  _multiSelectState = state;
-                });
-              },
-              groupAtInfoList: widget.conversation.groupAtInfoList,
-              initialUnreadCount: widget.conversation.unreadCount,
-              // 入场时保留 SDK 会话的已读位置，页面随后上报的已读不会覆盖本批边界。
-              initialGroupReadSequence: widget
-                  .conversation
-                  // ignore: invalid_use_of_internal_member
-                  .rawConversation
-                  ?.groupReadSequence,
+            NotificationListener<ScrollNotification>(
+              key: _selectionViewport,
+              onNotification: _trackSelectionScroll,
+              child: MessageList(
+                floatingMessageAction: widget.floatingMessageActionBuilder
+                    ?.call(context, (target) {
+                  if (mounted) setState(() => _locateMessage = target);
+                }),
+                backgroundColor: backgroundColorOf(pageContext),
+                initialSelection:
+                    _selectionAtWindowChange ?? widget.historySelection,
+                localMessagesLoader: widget.localMessagesLoader,
+                prepareEntryViewport: widget.prepareEntryViewport,
+                startAtLatest: true,
+                scrollToLatestRevision: _scrollToLatestRevision,
+                offlineViewport: widget.offlineViewport,
+                offlineMessages: widget.offlineMessages,
+                offlineFailures: widget.offlineComposerAccountId != null &&
+                        widget.showMessageInput &&
+                        widget.historySelection == null
+                    ? _offlineFailures
+                    : const [],
+                connectionUnavailable: widget.connectionUnavailable,
+                onOfflineViewportChanged: widget.onOfflineViewportChanged,
+                historyConfig: widget.messageHistoryConfig,
+                aggregateMessages: widget.aggregateMessages,
+                // 多选切换保持同一列表State，避免重新加载时丢失选择与阅读位置。
+                key: ValueKey((
+                  widget.conversation.conversationID,
+                  widget.offlineMessages != null
+                )),
+                overlayController: _overlay,
+                conversationID: widget.conversation.conversationID,
+                config: widget.messageListConfig,
+                replyConfig: widget.messageReplyConfig,
+                locateMessage: _locateMessage ?? widget.message,
+                pageInteractions: _pageInteractions,
+                onMessagesChanged: (messages) {
+                  widget.messageStickyConfig?.onMessagesChanged(messages);
+                  widget.onMessageWindowChanged?.call(messages);
+                },
+                onMessagesDeleted:
+                    widget.messageStickyConfig?.onMessagesDeleted,
+                onMessageVisible: widget.onMessageVisible,
+                onInitialMessagesLoaded: widget.onInitialMessagesLoaded,
+                groupMentionConversations: widget.groupMentionConversations,
+                onInitialLoadFinished: () {
+                  widget.onInitialLoadFinished?.call();
+                  widget.messageStickyConfig?.onInitialLoadFinished?.call();
+                },
+                onUserClick:
+                    widget.offlineMessages == null && widget.showMessageInput
+                        ? _onUserClick
+                        : null,
+                // 头像长按只在正常输入窗口插入提及，避免干扰编辑、选消息或通知浏览。
+                onUserLongPress: widget.offlineMessages != null ||
+                        !widget.showMessageInput ||
+                        _editingMessage != null ||
+                        widget.historySelection != null
+                    ? null
+                    : (String userID, String displayName) {
+                        _messageInputKey.currentState?.insertMention(
+                          userID: userID,
+                          displayName: displayName,
+                        );
+                      },
+                // 选历史消息时只操作消息，单聊输入区开放通话才允许气泡回拨。
+                onCallMessageClick: widget.offlineMessages == null &&
+                        widget.historySelection == null &&
+                        widget.conversation.type == ConversationType.c2c &&
+                        widget.showMessageInput &&
+                        (widget.messageInputConfig.isShowAudioCall ||
+                            widget.messageInputConfig.isShowVideoCall)
+                    ? _onCallMessageClick
+                    : null,
+                onQuoteMessage: (MessageInfo message) {
+                  _messageInputKey.currentState?.setQuotedMessage(message);
+                },
+                onMultiSelectStateChanged: (state) {
+                  if (state?.isActive == true &&
+                      _multiSelectState?.isActive != true) {
+                    _messageInputKey.currentState?.collapseAllPanels();
+                    FocusScope.of(context).unfocus();
+                  }
+                  setState(() {
+                    _multiSelectState = state;
+                  });
+                },
+                groupAtInfoList: widget.conversation.groupAtInfoList,
+                initialUnreadCount: widget.conversation.unreadCount,
+                // 入场时保留 SDK 会话的已读位置，页面随后上报的已读不会覆盖本批边界。
+                initialGroupReadSequence: widget
+                    .conversation
+                    // ignore: invalid_use_of_internal_member
+                    .rawConversation
+                    ?.groupReadSequence,
+              ),
             ),
             if (widget.historySelection == null &&
                 _multiSelectState?.isActive == true)
@@ -1218,7 +1342,15 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
   @override
   Widget build(BuildContext context) => MessageLocationInteraction(
         onInteraction: _notifyPageInteraction,
-        child: super.build(context),
+        child: Listener(
+          onPointerDown: _trackSelectionTap,
+          onPointerMove: _moveSelectionTap,
+          onPointerUp: _finishSelectionTap,
+          onPointerCancel: (event) {
+            if (_selectionTap?.id == event.pointer) _selectionTap = null;
+          },
+          child: super.build(context),
+        ),
       );
 
   /// Flutter 页面手势和系统键盘输入通过同一个信号交给消息窗口。
@@ -1296,21 +1428,25 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
       child: page,
     );
     final config = widget.messageEditConfig;
-    // 转发、成功态删除、编辑或置顶任一能力接入时，均使用统一操作面板。
+    // 复制也接入同页操作面板，让离线气泡沿用列表滚动和选区收起规则。
     final editPage = config == null &&
             widget.messageStickyConfig == null &&
             !widget.enableSuccessfulDelete &&
+            !widget.messageListConfig.isSupportCopy &&
             widget.messageListConfig.forwardHandler == null
         ? guardedPage
         : MessageActionsScope(
             enableSuccessfulDelete: widget.enableSuccessfulDelete,
             actionGuard: widget.messageInputConfig.actionGuard,
             config: config,
+            selectionScrolling: _selectionScrolling,
+            selectionViewport: _selectionViewport,
             showActions: _showActions,
-            showSelectionActions:
-                (message, anchor, row, items, reaction, clearSelection) =>
-                    _showActions(message, anchor, row, items, reaction,
-                        clearTextSelection: clearSelection),
+            showSelectionActions: (message, anchor, row, items, reaction,
+                    clearSelection, keepSelection) =>
+                _showActions(message, anchor, row, items, reaction,
+                    clearTextSelection: clearSelection,
+                    keepTextSelection: keepSelection),
             onMessagesChanged: _onEditWindowChanged,
             onMessagesDeleted: widget.messageStickyConfig?.onMessagesDeleted,
             child: guardedPage);

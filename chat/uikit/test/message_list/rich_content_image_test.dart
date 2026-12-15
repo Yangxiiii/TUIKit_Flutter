@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 import 'package:app_ui/app_ui.dart' show AppIcons;
 
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -94,8 +95,10 @@ void main() {
   testWidgets('远端封面缺失或失效后取视频首帧，取帧失败仍显示播放占位', (tester) async {
     final cache = PaintingBinding.instance.imageCache;
     final messenger = tester.binding.defaultBinaryMessenger;
+    debugDefaultTargetPlatformOverride = TargetPlatform.ohos;
     addTearDown(() {
       messenger.setMockMethodCallHandler(_videoFrameChannel, null);
+      debugDefaultTargetPlatformOverride = null;
       cache.clear();
       cache.clearLiveImages();
     });
@@ -110,16 +113,23 @@ void main() {
       }
     }))!;
 
-    for (final (id, hasCover, canDecode) in [
-      ('missing', false, true),
-      ('broken', true, true),
-      ('unavailable', false, false),
+    for (final (id, hasCover, canDecode, legacyHarmony) in [
+      ('missing', false, true, false),
+      ('broken', true, true, false),
+      ('unavailable', false, false, false),
+      ('harmony_cached', false, true, true),
+      ('harmony_uncached', false, false, true),
     ]) {
       final video = 'https://example.com/$id.mp4?signature=value';
       final cover = hasCover ? 'https://example.com/$id.jpg' : null;
+      const cachedPath = '/cache/harmony-video.mp4';
+      var cacheRequests = 0;
       final requests = <MethodCall>[];
       messenger.setMockMethodCallHandler(_videoFrameChannel, (call) async {
         requests.add(call);
+        if (legacyHarmony && call.method == 'readFirstFrame') {
+          throw PlatformException(code: 'REMOTE_VIDEO_REQUIRES_CACHE');
+        }
         return canDecode ? bytes : null;
       });
       final brokenCover = Completer<ImageInfo>();
@@ -152,6 +162,12 @@ void main() {
             message: message,
             isSelf: false,
             maxWidth: 400,
+            config: ChatMessageListConfig(findCachedVideo: (file) async {
+              cacheRequests++;
+              expect(file.url, video);
+              expect(file.requirePlayableVideo, isTrue);
+              return canDecode ? cachedPath : null;
+            }),
           ),
         ),
       ));
@@ -176,7 +192,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(requests.map((call) => (call.method, call.arguments)), [
         ('readFirstFrame', video),
+        if (legacyHarmony && canDecode) ('readLocalFirstFrame', cachedPath),
       ]);
+      expect(cacheRequests, legacyHarmony ? 1 : 0);
       if (canDecode) {
         expect(tester.widget<RawImage>(find.byType(RawImage)).image!.width, 32);
       } else {
@@ -186,6 +204,7 @@ void main() {
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     }
+    debugDefaultTargetPlatformOverride = null;
   });
 
   testWidgets('富文本视频复用文件协议并显示播放图标，回填和置顶摘要仍识别为视频', (tester) async {

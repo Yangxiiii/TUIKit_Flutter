@@ -381,6 +381,23 @@ class CallingMessageDataProvider {
     return signal._readSignalEnvelope() && signal._isSdkGroupCallSignal;
   }
 
+  /// 同一次普通单聊拒接可在多端留下副本，搜索也需要原窗口来选代表消息。
+  static bool canMergeSdkCallInHistory(MessageInfo message) {
+    final signal = CallingMessageDataProvider._(message);
+    return signal._readSignalEnvelope() &&
+        signal.isCallingSignal &&
+        signal._canMergeSdkRejection;
+  }
+
+  bool get _canMergeSdkRejection =>
+      messageInfo.conversationType == ConversationType.c2c &&
+      messageInfo.to.isNotEmpty &&
+      protocolType == CallProtocolType.reject &&
+      !isTemporaryMultiParty &&
+      (messageInfo.status == MessageStatus.sendSuccess ||
+          messageInfo.status == MessageStatus.localImported) &&
+      _inviteId != null;
+
   /// 输入按最新到最旧排列，过滤腾讯群信令，每次普通单聊拒接保留一条真实消息。
   /// 无邀请标识的旧记录独立保留，同秒重呼或复用房间也不会合并不同邀请。
   static List<MessageInfo> visibleSdkCallHistory(List<MessageInfo> messages) {
@@ -391,26 +408,13 @@ class CallingMessageDataProvider {
       if (message.messagePayload is! CustomMessagePayload) continue;
       final signal = CallingMessageDataProvider._(message);
       if (!signal._readSignalEnvelope() || !signal.isCallingSignal) continue;
-      if (signal._isSdkGroupCallSignal) {
-        hidden.add(message);
-        continue;
-      }
-      if (message.conversationType != ConversationType.c2c ||
-          message.to.isEmpty ||
-          signal.protocolType != CallProtocolType.reject ||
-          signal.isTemporaryMultiParty ||
-          (message.status != MessageStatus.sendSuccess &&
-              message.status != MessageStatus.localImported)) {
-        continue;
-      }
       signal._setExcludeFromHistory();
       if (signal.excludeFromHistory) {
         hidden.add(message);
         continue;
       }
-      final invite = signal._inviteId;
-      if (invite == null) continue;
-      final key = (message.to, invite);
+      if (!signal._canMergeSdkRejection) continue;
+      final key = (message.to, signal._inviteId!);
       final previous = selected[key];
       if (previous == null) {
         selected[key] = signal;

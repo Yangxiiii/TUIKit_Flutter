@@ -862,8 +862,9 @@ class _MessageBubbleState extends State<MessageBubble> {
 
   /// 宿主启用编辑后使用底部操作面板，其余场景继续使用既有菜单。
   Future<void> _onOpenToolTip([
-    String? Function()? selectedText,
+    Future<void> Function()? Function()? readCopy,
     VoidCallback? clearTextSelection,
+    VoidCallback? keepTextSelection,
   ]) async {
     // 打开前复核最新卡片策略；操作提示也不能进入普通消息菜单。
     if (widget.config.previewOnly ||
@@ -878,13 +879,13 @@ class _MessageBubbleState extends State<MessageBubble> {
     // 只有可用的复制动作才读取选区，灰态动作不能通过选区重新获得回调。
     final menuItems = [
       for (final item in _buildMenuItems())
-        if (item.id == 'copy' && item.onTap != null && selectedText != null)
+        if (item.id == 'copy' && item.onTap != null && readCopy != null)
           _buildCopyMenuItem(() {
-            final text = selectedText();
-            if (text == null || text.isEmpty) {
+            final copy = readCopy();
+            if (copy == null) {
               item.onTap?.call();
             } else {
-              unawaited(copySelectedMessageText(context, text));
+              unawaited(copy());
             }
           })
         else
@@ -895,9 +896,11 @@ class _MessageBubbleState extends State<MessageBubble> {
       // 气泡自身包含表情回应，外层消息行的回复计数和翻译不参与避让。
       final reaction = canReact ? _handleReactionSelected : null;
       final showSelection = scope.showSelectionActions;
-      if (clearTextSelection != null && showSelection != null) {
+      if (clearTextSelection != null &&
+          keepTextSelection != null &&
+          showSelection != null) {
         await showSelection(widget.message, _messageKey, context, menuItems,
-            reaction, clearTextSelection);
+            reaction, clearTextSelection, keepTextSelection);
       } else {
         await scope.showActions(
             widget.message, _messageKey, context, menuItems, reaction);

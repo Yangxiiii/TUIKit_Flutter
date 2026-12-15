@@ -9,6 +9,7 @@ final class RichContentBody extends StatelessWidget {
     required this.maxMediaWidth,
     required String semanticsPrefix,
     this.config = const ChatMessageListConfig(),
+    this.standaloneMediaToolbar,
   })  : standalone = true,
         message = null,
         _conversationMedia = null,
@@ -42,6 +43,7 @@ final class RichContentBody extends StatelessWidget {
         _onTextSelectionMenu = onTextSelectionMenu,
         _selectionOnly = selectionOnly,
         _mediaRadius = mediaRadius,
+        standaloneMediaToolbar = null,
         _standaloneSemantics = null;
 
   /// 已通过聊天协议边界校验且保留原顺序的内容块。
@@ -65,6 +67,10 @@ final class RichContentBody extends StatelessWidget {
 
   /// 沿用宿主的缩略图、下载及提及处理。
   final MessageListConfigProtocol config;
+
+  /// 独立正文没有会话消息，由宿主按当前正文块接管媒体工具栏。
+  final Widget? Function(BuildContext, ImageElement, int)?
+      standaloneMediaToolbar;
 
   final bool isSelf;
 
@@ -101,12 +107,20 @@ final class RichContentBody extends StatelessWidget {
     final fileOccurrences = <int, int>{};
     final menu = _onTextSelectionMenu;
     final selectText = menu != null;
-    // 附件和回执继续响应原有点击，整条正文的选区略过这些节点。
+    // 回执和附件内的标签不参与逐字拖选，附件以完整块登记。
     Widget nonText(Widget child) =>
         selectText ? SelectionContainer.disabled(child: child) : child;
-    Widget media(Widget child) => nonText(
-          _selectionOnly ? IgnorePointer(child: child) : child,
-        );
+    Widget media(int index, RichContentBlock block, Widget child) {
+      final preview = _selectionOnly ? IgnorePointer(child: child) : child;
+      return selectText
+          ? RichMessageSelectableAttachment(
+              key: ValueKey(index),
+              block: block,
+              radius: _mediaRadius,
+              child: nonText(preview),
+            )
+          : preview;
+    }
 
     final body = Column(
       mainAxisSize: MainAxisSize.min,
@@ -121,48 +135,54 @@ final class RichContentBody extends StatelessWidget {
                 : _buildRichText(text, textStyle, index,
                     index == receiptIndex ? receipt : null, selectText,
                     hasLeadingTitle: title),
-            RichImageBlock(:final url, :final width, :final height) =>
-              media(Builder(
-                builder: (tile) => _buildImage(
-                  tile,
-                  url,
-                  width,
-                  height,
-                  colors,
-                  localPreview ? null : () => _openMedia(tile, index),
-                  localPreview: localPreview,
-                ),
-              )),
-            RichFileBlock(
-              :final url,
-              :final mimeType,
-              :final thumbnailUrl,
-              :final width,
-              :final height,
-              :final videoDuration,
-            )
-                when mimeType.startsWith('video/') =>
-              media(Builder(
-                builder: (tile) => _buildVideo(
-                  tile,
-                  url,
-                  thumbnailUrl,
-                  width,
-                  height,
-                  localPreview ? null : () => _openMedia(tile, index),
-                  localPreview: localPreview,
-                  videoDuration: videoDuration,
-                ),
-              )),
-            RichFileBlock file =>
-              media(_buildFile(file, foreground, colors, fileOccurrences)),
+            final RichImageBlock image => media(
+                index,
+                image,
+                Builder(
+                  builder: (tile) => _buildImage(
+                    tile,
+                    image.url,
+                    image.width,
+                    image.height,
+                    colors,
+                    localPreview ? null : () => _openMedia(tile, index),
+                    localPreview: localPreview,
+                  ),
+                )),
+            final RichFileBlock video
+                when video.mimeType.startsWith('video/') =>
+              media(
+                  index,
+                  video,
+                  Builder(
+                    builder: (tile) => _buildVideo(
+                      tile,
+                      video,
+                      localPreview ? null : () => _openMedia(tile, index),
+                      localPreview: localPreview,
+                    ),
+                  )),
+            RichFileBlock file => media(index, file,
+                _buildFile(file, foreground, colors, fileOccurrences)),
           },
         ],
         if (receipt != null && receiptIndex < 0) nonText(receipt),
       ],
     );
     return selectText
-        ? RichMessageTextSelection(onOpenMenu: menu, child: body)
+        ? RichMessageTextSelection(
+            key: ValueKey((
+              message?.msgID,
+              switch (message?.messagePayload) {
+                CustomMessagePayload(:final customData) => customData,
+                _ => null,
+              }
+            )),
+            onOpenMenu: menu,
+            content: content,
+            conversationId: _conversationMedia?.conversationId ?? '',
+            child: body,
+          )
         : body;
   }
 
@@ -171,9 +191,16 @@ final class RichContentBody extends StatelessWidget {
     final media = _conversationMedia;
     final source = message;
     if (media == null || source == null) {
+      final messageToolbar = config.imagePreviewToolbar;
       showRichContentMediaViewer(context, content, index,
           downloadVideo: config.fileDownloader,
-          findCachedVideo: config.findCachedVideo);
+          findCachedVideo: config.findCachedVideo,
+          // 回复和合并详情没有会话媒体窗口，但仍以当前原消息执行工具操作。
+          actionBarBuilder: standaloneMediaToolbar ??
+              (source == null || messageToolbar == null
+                  ? null
+                  : (context, element, index) =>
+                      messageToolbar(context, element, source, index, null)));
       return;
     }
     final manager = ImageViewerManager(
@@ -341,9 +368,14 @@ final class RichContentBody extends StatelessWidget {
   }
 
   /// 视频气泡点击进入共用媒体预览器，编辑器中的封面仍不提供播放交互。
-  Widget _buildVideo(BuildContext context, String url, String? thumbnailUrl,
-      int? width, int? height, VoidCallback? onPreview,
-      {bool localPreview = false, int? videoDuration}) {
+  Widget _buildVideo(
+      BuildContext context, RichFileBlock video, VoidCallback? onPreview,
+      {bool localPreview = false}) {
+    final RichFileBlock(:url, :thumbnailUrl, :width, :height, :videoDuration) =
+        video;
+    final findCachedVideo = defaultTargetPlatform == TargetPlatform.ohos
+        ? config.findCachedVideo
+        : null;
     // 历史视频没有尺寸时沿用横屏占位，新消息在解码封面前即可确定真实比例。
     final size = width != null && height != null
         ? _mediaDisplaySize(width, height)
@@ -366,7 +398,17 @@ final class RichContentBody extends StatelessWidget {
           // 待发送草稿使用相册封面；收到的消息可在封面缺失或加载失败时从视频取帧。
           fallbackImage: localPreview || standalone || _selectionOnly
               ? null
-              : _resizeMediaImage(context, RichVideoFrameImage(url), size),
+              : _resizeMediaImage(
+                  context,
+                  RichVideoFrameImage(
+                    url,
+                    cacheFile: findCachedVideo == null
+                        ? null
+                        : richContentVideoFile(video),
+                    findCachedVideo: findCachedVideo,
+                  ),
+                  size,
+                ),
           image: thumbnailUrl == null
               ? null
               : _resizeMediaImage(

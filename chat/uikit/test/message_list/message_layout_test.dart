@@ -4419,6 +4419,7 @@ void main() {
               conversationID: 'c2c_menu_swipe', type: ConversationType.c2c),
           messageListConfig: ChatMessageListConfig(
             isShowTimeMessage: false,
+            isSupportCopy: true,
             forwardHandler: (_, __) async => false,
           ),
           onOpenSettings: () async {
@@ -4431,6 +4432,7 @@ void main() {
     await tester.pumpAndSettle();
 
     final bubble = find.bySemanticsIdentifier('tim.chat.message.swipe-25');
+    final paragraph = find.descendant(of: bubble, matching: find.byType(ExtendedRichText));
     final settings =
         tester.getCenter(find.bySemanticsIdentifier('tim.chat.settings'));
     final list = find.byType(ScrollablePositionedList);
@@ -4438,7 +4440,7 @@ void main() {
         find.descendant(of: list, matching: find.byType(Scrollable)).first);
     final sheet = find.byType(MessageActionSheet);
 
-    await tester.longPress(bubble);
+    await tester.longPress(paragraph);
     await tester.pumpAndSettle();
     expect(sheet, findsOneWidget);
     expect(find.bySemanticsIdentifier('tim.message.action.dismiss'),
@@ -4446,9 +4448,9 @@ void main() {
     await tester.tapAt(settings);
     await tester.pumpAndSettle();
     expect(sheet, findsNothing);
-    expect(settingsOpened, 0);
+    expect(settingsOpened, 1);
 
-    await tester.longPress(bubble);
+    await tester.longPress(paragraph);
     await tester.pumpAndSettle();
     final before = scroll.position.pixels;
     // 从气泡对侧的遮罩开始，避免将手柄拖动误当成列表滚动。
@@ -4467,13 +4469,9 @@ void main() {
     expect(find.byType(ChatPage), findsOneWidget);
   });
 
-  for (final (rich, reactions) in [
-    (false, false),
-    (false, true),
-    (true, false),
-    (true, true),
-  ]) {
-    testWidgets('${rich ? '图文' : '普通'}正文在上滑${reactions ? '表情面板' : '长按菜单'}时取消选中',
+  for (final rich in [false, true]) {
+    testWidgets(
+        '${rich ? '图文' : '普通'}正文滚动期间隐藏手柄，点击设置清除选区',
         (tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1;
@@ -4482,16 +4480,19 @@ void main() {
       final original = TencentImSDKPlugin.v2TIMManager;
       final sdk = _Sdk('/layout');
       const text = '选中的正文';
-      sdk.messages.chronologicalHistory = [
-        _Message(text,
-            custom: rich
+      sdk.messages.chronologicalHistory = List.generate(24, (index) {
+        final selected = index == 15;
+        return _Message(selected ? text : '相邻消息 ${index + 1}',
+            timestampOverride: 1700000000 + index,
+            custom: selected && rich
                 ? V2TimCustomElem(
                     data: const RichContentMessage([RichTextBlock(text)])
                         .toCustomData())
-                : null),
-      ];
+                : null);
+      });
       TencentImSDKPlugin.v2TIMManager = sdk;
       addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+      var settingsOpened = 0;
       await tester.pumpWidget(ProviderScope(
         child: MaterialApp(
           home: ChatPage(
@@ -4502,6 +4503,14 @@ void main() {
               isSupportCopy: true,
               forwardHandler: (_, __) async => false,
             ),
+            onOpenSettings: () async {
+              settingsOpened++;
+              final page = tester.element(find.byType(ChatPage));
+              await Navigator.of(page).push<void>(MaterialPageRoute<void>(
+                builder: (_) => const Scaffold(body: Text('测试设置页')),
+              ));
+              return null;
+            },
           ),
         ),
       ));
@@ -4512,7 +4521,8 @@ void main() {
           ? find.byWidgetPredicate((widget) =>
               widget is RichText && widget.text.toPlainText() == text)
           : find.byType(ExtendedRichText);
-      final bubble = find.byType(MessageBubble);
+      final bubble = find.bySemanticsIdentifier(
+          'tim.chat.message.${Uri.encodeComponent(text)}');
       final paragraph = find.descendant(of: bubble, matching: textWidget);
       await tester.longPress(paragraph);
       await tester.pumpAndSettle();
@@ -4537,36 +4547,82 @@ void main() {
       final toolbarCopy =
           find.bySemanticsIdentifier('tim.message.selectionToolbar.copy');
       expect(toolbarCopy.hitTestable(), findsOneWidget);
-      if (reactions) {
-        await tester
-            .tap(find.bySemanticsIdentifier('tim.message.reactionsMore'));
-        await tester.pumpAndSettle();
-        expect(find.byType(ReactionEmojiPickerSheet), findsOneWidget);
-        expect(handles, findsNWidgets(2));
-        expect(hasHighlight(), isTrue);
-      }
-
-      // 每次移动后让面板和遮罩完成重绘，下一次移动仍沿用同一个触点。
       final sheet = find.byType(MessageActionSheet);
-      final initialHeight = tester.getSize(sheet).height;
-      final gesture = await tester
-          .startGesture(tester.getRect(sheet).topCenter + const Offset(0, 65));
-      await gesture.moveBy(const Offset(0, -30));
-      for (var step = 0; step < 5; step++) {
-        final previousHeight = tester.getSize(sheet).height;
-        await gesture.moveBy(const Offset(0, -45));
-        await tester.pump(const Duration(milliseconds: 16));
-        await tester.pump(const Duration(milliseconds: 16));
-        expect(tester.getSize(sheet).height, greaterThan(previousHeight));
+      final list = find.byType(ScrollablePositionedList);
+      final blank = tester.getRect(list).topRight + const Offset(-22, 100);
+      final swipe = await tester.startGesture(blank);
+      await swipe.moveBy(const Offset(0, 28));
+      await swipe.moveBy(const Offset(0, 28));
+      await tester.pump();
+      expect(sheet, findsNothing);
+      expect(handles, findsNothing);
+      expect(hasHighlight(), isTrue);
+      expect(toolbarCopy, findsNothing);
+
+      // 最后一段快速移动交给惯性滚动，惯性结束前同样不能出现浮层手柄。
+      await tester.pump(const Duration(milliseconds: 20));
+      await swipe.moveBy(const Offset(0, 12), timeStamp: const Duration(milliseconds: 30));
+      await swipe.up(timeStamp: const Duration(milliseconds: 36));
+      await tester.pump();
+      final scroll = tester.state<ScrollableState>(
+          find.descendant(of: list, matching: find.byType(Scrollable)).first);
+      if (scroll.position.isScrollingNotifier.value) {
         expect(handles, findsNothing);
-        expect(hasHighlight(), isFalse);
-        expect(toolbarCopy, findsNothing);
       }
-      await gesture.up();
       await tester.pumpAndSettle();
-      expect(tester.getSize(sheet).height, greaterThan(initialHeight));
+
+      // 排除惯性将选中气泡移出屏幕的影响，恢复原滚动区后再核对两端手柄。
+      if (handles.evaluate().isEmpty) {
+        scroll.position.jumpTo(56);
+        await tester.pumpAndSettle();
+      }
+      expect(handles, findsNWidgets(2));
+      expect(hasHighlight(), isTrue);
+
+      // 侧滑导航进行中隐藏手柄，取消侧滑后仍可继续操作原来的选区。
+      final navigator = tester.state<NavigatorState>(find.byType(Navigator));
+      navigator.didStartUserGesture();
+      await tester.pump();
+      expect(handles, findsNothing);
+      expect(hasHighlight(), isTrue);
+      navigator.didStopUserGesture();
+      await tester.pumpAndSettle();
+      expect(handles, findsNWidgets(2));
+
+      await tester.tap(find.bySemanticsIdentifier('tim.chat.settings'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 95));
+      expect(settingsOpened, 1);
+      expect(handles, findsNothing);
+      await tester.pumpAndSettle();
+      expect(find.text('测试设置页'), findsOneWidget);
+      tester.state<NavigatorState>(find.byType(Navigator)).pop();
+      await tester.pumpAndSettle();
+      expect(hasHighlight(), isFalse);
+
+      // 拖动面板本身不属于消息列表滚动，进入表情网格则继续原动作。
+      await tester.longPress(paragraph);
+      await tester.pumpAndSettle();
+      final panelHandle = tester.getRect(sheet).topCenter + const Offset(0, 10);
+      final down = await tester.startGesture(panelHandle);
+      await down.moveBy(const Offset(0, 30));
+      await down.moveBy(Offset(0, tester.getSize(sheet).height + 20));
+      await down.up();
+      await tester.pumpAndSettle();
+      expect(sheet, findsNothing);
       expect(handles, findsNothing);
       expect(hasHighlight(), isFalse);
+      await tester.longPress(paragraph);
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsIdentifier('tim.message.reactionsMore'));
+      await tester.pumpAndSettle();
+      expect(find.byType(ReactionEmojiPickerSheet), findsOneWidget);
+      expect(handles, findsNothing);
+      expect(hasHighlight(), isFalse);
+      await tester.tapAt(blank);
+      await tester.pumpAndSettle();
+      expect(sheet, findsNothing);
+      expect(handles, findsNothing);
     },
         variant: TargetPlatformVariant({
           TargetPlatform.android,

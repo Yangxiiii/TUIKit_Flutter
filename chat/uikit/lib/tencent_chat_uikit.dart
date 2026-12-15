@@ -30,6 +30,8 @@ export 'src/file_picker/file_open_cache.dart' show prepareFileForOpen;
 export 'src/image_picker/image_picker.dart';
 export 'src/image_viewer/image_element.dart';
 export 'src/image_viewer/image_viewer_widget.dart';
+export 'src/message_list/utils/rich_content_media_viewer.dart'
+    show showRichContentMediaViewer;
 export 'src/video_player/video_player.dart' show canPlayLocalVideo;
 export 'src/message_input/message_input.dart';
 export 'src/message_input/widget/call_selection_sheet.dart';
@@ -44,6 +46,8 @@ export 'src/message_list/utils/announcement_html.dart'
 export 'src/message_list/utils/big_file_message.dart';
 export 'src/message_list/utils/call_ui_extension.dart'
     show queryHasActiveGroupCall;
+export 'src/message_list/utils/chat_message_visibility.dart'
+    show ChatMessageVisibility;
 export 'src/message_list/utils/calling_message_data_provider.dart'
     show
         CallingMessageDataProvider,

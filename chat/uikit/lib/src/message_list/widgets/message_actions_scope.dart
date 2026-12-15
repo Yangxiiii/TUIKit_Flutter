@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:app_core/app_core.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 import '../../emoji_picker/emoji_picker_model.dart';
 import '../message_edit_config.dart';
@@ -11,14 +12,15 @@ import 'message_tooltip.dart';
 typedef ShowMessageActions = FutureOr<void> Function(MessageInfo, GlobalKey,
     BuildContext?, List<MessageMenuItem>, void Function(EmojiPickerModelItem)?);
 
-/// 展示正文选区菜单，面板上滑时通过回调清除当前气泡的选区。
+/// 展示图文选区菜单，仅列表滚动收起面板时保留选区。
 typedef ShowMessageSelectionActions = FutureOr<void> Function(
     MessageInfo message,
     GlobalKey anchor,
     BuildContext? bubbleContent,
     List<MessageMenuItem> items,
     void Function(EmojiPickerModelItem)? reaction,
-    VoidCallback clearSelection);
+    VoidCallback clearSelection,
+    VoidCallback keepSelection);
 
 /// 向气泡提供聊天页的普通操作面板、正文选区面板及消息变更回调。
 class MessageActionsScope extends InheritedWidget {
@@ -31,6 +33,8 @@ class MessageActionsScope extends InheritedWidget {
     this.onMessagesDeleted,
     this.enableSuccessfulDelete = false,
     this.actionGuard,
+    this.selectionScrolling,
+    this.selectionViewport,
     required super.child,
   });
 
@@ -42,6 +46,12 @@ class MessageActionsScope extends InheritedWidget {
 
   /// 手指仍按在正文时展示面板，已开始的拖选手势需要继续接收事件。
   final ShowMessageSelectionActions? showSelectionActions;
+
+  /// 消息列表开始滚动至惯性停下期间隐藏选区浮层。
+  final ValueListenable<bool>? selectionScrolling;
+
+  /// 消息列表实际可见边界，用于检查滚动后的选区端点。
+  final GlobalKey? selectionViewport;
 
   /// SDK列表完成更新后检查当前编辑目标并批量派生附加数据。
   final ValueChanged<List<MessageInfo>> onMessagesChanged;
@@ -62,6 +72,8 @@ class MessageActionsScope extends InheritedWidget {
   @override
   bool updateShouldNotify(MessageActionsScope oldWidget) =>
       oldWidget.config != config ||
+      oldWidget.selectionScrolling != selectionScrolling ||
+      oldWidget.selectionViewport != selectionViewport ||
       oldWidget.enableSuccessfulDelete != enableSuccessfulDelete ||
       oldWidget.actionGuard != actionGuard;
 }

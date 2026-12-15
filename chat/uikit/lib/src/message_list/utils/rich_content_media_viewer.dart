@@ -35,23 +35,32 @@ List<({int index, RichContentBlock block, ImageElement element})>
   return media;
 }
 
-/// 独立正文只浏览自身附件，视频下载继续使用宿主的账号隔离下载。
+/// 独立正文只浏览自身附件，宿主按选中的正文块提供工具操作和视频下载。
 void showRichContentMediaViewer(
     BuildContext context, RichContentMessage content, int blockIndex,
     {ChatFileDownloader? downloadVideo,
-    ChatCachedVideoLookup? findCachedVideo}) {
+    ChatCachedVideoLookup? findCachedVideo,
+    Widget? Function(BuildContext, ImageElement, int)? actionBarBuilder}) {
   final media = richContentMediaEntries(content);
   final initial = media.indexWhere((item) => item.index == blockIndex);
   if (initial < 0) return;
-  RichFileBlock? videoFor(String? id) {
-    final block =
-        media.where((item) => item.element.mediaId == id).firstOrNull?.block;
-    return block is RichFileBlock ? block : null;
-  }
+  final byId = {for (final item in media) item.element.mediaId: item};
+  RichFileBlock? videoFor(String? id) => switch (byId[id]?.block) {
+        final RichFileBlock block => block,
+        _ => null,
+      };
 
   ImageViewer.view(context,
       imageElements: media.map((item) => item.element).toList(growable: false),
       initialIndex: initial,
+      actionBarBuilder: actionBarBuilder == null
+          ? null
+          : (context, element) {
+              final entry = byId[element.mediaId];
+              return entry == null
+                  ? null
+                  : actionBarBuilder(context, element, entry.index);
+            },
       findCachedVideo: findCachedVideo == null
           ? null
           : (element) async {

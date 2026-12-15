@@ -245,6 +245,9 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   @override
   final ChatImagePreviewToolbarBuilder? imagePreviewToolbar;
 
+  /// 已发送合并包的附件来自包内快照，宿主可提供对应快照的媒体操作。
+  final ChatImagePreviewToolbarBuilder? mergedImagePreviewToolbar;
+
   /// 自定义正文仍由原消息行承载头像、菜单、状态和高亮。
   @override
   final Widget? Function(BuildContext, MessageInfo, double)?
@@ -546,6 +549,7 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   const ChatMessageListConfig({
     this.previewOnly = false,
     this.imagePreviewToolbar,
+    this.mergedImagePreviewToolbar,
     this.messageContentWrapper,
     this.customContentBuilder,
     this.useStandaloneCardLayout,

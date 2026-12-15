@@ -4,9 +4,9 @@ import 'dart:async';
 import '../message_input/offline_failed_message.dart';
 import '../navigation/chat_entry_trace.dart';
 import 'utils/calling_message_data_provider.dart';
+import 'utils/chat_message_visibility.dart';
 import 'utils/conversation_notice.dart';
 import 'utils/group_call_attributes_observer.dart';
-import 'utils/group_call_control_message.dart';
 import 'utils/group_call_record_message.dart';
 import 'utils/group_message_window_repeat_filter.dart';
 import 'utils/sticky_message_event.dart';
@@ -517,10 +517,9 @@ class _MessageListState extends State<MessageList>
     for (final message in messages) {
       // 在线会控不占消息行，历史恢复与离线输入也统一过滤。
       if (message is OfflineFailedMessage ||
-          GroupCallControlMessage.isMessage(message) ||
-          widget.config.hiddenMessageIDs.contains(message.msgID) ||
-          (widget.offlineMessages != null &&
-              message.status == MessageStatus.deleted)) {
+          !ChatMessageVisibility.acceptsSource(message,
+              hiddenMessageIds: widget.config.hiddenMessageIDs,
+              hideDeleted: widget.offlineMessages != null)) {
         continue;
       }
       // 群服务代发回查和实时 SDK 推送可能以任意顺序提交同一个真实消息 ID。
@@ -545,16 +544,14 @@ class _MessageListState extends State<MessageList>
       }
     }
     _localWindow.reconcileRevocations(visible);
-    return ConversationNotice.visibleMessages(
-        GroupCallRecordMessage.visibleMessages(
-            _uploadMessageOrder.apply(
-                CallingMessageDataProvider.visibleSdkCallHistory(visible)),
-            // 缓存首帧和来电恢复时，IM 资料可能尚未就绪，与气泡使用同一宿主账号。
-            context
-                    .getInheritedWidgetOfExactType<AppUserAvatarScope>()
-                    ?.accountId ??
-                LoginStore.shared.loginState.loginUserInfo?.userID ??
-                ''));
+    return ChatMessageVisibility.visibleMessages(visible,
+        orderUploads: _uploadMessageOrder.apply,
+        // 缓存首帧和来电恢复时，IM 资料可能尚未就绪，与气泡使用同一宿主账号。
+        viewerId: context
+                .getInheritedWidgetOfExactType<AppUserAvatarScope>()
+                ?.accountId ??
+            LoginStore.shared.loginState.loginUserInfo?.userID ??
+            '');
   }
 
   /// SDK异常不能成为未处理Future；定位或刷新失败保留列表并给出可重试反馈。

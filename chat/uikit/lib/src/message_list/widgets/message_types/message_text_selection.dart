@@ -4,19 +4,160 @@ import 'dart:math' as math;
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/cupertino.dart'
     show cupertinoTextSelectionHandleControls;
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:tuikit_atomic_x/base_component/base_component.dart' show Toast;
 
 import '../../../emoji_picker/emoji_manager.dart';
+import '../../../message_input/message_clipboard.dart';
 import '../../../message_input/src/chat_special_text_span_builder.dart';
 import '../../../third_party/extended_text/extended_text.dart';
 import '../../../third_party/extended_text/src/extended/rendering/paragraph.dart';
+import '../message_actions_scope.dart';
 
-/// 打开菜单，提供读取实时选区和在面板上滑时清除选区的回调。
+/// 读取实时选区的复制操作，滑动收起菜单时通知气泡保留本次选区。
 typedef MessageSelectionMenu = Future<void> Function(
-    String? Function() readSelection, VoidCallback clearSelection);
+    Future<void> Function()? Function() readCopy,
+    VoidCallback clearSelection,
+    VoidCallback keepSelection);
+
+/// 控制根浮层手柄和工具条的可见期，滚动及路由转场不改变气泡的选区内容。
+mixin MessageSelectionOverlayVisibility<T extends StatefulWidget> on State<T> {
+  /// 当前选区持有的系统手柄，不存在有效选区时返回空值。
+  SelectionOverlay? get messageSelectionOverlay;
+
+  /// 端点坐标所用的正文渲染对象，滚动后从它重新计算屏幕位置。
+  RenderBox? get messageSelectionBox;
+
+  /// 正文局部坐标中的两个端点，无选区时没有端点。
+  List<Offset> get messageSelectionHandlePoints;
+
+  /// 在列表可见范围外的端点不挂载锚点，手柄无法绘制或接收触摸。
+  ({bool start, bool end}) get messageSelectionAnchors =>
+      _messageSelectionAnchors;
+
+  ({bool start, bool end}) _messageSelectionAnchors = (start: true, end: true);
+
+  /// 列表提供滚动状态与裁剪边界，同一气泡换窗时切换订阅。
+  ValueListenable<bool>? _selectionScrolling;
+  GlobalKey? _selectionViewport;
+
+  /// 路由覆盖、转场和交互式返回期间暂停根浮层绘制。
+  ModalRoute<dynamic>? _selectionRoute;
+  ValueListenable<bool>? _navigationGesture;
+
+  /// 列表刚停或路由刚恢复时，等待布局完成再判断端点可见性。
+  bool _selectionVisibilityScheduled = false;
+
+  /// 只允许稳定的当前聊天页显示根浮层控件。
+  bool get canShowMessageSelectionControls {
+    final route = _selectionRoute;
+    return _selectionScrolling?.value != true &&
+        _navigationGesture?.value != true &&
+        (route == null ||
+            (route.isCurrent &&
+                route.animation?.isCompleted != false &&
+                route.secondaryAnimation?.isDismissed != false));
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final scope = MessageActionsScope.maybeOf(context);
+    final route = ModalRoute.of(context);
+    final gesture = route?.navigator?.userGestureInProgressNotifier;
+    final scrolling = scope?.selectionScrolling;
+    // 同一聊天可能复用气泡组件，先断开旧视口和路由再订阅新的状态。
+    if (_selectionRoute != route ||
+        _navigationGesture != gesture ||
+        _selectionScrolling != scrolling) {
+      _removeSelectionVisibilityListeners();
+      _selectionRoute = route;
+      _navigationGesture = gesture;
+      _selectionScrolling = scrolling;
+      _selectionRoute?.animation?.addStatusListener(_selectionTransition);
+      _selectionRoute?.secondaryAnimation
+          ?.addStatusListener(_selectionTransition);
+      _navigationGesture?.addListener(_selectionVisibilityChanged);
+      _selectionScrolling?.addListener(_selectionVisibilityChanged);
+    }
+    _selectionViewport = scope?.selectionViewport;
+    _selectionVisibilityChanged();
+  }
+
+  @override
+  void dispose() {
+    _removeSelectionVisibilityListeners();
+    super.dispose();
+  }
+
+  /// 当前列表或路由发生替换时释放旧订阅，避免恢复已离开的气泡手柄。
+  void _removeSelectionVisibilityListeners() {
+    _selectionRoute?.animation?.removeStatusListener(_selectionTransition);
+    _selectionRoute?.secondaryAnimation
+        ?.removeStatusListener(_selectionTransition);
+    _navigationGesture?.removeListener(_selectionVisibilityChanged);
+    _selectionScrolling?.removeListener(_selectionVisibilityChanged);
+  }
+
+  void _selectionTransition(AnimationStatus _) => _selectionVisibilityChanged();
+
+  /// 遮罩先于列表收到拖动时先隐藏控件，无实际滚动时也能在下一帧恢复手柄。
+  void hideMessageSelectionForScroll() {
+    messageSelectionOverlay?.hide();
+    _selectionVisibilityChanged();
+  }
+
+  /// 滚动或转场一开始移除浮层，停稳后才按当前视口恢复手柄。
+  void _selectionVisibilityChanged() {
+    if (messageSelectionOverlay == null) return;
+    if (!canShowMessageSelectionControls) {
+      messageSelectionOverlay?.hide();
+      return;
+    }
+    if (_selectionVisibilityScheduled) return;
+    _selectionVisibilityScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _selectionVisibilityScheduled = false;
+      if (mounted) syncMessageSelectionHandles();
+    });
+    SchedulerBinding.instance.ensureVisualUpdate();
+  }
+
+  /// 视口边界按实时渲染位置判断，移出列表的端点保留选区但不绘制手柄。
+  void syncMessageSelectionHandles() {
+    final overlay = messageSelectionOverlay;
+    if (overlay == null) return;
+    if (!canShowMessageSelectionControls) {
+      overlay.hide();
+      return;
+    }
+    final box = messageSelectionBox;
+    final points = messageSelectionHandlePoints;
+    if (box == null || !box.attached || !box.hasSize || points.length != 2) {
+      overlay.hide();
+      return;
+    }
+    final viewport = _selectionViewport?.currentContext?.findRenderObject();
+    bool visible(Offset point) =>
+        viewport is! RenderBox ||
+        !viewport.hasSize ||
+        (Offset.zero & viewport.size)
+            .contains(viewport.globalToLocal(box.localToGlobal(point)));
+    final anchors = (start: visible(points.first), end: visible(points.last));
+    if (anchors != messageSelectionAnchors) {
+      setState(() => _messageSelectionAnchors = anchors);
+    }
+    if (anchors.start || anchors.end) {
+      overlay.showHandles();
+    } else {
+      overlay.hide();
+    }
+  }
+}
 
 /// 在原富文本上协调拖选、复制及长按菜单。
 class MessageTextSelection extends StatefulWidget {
@@ -26,7 +167,7 @@ class MessageTextSelection extends StatefulWidget {
     required this.child,
   });
 
-  /// 长按触发时高亮当前行，面板上滑或关闭时释放选区。
+  /// 长按全选正文，滑动收起面板后仍可调整选区。
   final MessageSelectionMenu onOpenMenu;
 
   /// 同一个富文本段落负责展示和命中测试。
@@ -37,7 +178,10 @@ class MessageTextSelection extends StatefulWidget {
 }
 
 /// 从原段落读取字符位置，并协调高亮、手柄和平台工具条。
-class _MessageTextSelectionState extends State<MessageTextSelection> {
+class _MessageTextSelectionState extends State<MessageTextSelection>
+    with
+        AutomaticKeepAliveClientMixin,
+        MessageSelectionOverlayVisibility<MessageTextSelection> {
   final _paragraphKey = GlobalKey();
   final _startLink = LayerLink();
   final _endLink = LayerLink();
@@ -67,6 +211,22 @@ class _MessageTextSelectionState extends State<MessageTextSelection> {
       _paragraphKey.currentContext!.findRenderObject()!
           as ExtendedRenderParagraph;
 
+  /// 滑动使气泡暂时离开屏幕时，保留选区供滚回后继续操作。
+  @override
+  bool get wantKeepAlive => _range != null;
+
+  @override
+  SelectionOverlay? get messageSelectionOverlay => _overlay;
+
+  @override
+  RenderBox? get messageSelectionBox =>
+      _paragraphKey.currentContext?.findRenderObject() as RenderBox?;
+
+  @override
+  List<Offset> get messageSelectionHandlePoints => _range == null
+      ? const []
+      : [for (final point in _selectionEndpoints()) point.point];
+
   @override
   void dispose() {
     _overlay?.dispose();
@@ -85,7 +245,10 @@ class _MessageTextSelectionState extends State<MessageTextSelection> {
     _handlePosition = null;
     _overlay?.dispose();
     _overlay = null;
-    if (_range != null) setState(() => _range = null);
+    if (_range != null) {
+      setState(() => _range = null);
+      updateKeepAlive();
+    }
   }
 
   /// 空选区有可能出现在空行或拖回按下点时，保留上一段有效文字。
@@ -98,33 +261,52 @@ class _MessageTextSelectionState extends State<MessageTextSelection> {
       return;
     }
     setState(() => _range = range);
+    updateKeepAlive();
   }
 
-  String? _selectedText() {
+  /// 先读取正文快照，关闭面板或工具条后仍可写入这次选择的内容。
+  Future<void> Function()? _readCopy() {
     final range = _range;
-    return mounted && range != null
+    final text = mounted && range != null
         ? _selectedMessageText(_paragraph.text, range)
         : null;
+    return text == null || text.isEmpty
+        ? null
+        : () => copySelectedMessageText(context, text);
   }
 
-  /// 识别长按后同时选中显示行和打开菜单，同一触点仍可继续拖选。
+  /// 选中正文的全部可复制字形，跳过末尾的状态标签。
+  void _selectAll() {
+    var offset = 0;
+    var end = 0;
+    _paragraph.text.visitChildren((span) {
+      offset += span is TextSpan ? (span.text?.length ?? 0) : 1;
+      if (span is! ChatDisplayOnlySpan) end = offset;
+      return true;
+    });
+    _select(0, end);
+  }
+
+  /// 识别长按后全选正文并打开菜单，同一触点仍可继续拖选。
   Future<void> _startLongPress(LongPressStartDetails details) async {
     if (_menuOpen) return;
     _menuOpen = true;
     final origin =
         _pressOrigin = _paragraph.globalToLocal(details.globalPosition);
-    final pressed = _paragraph.getPositionForOffset(origin);
-    _pressedPosition = pressed;
-    final line = _paragraph.getLineBoundary(pressed);
-    _select(line.start, line.end);
+    _pressedPosition = _paragraph.getPositionForOffset(origin);
+    _selectAll();
+    var keepSelection = false;
     try {
       // 先插入消息菜单，再把原生样式的手柄放到它的遮罩上方。
-      final menu = widget.onOpenMenu(_selectedText, _clearSelection);
+      final menu = widget.onOpenMenu(_readCopy, _clearSelection, () {
+        keepSelection = true;
+        hideMessageSelectionForScroll();
+      });
       _updateHandles();
       await menu;
     } finally {
       _menuOpen = false;
-      _clearSelection();
+      if (!keepSelection) _clearSelection();
     }
   }
 
@@ -152,7 +334,9 @@ class _MessageTextSelectionState extends State<MessageTextSelection> {
   /// 拖动结束后才显示平台工具条，避免挡住手指和选区端点。
   void _showToolbar() {
     final overlay = _overlay;
-    if (overlay == null || _range == null) return;
+    if (overlay == null || _range == null || !canShowMessageSelectionControls) {
+      return;
+    }
     showMessageSelectionToolbar(
       context: context,
       overlay: overlay,
@@ -164,11 +348,10 @@ class _MessageTextSelectionState extends State<MessageTextSelection> {
               endGlyphHeight: _glyphHeight(false),
               selectionEndpoints: _selectionEndpoints(),
             ),
-      readSelection: _selectedText,
+      readCopy: _readCopy,
       clearSelection: _clearSelection,
       selectAll: () {
-        final text = _paragraph.text.toPlainText(includeSemanticsLabels: false);
-        _select(0, text.length);
+        _selectAll();
         _updateHandles();
       },
     );
@@ -247,12 +430,13 @@ class _MessageTextSelectionState extends State<MessageTextSelection> {
           : TextSelectionHandleType.right
       ..lineHeightAtStart = _glyphHeight(true)
       ..lineHeightAtEnd = _glyphHeight(false)
-      ..selectionEndpoints = endpoints
-      ..showHandles();
+      ..selectionEndpoints = endpoints;
+    syncMessageSelectionHandles();
   }
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     final range = _range;
     final boxes = range == null ? null : _paragraph.getBoxesForSelection(range);
     final endpoints = range == null ? null : _selectionEndpoints();
@@ -284,8 +468,10 @@ class _MessageTextSelectionState extends State<MessageTextSelection> {
           ),
           if (endpoints != null) ...[
             messageSelectionAnchor(Offset.zero, _toolbarLink),
-            messageSelectionAnchor(endpoints.first.point, _startLink),
-            messageSelectionAnchor(endpoints.last.point, _endLink),
+            if (messageSelectionAnchors.start)
+              messageSelectionAnchor(endpoints.first.point, _startLink),
+            if (messageSelectionAnchors.end)
+              messageSelectionAnchor(endpoints.last.point, _endLink),
           ],
         ],
       ),
@@ -301,12 +487,12 @@ Widget messageSelectionAnchor(Offset point, LayerLink link) => Positioned(
           CompositedTransformTarget(link: link, child: const SizedBox.shrink()),
     );
 
-/// 复用 Flutter 的平台选择工具条，复制读取实时选区，全选只作用于当前正文。
+/// 复用 Flutter 的平台选择工具条，复制读取实时选区，全选只作用于当前气泡内容。
 void showMessageSelectionToolbar({
   required BuildContext context,
   required SelectionOverlay overlay,
   required TextSelectionToolbarAnchors? Function() anchors,
-  required String? Function() readSelection,
+  required Future<void> Function()? Function() readCopy,
   required VoidCallback clearSelection,
   required VoidCallback selectAll,
 }) {
@@ -320,10 +506,10 @@ void showMessageSelectionToolbar({
         ContextMenuButtonItem(
           type: ContextMenuButtonType.copy,
           onPressed: () {
-            final text = readSelection();
-            if (text == null || text.isEmpty) return;
+            final copy = readCopy();
+            if (copy == null) return;
             clearSelection();
-            unawaited(copySelectedMessageText(context, text));
+            unawaited(copy());
           },
         ),
         ContextMenuButtonItem(
@@ -348,17 +534,22 @@ void showMessageSelectionToolbar({
   );
 }
 
-/// 将高亮文字写入纯文本剪贴板，消息面板和平台工具条共用复制反馈。
-Future<void> copySelectedMessageText(BuildContext context, String text) async {
+/// 选中文字写入纯文本，包含附件时同时保存聊天内可还原的片段。
+Future<void> copySelectedMessageText(BuildContext context, String text,
+    {CopiedChatMessage? content, String conversationId = ''}) async {
   try {
-    await Clipboard.setData(ClipboardData(text: text));
+    if (content == null) {
+      await Clipboard.setData(ClipboardData(text: text));
+    } else {
+      await MessageClipboard.copy(content, conversationId);
+    }
     if (context.mounted) AppToast.show('已复制到剪贴板');
   } on Exception {
     if (context.mounted) Toast.error(context, '复制失败，请稍后重试');
   }
 }
 
-/// 普通正文和图文正文共用移动端的长按选行和复制规则。
+/// 普通正文和图文内容共用移动端的长按全选和复制规则。
 bool supportsMessageTextSelection(TargetPlatform platform) =>
     platform == TargetPlatform.android ||
     platform == TargetPlatform.iOS ||

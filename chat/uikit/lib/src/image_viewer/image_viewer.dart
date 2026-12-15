@@ -94,7 +94,8 @@ class ImageViewer {
     if (imageElements.isEmpty) return;
     final navigator = Navigator.maybeOf(context);
     if (navigator == null) {
-      // 全局Sheet位于路由树外，直接push会找不到导航器；关闭时只收起媒体预览。
+      // 转发和合并记录的全局浮层在路由树外，给查看器的更多菜单与转发选择提供独立导航栈。
+      final previewNavigator = GlobalKey<NavigatorState>();
       final media = MediaQueryData.fromView(View.of(context));
       await AppDialog.showSheet<void>(
         showCloseButton: false,
@@ -103,18 +104,33 @@ class ImageViewer {
         // 底色由预览绘制，浮层和遮罩保持透明才能随纵向滑动露出原页面。
         backgroundColor: Colors.transparent,
         maskColor: Colors.transparent,
+        shouldBlockBack: () {
+          final routeStack = previewNavigator.currentState;
+          if (routeStack == null || !routeStack.canPop()) return false;
+          routeStack.maybePop();
+          return true;
+        },
         child: SizedBox(
           height: media.size.height - media.padding.bottom,
-          child: ImageViewerWidget(
-            origin: context,
-            imageElements: imageElements,
-            initialIndex: initialIndex,
-            onEventTriggered: onEventTriggered,
-            imageUpdates: imageUpdates,
-            findCachedVideo: findCachedVideo,
-            loadMoreOnOverscroll: loadMoreOnOverscroll,
-            actionBarBuilder: actionBarBuilder,
-            onClose: AppDialog.dismiss,
+          // 浮层内路由不参与应用页面间的共享元素动画。
+          child: HeroControllerScope.none(
+            child: Navigator(
+              key: previewNavigator,
+              onGenerateRoute: (_) => PageRouteBuilder<void>(
+                opaque: false,
+                pageBuilder: (_, __, ___) => ImageViewerWidget(
+                  origin: context,
+                  imageElements: imageElements,
+                  initialIndex: initialIndex,
+                  onEventTriggered: onEventTriggered,
+                  imageUpdates: imageUpdates,
+                  findCachedVideo: findCachedVideo,
+                  loadMoreOnOverscroll: loadMoreOnOverscroll,
+                  actionBarBuilder: actionBarBuilder,
+                  onClose: AppDialog.dismiss,
+                ),
+              ),
+            ),
           ),
         ),
       );
