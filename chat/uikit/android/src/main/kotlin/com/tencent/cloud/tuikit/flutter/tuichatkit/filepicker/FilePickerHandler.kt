@@ -1,4 +1,5 @@
 package com.tencent.cloud.tuikit.flutter.tuichatkit.filepicker
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -22,6 +23,10 @@ class FilePickerHandler(
         private const val FILE_PROVIDER_AUTH = ".BaseComponent.FileProvider"
     }
 
+    /** 与 Flutter 引擎绑定的当前页面，只用于在原任务内打开选择器。 */
+    internal var hostActivity: Activity? = null
+
+    /** 等待系统选择结果的通道调用，页面重建期间继续由原请求持有。 */
     private var pendingResult: MethodChannel.Result? = null
 
     init {
@@ -42,7 +47,15 @@ class FilePickerHandler(
         }
     }
 
+    /** 从有效页面启动系统选择器，并通过原通道调用交付文件或取消结果。 */
     private fun pickFiles(call: MethodCall, result: MethodChannel.Result) {
+        val activity = hostActivity
+        // 页面分离或已有选择请求时按取消返回，避免另开任务或覆盖原回调。
+        if (activity == null || activity.isFinishing || activity.isDestroyed || pendingResult != null) {
+            result.success(emptyList<Map<String, Any>>())
+            return
+        }
+
         val maxCount = call.argument<Int>("maxCount") ?: 1
         val allowedMimeTypes = call.argument<List<String>>("allowedMimeTypes") ?: emptyList()
 
@@ -53,7 +66,8 @@ class FilePickerHandler(
             maxCount = maxCount
         )
 
-        FilePicker.pickFiles(config, object : FilePickerListener {
+        // 中转页可能同步报告启动失败，因此先保留通道结果，再启动选择器。
+        FilePicker.pickFiles(activity, config, object : FilePickerListener {
             override fun onPicked(result: List<FilePickerResult>) {
                 val resultData = result.map { file ->
                     mapOf(
@@ -168,6 +182,7 @@ class FilePickerHandler(
     }
 
     fun dispose() {
+        hostActivity = null
         pendingResult = null
     }
 }

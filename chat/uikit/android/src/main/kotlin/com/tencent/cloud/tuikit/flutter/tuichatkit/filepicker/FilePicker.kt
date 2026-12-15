@@ -1,5 +1,5 @@
 package com.tencent.cloud.tuikit.flutter.tuichatkit.filepicker
-import android.net.Uri
+import android.app.Activity
 import com.tencent.cloud.tuikit.flutter.tuichatkit.filepicker.impl.SystemFilePicker
 
 interface FilePickerListener {
@@ -19,10 +19,16 @@ data class FilePickerResult(
     val extension: String
 )
 
+/** 把文件选择请求转交系统实现，统一使用发起选择的页面。 */
 object FilePicker {
     private val instance = SystemFilePicker()
-    
-    fun pickFiles(config: FilePickerConfig = FilePickerConfig(), listener: FilePickerListener) {
-        instance.pickFiles(config, listener)
+
+    /** 从仍有效的页面打开选择器，通过监听器返回文件或取消。 */
+    fun pickFiles(
+        activity: Activity,
+        config: FilePickerConfig = FilePickerConfig(),
+        listener: FilePickerListener
+    ) {
+        instance.pickFiles(activity, config, listener)
     }
 }

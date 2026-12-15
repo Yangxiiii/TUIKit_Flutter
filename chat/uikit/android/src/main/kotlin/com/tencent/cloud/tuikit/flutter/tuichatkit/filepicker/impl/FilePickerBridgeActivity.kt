@@ -1,31 +1,34 @@
 package com.tencent.cloud.tuikit.flutter.tuichatkit.filepicker.impl
 import android.content.ClipData
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.util.Log
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import com.tencent.cloud.tuikit.flutter.tuichatkit.filepicker.FilePickerResult
 import com.tencent.cloud.tuikit.flutter.tuichatkit.filepicker.util.FilePickerUtils
 
+/** 启动系统文件选择器并将选中的文件复制到应用目录，再返回原请求。 */
 class FilePickerBridgeActivity : ComponentActivity() {
 
     companion object {
         private const val TAG = "FilePickerBridgeAct"
     }
 
+    /** 由中转页的生命周期接收系统选择或取消结果。 */
     private lateinit var filePickerLauncher: ActivityResultLauncher<Intent>
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Set transparent theme
-        //
-        // 设置透明主题
-        setTheme(android.R.style.Theme_Translucent_NoTitleBar)
+        // 中转页覆盖在聊天页面上，状态栏区域需要透出原页面的背景。
+        makeStatusBarTransparent()
 
         // Check if config and listener are available
         //
@@ -95,6 +98,16 @@ class FilePickerBridgeActivity : ComponentActivity() {
         //
         // 启动文件选择器
         launchFilePicker()
+    }
+
+    /** 清除旧版半透明主题的状态栏底色和系统对比度遮罩。 */
+    @Suppress("DEPRECATION")
+    private fun makeStatusBarTransparent() {
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        window.statusBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = false
+        }
     }
 
     private fun launchFilePicker() {
