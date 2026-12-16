@@ -13,7 +13,6 @@ import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:tencent_calls_uikit/src/bridge/voip/fcm_data_sync_handler.dart';
 import 'package:tencent_calls_uikit/src/common/utils/foreground_service.dart';
 import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
@@ -142,7 +141,6 @@ class _CallMainWidgetState extends State<CallMainWidget>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      FcmDataSyncHandler().closeNotificationView();
       ForegroundService.start();
     }
     super.didChangeAppLifecycleState(state);

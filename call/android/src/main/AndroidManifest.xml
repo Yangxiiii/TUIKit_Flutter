@@ -20,4 +20,19 @@
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.MOUNT_UNMOUNT_FILESYSTEMS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+
+    <application>
+        <!-- 锁屏只允许显示专用来电页，主界面仍受系统锁屏保护。 -->
+        <activity
+            android:name="com.tencent.cloud.tuikit.flutter.tuicallkit.view.IncomingCallActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+        <!-- 拒接在已唤醒的引擎内处理，无需将应用带到前台。 -->
+        <receiver
+            android:name="com.tencent.cloud.tuikit.flutter.tuicallkit.view.IncomingCallDeclineReceiver"
+            android:exported="false" />
+    </application>
 </manifest>

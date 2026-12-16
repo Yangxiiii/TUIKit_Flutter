@@ -14,16 +14,25 @@ import com.tencent.qcloud.tuicore.TUICore
 import com.trtc.tuikit.common.foregroundservice.AudioForegroundService
 import com.trtc.tuikit.common.foregroundservice.VideoForegroundService
 import io.flutter.embedding.engine.plugins.FlutterPlugin
+import io.flutter.embedding.engine.plugins.activity.ActivityAware
+import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
+import io.flutter.plugin.common.PluginRegistry.NewIntentListener
 
 /** 提供通话原生窗口、前台服务、设备能力和系统电话状态。 */
-class TencentCallsUikitPlugin: FlutterPlugin, MethodCallHandler {
+class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
   private lateinit var channel : MethodChannel
   private lateinit var appContext: Context
   private lateinit var callingVibrator: CallingVibrator
+
+  /** 仅在 Activity 挂接期间接收通知 Intent，已预热的引擎无需持有 Activity。 */
+  private var activityBinding: ActivityPluginBinding? = null
+  private val incomingIntentListener = NewIntentListener { intent ->
+    NotificationView.getInstance(appContext).handleActivityIntent(intent)
+  }
 
   /** 插件引擎与通话共用音频服务，解绑时归还本插件申请的设备路由。 */
   private lateinit var callAudioOutput: CallAudioOutput
@@ -65,11 +74,29 @@ class TencentCallsUikitPlugin: FlutterPlugin, MethodCallHandler {
   }
 
   override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+    NotificationView.getInstance(appContext).dismiss(this, null, false)
     observeSystemPhoneDuring(null)
     dialingTone.stop()
     callAudioEvents.setStreamHandler(null)
     callAudioOutput.close()
     channel.setMethodCallHandler(null)
+  }
+
+  override fun onAttachedToActivity(binding: ActivityPluginBinding) {
+    activityBinding = binding
+    binding.addOnNewIntentListener(incomingIntentListener)
+    // 冷启动没有 onNewIntent，挂接预热的 Flutter 引擎时处理启动 Intent。
+    binding.activity.intent?.let(incomingIntentListener::onNewIntent)
+  }
+
+  override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) = onAttachedToActivity(binding)
+
+  override fun onDetachedFromActivityForConfigChanges() = onDetachedFromActivity()
+
+  override fun onDetachedFromActivity() {
+    val binding = activityBinding ?: return
+    binding.removeOnNewIntentListener(incomingIntentListener)
+    activityBinding = null
   }
 
   override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -125,18 +152,29 @@ class TencentCallsUikitPlugin: FlutterPlugin, MethodCallHandler {
     }
   }
 
+  /** 联系人资料可以缺失，场次和被叫账号必须齐备才能绑定通知按钮。 */
   private fun openNotificationView(call: MethodCall, result: MethodChannel.Result) {
-    val args = call.arguments as? Map<*, *>
-    val name = args?.get("name") as? String ?: ""
-    val avatar = args?.get("avatar") as? String ?: ""
-    val mediaTypeRaw = args?.get("mediaType")
-    val mediaType = NotificationView.Companion.MediaType.entries.getOrNull(mediaTypeRaw as Int) ?: NotificationView.Companion.MediaType.Audio
-    NotificationView.getInstance(appContext).showNotification(name, avatar, mediaType)
+    val callId = call.argument<String>("callId")
+    val userId = call.argument<String>("userId")
+    if (callId.isNullOrBlank() || userId.isNullOrBlank()) {
+      result.error("INVALID_INCOMING_CALL", "来电缺少通话或账号标识", null)
+      return
+    }
+    NotificationView.getInstance(appContext).show(
+      this, callId, userId, call.argument<String>("name").orEmpty(),
+      call.argument<String>("avatar").orEmpty(), call.argument<Boolean>("isVideo") == true,
+    ) { action, expectedCallId, expectedUserId ->
+      channel.invokeMethod("androidIncomingCallAction", mapOf(
+        "action" to action, "callId" to expectedCallId, "userId" to expectedUserId,
+      ))
+    }
     result.success(null)
   }
 
   private fun closeNotificationView(call: MethodCall, result: MethodChannel.Result) {
-    NotificationView.getInstance(appContext).cancelNotification()
+    NotificationView.getInstance(appContext).dismiss(
+      this, call.argument<String>("callId"), call.argument<Boolean>("hideOnly") == true,
+    )
     result.success(null)
   }
 

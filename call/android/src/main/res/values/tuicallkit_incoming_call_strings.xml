@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tuicallkit_incoming_call_channel">Incoming calls</string>
+    <string name="tuicallkit_incoming_audio">Incoming voice call</string>
+    <string name="tuicallkit_incoming_video">Incoming video call</string>
+    <string name="tuicallkit_incoming_decline">Decline</string>
+    <string name="tuicallkit_incoming_accept">Accept</string>
+</resources>

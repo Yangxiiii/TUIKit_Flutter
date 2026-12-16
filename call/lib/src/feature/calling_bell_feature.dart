@@ -64,6 +64,9 @@ class CallingBellFeature {
     CallStore.shared.state.selfInfo.addListener(_selfInfoListener!);
     if (defaultTargetPlatform == TargetPlatform.iOS) {
       AppLifecycle.instance.currentState.addListener(_onSelfInfoChanged);
+    } else if (defaultTargetPlatform == TargetPlatform.android && _isCalled()) {
+      // FCM 唤醒后 SDK 可能已写入等待状态，监听建立时复核当前来电的铃声。
+      _onSelfInfoChanged();
     }
   }
 

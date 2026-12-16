@@ -50,25 +50,32 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
   void openAndroidNotificationView(
     String name,
     String avatar,
-    CallMediaType mediaType,
-  ) {
+    CallMediaType mediaType, {
+    required String callId,
+    required String userId,
+  }) {
     if (kIsWeb) return;
 
     if (Platform.isAndroid) {
-      methodChannel.invokeMethod('openNotificationView', {
+      methodChannel.invokeMethod<void>('openNotificationView', {
+        "callId": callId,
+        "userId": userId,
         "name": name,
         "avatar": avatar,
-        "mediaType": mediaType.index,
-      });
+        "isVideo": mediaType == CallMediaType.video,
+      }).ignore();
     }
   }
 
   @override
-  void closeAndroidNotificationView() {
+  void closeAndroidNotificationView({String? callId, bool hideOnly = false}) {
     if (kIsWeb) return;
 
     if (Platform.isAndroid) {
-      methodChannel.invokeMethod('closeNotificationView', {});
+      methodChannel.invokeMethod<void>('closeNotificationView', {
+        'callId': callId,
+        'hideOnly': hideOnly,
+      }).ignore();
     }
   }
 
@@ -209,23 +216,29 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
           await CallManager.instance.endForSystemPhone(callId);
         }
         break;
-      case "fcmReject":
-        _handleFcmReject();
-        break;
-      case "fcmAccept":
-        _handleFcmAccept();
+      case "androidIncomingCallAction":
+        _handleAndroidIncomingCallAction(call.arguments);
         break;
       default:
         break;
     }
   }
 
-  void _handleFcmReject() {
-    TUICallKitImpl.instance.fcmDataSyncHandler.handleFcmReject();
-  }
-
-  void _handleFcmAccept() {
-    TUICallKitImpl.instance.fcmDataSyncHandler.handleFcmAccept();
+  /// 仅转发具备完整场次和账号标识的 Android 通知动作。
+  void _handleAndroidIncomingCallAction(Object? arguments) {
+    if (kIsWeb || !Platform.isAndroid || arguments is! Map<Object?, Object?>) {
+      return;
+    }
+    final action = arguments['action'];
+    final callId = arguments['callId'];
+    final userId = arguments['userId'];
+    if (action is String && callId is String && userId is String) {
+      TUICallKitImpl.instance.handleAndroidIncomingCallAction(
+        action,
+        callId,
+        userId,
+      );
+    }
   }
 
   void _handleVoipChangeMute(MethodCall call) {

@@ -21,16 +21,26 @@ abstract class TUICallKitPlatform extends PlatformInterface {
     instance.stopVibration();
   }
 
+  /// 展示和更新同一账号下的原始 Android 来电。
   void openAndroidNotificationView(
     String name,
     String avatar,
-    CallMediaType mediaType,
-  ) {
-    instance.openAndroidNotificationView(name, avatar, mediaType);
+    CallMediaType mediaType, {
+    required String callId,
+    required String userId,
+  }) {
+    instance.openAndroidNotificationView(
+      name,
+      avatar,
+      mediaType,
+      callId: callId,
+      userId: userId,
+    );
   }
 
-  void closeAndroidNotificationView() {
-    instance.closeAndroidNotificationView();
+  /// 前台接管时隐藏系统展示，原场次结束后再作废已交付的通知按钮。
+  void closeAndroidNotificationView({String? callId, bool hideOnly = false}) {
+    instance.closeAndroidNotificationView(callId: callId, hideOnly: hideOnly);
   }
 
   void startForegroundService(bool isVideo) {

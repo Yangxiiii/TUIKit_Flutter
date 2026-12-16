@@ -55,7 +55,8 @@ class TUICallKitImpl implements TUICallKit {
 
   /// 仅在 Flutter 通话侧加载联系人，初始化鸿蒙桥时无需访问此 Store。
   late final contactStore = ContactStore.shared;
-  bool isNotificationPreparing = false;
+  /// 安卓离线通知只由已完成 IM 和通话初始化的账号发布。
+  bool _androidIncomingCallReady = false;
 
   /// 鸿蒙实例由原生桥持有通话状态，其余平台初始化 Flutter 通话引擎。
   final HarmonyCallBridge? _harmonyBridge;
@@ -568,6 +569,7 @@ class TUICallKitImpl implements TUICallKit {
       _callMessageDeviceTracker.ended(callId);
       if (_systemIncomingCallId == callId) _systemIncomingCallId = null;
       voIPDataSyncHandler.handleCallEnded(callId);
+      fcmDataSyncHandler.endCall(callId);
       CallingBellFeature.instance.clearSilencedIncomingCall(callId);
       if (CallStore.shared.state.activeCall.value.callId == callId) {
         GlobalState.instance.callPeerOrganization.clear();
@@ -729,7 +731,21 @@ class TUICallKitImpl implements TUICallKit {
       hangup: CallManager.instance.hangup,
       silenceIncomingRing: CallingBellFeature.instance.silenceIncomingCall,
     );
-    fcmDataSyncHandler = FcmDataSyncHandler();
+    fcmDataSyncHandler = FcmDataSyncHandler(
+      readCall: _readAndroidIncomingCall,
+      loadCaller: (inviterId) async {
+        final result = await contactStore.getContactInfo(
+          userIDList: [inviterId],
+        );
+        if (!result.isSuccess || result.contactInfoList.isEmpty) return null;
+        final caller = result.contactInfoList.first;
+        return (name: caller.nickname ?? '', avatar: caller.avatarURL ?? '');
+      },
+      openCallPage: prepareSystemIncomingPage,
+      accept: CallManager.instance.accept,
+      reject: CallManager.instance.reject,
+      silenceIncomingRing: CallingBellFeature.instance.silenceIncomingCall,
+    );
     pageRouter = CallPageRouter(
       navigatorGetter: () => Bootloader.instance.navigator,
       setHostCallHandlesBack: (handlesBack) =>
@@ -1280,6 +1296,10 @@ class TUICallKitImpl implements TUICallKit {
     GlobalState.instance.groupControl.addListener(_checkDurationLimit);
     AppLifecycle.instance.currentState.removeListener(_onCallLifecycleChanged);
     AppLifecycle.instance.currentState.addListener(_onCallLifecycleChanged);
+    if (Platform.isAndroid) {
+      _androidIncomingCallReady = true;
+      _syncAndroidIncomingCall();
+    }
     if (Platform.isAndroid || Platform.isIOS) {
       state.activeCall.removeListener(_updatePhoneObservation);
       state.selfInfo.removeListener(_updatePhoneObservation);
@@ -1411,6 +1431,8 @@ class TUICallKitImpl implements TUICallKit {
     _callMessageDeviceTracker.setLocalGroupBanner(null);
     _systemIncomingCallId = null;
     voIPDataSyncHandler.clear();
+    _androidIncomingCallReady = false;
+    fcmDataSyncHandler.clear();
     CallManager.instance.invalidateDevicePreparation();
     _durationLimit.reset();
     CallingBellFeature.instance.dispose();
@@ -1558,15 +1580,67 @@ class TUICallKitImpl implements TUICallKit {
 
   /// 回到前台时复核通话截止，并补齐系统来电尚未展示的通话页。
   void _onCallLifecycleChanged() {
+    _syncAndroidIncomingCall();
     if (!AppLifecycle.instance.isForeground) return;
     pageRouter.prepareVisibleWaitingMedia();
     _checkDurationLimit();
-    if (defaultTargetPlatform != TargetPlatform.iOS) return;
+    if (!Platform.isAndroid && defaultTargetPlatform != TargetPlatform.iOS) {
+      return;
+    }
     final state = CallStore.shared.state;
-    if (state.selfInfo.value.status == CallParticipantStatus.accept ||
+    if ((Platform.isAndroid && _readAndroidIncomingCall() != null) ||
+        state.selfInfo.value.status == CallParticipantStatus.accept ||
         _systemIncomingCallId == state.activeCall.value.callId) {
       _showPage();
     }
+  }
+
+  /// 从已登录账号和 SDK 场次共同确认来电，旧账号或本机发起的邀请不参与通知。
+  AndroidIncomingCall? _readAndroidIncomingCall() {
+    if (!_androidIncomingCallReady || _sessionCallEnd != null) return null;
+    final state = CallStore.shared.state;
+    final active = state.activeCall.value;
+    final self = state.selfInfo.value;
+    final userId = LoginStore.shared.loginState.loginUserInfo?.userID;
+    final mediaType = active.mediaType;
+    if (userId == null ||
+        userId.isEmpty ||
+        self.id != userId ||
+        self.status == CallParticipantStatus.none ||
+        active.callId.isEmpty ||
+        active.inviterId.isEmpty ||
+        active.inviterId == userId ||
+        mediaType == null) {
+      return null;
+    }
+    return (
+      identity: (callId: active.callId, userId: userId),
+      inviterId: active.inviterId,
+      mediaType: mediaType,
+      waiting: self.status == CallParticipantStatus.waiting,
+    );
+  }
+
+  /// SDK 分步写入场次和本人状态，等当轮同步完成再决定是否发布或撤销通知。
+  void _syncAndroidIncomingCall() {
+    if (!_androidIncomingCallReady) return;
+    scheduleMicrotask(() {
+      if (!_androidIncomingCallReady) return;
+      fcmDataSyncHandler.sync(foreground: AppLifecycle.instance.isForeground);
+    });
+  }
+
+  /// 通知按钮进入原有页面和 CallManager，接听仍需等待 Android 可展示权限界面。
+  void handleAndroidIncomingCallAction(
+    String action,
+    String callId,
+    String userId,
+  ) {
+    fcmDataSyncHandler.handleAction(
+      action,
+      (callId: callId, userId: userId),
+      foreground: AppLifecycle.instance.isForeground,
+    );
   }
 
   /// 系统确认收到后台来电后，为匹配的 SDK 邀请提前准备完整通话页。
@@ -1585,6 +1659,8 @@ class TUICallKitImpl implements TUICallKit {
     // 后台唤醒时来电事件可能早于通话监听注册，直接观察 SDK 已写入的场次与本人状态。
     state.activeCall.addListener(voIPDataSyncHandler.handleCallStateChanged);
     state.selfInfo.addListener(voIPDataSyncHandler.handleCallStateChanged);
+    state.activeCall.addListener(_syncAndroidIncomingCall);
+    state.selfInfo.addListener(_syncAndroidIncomingCall);
     state.selfInfo.addListener(() async {
       _syncGroupCall();
       final activeCall = state.activeCall.value;
@@ -1605,8 +1681,8 @@ class TUICallKitImpl implements TUICallKit {
     });
   }
 
-  /// 复用来电横幅和通话页路由，异步资料迟到不能恢复已经结束的来电。
-  void _showPage() async {
+  /// 前台复用来电横幅和通话页，预热中的 Android 引擎只发布系统通知。
+  void _showPage() {
     if (_sessionCallEnd != null) return;
     final activeCall = CallStore.shared.state.activeCall.value;
     final self = CallStore.shared.state.selfInfo.value;
@@ -1621,6 +1697,9 @@ class TUICallKitImpl implements TUICallKit {
     final incoming =
         activeCall.inviterId != self.id &&
         self.status == CallParticipantStatus.waiting;
+    if (Platform.isAndroid && incoming && !AppLifecycle.instance.isForeground) {
+      return;
+    }
     if (currentRoute == CallPageType.none && activeCall.inviterId == self.id) {
       _outgoing.handOff();
     }
@@ -1631,7 +1710,7 @@ class TUICallKitImpl implements TUICallKit {
       // 页面沿用 SDK 的待接听状态，权限、媒体准备和接通回包各自继续执行。
       pageRouter.showCallingPage(replaceIncomingBanner: true);
       if (pageRouter.getCurrentPageRoute() == CallPageType.calling) {
-        Logger.info('iOS 系统来电已准备完整通话页');
+        Logger.info('系统来电已准备完整通话页');
       }
       return;
     }
@@ -1644,46 +1723,8 @@ class TUICallKitImpl implements TUICallKit {
       return;
     }
     if (currentRoute != CallPageType.none) return;
-    final epoch = CallManager.instance.sessionEpoch;
-    bool isCurrent() =>
-        epoch == CallManager.instance.sessionEpoch &&
-        CallStore.shared.state.activeCall.value.callId == activeCall.callId &&
-        CallStore.shared.state.selfInfo.value.id == self.id &&
-        CallStore.shared.state.selfInfo.value.status !=
-            CallParticipantStatus.none;
 
-    // Android 后台通知需要查询联系人；iOS 系统界面使用推送随附的资料。
-    if (Platform.isAndroid &&
-        AppLifecycle.instance.isBackground &&
-        incoming &&
-        activeCall.inviterId.isNotEmpty) {
-      final handler = await contactStore.getContactInfo(
-        userIDList: [activeCall.inviterId],
-      );
-      if (!isCurrent() ||
-          CallStore.shared.state.selfInfo.value.status !=
-              CallParticipantStatus.waiting) {
-        return;
-      }
-      if (handler.isSuccess && handler.contactInfoList.isNotEmpty) {
-        final selfInfo = CallStore.shared.state.selfInfo.value;
-        final contactInfo = handler.contactInfoList.first;
-        if (activeCall.inviterId != selfInfo.id &&
-            activeCall.mediaType != null) {
-          fcmDataSyncHandler.openNotificationView(
-            contactInfo.nickname ?? "",
-            contactInfo.avatarURL ?? "",
-            activeCall.mediaType!,
-          );
-        }
-      }
-      isNotificationPreparing = true;
-    }
-
-    // 群与临时多人共用 G21 横幅；已由用户展开的界面不会被资料更新覆盖。
-    if (!isCurrent() || pageRouter.getCurrentPageRoute() != CallPageType.none) {
-      return;
-    }
+    // 群与临时多人共用已有来电横幅，已展开的界面沿用原通话页。
     if (GlobalState.instance.enableIncomingBanner &&
         incoming &&
         CallStore.shared.state.selfInfo.value.status ==
@@ -1696,9 +1737,6 @@ class TUICallKitImpl implements TUICallKit {
 
   void _closePage() async {
     if (pageRouter.getCurrentPageRoute() == CallPageType.none) return;
-
-    isNotificationPreparing = false;
-    fcmDataSyncHandler.closeNotificationView();
     pageRouter.closeAllPage();
   }
 
