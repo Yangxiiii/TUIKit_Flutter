@@ -10,13 +10,40 @@ void main() {
   test('操作事件往返与未知版本、损坏字段和其他业务隔离', () {
     for (final action in ['add', 'remove']) {
       final event = StickyMessageEvent(
-          action: action, messageId: 'im:abc', operatorName: '姓名');
-      expect(StickyMessageEvent.tryParse(event.toCustomData())!.preview,
-          event.preview);
+        action: action,
+        messageId: 'im:abc',
+        operatorName: '姓名',
+        operatorId: '10001',
+      );
+      final parsed = StickyMessageEvent.tryParse(event.toCustomData())!;
+      expect(parsed.preview, event.preview);
+      expect(parsed.operatorId, '10001');
     }
     final source = jsonDecode(const StickyMessageEvent(
             action: 'add', messageId: 'im', operatorName: '姓名')
         .toCustomData()) as Map<String, dynamic>;
+    final payload = source['payload'] as Map<String, dynamic>;
+    expect(payload.containsKey('operatorId'), isFalse);
+    for (final id in [
+      null,
+      '',
+      '  ',
+      10001,
+      {'userId': '10001'}
+    ]) {
+      final raw = jsonEncode({
+        ...source,
+        'payload': {...payload, 'operatorId': id},
+      });
+      final parsed = StickyMessageEvent.tryParse(raw)!;
+      expect(parsed.operatorId, isNull);
+      expect(parsed.preview, '姓名 置顶了内容');
+    }
+    final invalidate = StickyMessageEvent.tryParse(jsonEncode({
+      ...source,
+      'payload': {...payload, 'action': 'invalidate', 'operatorId': '10001'},
+    }))!;
+    expect(invalidate.operatorIdForDirectChat('c2c_10001', 'me'), isNull);
     for (final raw in [
       '',
       '[]',
@@ -184,17 +211,39 @@ void main() {
     }
   });
 
-  testWidgets('离线置顶通知按可信身份打开名片，旧单聊姓名快照无操作', (tester) async {
-    const legacy = StickyMessageEvent(
-        action: 'add', messageId: 'source', operatorName: '同名成员');
+  testWidgets('在线和离线置顶通知按已核对的操作人打开名片', (tester) async {
     final opened = <String>[];
-    for (final (kind, type, action, expected) in [
-      (ConversationType.c2c, 'message.pinned', '置顶了内容', 'operator'),
-      (ConversationType.group, 'message.unpinned', '移除了置顶内容', 'operator'),
-      (ConversationType.group, 'legacy', '置顶了内容', 'sdk-sender'),
-      (ConversationType.c2c, 'legacy', '置顶了内容', null),
+    for (final (kind, type, action, operatorId, online, expected) in [
+      (
+        ConversationType.c2c,
+        'message.pinned',
+        '置顶了内容',
+        null,
+        false,
+        'operator'
+      ),
+      (
+        ConversationType.group,
+        'message.unpinned',
+        '移除了置顶内容',
+        null,
+        false,
+        'operator'
+      ),
+      (ConversationType.group, 'legacy', '置顶了内容', 'other', false, 'sdk-sender'),
+      (ConversationType.c2c, 'legacy', '置顶了内容', null, false, null),
+      (ConversationType.c2c, 'legacy', '置顶了内容', 'peer', false, 'peer'),
+      (ConversationType.c2c, 'legacy', '移除了置顶内容', 'me', true, 'me'),
+      (ConversationType.c2c, 'legacy', '移除了置顶内容', 'other', true, null),
+      (ConversationType.c2c, 'legacy', '置顶了内容', 'other', false, null),
     ]) {
       final isGroup = kind == ConversationType.group;
+      final legacy = StickyMessageEvent(
+        action: action == '置顶了内容' ? 'add' : 'remove',
+        messageId: 'source',
+        operatorName: '同名成员',
+        operatorId: operatorId,
+      );
       final message = MessageInfo(
         msgID: type,
         to: isGroup ? 'team' : 'peer',
@@ -222,16 +271,20 @@ void main() {
         ),
       );
       await tester.pumpWidget(MaterialApp(
-        home: Scaffold(
-          body: MessageItem(
-            message: message,
-            conversationID: isGroup ? 'group_team' : 'c2c_peer',
-            isGroup: isGroup,
-            isHighlighted: false,
-            maxWidth: 360,
-            messageListStore: null,
-            config: ChatMessageListConfig(
-              onStickyNoticePersonTap: (_, id) => opened.add(id),
+        home: AppUserAvatarScope(
+          accountId: 'me',
+          requestUsers: null,
+          child: Scaffold(
+            body: MessageItem(
+              message: message,
+              conversationID: isGroup ? 'group_team' : 'c2c_peer',
+              isGroup: isGroup,
+              isHighlighted: false,
+              maxWidth: 360,
+              messageListStore: online ? _OnlineStickyNoticeStore() : null,
+              config: ChatMessageListConfig(
+                onStickyNoticePersonTap: (_, id) => opened.add(id),
+              ),
             ),
           ),
         ),
@@ -247,8 +300,17 @@ void main() {
           )
           .single;
       await tester.tapAt(paragraph.localToGlobal(name.toRect().center));
-      // 相同显示名不能决定名片目标，旧单聊中的外层发送人也不能代替操作人。
-      expect(opened, expected == null ? isEmpty : [expected]);
+      // 系统投递账号和同名成员都不能代替实际操作人。
+      expect(opened, expected == null ? isEmpty : [expected],
+          reason: '$kind $type $action $operatorId online=$online');
+      if (expected != null) {
+        final nameNode = find.semantics.byPredicate(
+          (node) => node.identifier == 'tim.sticky.notice.$type.$expected',
+        );
+        expect(nameNode.evaluate(), hasLength(1));
+        tester.semantics.tap(nameNode);
+        expect(opened, [expected, expected]);
+      }
       opened.clear();
     }
   });
@@ -298,4 +360,11 @@ void main() {
         '');
     expect(find.byType(Text), findsNothing);
   });
+}
+
+/// 为置顶提示提供在线列表标记，名片点击不应读写 SDK 消息列表。
+final class _OnlineStickyNoticeStore implements MessageListStore {
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw StateError('置顶通知不应访问 SDK 消息列表');
 }

@@ -11,7 +11,8 @@ final class StickyMessageEvent {
   const StickyMessageEvent(
       {required this.action,
       required this.messageId,
-      required this.operatorName});
+      required this.operatorName,
+      this.operatorId});
 
   /// 与富文本、大文件隔离的业务标识。
   static const businessID = 'oa_sticky_message';
@@ -28,6 +29,9 @@ final class StickyMessageEvent {
   /// 发送时的操作人展示名快照，不作为权限依据。
   final String operatorName;
 
+  /// 服务端记录的实际操作人 ID，旧通知可以缺失。
+  final String? operatorId;
+
   /// 控制事件不进入历史展示和会话摘要。
   bool get isControl => action == 'invalidate';
 
@@ -37,6 +41,22 @@ final class StickyMessageEvent {
   /// 会话列表使用与聊天系统提示一致的完整文本。
   String get preview => isControl ? '' : '$operatorName $actionText';
 
+  /// 返回当前单聊成员的名片目标，控制事件和缺少身份的历史通知返回空值。
+  String? operatorIdForDirectChat(String conversationId, String? accountId) {
+    final id = operatorId;
+    if (isControl ||
+        id == null ||
+        id.trim().isEmpty ||
+        accountId == null ||
+        accountId.isEmpty ||
+        !conversationId.startsWith('c2c_') ||
+        conversationId.length == 'c2c_'.length) {
+      return null;
+    }
+    final peerId = conversationId.substring('c2c_'.length);
+    return id == accountId || id == peerId ? id : null;
+  }
+
   /// 生成与现有图文、大文件一致的信封，内容不包含本机路径或鉴权字段。
   String toCustomData() => jsonEncode({
         'businessID': businessID,
@@ -45,6 +65,7 @@ final class StickyMessageEvent {
           'action': action,
           'messageId': messageId,
           'operatorName': operatorName,
+          if (operatorId != null) 'operatorId': operatorId,
         }
       });
 
@@ -63,7 +84,8 @@ final class StickyMessageEvent {
       if (payload is! Map<String, dynamic>) return null;
       final action = payload['action'],
           id = payload['messageId'],
-          name = payload['operatorName'];
+          name = payload['operatorName'],
+          operator = payload['operatorId'];
       if ((action != 'add' && action != 'remove' && action != 'invalidate') ||
           id is! String ||
           id.trim().isEmpty ||
@@ -71,8 +93,14 @@ final class StickyMessageEvent {
           name.trim().isEmpty) {
         return null;
       }
+      // 异常或缺失的可选身份只影响名片入口，旧通知仍用于展示和刷新置顶。
       return StickyMessageEvent(
-          action: action as String, messageId: id, operatorName: name);
+        action: action as String,
+        messageId: id,
+        operatorName: name,
+        operatorId:
+            operator is String && operator.trim().isNotEmpty ? operator : null,
+      );
     } on FormatException {
       return null;
     }
