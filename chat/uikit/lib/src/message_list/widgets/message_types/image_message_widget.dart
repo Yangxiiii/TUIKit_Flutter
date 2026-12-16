@@ -1,4 +1,3 @@
-import 'package:atomic_x_core/api/message/message_action_store.dart';
 import '../../message_history_config.dart';
 import 'dart:io';
 import 'dart:math' as math;
@@ -12,6 +11,7 @@ import 'package:tencent_chat_uikit/src/message_list/widgets/message_status_mixin
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
 import '../chat_media_placeholder.dart';
+import '../chat_media_thumbnail_download.dart';
 
 /// 展示原生图片消息及透明表情，加载、点按预览和长按操作共用同一入口。
 class ImageMessageWidget extends StatefulWidget {
@@ -66,9 +66,18 @@ class ImageMessageWidget extends StatefulWidget {
 
 /// 管理图片消息预览入口，加载占位沿用气泡的固定尺寸。
 class _ImageMessageWidgetState extends State<ImageMessageWidget>
-    with MessageStatusMixin {
+    with MessageStatusMixin, ChatMediaThumbnailDownload<ImageMessageWidget> {
   /// 从点击开始到预览关闭只保留一个管理器，避免并发拉取同一会话媒体。
   ImageViewerManager? _imageViewerManager;
+
+  @override
+  void didUpdateWidget(covariant ImageMessageWidget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.message.msgID != widget.message.msgID ||
+        oldWidget.localOnly != widget.localOnly) {
+      resetThumbnailDownload();
+    }
+  }
 
   @override
   void dispose() {
@@ -103,6 +112,7 @@ class _ImageMessageWidgetState extends State<ImageMessageWidget>
         margin: EdgeInsets.zero,
         child: Stack(
           children: [
+            // 图片状态共用气泡尺寸，回执与时间继续覆盖在气泡右下角。
             _buildImageContent(colorsTheme),
             if (statusAndTimeWidgets.isNotEmpty)
               Positioned(
@@ -139,6 +149,7 @@ class _ImageMessageWidgetState extends State<ImageMessageWidget>
     _showImageViewer();
   }
 
+  /// 优先用消息自带的图片来源，缺少地址时由 SDK 补齐缩略图。
   Widget _buildImageContent(SemanticColorScheme colorsTheme) {
     final imagePayload = widget.message.messagePayload as ImageMessagePayload?;
     final requestedExtent =
@@ -146,71 +157,55 @@ class _ImageMessageWidgetState extends State<ImageMessageWidget>
     final stickerExtent = requestedExtent == null
         ? null
         : math.min(requestedExtent, widget.maxWidth);
-    String? originalImagePath = imagePayload?.originalImagePath;
-    String? largeImagePath = imagePayload?.largeImagePath;
-    String? thumbImagePath = imagePayload?.thumbImagePath;
+    final originalImagePath = imagePayload?.originalImagePath;
+    final largeImagePath = imagePayload?.largeImagePath;
+    final thumbImagePath = imagePayload?.thumbImagePath;
 
-    // Remote URL fallbacks. In the merged-forward detail view the bundle is
-    // re-downloaded on every open and the local thumb files are transient /
-    // may be gone the second time, so we must be able to render straight from
-    // the server URL instead of getting stuck on the loading spinner
-    // (bug#161210776). Local path always wins when present.
-    //
-    // 远程 URL 回退。在合并转发的详情视图中，每次打开都会重新下载 bundle，本地缩略图文件是临时的／第二次可能已经不存在，所以我们必须能够直接从服务器 URL
-    // 渲染，而不是卡在加载动画上（bug#161210776）。本地路径存在时总是优先。
+    // 合并转发的临时缩略图可能已被清理，在线消息仍可直接使用远端地址。
     final thumbImageURL = widget.localOnly ? null : imagePayload?.thumbImageURL;
     final largeImageURL = widget.localOnly ? null : imagePayload?.largeImageURL;
     final originalImageURL =
         widget.localOnly ? null : imagePayload?.originalImageURL;
 
-    final bool hasLocalPath =
-        (originalImagePath != null && originalImagePath.isNotEmpty) ||
-            (largeImagePath != null && largeImagePath.isNotEmpty) ||
-            (thumbImagePath != null && thumbImagePath.isNotEmpty);
-    final bool hasRemoteURL =
-        (thumbImageURL != null && thumbImageURL.isNotEmpty) ||
-            (largeImageURL != null && largeImageURL.isNotEmpty) ||
-            (originalImageURL != null && originalImageURL.isNotEmpty);
+    // 普通图片沿用本地优先；透明表情优先选原图，避免缩略图丢失透明通道。
+    final displayPath = [
+      originalImagePath,
+      if (stickerExtent != null) originalImageURL,
+      largeImagePath,
+      thumbImagePath,
+      thumbImageURL,
+      largeImageURL,
+      originalImageURL,
+    ].whereType<String>().where((path) => path.isNotEmpty).firstOrNull;
 
-    if (!hasLocalPath && !hasRemoteURL) {
-      if (widget.messageListStore != null &&
-          widget.message.rawMessage != null) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          MessageActionStore.create(widget.message).downloadMedia(
-            quality: stickerExtent == null
-                ? MediaQuality.thumbnail
-                : MediaQuality.original,
-          );
-        });
-
-        return Container(
-          width: stickerExtent ?? 200,
-          height: stickerExtent ?? ImageMessageWidget.kImageFixedHeight,
-          clipBehavior: Clip.hardEdge,
-          decoration: BoxDecoration(
-            color: colorsTheme.bgColorTopBar,
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: ChatMediaPlaceholder(
-              image: widget.config.imageLoadingPlaceholder, showLoading: true),
-        );
-      }
+    // SDK 下载完成会补齐地址；正在等待或已经失败时使用同一个加载盒子。
+    if (displayPath == null &&
+        !widget.localOnly &&
+        widget.messageListStore != null &&
+        widget.message.rawMessage != null) {
+      requestThumbnail(
+        widget.message,
+        stickerExtent == null ? MediaQuality.thumbnail : MediaQuality.original,
+      );
+      return Container(
+        width: stickerExtent ?? 200,
+        height: stickerExtent ?? ImageMessageWidget.kImageFixedHeight,
+        clipBehavior: Clip.hardEdge,
+        decoration: BoxDecoration(
+          color: colorsTheme.bgColorTopBar,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: thumbnailDownloadFailed
+            ? const ChatMediaPlaceholder.imageFailure()
+            : ChatMediaPlaceholder(
+                image: widget.config.imageLoadingPlaceholder,
+                showLoading: true),
+      );
     }
 
     final double aspectRatio =
-        (widget.message.messagePayload as ImageMessagePayload?)
-                        ?.originalImageWidth !=
-                    null &&
-                (widget.message.messagePayload as ImageMessagePayload?)
-                        ?.originalImageHeight !=
-                    null &&
-                (widget.message.messagePayload as ImageMessagePayload)
-                        .originalImageHeight >
-                    0
-            ? (widget.message.messagePayload as ImageMessagePayload)
-                    .originalImageWidth /
-                (widget.message.messagePayload as ImageMessagePayload)
-                    .originalImageHeight
+        imagePayload != null && imagePayload.originalImageHeight > 0
+            ? imagePayload.originalImageWidth / imagePayload.originalImageHeight
             : 1.0;
 
     final displayHeight = stickerExtent ?? ImageMessageWidget.kImageFixedHeight;
@@ -220,83 +215,23 @@ class _ImageMessageWidgetState extends State<ImageMessageWidget>
       displayWidth = widget.maxWidth;
     }
 
-    final fit = stickerExtent == null ? BoxFit.cover : BoxFit.contain;
     return ClipRRect(
       borderRadius:
           stickerExtent == null ? BorderRadius.circular(8) : BorderRadius.zero,
       child: SizedBox(
         width: displayWidth,
         height: displayHeight,
-        child: (() {
-          // Prefer any available local file, then fall back to a remote URL.
-          //
-          // 优先使用任何可用的本地文件，然后才回退到远程 URL。
-          String? displayPath;
-          if (originalImagePath != null && originalImagePath.isNotEmpty) {
-            displayPath = originalImagePath;
-          } else if (stickerExtent != null &&
-              originalImageURL != null &&
-              originalImageURL.isNotEmpty) {
-            // SDK 缩略图可能丢失透明通道，创始人表情优先使用远端原图。
-            displayPath = originalImageURL;
-          } else if (largeImagePath != null && largeImagePath.isNotEmpty) {
-            displayPath = largeImagePath;
-          } else if (thumbImagePath != null && thumbImagePath.isNotEmpty) {
-            displayPath = thumbImagePath;
-          } else if (thumbImageURL != null && thumbImageURL.isNotEmpty) {
-            displayPath = thumbImageURL;
-          } else if (largeImageURL != null && largeImageURL.isNotEmpty) {
-            displayPath = largeImageURL;
-          } else if (originalImageURL != null && originalImageURL.isNotEmpty) {
-            displayPath = originalImageURL;
-          }
-
-          if (displayPath != null) {
-            if (displayPath.startsWith('http')) {
-              return Image.network(
-                displayPath,
-                width: displayWidth,
-                height: displayHeight,
-                fit: fit,
+        child: displayPath == null
+            ? const ChatMediaPlaceholder.imageFailure()
+            : Image(
+                image: displayPath.startsWith('http')
+                    ? NetworkImage(displayPath)
+                    : FileImage(File(displayPath)),
+                fit: stickerExtent == null ? BoxFit.cover : BoxFit.contain,
                 frameBuilder: _buildLoadingFrame,
-                errorBuilder: (context, error, stackTrace) {
-                  return Container(
-                    color: colorsTheme.bgColorTopBar,
-                    child: Center(
-                      child: Icon(Icons.broken_image,
-                          color: colorsTheme.textColorSecondary),
-                    ),
-                  );
-                },
-              );
-            } else {
-              return Image.file(
-                File(displayPath),
-                width: displayWidth,
-                height: displayHeight,
-                fit: fit,
-                frameBuilder: _buildLoadingFrame,
-                errorBuilder: (context, error, stackTrace) {
-                  return Container(
-                    color: colorsTheme.bgColorTopBar,
-                    child: Center(
-                      child: Icon(Icons.broken_image,
-                          color: colorsTheme.textColorSecondary),
-                    ),
-                  );
-                },
-              );
-            }
-          } else {
-            return Container(
-              color: colorsTheme.bgColorTopBar,
-              child: Center(
-                child: Icon(Icons.broken_image,
-                    color: colorsTheme.textColorSecondary),
+                errorBuilder: (_, __, ___) =>
+                    const ChatMediaPlaceholder.imageFailure(),
               ),
-            );
-          }
-        })(),
       ),
     );
   }

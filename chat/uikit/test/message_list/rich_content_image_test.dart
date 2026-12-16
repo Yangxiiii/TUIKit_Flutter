@@ -92,7 +92,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('远端封面缺失或失效后取视频首帧，取帧失败仍显示播放占位', (tester) async {
+  testWidgets('远端封面缺失或失效后取视频首帧，取帧失败显示视频失败图标', (tester) async {
     final cache = PaintingBinding.instance.imageCache;
     final messenger = tester.binding.defaultBinaryMessenger;
     debugDefaultTargetPlatformOverride = TargetPlatform.ohos;
@@ -197,10 +197,14 @@ void main() {
       expect(cacheRequests, legacyHarmony ? 1 : 0);
       if (canDecode) {
         expect(tester.widget<RawImage>(find.byType(RawImage)).image!.width, 32);
+        expect(tester.getCenter(play), center);
+        expect(find.byIcon(AppIcons.videoLoadFail), findsNothing);
       } else {
         expect(find.byType(ChatMediaPlaceholder), findsOneWidget);
+        final failure = find.byIcon(AppIcons.videoLoadFail);
+        expect(tester.getCenter(failure), center);
+        expect(play, findsNothing);
       }
-      expect(tester.getCenter(play), center);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     }
@@ -403,7 +407,7 @@ void main() {
     final context = tester.element(find.byType(CustomMessageWidget));
     final error = cached.errorBuilder!(context, StateError('测试图片不可用'), null);
     await tester.pumpWidget(MaterialApp(home: Scaffold(body: error)));
-    expect(find.byIcon(Icons.broken_image_outlined), findsOneWidget);
+    expect(find.byIcon(AppIcons.imgLoadFail), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

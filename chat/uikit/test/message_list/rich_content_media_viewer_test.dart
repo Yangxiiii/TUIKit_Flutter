@@ -168,6 +168,113 @@ void main() {
     expect(picture(image2).hitTestable(), findsOneWidget);
   });
 
+  testWidgets('断网进入视频预览并切到相邻坏图后可以退出', (tester) async {
+    final cache = PaintingBinding.instance.imageCache;
+    addTearDown(() {
+      cache.clear();
+      cache.clearLiveImages();
+    });
+    const videoCover = CachedNetworkImageProvider(cover);
+    const photo = CachedNetworkImageProvider(image1);
+    final coverFrame = Completer<ImageInfo>();
+    final photoFrame = Completer<ImageInfo>();
+    cache.putIfAbsent(
+        videoCover, () => OneFrameImageStreamCompleter(coverFrame.future));
+    cache.putIfAbsent(
+        photo, () => OneFrameImageStreamCompleter(photoFrame.future));
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Builder(
+          builder: (context) => TextButton(
+            onPressed: () => ImageViewer.view(
+              context,
+              initialIndex: 0,
+              imageElements: const [
+                ImageElement(
+                    type: 1, imagePath: cover, mediaId: 'offline-video'),
+                ImageElement(
+                    type: 0, imagePath: image1, mediaId: 'offline-photo'),
+              ],
+              onEventTriggered: (_, complete) => complete(<String>[]),
+            ),
+            child: const Text('打开视频'),
+          ),
+        ),
+      ),
+    ));
+
+    // 模拟断网时视频下载未取得文件，预览仍能显示重试入口并允许浏览相邻项。
+    await tester.tap(find.text('打开视频'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    cache.evict(videoCover);
+    coverFrame.completeError(const SocketException('视频封面下载失败'));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.download), findsOneWidget);
+
+    // 图片加载器失败时会驱逐缓存，让最后一个监听移除后真正释放图片流。
+    tester.widget<PageView>(find.byType(PageView)).controller!.jumpToPage(1);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(
+        find.bySemanticsIdentifier('tim.image_viewer.dismiss'), findsOneWidget);
+    cache.evict(photo);
+    photoFrame.completeError(const SocketException('相邻图片下载失败'));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.image), findsOneWidget);
+
+    // 退出会销毁图片页，仍必须回到原入口且无重复释放异常。
+    Navigator.of(tester.element(find.byType(ImageViewerWidget))).pop();
+    await tester.pumpAndSettle();
+    expect(find.text('打开视频'), findsOneWidget);
+    expect(find.byType(ImageViewerWidget), findsNothing);
+    expect(tester.takeException(), isNull);
+  },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+        TargetPlatform.ohos,
+      }));
+
+  testWidgets('预览主图的图片流失败后仍可解码备用图', (tester) async {
+    final cache = PaintingBinding.instance.imageCache;
+    addTearDown(() {
+      cache.clear();
+      cache.clearLiveImages();
+    });
+    const main = CachedNetworkImageProvider(image1);
+    const fallback = CachedNetworkImageProvider(image2);
+    final mainFrame = Completer<ImageInfo>();
+    final backupImage =
+        (await tester.runAsync(() => createTestImage(width: 96, height: 48)))!;
+    cache.putIfAbsent(
+        main, () => OneFrameImageStreamCompleter(mainFrame.future));
+    cache.putIfAbsent(
+        fallback,
+        () => OneFrameImageStreamCompleter(
+            Future.value(ImageInfo(image: backupImage))));
+    await tester.pumpWidget(MaterialApp(
+      home: ImageViewerWidget(
+        imageElements: const [
+          ImageElement(
+              type: 0, imagePath: image1, fallbackImagePaths: [image2]),
+        ],
+        onEventTriggered: (_, complete) => complete(null),
+      ),
+    ));
+
+    // 原图存在地址但解码失败，备用图从缓存立即返回首帧。
+    cache.evict(main);
+    mainFrame.completeError(const SocketException('原图下载失败'));
+    await tester.pumpAndSettle();
+    final picture = find.byWidgetPredicate(
+        (widget) => widget is Image && widget.image == fallback);
+    expect(picture.hitTestable(), findsOneWidget);
+    expect(tester.widget<RawImage>(find.byType(RawImage)).image!.width, 96);
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('多个无封面视频按资源区分，下载失败可重试且关闭后的失败不再提示', (tester) async {
     const second = 'https://example.com/second.mp4';
     final requested = <String>[];

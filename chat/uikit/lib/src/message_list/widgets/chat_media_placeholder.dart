@@ -1,10 +1,10 @@
 import 'package:app_ui/app_ui.dart'
-    show AppColorBuildContext, AppImageLoadingPlaceholder;
+    show AppColorBuildContext, AppIcons, AppImageLoadingPlaceholder;
 import 'package:flutter/material.dart';
 import 'package:tuikit_atomic_x/base_component/base_component.dart'
     show SemanticColorScheme;
 
-/// 在既有媒体尺寸内显示灰底加载状态或宿主提供的占位图。
+/// 在既有媒体尺寸内显示加载或失败状态，从应用主题读取对应的背景。
 final class ChatMediaPlaceholder extends StatelessWidget {
   /// 宿主提供的原色占位图；为空时使用聊天媒体的灰底样式。
   final ImageProvider? image;
@@ -12,10 +12,33 @@ final class ChatMediaPlaceholder extends StatelessWidget {
   /// 本地导出或下载阶段保留加载提示，已存在播放入口的封面不重复叠加。
   final bool showLoading;
 
-  const ChatMediaPlaceholder({super.key, this.image, this.showLoading = false});
+  /// 资源及其回退都失败时，用对应的字体图标替代中央加载或播放提示。
+  final IconData? _failureIcon;
+
+  const ChatMediaPlaceholder({super.key, this.image, this.showLoading = false})
+      : _failureIcon = null;
+
+  const ChatMediaPlaceholder.imageFailure({super.key})
+      : image = null,
+        showLoading = false,
+        _failureIcon = AppIcons.imgLoadFail;
+
+  const ChatMediaPlaceholder.videoFailure({super.key})
+      : image = null,
+        showLoading = false,
+        _failureIcon = AppIcons.videoLoadFail;
 
   @override
   Widget build(BuildContext context) {
+    final failureIcon = _failureIcon;
+    if (failureIcon != null) {
+      final colors = context.appColors;
+      return ColoredBox(
+        color: colors.chatMediaFailureBackground,
+        child:
+            Center(child: Icon(failureIcon, color: colors.onScrim, size: 34)),
+      );
+    }
     if (image == null) {
       return showLoading
           ? const AppImageLoadingPlaceholder()

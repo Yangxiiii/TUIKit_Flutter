@@ -1,6 +1,4 @@
-import 'package:atomic_x_core/api/message/message_action_store.dart';
 import '../../message_history_config.dart';
-import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -12,6 +10,7 @@ import 'package:tencent_chat_uikit/src/message_list/widgets/message_status_mixin
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
 import '../chat_media_placeholder.dart';
+import '../chat_media_thumbnail_download.dart';
 
 /// 用视频封面构建普通视频气泡，加载时使用宿主占位图，播放由共用预览器承接。
 class VideoMessageWidget extends StatefulWidget {
@@ -62,61 +61,20 @@ class VideoMessageWidget extends StatefulWidget {
 
 /// 管理封面尺寸、下载去重及损坏缓存重试，保持发送前后的展示比例一致。
 class _VideoMessageWidgetState extends State<VideoMessageWidget>
-    with MessageStatusMixin {
+    with MessageStatusMixin, ChatMediaThumbnailDownload<VideoMessageWidget> {
+  /// 会话内共用的媒体浏览器，在当前气泡销毁时释放。
   ImageViewerManager? _imageViewerManager;
 
-  /// Raw pixel dimensions of the local snapshot file, once decoded.
-  /// We trust this over `payload.videoSnapshotWidth/Height` because the
-  /// SDK-reported width/height come from the video's metadata (with
-  /// rotation transform applied), while the on-disk thumbnail may have
-  /// been written in the video's native sensor orientation — leading
-  /// to a "thumbnail jumps from landscape to portrait" jolt the moment
-  /// the send completes. Reading the thumbnail file itself guarantees
-  /// the rendered aspect ratio matches the actual image bytes, so the
-  /// sending bubble looks identical to the sent bubble.
-  ///
-  /// 本地快照文件解码后的原始像素尺寸。我们更信任这个值，而不是 `payload.videoSnapshotWidth/Height`，因为 SDK
-  /// 报告的宽高来自视频的元数据（会应用旋转变换），而磁盘上的缩略图可能是按照视频的原生传感器方向写入的——这会导致发送完成瞬间出现“缩略图从横屏跳到竖屏”的情况。直接读取缩略图文件可以保证渲染出来的宽高比例和实际图像字节一致，因此发送气泡和已发送气泡看起来一模一样。
+  /// 本地封面的解码像素尺寸优先于 SDK 元数据，避免旋转后气泡比例变化。
   Size? _localSnapshotSize;
+
+  /// 已开始读取尺寸的本地路径，避免消息重建时重复解码同一封面。
   String? _resolvedSnapshotPath;
 
-  // Tracks the msgID we have already asked the store to download the
-  // snapshot for during this State's lifetime. The widget's `build`
-  // can run many times for the same message (parent list rebuilds,
-  // scroll, payload mutation events, status changes, …); without
-  // dedup we'd call `MessageActionStore.downloadMedia` on every
-  // build, racing the SDK against itself and dramatically widening
-  // the partial-write window during which `Image.file` can read a
-  // half-flushed snapshot file.
-  //
-  // 跟踪在这个状态生命周期内我们已经请求商店下载快照的 msgID。一个Widget的 `build`
-  // 可能会针对同一条消息运行很多次（父列表重建、滚动、负载变更事件、状态变化……）；如果不去重，我们会在每次构建时调用 `MessageActionStore.downloadMedia`，让 SDK
-  // 自己和自己竞争，并大大增加 `Image.file` 可能读取到半刷新快照文件的窗口。
-  String? _downloadRequestedForMsgID;
-
-  // Image.file decode failures are cached by Flutter's app-wide
-  // ImageCache, keyed by FileImage(path). When a partial-write race
-  // poisons the cache for a snapshot path, every subsequent rebuild
-  // — even after the file becomes whole on disk — would hit the
-  // cached failure forever, leaving the cover blank until app
-  // restart. We track which paths we've already retried so we can
-  // evict-and-retry exactly once per path: the now-complete file
-  // gets a fresh decode, and we avoid an evict ↔ rebuild loop if
-  // the file is genuinely corrupt.
-  //
-  // Flutter 的全应用 ImageCache 会缓存 Image.file 的解码失败，缓存的 key 是
-  // FileImage(path)。当部分写入竞争导致快照路径的缓存被污染时，即使文件在磁盘上变完整了，每次后续的重建都会永远命中这个缓存的失败，封面会一直空白，直到应用重启。我们会跟踪已经重试过的路径，这样每个路径只会被驱逐并重试一次：现在完整的文件会重新解码，并且如果文件确实损坏，我们也能避免出现驱逐
-  // ↔ 重建的循环。
+  /// 当前消息已驱逐缓存并重试的路径，损坏文件最多重新解码一次。
   final Set<String> _retriedFailedFilePaths = {};
 
-  // Bumped after we evict a failed cache entry so the Image.file
-  // widget below gets a new ValueKey and Flutter re-creates it.
-  // Without that, the existing Image widget holds onto its prior
-  // failed ImageStream and never re-resolves the (now evicted)
-  // cache entry.
-  //
-  // 在我们驱逐一个失败的缓存条目后，会把下面的 Image.file widget 提升（bump）一下，这样它就会有一个新的 ValueKey，Flutter 会重新创建它。如果不这样做，现有的
-  // Image widget 会继续持有之前失败的 ImageStream，从而永远不会重新解析（现在已经被驱逐的）缓存条目。
+  /// 驱逐图片缓存后更换 Image 的 key，确保下一帧重新创建图片流。
   int _imageGeneration = 0;
 
   @override
@@ -129,23 +87,18 @@ class _VideoMessageWidgetState extends State<VideoMessageWidget>
   @override
   void didUpdateWidget(covariant VideoMessageWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
-    // A widget instance can be recycled across messages by Flutter's
-    // element reuse (most commonly when the list reorders or the
-    // same slot is bound to a different message). Reset the per-
-    // message dedup/retry bookkeeping so the new message is treated
-    // as fresh.
-    //
-    // Flutter 的元素重用可以让一个 widget 实例在多条消息间循环使用（最常见的情况是列表重新排序或同一个位置绑定到不同的消息）。重置每条消息的去重/重试记录，这样新消息会被当作全新处理。
+    // 列表复用消息行时，旧消息的封面尺寸、下载结果和重试记录不能沿用。
     if (oldWidget.message.msgID != widget.message.msgID) {
-      _downloadRequestedForMsgID = null;
       _retriedFailedFilePaths.clear();
       _imageGeneration = 0;
+      _resolvedSnapshotPath = null;
+      _localSnapshotSize = null;
     }
-    // The snapshot path may change as the SDK downloads a remote
-    // thumbnail or replaces a sending placeholder; re-decode when it
-    // does.
-    //
-    // 快照路径可能会在 SDK 下载远程缩略图或替换发送占位符时改变；路径变化时需要重新解码。
+    if (oldWidget.message.msgID != widget.message.msgID ||
+        oldWidget.localOnly != widget.localOnly) {
+      resetThumbnailDownload();
+    }
+    // SDK 下载完成时会更新封面路径，再读取新文件的像素尺寸。
     _loadLocalSnapshotSize();
   }
 
@@ -163,28 +116,34 @@ class _VideoMessageWidgetState extends State<VideoMessageWidget>
     );
   }
 
+  /// 从本地封面的真实像素确定气泡比例，远端封面使用消息尺寸。
   Future<void> _loadLocalSnapshotSize() async {
     final payload = widget.message.messagePayload as VideoMessagePayload?;
     final path = payload?.videoSnapshotPath;
     if (path == null || path.isEmpty) return;
     if (path == _resolvedSnapshotPath) return;
-    // Only handle on-disk paths; remote URLs are left to the network
-    // image renderer's intrinsic sizing.
-    //
-    // 只处理本地磁盘路径；远程 URL 留给网络图片渲染器的内置尺寸处理。
     if (path.startsWith('http')) return;
 
+    final messageId = widget.message.msgID;
     _resolvedSnapshotPath = path;
     try {
       final file = File(path);
       if (!await file.exists()) return;
       final bytes = await file.readAsBytes();
-      final completer = Completer<ui.Image>();
-      ui.decodeImageFromList(bytes, completer.complete);
-      final image = await completer.future;
+      // 解码失败由气泡封面重试及回退，比例保持使用已有尺寸。
+      final codec = await ui.instantiateImageCodec(bytes);
+      final ui.Image image;
+      try {
+        image = (await codec.getNextFrame()).image;
+      } finally {
+        codec.dispose();
+      }
       final size = Size(image.width.toDouble(), image.height.toDouble());
       image.dispose();
-      if (mounted) {
+      // 上一条消息或上一份封面的解码结果可能晚于列表更新。
+      if (mounted &&
+          widget.message.msgID == messageId &&
+          _resolvedSnapshotPath == path) {
         setState(() {
           _localSnapshotSize = size;
         });
@@ -226,7 +185,8 @@ class _VideoMessageWidgetState extends State<VideoMessageWidget>
         margin: EdgeInsets.zero,
         child: Stack(
           children: [
-            _buildVideoContent(colorsTheme),
+            // 封面负责中央图标，时间和回执继续位于气泡右下角。
+            _buildVideoContent(),
             if (statusAndTimeWidgets.isNotEmpty)
               Positioned(
                 bottom: 8,
@@ -263,43 +223,13 @@ class _VideoMessageWidgetState extends State<VideoMessageWidget>
     _showImageViewer();
   }
 
-  Widget _buildVideoContent(SemanticColorScheme colorsTheme) {
+  /// 按封面比例约束气泡，历史消息缺少有效尺寸时沿用默认大小。
+  Widget _buildVideoContent() {
     final payload = widget.message.messagePayload as VideoMessagePayload?;
-    final String? videoSnapshotPath = payload?.videoSnapshotPath;
-
-    // Fire the snapshot download exactly once per (State, msgID): the
-    // SDK serializes thumbnail downloads under the hood, so retrying
-    // from every rebuild only widens the window during which a half-
-    // written file can be read by `Image.file`. We mark the msgID
-    // synchronously (before the post-frame callback runs) so that
-    // back-to-back rebuilds inside the same frame can't queue
-    // duplicate triggers either.
-    //
-    // 对于每个 (State, msgID) 只执行一次快照下载：SDK 在后台会对缩略图下载进行序列化，所以如果每次重建都重试，会增加读取半写入文件时 `Image.file` 出错的风险。我们同步标记
-    // msgID（在 post-frame 回调运行前），这样即使同一帧内连续重建，也不会排队重复触发。
-    final needsDownload =
-        (videoSnapshotPath == null || videoSnapshotPath.isEmpty) &&
-            widget.messageListStore != null &&
-            _downloadRequestedForMsgID != widget.message.msgID;
-    if (needsDownload) {
-      _downloadRequestedForMsgID = widget.message.msgID;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        MessageActionStore.create(widget.message)
-            .downloadMedia(quality: MediaQuality.thumbnail);
-      });
-    }
-
-    double displayHeight = VideoMessageWidget.kVideoFixedHeight;
+    const displayHeight = VideoMessageWidget.kVideoFixedHeight;
     double displayWidth = 240;
 
-    // Pick the most authoritative source for the snapshot's aspect ratio:
-    //   1) the locally-decoded thumbnail pixels (matches what the user
-    //      actually sees rendered, so sending → sent is seamless), then
-    //   2) the SDK-reported snapshot dimensions on the payload, then
-    //   3) the fixed 240x160 fallback.
-    //
-    // 选择最权威的快照宽高比来源：1）本地解码的缩略图像素（匹配用户实际看到的渲染效果，这样发送 → 已发送是无缝的），然后 2）SDK payload 报告的快照尺寸，再 3）固定的 240x160
-    // 作为备选。
+    // 优先采用实际解码像素，其次采用 SDK 封面尺寸，避免发送前后气泡变形。
     double? snapWidth;
     double? snapHeight;
     if (_localSnapshotSize != null && _localSnapshotSize!.height > 0) {
@@ -320,40 +250,13 @@ class _VideoMessageWidgetState extends State<VideoMessageWidget>
       }
     }
 
-    return Stack(
-      alignment: Alignment.center,
-      children: [
-        ClipRRect(
-          borderRadius: BorderRadius.circular(8),
-          child: SizedBox(
-            width: displayWidth,
-            height: displayHeight,
-            child: _buildImageWithFallback(
-              context,
-              videoSnapshotPath,
-              displayWidth,
-              displayHeight,
-              Icon(Icons.video_library,
-                  color: colorsTheme.textColorSecondary, size: 40),
-            ),
-          ),
-        ),
-        // 离线仅有封面时保留封面，播放入口等本机视频文件可用后出现。
-        if (!widget.localOnly || payload?.videoPath?.isNotEmpty == true)
-          Container(
-            width: 40,
-            height: 40,
-            decoration: BoxDecoration(
-              color: colorsTheme.bgColorDefault,
-              shape: BoxShape.circle,
-            ),
-            child: Icon(
-              Icons.play_arrow,
-              color: colorsTheme.textColorAntiPrimary,
-              size: 24,
-            ),
-          ),
-      ],
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(8),
+      child: SizedBox(
+        width: displayWidth,
+        height: displayHeight,
+        child: _buildImageWithFallback(payload),
+      ),
     );
   }
 
@@ -377,134 +280,115 @@ class _VideoMessageWidgetState extends State<VideoMessageWidget>
     }
   }
 
-  Widget _buildImageWithFallback(BuildContext context, String? imagePath,
-      double width, double height, Widget fallback) {
-    final colorsTheme = SemanticColorScheme.of(context);
-    final remoteURL = widget.localOnly
-        ? null
-        : (widget.message.messagePayload as VideoMessagePayload?)
-            ?.videoSnapshotURL;
+  /// 优先渲染本地封面，等待本地下载时也可直接使用远端封面。
+  Widget _buildImageWithFallback(VideoMessagePayload? payload) {
+    final imagePath = payload?.videoSnapshotPath;
+    final remoteURL = widget.localOnly ? null : payload?.videoSnapshotURL;
 
-    // No local path yet: render directly from the CDN URL while the
-    // Store-side download is in flight. Without this, the cover stays
-    // blank for the entire download window — particularly painful for
-    // large covers (e.g. iOS-sender 1MB native-resolution snapshots),
-    // and dangerous because once a partial-write race poisons the
-    // ImageCache for the local path the cover never recovers.
-    //
-    // 还没有本地路径：在 Store 端下载进行中时，直接从 CDN URL 渲染。如果不这样做，整个下载期间封面都会保持空白——对于大封面尤其痛苦（例如 iOS 发送者 1MB
-    // 原生分辨率快照），而且很危险，因为一旦部分写入竞争破坏了本地图像缓存，封面永远无法恢复。
+    // 本地路径尚未产生时，同时允许 SDK 补下载和远端封面直接渲染。
     if (imagePath == null || imagePath.isEmpty) {
-      if (remoteURL != null && remoteURL.isNotEmpty) {
-        return _buildNetworkImage(
-            remoteURL, width, height, fallback, colorsTheme);
+      final canDownload = !widget.localOnly && widget.messageListStore != null;
+      if (canDownload) {
+        requestThumbnail(widget.message, MediaQuality.thumbnail);
       }
-      return SizedBox(
-          width: width,
-          height: height,
-          child: ChatMediaPlaceholder(
-              image: widget.config.videoLoadingPlaceholder));
+      final awaitingCover = (canDownload && !thumbnailDownloadFailed) ||
+          widget.message.status == MessageStatus.sending;
+      final unavailableCover = awaitingCover
+          ? _buildLoadingCover(context)
+          : const ChatMediaPlaceholder.videoFailure();
+      return remoteURL != null && remoteURL.isNotEmpty
+          ? _buildNetworkImage(remoteURL, unavailableCover)
+          : unavailableCover;
     }
 
-    if (imagePath.startsWith('http')) {
-      return _buildNetworkImage(
-          imagePath, width, height, fallback, colorsTheme);
-    }
+    if (imagePath.startsWith('http')) return _buildNetworkImage(imagePath);
 
     return Image.file(
       File(imagePath),
-      // Force a fresh Image element after we evict a poisoned cache
-      // entry. Without a changing key, Flutter would reuse the
-      // existing Image's already-failed ImageStream and never
-      // re-resolve through ImageCache, defeating the evict.
-      //
-      // 在驱逐被搞坏的缓存条目后强制使用一个新的 Image 元素。如果没有改变 key，Flutter 会复用已有的、已经失败的 ImageStream，而永远不会通过 ImageCache
-      // 重新解析，从而使驱逐失效。
+      // 驱逐缓存后须更换 Image 元素，使 Flutter 重新解析本地文件。
       key: ValueKey('$imagePath#$_imageGeneration'),
-      width: width,
-      height: height,
       fit: BoxFit.cover,
-      frameBuilder: _buildLoadingFrame,
+      frameBuilder: _buildCoverFrame,
       errorBuilder: (context, error, stackTrace) {
-        // Two failure modes here, distinguished by whether we've
-        // already retried this exact path on this State:
-        //
-        //   1) First failure: most likely the partial-write race
-        //      described in the issue — Image.file decoded the file
-        //      while the SDK was still writing it. Evict the
-        //      poisoned cache entry, bump _imageGeneration to force
-        //      a fresh Image element, and let the next build try
-        //      again. By the time that build runs the SDK download
-        //      has typically already completed.
-        //
-        //   2) Second failure: the file is genuinely bad (truncated,
-        //      wrong format, gone). Stop retrying so we don't loop,
-        //      and render from the CDN URL if available.
-        //
-        // 这里有两种失败模式，通过我们是否已经在这个 State 上重试过这个精确路径来区分：
-        //
-        // 1）第一次失败：最可能是问题里描述的部分写入竞争——Image.file 解码了文件
-        //
-        // 缓存条目中毒，提升 _imageGeneration 以强制生成新的 Image 元素，让下一次构建重新尝试。等到那个构建运行时，SDK 下载通常已经完成。
-        //
-        // 第二次失败：文件确实有问题（被截断、格式错误或已丢失）。停止重试以避免循环，如果可用，则从 CDN URL 渲染。
+        // 第一次解码失败可能是 SDK 仍在写封面。每条消息的同一路径只重试一次。
         if (!_retriedFailedFilePaths.contains(imagePath)) {
-          _retriedFailedFilePaths.add(imagePath);
+          final messageId = widget.message.msgID;
           WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || widget.message.msgID != messageId) return;
+            final current =
+                widget.message.messagePayload as VideoMessagePayload?;
+            if (current?.videoSnapshotPath != imagePath ||
+                !_retriedFailedFilePaths.add(imagePath)) {
+              return;
+            }
             PaintingBinding.instance.imageCache
                 .evict(FileImage(File(imagePath)));
-            if (mounted) {
-              setState(() {
-                _imageGeneration += 1;
-              });
-            }
+            setState(() => _imageGeneration += 1);
           });
+          return _buildLoadingCover(context);
         }
-        if (remoteURL != null && remoteURL.isNotEmpty) {
-          return _buildNetworkImage(
-              remoteURL, width, height, fallback, colorsTheme);
-        }
-        return _buildPlaceholder(width, height, fallback, colorsTheme);
+
+        // 确认本地封面不可用后尝试 CDN，两个来源均不可用才显示失败图标。
+        return remoteURL != null && remoteURL.isNotEmpty
+            ? _buildNetworkImage(remoteURL)
+            : const ChatMediaPlaceholder.videoFailure();
       },
     );
   }
 
+  /// 远端封面失败时，如果 SDK 本地下载仍在进行，保留加载状态。
   Widget _buildNetworkImage(
-    String url,
-    double width,
-    double height,
-    Widget fallback,
-    SemanticColorScheme colorsTheme,
-  ) {
-    return Image.network(
-      url,
-      width: width,
-      height: height,
-      fit: BoxFit.cover,
-      frameBuilder: _buildLoadingFrame,
-      errorBuilder: (context, error, stackTrace) =>
-          _buildPlaceholder(width, height, fallback, colorsTheme),
-    );
-  }
+    String url, [
+    Widget failure = const ChatMediaPlaceholder.videoFailure(),
+  ]) =>
+      Image.network(
+        url,
+        fit: BoxFit.cover,
+        frameBuilder: _buildCoverFrame,
+        errorBuilder: (_, __, ___) => failure,
+      );
 
-  /// 缩略图首帧前展示视频占位，播放按钮由气泡外层叠加。
-  Widget _buildLoadingFrame(
-          BuildContext context, Widget child, int? frame, bool synchronous) =>
+  /// 播放图标只覆盖可用封面和加载占位，由失败占位独自占据中央。
+  Widget _buildCoverFrame(
+    BuildContext context,
+    Widget child,
+    int? frame,
+    bool synchronous,
+  ) =>
       synchronous || frame != null
-          ? child
-          : ChatMediaPlaceholder(image: widget.config.videoLoadingPlaceholder);
+          ? _withPlayButton(context, child)
+          : _buildLoadingCover(context);
 
-  Widget _buildPlaceholder(
-    double width,
-    double height,
-    Widget fallback,
-    SemanticColorScheme colorsTheme,
-  ) {
-    return Container(
-      width: width,
-      height: height,
-      color: colorsTheme.bgColorTopBar,
-      child: Center(child: fallback),
+  Widget _buildLoadingCover(BuildContext context) => _withPlayButton(
+        context,
+        ChatMediaPlaceholder(image: widget.config.videoLoadingPlaceholder),
+      );
+
+  /// 离线时播放图标随本机视频出现，封面本身仍可展示。
+  Widget _withPlayButton(BuildContext context, Widget cover) {
+    final payload = widget.message.messagePayload as VideoMessagePayload?;
+    if (widget.localOnly && payload?.videoPath?.isNotEmpty != true) {
+      return cover;
+    }
+
+    final colors = SemanticColorScheme.of(context);
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        cover,
+        Center(
+          child: Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              color: colors.bgColorDefault,
+              shape: BoxShape.circle,
+            ),
+            child: Icon(Icons.play_arrow,
+                color: colors.textColorAntiPrimary, size: 24),
+          ),
+        ),
+      ],
     );
   }
 }

@@ -42,7 +42,15 @@ final class CopiedChatMessage {
       };
 
   /// 快照原文和远端媒体信息，避免复制后受列表下载回调修改。
-  static CopiedChatMessage? fromMessage(MessageInfo message) {
+  /// 预览传入当前已定位的 [selectedBlock] 时，只恢复该附件及自身的媒体信息。
+  static CopiedChatMessage? fromMessage(
+    MessageInfo message, {
+    RichContentBlock? selectedBlock,
+  }) {
+    if (selectedBlock != null) {
+      return fromRichSelection(
+          RichContentMessage([selectedBlock]), _plainBlock(selectedBlock));
+    }
     final payload = message.messagePayload;
     final rich = _richMessage(payload);
     final text = switch (payload) {

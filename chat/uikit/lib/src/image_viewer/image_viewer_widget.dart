@@ -157,9 +157,8 @@ class _ImageItemViewState extends State<_ImageItemView>
     with SingleTickerProviderStateMixin {
   late AnimationController _animationController;
 
-  /// 用于获取图片原始比例的监听，必须随页面释放以免保留远端图片流。
-  ImageStream? _sizeStream;
-  ImageStreamListener? _sizeListener;
+  /// 当前用于读取固有尺寸的订阅，切换图片来源或退出时一并释放。
+  ({ImageStream stream, ImageStreamListener listener})? _sizeSubscription;
 
   /// 当前尝试的图片源，解码失败时与尺寸监听一起切换。
   ImageProvider? _imageProvider;
@@ -223,7 +222,7 @@ class _ImageItemViewState extends State<_ImageItemView>
 
   /// 从实际图片来源读取固有尺寸，缩放边界不能假设远端资源存在于本地文件系统。
   void _loadImageSize([int candidate = 0]) {
-    if (_sizeListener != null) _sizeStream?.removeListener(_sizeListener!);
+    _stopListeningToImageSize();
     final paths = [
       widget.element.imagePath,
       ...widget.element.fallbackImagePaths
@@ -234,9 +233,11 @@ class _ImageItemViewState extends State<_ImageItemView>
     }
     _imageProvider = provider;
     if (provider == null) return;
-    _sizeStream = provider.resolve(const ImageConfiguration());
-    _sizeListener = ImageStreamListener((ImageInfo info, bool _) {
-      if (mounted) {
+
+    // 旧图片的解码结果可能晚于切换，尺寸只从当前订阅读取。
+    final stream = provider.resolve(const ImageConfiguration());
+    final listener = ImageStreamListener((ImageInfo info, bool _) {
+      if (mounted && identical(_sizeSubscription?.stream, stream)) {
         setState(() {
           _imageSize = Size(
             info.image.width.toDouble(),
@@ -246,19 +247,30 @@ class _ImageItemViewState extends State<_ImageItemView>
       }
       info.dispose();
     }, onError: (Object error, StackTrace? stackTrace) {
-      // 下一个资源可能已在解码缓存中，延到当前图片流通知完毕再切换监听。
+      // 等当前图片流通知结束再切换来源，避免旧失败回调覆盖新的订阅。
       scheduleMicrotask(() {
-        if (!mounted) return;
+        if (!mounted || !identical(_sizeSubscription?.stream, stream)) return;
         setState(() => _loadImageSize(candidate));
       });
     });
-    _sizeStream!.addListener(_sizeListener!);
+    // 缓存命中时添加监听可能同步回报尺寸，先登记订阅再接收结果。
+    _sizeSubscription = (stream: stream, listener: listener);
+    stream.addListener(listener);
+  }
+
+  /// 先清空订阅再移除监听，防止备用来源耗尽后退出时重复操作已释放的图片流。
+  void _stopListeningToImageSize() {
+    final subscription = _sizeSubscription;
+    _sizeSubscription = null;
+    if (subscription != null) {
+      subscription.stream.removeListener(subscription.listener);
+    }
   }
 
   @override
   void dispose() {
     _unregisterView(widget);
-    if (_sizeListener != null) _sizeStream?.removeListener(_sizeListener!);
+    _stopListeningToImageSize();
     _animationController.dispose();
     super.dispose();
   }

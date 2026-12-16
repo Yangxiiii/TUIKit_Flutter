@@ -68,6 +68,49 @@ void main() {
     expect(copiedVideo.videoDuration, 232);
   });
 
+  test('复制预览里的富文本媒体后只恢复选中的附件及其元数据', () {
+    const photo = RichImageBlock('https://example.com/selected.png', 220, 110);
+    const video = RichFileBlock(
+      'https://example.com/selected.mp4',
+      'selected.mp4',
+      10,
+      'video/mp4',
+      thumbnailUrl: 'https://example.com/cover.png',
+      videoDuration: 42,
+    );
+    const source = RichContentMessage([
+      RichTextBlock('保留在原消息的正文'),
+      RichImageBlock('https://example.com/other.png', 100, 100),
+      photo,
+      video,
+    ]);
+    final message = MessageInfo(
+      messagePayload: CustomMessagePayload(
+          customData: source.toCustomData(preserveLegacyDimensions: true)),
+    );
+
+    for (final (selected, visible) in [(photo, '[图片]'), (video, '[视频]')]) {
+      final copied =
+          CopiedChatMessage.fromMessage(message, selectedBlock: selected)!;
+      expect(copied.preview, visible);
+      expect(copied.atUserIds, isEmpty);
+      final attachments = <int, RichContentDraftAttachmentBlock>{};
+      final pasted =
+          richContentClipboardFragment(copied.richDraft!, () => 1, attachments);
+      expect(pasted, richContentAttachmentToken(1));
+      final attachment = attachments.values.single;
+      if (selected is RichImageBlock) {
+        expect(attachment.remoteUrl, selected.url);
+        expect((attachment.attachment.width, attachment.attachment.height),
+            (220, 110));
+      } else {
+        expect(attachment.remoteUrl, video.url);
+        expect(attachment.thumbnailUrl, video.thumbnailUrl);
+        expect(attachment.attachment.durationMs, 42000);
+      }
+    }
+  });
+
   test('编辑器选区只向系统写入可见文字和标签，应用内按顺序重建图片与视频', () {
     EmojiManager.configure(assetPackage: 'tuikit_atomic_x', emojis: const [
       EmojiPickerModelItem(
