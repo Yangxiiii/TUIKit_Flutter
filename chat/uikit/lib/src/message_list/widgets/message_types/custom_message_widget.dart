@@ -290,7 +290,7 @@ class CustomMessageWidget extends StatelessWidget {
     );
   }
 
-  /// 与成员系统通知共用姓名排版和资料来源，未查到资料时使用消息快照。
+  /// 保留已验证的操作人 ID 作为名片目标，资料未返回时显示消息快照。
   Widget _buildStickyNotice(
       BuildContext context, String userId, String name, String actionText) {
     return ConversationPeopleNotice(
@@ -309,7 +309,7 @@ class CustomMessageWidget extends StatelessWidget {
         (text: ' $actionText', userId: null),
       ],
       semanticsPrefix: 'tim.sticky.notice.${message.msgID}',
-      onPersonTap: null,
+      onPersonTap: config.onStickyNoticePersonTap,
     );
   }
 

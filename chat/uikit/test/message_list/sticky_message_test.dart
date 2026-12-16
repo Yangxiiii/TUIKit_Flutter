@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 
@@ -180,6 +181,75 @@ void main() {
         ),
       ));
       expect(find.text('张三(个人昵称) $action', findRichText: true), findsOneWidget);
+    }
+  });
+
+  testWidgets('离线置顶通知按可信身份打开名片，旧单聊姓名快照无操作', (tester) async {
+    const legacy = StickyMessageEvent(
+        action: 'add', messageId: 'source', operatorName: '同名成员');
+    final opened = <String>[];
+    for (final (kind, type, action, expected) in [
+      (ConversationType.c2c, 'message.pinned', '置顶了内容', 'operator'),
+      (ConversationType.group, 'message.unpinned', '移除了置顶内容', 'operator'),
+      (ConversationType.group, 'legacy', '置顶了内容', 'sdk-sender'),
+      (ConversationType.c2c, 'legacy', '置顶了内容', null),
+    ]) {
+      final isGroup = kind == ConversationType.group;
+      final message = MessageInfo(
+        msgID: type,
+        to: isGroup ? 'team' : 'peer',
+        conversationType: kind,
+        messageType: MessageType.custom,
+        status: MessageStatus.sendSuccess,
+        from: MessageSenderInfo(userID: 'sdk-sender', nickname: '同名成员'),
+        messagePayload: CustomMessagePayload(
+          customData: type == 'legacy'
+              ? legacy.toCustomData()
+              : jsonEncode({
+                  'businessID': 'oa_system_notice',
+                  'version': 1,
+                  'eventId': type,
+                  'type': type,
+                  'occurredAt': '2026-12-03T12:00:00+08:00',
+                  'data': {
+                    'messageId': 'source',
+                    'operator': {
+                      'userId': 'operator',
+                      'nameSnapshot': '同名成员',
+                    },
+                  },
+                }),
+        ),
+      );
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: MessageItem(
+            message: message,
+            conversationID: isGroup ? 'group_team' : 'c2c_peer',
+            isGroup: isGroup,
+            isHighlighted: false,
+            maxWidth: 360,
+            messageListStore: null,
+            config: ChatMessageListConfig(
+              onStickyNoticePersonTap: (_, id) => opened.add(id),
+            ),
+          ),
+        ),
+      ));
+      final notice = find.byWidgetPredicate(
+        (widget) =>
+            widget is RichText && widget.text.toPlainText() == '同名成员 $action',
+      );
+      final paragraph = tester.renderObject<RenderParagraph>(notice);
+      final name = paragraph
+          .getBoxesForSelection(
+            const TextSelection(baseOffset: 0, extentOffset: 4),
+          )
+          .single;
+      await tester.tapAt(paragraph.localToGlobal(name.toRect().center));
+      // 相同显示名不能决定名片目标，旧单聊中的外层发送人也不能代替操作人。
+      expect(opened, expected == null ? isEmpty : [expected]);
+      opened.clear();
     }
   });
 

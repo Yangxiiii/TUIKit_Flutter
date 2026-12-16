@@ -699,7 +699,7 @@ class _MessageBubbleState extends State<MessageBubble> {
         ? null
         : _quotedBubbleMaxWidth(messageWidget, isFile: isFile);
 
-    // 公告、宿主卡片和手机号通知可走本地路由，依赖 SDK 的正文操作在联网后恢复。
+    // 公告、宿主卡片和系统提示中的名片可走本地路由，依赖 SDK 的正文操作继续停用。
     if (widget.messageListStore == null &&
         announcement == null &&
         notification == null &&
@@ -707,9 +707,7 @@ class _MessageBubbleState extends State<MessageBubble> {
         richTextMenu == null &&
         const {MessageType.file, MessageType.audio, MessageType.custom}
             .contains(widget.message.messageType) &&
-        !(widget.config.onPhoneViewPersonTap != null &&
-            ConversationNotice.fromMessage(widget.message)?.isPhoneView ==
-                true)) {
+        !_canOpenOfflineNoticeProfile()) {
       messageWidget = IgnorePointer(child: messageWidget);
       // 离线文件仍禁止点击打开，仅在卡片外层响应长按并展示灰态复制。
       final onLongPress = isFile ? _longPressCallback : null;
@@ -722,11 +720,12 @@ class _MessageBubbleState extends State<MessageBubble> {
       }
     }
 
-    // 只读时保留文件、影音、富文本附件和合并记录的预览，其余正文只展示。
+    // 只读时保留媒体预览和宿主已允许的群提示名片入口，其余正文只展示。
     if (widget.config.previewOnly &&
         (widget.message.messageType == MessageType.text ||
             widget.message.messageType == MessageType.face ||
-            widget.message.messageType == MessageType.tips ||
+            (widget.message.messageType == MessageType.tips &&
+                widget.config.onGroupInfoOperatorTap == null) ||
             customContent != null ||
             notification != null ||
             announcement != null)) {
@@ -824,6 +823,30 @@ class _MessageBubbleState extends State<MessageBubble> {
           (widget.messageListStore == null && !_supportsCopyEntry)
       ? null
       : _handleLongPress;
+
+  /// 只为已接入名片入口的系统提示恢复离线点击，其他自定义正文仍需 SDK。
+  bool _canOpenOfflineNoticeProfile() {
+    final config = widget.config;
+    final notice = ConversationNotice.fromMessage(widget.message);
+    if (notice == null) {
+      // 旧群置顶由 SDK 发送人确认身份，旧单聊载荷只保留姓名快照。
+      return config.onStickyNoticePersonTap != null &&
+          widget.message.conversationType == ConversationType.group &&
+          StickyMessageEvent.fromMessage(widget.message)?.isControl == false;
+    }
+    return switch (notice) {
+      ConversationNotice(:final isPhoneView) when isPhoneView =>
+        config.onPhoneViewPersonTap != null,
+      ConversationNotice(:final stickyNotice) when stickyNotice != null =>
+        config.onStickyNoticePersonTap != null,
+      ConversationNotice(type: 'group.created') =>
+        config.onGroupInfoOperatorTap != null,
+      _ => config.groupMemberNoticeBuilder != null &&
+          (notice.isGroupDeparture ||
+              notice.isGroupInvitation ||
+              notice.isGroupAdminChange),
+    };
+  }
 
   /// 判定公告专用展示和操作权限时使用当前消息行的会话标识。
   GroupAnnouncementMessage? get _groupAnnouncement =>

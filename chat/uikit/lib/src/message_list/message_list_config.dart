@@ -97,6 +97,9 @@ abstract class MessageListConfigProtocol {
   /// 点击手机号查看通知的姓名时，交给宿主按载荷中的用户 ID 打开名片。
   void Function(BuildContext context, String userId)? get onPhoneViewPersonTap;
 
+  /// 置顶和取消置顶通知仅将已确认的操作人 ID 交给宿主打开名片。
+  void Function(BuildContext, String)? get onStickyNoticePersonTap;
+
   /// 成员进退群及管理员变更通知共用宿主的姓名样式和名片入口。
   Widget Function(BuildContext, ConversationNotice)?
       get groupMemberNoticeBuilder;
@@ -315,6 +318,10 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   /// 未接入时直接展示合并包已有摘要，不额外加载子消息。
   @override
   final ChatMergedSummaryBuilder? mergedSummaryBuilder;
+  /// 单聊和群聊的置顶通知共用名片入口，缺少操作人身份时仅展示姓名。
+  @override
+  final void Function(BuildContext, String)? onStickyNoticePersonTap;
+
 
   /// 合并转发或预览复用聊天的回复投影，仅传入当前记录内的消息。
   @override
@@ -578,6 +585,7 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
     this.onGroupCallBubbleTap,
     this.onOaAnnouncementTap,
     this.oaAnnouncementReadStatus,
+    this.onStickyNoticePersonTap,
     this.isAnnouncementConversation = false,
     this.hiddenMessageIDs = const {},
     this.videoPlayIcon,

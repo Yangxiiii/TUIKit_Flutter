@@ -542,6 +542,7 @@ void main() {
     );
   });
 
+  final creationOffline = ValueVariant({false, true});
   testWidgets('建群通知居中换行，发起人和每个受邀人按各自 ID 打开名片', (tester) async {
     const longName = '这是一个超过一行的较长姓名(昵称也会显示在同行并且自然跨行显示)';
     const invitee = {'userId': 'u003', 'nameSnapshot': longName};
@@ -567,7 +568,8 @@ void main() {
               config: ChatMessageListConfig(
                 onGroupInfoOperatorTap: (_, id) => tapped.add(id),
               ),
-              messageListStore: _NoticeListStore(),
+              messageListStore:
+                  creationOffline.currentValue! ? null : _NoticeListStore(),
               isHighlighted: false,
             ),
           ),
@@ -611,7 +613,7 @@ void main() {
       ConversationNotice.fromMessage(message)?.textFor('u001'),
       '张三 发起群聊，并邀请 李四、$longName 加入此群',
     );
-  });
+  }, variant: creationOffline);
 
   testWidgets('设置和撤销管理员走自定义成员通知，普通成员仍可见', (tester) async {
     final operator = GroupMember(userID: 'u001', nickname: '张三');
