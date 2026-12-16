@@ -143,8 +143,13 @@ final class ConversationNotice {
   /// 宿主据此同步群聊和群设置的只读状态。
   bool get isGroupBan => type == _groupBanned;
 
+  /// 系统管理员使用固定的 IM 账号，与普通成员的群角色和显示名称无关。
+  static bool isSystemAdministrator(String? userId) =>
+      userId == 'administrator';
+
   /// 封禁由后端使用 IM 管理员身份投递，只信任 SDK 外层发送方。
-  static bool isGroupBanSender(String? senderId) => senderId == 'administrator';
+  static bool isGroupBanSender(String? senderId) =>
+      isSystemAdministrator(senderId);
 
   /// 区分管理员任免事件，当前展示范围取决于 IM 实际投递。
   bool get isGroupAdminChange => type == _adminAdded || type == _adminRemoved;

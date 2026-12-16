@@ -261,6 +261,72 @@ void main() {
     );
   });
 
+  testWidgets('系统管理员转让仅保留新群主名片，同名普通账号仍显示操作人', (tester) async {
+    final tapped = <String>[];
+    Future<void> showTransfer(String actorId, {bool mixed = false}) async {
+      final message = MessageInfo(
+        msgID: 'transfer',
+        messageType: MessageType.tips,
+        status: MessageStatus.sendSuccess,
+        conversationType: ConversationType.group,
+        to: 'group',
+        messagePayload: TipsMessagePayload(groupTips: [
+          ChangeGroupOwner(
+            opUser: GroupMember(userID: actorId, nickname: '管理员'),
+            groupOwner: 'u002',
+          ),
+          if (mixed)
+            ChangeGroupName(
+              opUser: GroupMember(userID: 'u003', nickname: '张三'),
+              groupName: '产品群',
+            ),
+        ]),
+      );
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: ChatGroupNoticeNameScope(
+            groupId: 'group',
+            resolveName: (_, id,
+                    {realName, nickname, groupNickname, fallback}) =>
+                id == 'u002' ? '杨喜' : nickname ?? fallback ?? '',
+            child: SystemMessageWidget(
+              message: message,
+              onOperatorTap: (_, id) => tapped.add(id),
+            ),
+          ),
+        ),
+      ));
+    }
+
+    // 无原始成员快照的历史消息仍按当前群署名策略展示。
+    await showTransfer('administrator');
+    final notice = find.text('群主已转让给 杨喜', findRichText: true);
+    final nodes = tester
+        .getSemantics(notice)
+        .debugListChildrenInOrder(DebugSemanticsDumpOrder.traversalOrder);
+    expect(
+      nodes
+          .where((n) => n.getSemanticsData().hasAction(SemanticsAction.tap))
+          .map((n) => n.identifier),
+      ['tim.groupOwnerTransfer.transfer.u002'],
+    );
+    final paragraph = tester.renderObject<RenderParagraph>(notice);
+    final start = paragraph.text.toPlainText().indexOf('杨喜');
+    final box = paragraph
+        .getBoxesForSelection(
+          TextSelection(baseOffset: start, extentOffset: start + 2),
+        )
+        .first;
+    await tester.tapAt(paragraph.localToGlobal(box.toRect().center));
+    expect(tapped, ['u002']);
+
+    await showTransfer('administrator', mixed: true);
+    expect(find.text('群主已转让给 杨喜,张三 将群名称修改为 “产品群”', findRichText: true),
+        findsOneWidget);
+    await showTransfer('ordinary');
+    expect(find.text('管理员 将群主转让给 杨喜', findRichText: true), findsOneWidget);
+  });
+
   testWidgets('腾讯群主转让提示使用成员快照，两个姓名分别打开名片', (tester) async {
     final message = MessageInfo(
       msgID: 'transfer',

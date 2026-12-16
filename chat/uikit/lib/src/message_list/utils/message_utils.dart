@@ -206,6 +206,7 @@ class MessageUtil {
     }
   }
 
+  /// 摘要与消息正文共用转让文案，摘要只保留文字。
   static String getChangeGroupOwnerDisplayString(
     ChangeGroupOwner systemMessage,
     BuildContext context,
@@ -214,7 +215,7 @@ class MessageUtil {
           .map((part) => part.text)
           .join();
 
-  /// 群主转让的两端均保留用户 ID，名片资料到达前可显示消息中的成员快照。
+  /// 转让提示只为可见姓名保留名片入口，资料到达前可显示成员快照。
   static List<({String text, String? userId})> groupOwnerTransferParts(
     ChangeGroupOwner tip,
     BuildContext context, {
@@ -231,15 +232,23 @@ class MessageUtil {
         ? message?.to
         : null;
     return [
-      (
-        text: UIKitUtil.memberDisplayName(actor,
-            context: context, groupId: groupId),
-        userId: actor.userID.isEmpty ? null : actor.userID,
-      ),
-      (
-        text: ' ${AppLocalization.of(context).groupOwnerTransferredTo} ',
-        userId: null
-      ),
+      // 只按原生变更记录的操作人账号判断，其他账号仍按群署名策略展示。
+      if (ConversationNotice.isSystemAdministrator(actor.userID))
+        (
+          text: '${AppLocalization.of(context).groupOwnerAssignedTo} ',
+          userId: null
+        )
+      else ...[
+        (
+          text: UIKitUtil.memberDisplayName(actor,
+              context: context, groupId: groupId),
+          userId: actor.userID.isEmpty ? null : actor.userID,
+        ),
+        (
+          text: ' ${AppLocalization.of(context).groupOwnerTransferredTo} ',
+          userId: null
+        ),
+      ],
       (
         text: ChatGroupNoticeNameScope.personName(
           context,
