@@ -1,9 +1,37 @@
 /// 原文中的 HTTP(S) 链接，偏移使用 Dart 字符串的 UTF-16 索引。
 typedef ChatHttpLink = ({int start, int end, String text, Uri uri});
 
-/// 查找网址候选，中文句读和空白结束链接，保留网址内部的查询串与片段。
+/// 空白、引用符和控制字符始终终止网址候选。
+const _textBoundary = r'\s<>"\x00-\x1f\x7f\u200b【】“”‘’…';
+
+/// 中文句读默认为正文边界，查询值有明确的后续参数时允许这些字符。
+const _sentenceMarks = '，。；！？、';
+
+/// 裸露的全角括号保留为正文边界，避免把包围链接的右括号并入地址。
+const _boundary = '$_textBoundary$_sentenceMarks（）';
+
+/// 路径在查询串和片段开始前结束。
+const _pathCharacter = '[^$_boundary?#]';
+
+/// 配对时避免把括号里的另一条网址并入当前路径。
+const _pathParentheses = '（(?:(?!https?://)$_pathCharacter)*）';
+
+/// 只有后接 &参数名= 且中间没有另一个网址，才将中文标点纳入当前参数值。
+const _queryValueContinuation =
+    '[$_sentenceMarks](?:(?!https?://)[^$_textBoundary（）&#])*'
+    r'(?=&[\w.%~+\[\]-]+=)';
+
+/// 一个查询参数可省略等号或值，只有等号之后可续接含中文标点的值。
+const _queryField =
+    '[^$_boundary&#=]*(?:=[^$_boundary&#]*(?:$_queryValueContinuation)?)?';
+
+/// 分别按地址、路径、查询串和片段识别网址候选，避免把正文标点吞进地址。
 final _candidate = RegExp(
-  r'https?://[^\s<>"\x00-\x1f\x7f\u200b，。；！？、（）【】“”‘’…]+',
+  'https?://[^$_boundary/?#]+'
+  '(?:/(?:$_pathCharacter|$_pathParentheses)*)?'
+  r'(?:\?'
+  '$_queryField(?:&$_queryField)*)?'
+  '(?:#[^$_boundary]*)?',
   caseSensitive: false,
 );
 

@@ -31,8 +31,41 @@ void main() {
     expect(chatHttpLinks('https://a..com ftp://example.com http://'), isEmpty);
   });
 
+  test('保留路径的全角括号和参数值的中文标点及原文偏移', () {
+    const pathUrl = 'https://example.com/文件（终版）.pdf?from=chat#page';
+    const queryUrl = 'https://example.com/?title=甲，乙、丙&token=a%2Bb#尾';
+    const encodedUrl = 'http://example.org/?title=甲%EF%BC%8C乙&token=a%2Bb#尾';
+    const text = '📎 见（$pathUrl），再看【$queryUrl】和 $encodedUrl。';
+    final links = chatHttpLinks(text).toList();
+    expect(links.map((link) => link.text), [pathUrl, queryUrl, encodedUrl]);
+    for (final link in links) {
+      expect(text.substring(link.start, link.end), link.text);
+      expect(link.uri, Uri.parse(link.text));
+    }
+    expect(links.first.uri.pathSegments, ['文件（终版）.pdf']);
+    expect(links[1].uri.queryParameters, {'title': '甲，乙、丙', 'token': 'a+b'});
+    expect(links[1].uri.fragment, '%E5%B0%BE');
+  });
+
+  test('中文正文标点分隔没有参数续接的文字及紧邻的独立网址', () {
+    const first = 'https://example.com/doc?q=1';
+    const second = 'https://example.org/doc?q=2&source=chat';
+    const third = 'https://example.net/doc';
+    const text = '（$first），$second。$third，后面是正文。';
+    expect(
+        chatHttpLinks(text).map((link) => link.text), [first, second, third]);
+    expect(
+      chatHttpLinks('$first，后面是正文。').map((link) => link.text),
+      [first],
+    );
+    const plain = 'https://example.com/doc';
+    expect(chatHttpLinks('$plain（$third）').map((link) => link.text),
+        [plain, third]);
+  });
+
   testWidgets('编辑高亮保持原文，链接没有点击或整段删除能力', (tester) async {
-    const text = '请看 https://example.com/a?q=1#end 然后回复';
+    const url = 'https://example.com/文件（终版）.pdf?q=甲，乙&src=chat#end';
+    const text = '请看（$url），然后回复';
     late TextSpan result;
     late Color linkColor;
     await tester.pumpWidget(MaterialApp(
@@ -51,7 +84,7 @@ void main() {
     expect(result.toPlainText(), text);
     TextSpan? link;
     result.visitChildren((span) {
-      if (span is TextSpan && span.text == 'https://example.com/a?q=1#end') {
+      if (span is TextSpan && span.text == url) {
         link = span;
       }
       return true;
@@ -63,7 +96,7 @@ void main() {
   testWidgets('长原网址解析中完整，成功后只显示两行且打开完整链接', (tester) async {
     final url =
         'https://example.com/${List.filled(6, 'long-segment').join('/')}'
-        '?from=message#tail';
+        '/文件（终版）.pdf?title=甲，乙&from=message#tail';
     final original = '请看这个链接\n$url';
     final result = Completer<ChatLinkPreview?>();
     final opened = <Uri>[];
@@ -199,12 +232,14 @@ void main() {
   testWidgets('同一气泡只截断解析成功的链接，失败链接仍完整显示', (tester) async {
     final path = List.filled(6, 'long-segment').join('/');
     final successUrl = 'https://success.example.com/$path';
-    final failedUrl = 'https://failed.example.com/$path?ref=1#tail';
+    final failedUrl = 'https://failed.example.com/$path?title=甲，乙&ref=1#tail';
+    final opened = <Uri>[];
     await tester.pumpWidget(_bubble(
       '说明\n$successUrl\n$failedUrl\n备注',
       load: (uri) async => uri.host == 'success.example.com'
           ? const ChatLinkPreview(host: 'success.example.com', title: '标题')
           : null,
+      open: (_, uri) => opened.add(uri),
     ));
     await tester.pumpAndSettle();
     expect(tester.widget<Text>(find.text(successUrl).first).maxLines, 2);
@@ -222,11 +257,13 @@ void main() {
     });
     expect(failedSpans.single.style?.color, const Color(0xFF0370ED));
     final end = rendered.indexOf('#tail') + '#tail'.length;
-    expect(
-        paragraph.getBoxesForSelection(
-          TextSelection(baseOffset: end - 4, extentOffset: end),
-        ),
-        isNotEmpty);
+    final finalGlyph = paragraph
+        .getBoxesForSelection(
+          TextSelection(baseOffset: end - 1, extentOffset: end),
+        )
+        .single;
+    await tester.tapAt(paragraph.localToGlobal(finalGlyph.toRect().center));
+    expect(opened, [Uri.parse(failedUrl)]);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
