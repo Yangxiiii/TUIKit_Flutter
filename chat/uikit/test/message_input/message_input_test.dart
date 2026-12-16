@@ -850,17 +850,35 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('普通正文仅在 iOS 请求系统发送键', (tester) async {
+  testWidgets('普通正文在 iOS 通过系统键盘发送，其他端保留工具栏发送', (tester) async {
     await mount(tester);
     sdk.conversations.completeDraft('');
     await tester.pump();
     await enter(tester, '测试键盘');
     await tester.tap(find.byKey(const Key('message_input_text_field')));
     await tester.pump();
-    final isIOS = Theme.of(tester.element(find.byType(MessageInput))).platform ==
-        TargetPlatform.iOS;
+    final isIOS =
+        Theme.of(tester.element(find.byType(MessageInput))).platform ==
+            TargetPlatform.iOS;
     expect(tester.testTextInput.setClientArgs?['inputAction'],
         isIOS ? 'TextInputAction.send' : 'TextInputAction.newline');
+    final toolbarSend =
+        find.bySemanticsIdentifier('tim.message_input_toolbar.send');
+    expect(toolbarSend, isIOS ? findsNothing : findsOneWidget);
+
+    await tester.tap(find.byTooltip('文字格式'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('关闭文字格式'), findsOneWidget);
+    expect(toolbarSend, isIOS ? findsNothing : findsOneWidget);
+    if (isIOS) {
+      final toolbar = find.byKey(const Key('message_input_shared_toolbar'));
+      final underline = find.byTooltip('下划线');
+      expect(tester.getTopRight(toolbar).dx - tester.getTopRight(underline).dx,
+          closeTo(4, 0.01));
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+    // 鸿蒙的键盘位移动画会在停稳后延迟记录速度。
+    await tester.pump(const Duration(milliseconds: 500));
   },
       variant: const TargetPlatformVariant({
         TargetPlatform.android,
@@ -893,12 +911,11 @@ void main() {
     expect(sdk.messages.created, 0);
     expect(field.controller?.value, composing);
 
-    // 候选词已提交时，键盘和工具栏连续触发也只发送一次。
+    // 候选词已提交时，连续触发键盘发送也只提交一次。
     tester.testTextInput.enterText('你好');
     await tester.pump();
-    final toolbarSend = sendButton(tester).onPressed!;
     await tester.testTextInput.receiveAction(TextInputAction.send);
-    toolbarSend();
+    await tester.testTextInput.receiveAction(TextInputAction.send);
     await tester.pump();
     expect(sdk.messages.textMessages, ['你好']);
     expect(field.focusNode?.hasFocus, isTrue);
@@ -922,6 +939,8 @@ void main() {
     tester.testTextInput.enterText('第一行\n');
     await tester.testTextInput.receiveAction(TextInputAction.newline);
     await tester.pump();
+    expect(find.bySemanticsIdentifier('tim.rich_content_overlay_toolbar.send'),
+        findsOneWidget);
     expect(tester.widget<ExtendedTextField>(body).controller?.text, '第一行\n');
     expect(sdk.messages.textMessages, ['你好']);
   }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
@@ -937,6 +956,8 @@ void main() {
     await tester.pump();
     if (Theme.of(tester.element(find.byType(MessageInput))).platform ==
         TargetPlatform.iOS) {
+      expect(find.bySemanticsIdentifier('tim.message_input_toolbar.send'),
+          findsNothing);
       await tester.tap(find.byKey(const Key('message_input_text_field')));
       await tester.pump();
       await tester.testTextInput.receiveAction(TextInputAction.send);
@@ -1906,7 +1927,13 @@ void main() {
     });
     expect(highlights, ['@小王', '@小张']);
 
-    sendButton(tester).onPressed!();
+    if (Theme.of(tester.element(input)).platform == TargetPlatform.iOS) {
+      await tester.tap(input);
+      await tester.pump();
+      await tester.testTextInput.receiveAction(TextInputAction.send);
+    } else {
+      sendButton(tester).onPressed!();
+    }
     await tester.pump();
     final resent = sdk.messages.mentionMessages.single;
     expect(resent.text, text);
@@ -1995,7 +2022,7 @@ void main() {
           sendError: (_) => (message: '', reset: false),
           canStart: (context, message, count) => true,
           contentTooLongMessage: '回复内容超长',
-          previewSummary: (message) =>
+          previewSummary: (_, message) =>
               message.msgID == 'card' ? '[个人名片]张三(小张)' : null,
         ));
     sdk.conversations.completeDraft('');

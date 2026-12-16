@@ -395,8 +395,15 @@ void main() {
         await tester.tap(find.byTooltip('收起富文本编辑器'));
         await tester.pumpAndSettle();
       }
-      await tester
-          .tap(find.bySemanticsIdentifier('tim.message_input_toolbar.send'));
+      final normalInput = find.byKey(const Key('message_input_text_field'));
+      if (Theme.of(tester.element(normalInput)).platform == TargetPlatform.iOS) {
+        await tester.tap(normalInput);
+        await tester.pumpAndSettle();
+        await tester.testTextInput.receiveAction(TextInputAction.send);
+      } else {
+        await tester
+            .tap(find.bySemanticsIdentifier('tim.message_input_toolbar.send'));
+      }
       await tester.pumpAndSettle();
       final sent = RichContentMessage.tryParse(submissions.single)!;
       expect(sent.blocks.whereType<RichImageBlock>().map((block) => block.url),
@@ -451,8 +458,7 @@ void main() {
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await tester.pumpWidget(MaterialApp(
         theme: AppThemeFactory.create(
-                const AppNormalColorScheme(), Brightness.light)
-            .copyWith(platform: TargetPlatform.iOS),
+            const AppNormalColorScheme(), Brightness.light),
         home: const Scaffold(
             body: Column(children: [
           Expanded(child: SizedBox()),
@@ -469,7 +475,7 @@ void main() {
         findsOneWidget);
     final normalSend =
         find.bySemanticsIdentifier('tim.message_input_toolbar.send');
-    final sendX = tester.getCenter(normalSend).dx;
+    expect(normalSend, findsNothing);
     await tester.tap(find.byKey(const Key('open_rich_content_editor')));
     await tester.pumpAndSettle();
     expect(find.text('发送给 小明'), findsOneWidget);
@@ -489,10 +495,10 @@ void main() {
     expect(shortcutX('文字格式') - emojiX, 88);
     final richSend =
         find.bySemanticsIdentifier('tim.rich_content_overlay_toolbar.send');
-    expect(tester.getCenter(richSend).dx, sendX);
+    expect(tester.getTopRight(toolbar).dx - tester.getTopRight(richSend).dx, 4);
     await tester.pumpWidget(const SizedBox());
     expect(tester.takeException(), isNull);
-  });
+  }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
 
   testWidgets('收起富文本时保留表情键盘高度和正文选区，普通输入继续原位插入', (tester) async {
     _configureEditorEmojis();

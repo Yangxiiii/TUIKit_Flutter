@@ -181,6 +181,8 @@ final class RichContentInputToolbar extends StatelessWidget {
   final VoidCallback _onShowFormatting;
   final VoidCallback _onCloseFormatting;
   final ValueChanged<String> _onToggleFormat;
+
+  /// 为空时由输入区提供发送入口，工具条省略按钮和对应占位。
   final VoidCallback? _onSend;
 
   /// 根据调用方的编辑状态构建统一工具条，事件仍由各自输入区处理。
@@ -369,8 +371,8 @@ final class RichContentInputToolbar extends StatelessWidget {
         ),
       );
 
-  /// 可见快捷操作从左连续排列，发送按钮在右侧保留独立触控区。
-  Widget _buildActionRow(List<Widget> actions, Widget send) => SizedBox(
+  /// 可见快捷操作从左连续排列，显示发送按钮时为它保留独立触控区。
+  Widget _buildActionRow(List<Widget> actions, Widget? send) => SizedBox(
         height: 44,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 4),
@@ -378,8 +380,9 @@ final class RichContentInputToolbar extends StatelessWidget {
             // 窄屏只收缩操作触控区，避免七个入口与发送间隔挤出可用宽度。
             // 更多占用原空白区，群聊 390 宽度仍能容纳八个 44 宽触控区。
             final sendGap = _onMore == null ? 34.0 : 2.0;
+            final sendSpace = send == null ? 0.0 : 44.0 + sendGap;
             final actionWidth =
-                ((constraints.maxWidth - 44 - sendGap) / actions.length)
+                ((constraints.maxWidth - sendSpace) / actions.length)
                     .clamp(0.0, 44.0);
             return Row(
               children: [
@@ -395,17 +398,18 @@ final class RichContentInputToolbar extends StatelessWidget {
                     ],
                   ),
                 ),
-                SizedBox(width: sendGap),
-                send,
+                if (send != null) ...[SizedBox(width: sendGap), send],
               ],
             );
           }),
         ),
       );
 
-  /// 构建发送入口，置灰时保留输入焦点和禁用语义。
-  Widget _buildSendButton(SemanticColorScheme colors, String tooltip) {
-    final onPressed = _canSend ? _onSend : null;
+  /// 构建调用方提供的发送入口，置灰时保留输入焦点和禁用语义。
+  Widget? _buildSendButton(SemanticColorScheme colors, String tooltip) {
+    final send = _onSend;
+    if (send == null) return null;
+    final onPressed = _canSend ? send : null;
     final disabled = onPressed == null;
     // 置灰时将按钮纳入输入区，并拦住聊天页用于收起键盘的外层点按。
     return TextFieldTapRegion(

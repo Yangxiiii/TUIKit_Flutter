@@ -4036,7 +4036,9 @@ class MessageInputState extends State<MessageInput>
           : _toggleInlineFormat,
       onSend: _isRichContentEditorOpen
           ? () => _richContentEditorKey.currentState?.send()
-          : _handleInputSend,
+          : _usesSystemKeyboardSend
+              ? null
+              : _handleInputSend,
     );
   }
 
@@ -4340,6 +4342,10 @@ class MessageInputState extends State<MessageInput>
     );
   }
 
+  /// iOS 普通正文使用系统键盘发送，底部工具条无需提供重复入口。
+  bool get _usesSystemKeyboardSend =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+
   /// 文本、草稿和富文本入口在回复与普通发送时共用。
   Widget _buildInputTextField({
     required SemanticColorScheme colorsTheme,
@@ -4362,7 +4368,7 @@ class MessageInputState extends State<MessageInput>
       colorsTheme: colorsTheme,
       hintText:
           '发送给 ${widget.conversationDisplayName ?? _conversationInfo?.title ?? widget.conversationID}',
-      onKeyboardSend: !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS
+      onKeyboardSend: _usesSystemKeyboardSend
           ? () {
               // 展开编辑器接管焦点时，丢弃普通正文连接上迟到的发送动作。
               if (!_isRichContentEditorOpen) unawaited(_handleInputSend());
