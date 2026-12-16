@@ -233,8 +233,14 @@ abstract class MessageListConfigProtocol {
   /// 当前账号已确认阅读的群提及序号，用于移除其他设备已处理的提醒。
   Set<int> get groupMentionReadSequences;
 
-  /// 只有当前前台视口内确认可见的提及才通知宿主。
+  /// 按原消息序号通知宿主确认可见或已撤回的提及。
   ValueChanged<Set<int>>? get onGroupMentionsRead;
+
+  /// 宿主在 SDK 整会话清零前保留的提及，以原消息序号定位。
+  List<GroupAtInfo> get retainedGroupMentions;
+
+  /// 宿主接管普通未读上报，待看提及需在整会话清零前交给宿主。
+  Future<bool> Function(List<GroupAtInfo>)? get onClearOrdinaryUnread;
   bool get isSupportQuote;
 }
 
@@ -312,16 +318,16 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   final void Function(BuildContext context, String userId)?
       onPhoneViewPersonTap;
 
+  /// 单聊和群聊的置顶通知共用名片入口，缺少操作人身份时仅展示姓名。
+  @override
+  final void Function(BuildContext, String)? onStickyNoticePersonTap;
+
   @override
   final ChatForwardHandler? forwardHandler;
 
   /// 未接入时直接展示合并包已有摘要，不额外加载子消息。
   @override
   final ChatMergedSummaryBuilder? mergedSummaryBuilder;
-  /// 单聊和群聊的置顶通知共用名片入口，缺少操作人身份时仅展示姓名。
-  @override
-  final void Function(BuildContext, String)? onStickyNoticePersonTap;
-
 
   /// 合并转发或预览复用聊天的回复投影，仅传入当前记录内的消息。
   @override
@@ -550,6 +556,14 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   @override
   final ValueChanged<Set<int>>? onGroupMentionsRead;
 
+  /// 清普通未读后仍需逐条查看的群消息。
+  @override
+  final List<GroupAtInfo> retainedGroupMentions;
+
+  /// 有宿主处理器时，进场和实时消息均走同一清零入口。
+  @override
+  final Future<bool> Function(List<GroupAtInfo>)? onClearOrdinaryUnread;
+
   @override
   bool get isSupportQuote => _isSupportQuote;
 
@@ -571,6 +585,7 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
     this.reactionConfig,
     this.onGroupInfoOperatorTap,
     this.onPhoneViewPersonTap,
+    this.onStickyNoticePersonTap,
     this.forwardHandler,
     this.mergedSummaryBuilder,
     this.mergedReplyQuotes,
@@ -585,7 +600,6 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
     this.onGroupCallBubbleTap,
     this.onOaAnnouncementTap,
     this.oaAnnouncementReadStatus,
-    this.onStickyNoticePersonTap,
     this.isAnnouncementConversation = false,
     this.hiddenMessageIDs = const {},
     this.videoPlayIcon,
@@ -624,6 +638,8 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
     bool isSupportTongue = true,
     this.groupMentionReadSequences = const {},
     this.onGroupMentionsRead,
+    this.retainedGroupMentions = const [],
+    this.onClearOrdinaryUnread,
     bool isSupportQuote = true,
   })  : _userTextBubbleCornerRadius = textBubbleCornerRadius,
         _userAlignment = alignment,

@@ -148,8 +148,8 @@ void main() {
       await tester.pumpAndSettle();
 
       // 比较气泡同侧边缘，能检出遗漏头像列但仍处于正确半屏的情况。
-      Finder messageBubble(String id) => find.byWidgetPredicate(
-          (widget) => widget is TextMessageWidget && widget.message.msgID == id);
+      Finder messageBubble(String id) => find.byWidgetPredicate((widget) =>
+          widget is TextMessageWidget && widget.message.msgID == id);
       Rect row(String id) => tester.getRect(messageBubble(id));
       final older = row('history-31');
       final newer = row('history-32');
@@ -1762,7 +1762,8 @@ void main() {
     final history = sdk.messages.historyGate =
         Completer<V2TimValueCallback<List<V2TimMessage>>>();
     V2TimMessage reject(String id, String invite) {
-      final custom = V2TimCustomElem(data: jsonEncode({
+      final custom = V2TimCustomElem(
+          data: jsonEncode({
         'businessID': 1,
         'inviteID': invite,
         'actionType': 4,
@@ -1780,7 +1781,8 @@ void main() {
         'message_server_time': 123,
         'message_risk_type_identified': 0,
         'message_elem_array': [custom.toJson()],
-      })..customElem = custom;
+      })
+        ..customElem = custom;
     }
 
     final cached = reject('cached', 'one');
@@ -2456,7 +2458,8 @@ void main() {
           conversation: ConversationInfo(
               conversationID: 'c2c_visual', type: ConversationType.c2c),
           enableSuccessfulDelete: true,
-          messageInputConfig: ChatMessageInputConfig(actionGuard: ActionGuard()),
+          messageInputConfig:
+              ChatMessageInputConfig(actionGuard: ActionGuard()),
           messageListConfig:
               ChatMessageListConfig(isSupportDelete: false, fileTransfers: {
             'failed': ChatFileTransferView(
@@ -2491,8 +2494,13 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  for (final (coldStart, isGroup) in [(false, false), (true, false), (true, true)]) {
-    testWidgets('离线提交保留失败气泡，重连仅允许手动重发（冷启动=$coldStart，群聊=$isGroup）', (tester) async {
+  for (final (coldStart, isGroup) in [
+    (false, false),
+    (true, false),
+    (true, true)
+  ]) {
+    testWidgets('离线提交保留失败气泡，重连仅允许手动重发（冷启动=$coldStart，群聊=$isGroup）',
+        (tester) async {
       SharedPreferences.setMockInitialValues({});
       MessageList.clearViewportSnapshots();
       addTearDown(MessageList.clearViewportSnapshots);
@@ -3208,8 +3216,77 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  for (final (unreadCount, needsPage, hiddenTarget, longTarget, sequenceGap,
-      hasReadSequence, narrow) in [
+  testWidgets('普通未读清零只保留当次进场的右上提示，重进不恢复旧批次', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/layout');
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    addTearDown(MessageList.clearViewportSnapshots);
+    sdk.messages
+      ..limitHistoryPages = true
+      ..chronologicalHistory = List.generate(
+        66,
+        (i) => _Message('group-message-${i + 1}',
+            groupId: 'visual', timestampOverride: 1700000000 + i + 1),
+      );
+    var ordinary = 66;
+    final report = <int>{};
+    final mention = GroupAtInfo(msgSeq: 4, atType: GroupAtType.atMe);
+    Widget page() => MaterialApp(
+          home: ProviderScope(
+            child: ChatPage(
+              conversation: ConversationInfo(
+                conversationID: 'group_visual',
+                type: ConversationType.group,
+                unreadCount: ordinary,
+              ),
+              messageListConfig: ChatMessageListConfig(
+                retainedGroupMentions: [mention],
+                onClearOrdinaryUnread: (_) async {
+                  ordinary = 0;
+                  return true;
+                },
+                onGroupMentionsRead: report.addAll,
+              ),
+            ),
+          ),
+        );
+    final unread = find.byWidgetPredicate((widget) =>
+        widget is MessageTongueWidget &&
+        widget.tongueState.type == TongueType.unreadMessages);
+    final at = find.bySemanticsIdentifier('tim.groupMention.jump');
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    expect(ordinary, 0);
+    expect(unread, findsOneWidget);
+    expect(at, findsOneWidget);
+    expect(report, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    expect(unread, findsNothing);
+    expect(at, findsOneWidget);
+    await tester.tap(at);
+    await tester.pumpAndSettle();
+    expect(report, {4});
+    // 宿主尚未确认时仍显示提醒，跳转动作本身不能提前扣减。
+    expect(at, findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    VisibilityDetectorController.instance.notifyNow();
+    await tester.pumpAndSettle();
+  });
+
+  for (final (
+        unreadCount,
+        needsPage,
+        hiddenTarget,
+        longTarget,
+        sequenceGap,
+        hasReadSequence,
+        narrow
+      ) in [
     (19, false, false, false, false, true, false),
     (48, true, false, false, false, true, false),
     (48, true, true, false, false, true, false),
@@ -3320,7 +3397,8 @@ void main() {
             widget.decoration is BoxDecoration &&
             (widget.decoration as BoxDecoration).gradient is LinearGradient),
       ));
-      final lines = lineBoxes.map((line) => tester.getRect(find.byWidget(line)));
+      final lines =
+          lineBoxes.map((line) => tester.getRect(find.byWidget(line)));
       expect(lines.length, 2);
       expect(lines.first.left, closeTo(row.left, 0.01));
       expect(label.left - lines.first.right, closeTo(10, 0.01));
@@ -3354,7 +3432,8 @@ void main() {
 
       // 单聊历史可能没有可用序号，手动上翻按消息 ID 替代序号确定入场边界。
       final scrollManually = mode == '手动上翻';
-      String id(int number) => 'direct-entry-$number${scrollManually ? 'x' : ''}';
+      String id(int number) =>
+          'direct-entry-$number${scrollManually ? 'x' : ''}';
       // 第 10 条是首条新消息，夹入本人发送和本机隐藏消息，不能计入 29 条普通未读。
       sdk.messages
         ..limitHistoryPages = true
@@ -3377,7 +3456,8 @@ void main() {
               type: ConversationType.c2c,
               unreadCount: fitsOnScreen ? 2 : 29,
             ),
-            message: fromSearch ? ChatUtil.convertToUIMessage(history[5]) : null,
+            message:
+                fromSearch ? ChatUtil.convertToUIMessage(history[5]) : null,
             messageListConfig: ChatMessageListConfig(
               hiddenMessageIDs: {id(12)},
             ),
@@ -3406,8 +3486,8 @@ void main() {
       } else {
         // 补页失败不消费提醒，重试仍沿单聊历史定位同一个分界。
         sdk.messages.olderHistoryGate = Completer()
-          ..complete(V2TimValueCallback<List<V2TimMessage>>(
-              code: 1, desc: 'retry'));
+          ..complete(
+              V2TimValueCallback<List<V2TimMessage>>(code: 1, desc: 'retry'));
         await tester.tap(unread);
         await tester.pumpAndSettle();
         expect(unread, findsOneWidget);
@@ -3424,7 +3504,10 @@ void main() {
           lessThan(tester.getTopLeft(find.text(id(10))).dy));
       expect(sdk.messages.historyCursors.whereType<String>(), isNotEmpty);
       // 切到另一单聊不能沿用本会话的未读数、分界或跳转状态。
-      sdk.messages.chronologicalHistory = [_Message('first'), _Message('second')];
+      sdk.messages.chronologicalHistory = [
+        _Message('first'),
+        _Message('second')
+      ];
       await tester.pumpWidget(MaterialApp(
         home: ProviderScope(
           child: ChatPage(
@@ -3959,7 +4042,9 @@ void main() {
 
     // 原主叫离开后 SDK 群属性仍保留同场两名成员，离场参会者继续有重入入口。
     device.value = const CallMessageDeviceState(
-      joinedGroupCalls: {'active-call': (accountId: 'guest', groupId: 'project')},
+      joinedGroupCalls: {
+        'active-call': (accountId: 'guest', groupId: 'project')
+      },
     );
     sdk.groups.attributes = const {
       'inner_attr_kit_info': '{"business_type":"callkit","call_id":"active-call",'
@@ -3968,8 +4053,8 @@ void main() {
     notify('project');
     await tester.pumpAndSettle();
     expect(find.text('立即加入'), findsOneWidget);
-    expect(
-        tester.widget<JoinInGroupCallWidget>(banner).userIDs, ['peer', 'other']);
+    expect(tester.widget<JoinInGroupCallWidget>(banner).userIDs,
+        ['peer', 'other']);
     expect(topPadding(), 70);
     notify('another-group');
     await tester.pump();
@@ -4120,7 +4205,8 @@ void main() {
               MessageList(
                 conversationID: isGroup ? 'group_visual' : 'c2c_history_visual',
                 startAtLatest: true,
-                onMessageVisible: (message) => visibleMessages.add(message.msgID),
+                onMessageVisible: (message) =>
+                    visibleMessages.add(message.msgID),
                 config: ChatMessageListConfig(
                   isShowTimeMessage: false,
                   messageContentWrapper: (_, message, child) =>
@@ -4145,7 +4231,8 @@ void main() {
       final list = find.byType(ScrollablePositionedList);
       final viewport = tester.getRect(list);
       final position = Scrollable.of(tester.element(target)).position;
-      double visibleHeight() => viewport.intersect(tester.getRect(target)).height;
+      double visibleHeight() =>
+          viewport.intersect(tester.getRect(target)).height;
       final half = viewport.height / 2;
       expect(tester.getSize(target).height, greaterThan(viewport.height * 2));
       expect(sdk.messages.receiptMessageIds, isEmpty);
@@ -4432,7 +4519,8 @@ void main() {
     await tester.pumpAndSettle();
 
     final bubble = find.bySemanticsIdentifier('tim.chat.message.swipe-25');
-    final paragraph = find.descendant(of: bubble, matching: find.byType(ExtendedRichText));
+    final paragraph =
+        find.descendant(of: bubble, matching: find.byType(ExtendedRichText));
     final settings =
         tester.getCenter(find.bySemanticsIdentifier('tim.chat.settings'));
     final list = find.byType(ScrollablePositionedList);
@@ -4470,9 +4558,7 @@ void main() {
   });
 
   for (final rich in [false, true]) {
-    testWidgets(
-        '${rich ? '图文' : '普通'}正文滚动期间隐藏手柄，点击设置清除选区',
-        (tester) async {
+    testWidgets('${rich ? '图文' : '普通'}正文滚动期间隐藏手柄，点击设置清除选区', (tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
@@ -4561,7 +4647,8 @@ void main() {
 
       // 最后一段快速移动交给惯性滚动，惯性结束前同样不能出现浮层手柄。
       await tester.pump(const Duration(milliseconds: 20));
-      await swipe.moveBy(const Offset(0, 12), timeStamp: const Duration(milliseconds: 30));
+      await swipe.moveBy(const Offset(0, 12),
+          timeStamp: const Duration(milliseconds: 30));
       await swipe.up(timeStamp: const Duration(milliseconds: 36));
       await tester.pump();
       final scroll = tester.state<ScrollableState>(
@@ -5953,12 +6040,12 @@ final class _Messages implements V2TIMMessageManager {
           : index < 0
               ? <V2TimMessage>[]
               : newer
-              ? history.skip(includeAnchor ? index : index + 1).toList()
-              : history
-                  .take(includeAnchor ? index + 1 : index)
-                  .toList()
-                  .reversed
-                  .toList();
+                  ? history.skip(includeAnchor ? index : index + 1).toList()
+                  : history
+                      .take(includeAnchor ? index + 1 : index)
+                      .toList()
+                      .reversed
+                      .toList();
       return Future.value(V2TimValueCallback(
           code: 0,
           desc: '',
@@ -6007,8 +6094,10 @@ final class _Messages implements V2TIMMessageManager {
         #sendMessage => Future<V2TimValueCallback<V2TimMessage>>.sync(() {
             final message = call.namedArguments[#message] as V2TimMessage;
             submittedTexts.add(message.textElem!.text!);
-            submittedTargets.add((call.namedArguments[#receiver] as String,
-                call.namedArguments[#groupID] as String));
+            submittedTargets.add((
+              call.namedArguments[#receiver] as String,
+              call.namedArguments[#groupID] as String
+            ));
             (call.namedArguments[#onSyncMsgID] as void Function(String)?)
                 ?.call(message.msgID!);
             return V2TimValueCallback(code: 0, desc: '', data: message);

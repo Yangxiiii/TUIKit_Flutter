@@ -447,6 +447,11 @@ class _MessageListState extends State<MessageList>
           .removeWhere((item) => mentionReads.contains(item.msgSeq));
       _activateAtMentionTongueIfNeeded();
     }
+    if (!identical(oldWidget.config.retainedGroupMentions,
+            widget.config.retainedGroupMentions) &&
+        _mergeEntryMentions()) {
+      _activateAtMentionTongueIfNeeded();
+    }
     if (oldWidget.groupMentionConversations !=
         widget.groupMentionConversations) {
       _listenForGroupMentionReads(oldWidget.groupMentionConversations);
@@ -479,6 +484,7 @@ class _MessageListState extends State<MessageList>
     }
     if (oldWidget.connectionUnavailable && !widget.connectionUnavailable) {
       _reconnectRefreshPending = true;
+      _scheduleOrdinaryEntryRead();
       unawaited(_groupCallAttributes?.refresh());
     }
     if (!identical(oldWidget.offlineFailures, widget.offlineFailures)) {
@@ -805,6 +811,12 @@ class _MessageListState extends State<MessageList>
   /// 有屏外提及时暂缓整组清未读，优先保留首次加载的宿主回调。
   VoidCallback? _deferredUnreadClear;
 
+  /// 仅在当前打开期间记录提交结果，首次失败可在同页重连后补交。
+  bool _ordinaryEntryRead = false;
+
+  /// 首次上报未返回时不重复提交，后续实时消息沿用宿主的普通未读入口。
+  bool _ordinaryEntryReadPending = false;
+
   /// 后台收到同步已读时，等回前台再补交暂缓的清未读操作。
   AppLifecycleListener? _mentionLifecycle;
 
@@ -1038,14 +1050,15 @@ class _MessageListState extends State<MessageList>
             builder: (context, constraints) {
               final gap = (constraints.maxWidth / 4).clamp(0.0, 10.0);
               return Row(
-                key: _navigationState is _NavToUnread ? _unreadDividerKey : null,
+                key:
+                    _navigationState is _NavToUnread ? _unreadDividerKey : null,
                 spacing: gap,
                 children: [
                   line([transparentColor, lineColor]),
                   // 文字先按实际宽度布局，剩余空间由两侧线段等分。
                   ConstrainedBox(
-                    constraints:
-                        BoxConstraints(maxWidth: constraints.maxWidth - gap * 4),
+                    constraints: BoxConstraints(
+                        maxWidth: constraints.maxWidth - gap * 4),
                     child: Text(
                       _atomicLocale.newMessageDivider,
                       textAlign: TextAlign.center,
@@ -1452,7 +1465,9 @@ class _MessageListState extends State<MessageList>
     widget.onInitialLoadFinished?.call();
 
     // 只有真实非空消息窗口加载成功才能清未读。有屏外提及时保留云端已读上报空间。
-    if (loadSucceeded && _messageListStore.state.messageList.value.isNotEmpty) {
+    if (loadSucceeded &&
+        _messageListStore.state.messageList.value.isNotEmpty &&
+        widget.config.onClearOrdinaryUnread == null) {
       final onLoaded = widget.onInitialMessagesLoaded;
       if (widget.groupMentionConversations != null &&
           _remainingAtInfoList.isNotEmpty) {
@@ -1751,8 +1766,8 @@ class _MessageListState extends State<MessageList>
           return;
         }
         // 群系统消息仍进聊天历史，但不增加新消息条数或清空普通未读。
-        final isGroupNotice =
-            _isGroupConversation && _isEntryUnreadNotice(message, notice, sticky);
+        final isGroupNotice = _isGroupConversation &&
+            _isEntryUnreadNotice(message, notice, sticky);
         // 用户尚未操作时保留定位目标，新增消息交给提醒入口。
         final isAtBottom = _navigationState is! _NavToLoadedMessage &&
             !_locationHighlight.awaitingInteraction &&
@@ -2790,13 +2805,51 @@ class _MessageListState extends State<MessageList>
   /// 只在前台当前会话提交本机的整会话已读。
   bool get _canClearUnread {
     final lifecycle = WidgetsBinding.instance.lifecycleState;
-    return ModalRoute.isCurrentOf(context) != false &&
+    final route = ModalRoute.of(context);
+    return route?.isCurrent != false &&
+        route?.offstage != true &&
         (lifecycle == null || lifecycle == AppLifecycleState.resumed);
+  }
+
+  /// 首帧冻结旧未读提示后上报，不等待 SDK 拉取首屏消息。
+  void _scheduleOrdinaryEntryRead() {
+    if (widget.config.onClearOrdinaryUnread == null ||
+        _ordinaryEntryRead ||
+        _ordinaryEntryReadPending ||
+        widget.connectionUnavailable) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !_canClearUnread ||
+          _ordinaryEntryRead ||
+          _ordinaryEntryReadPending ||
+          widget.connectionUnavailable) return;
+      unawaited(_submitOrdinaryEntryRead());
+    });
+  }
+
+  /// 宿主成功后视为本次进场已提交，后续重进由新窗口重新判断。
+  Future<void> _submitOrdinaryEntryRead() async {
+    final clear = widget.config.onClearOrdinaryUnread;
+    if (clear == null) return;
+    _ordinaryEntryReadPending = true;
+    try {
+      _ordinaryEntryRead = await clear(List.unmodifiable(_remainingAtInfoList));
+    } finally {
+      _ordinaryEntryReadPending = false;
+    }
   }
 
   /// 有待查看的提及时暂缓清未读，避免本机提前推进所有设备的群已读序号。
   void _clearUnreadCount() {
     if (!_canClearUnread) return;
+    final clear = widget.config.onClearOrdinaryUnread;
+    if (clear != null) {
+      // 宿主统一保存提及；首次普通清零未确认时先由进场请求处理。
+      if (_ordinaryEntryRead) {
+        unawaited(clear(List.unmodifiable(_remainingAtInfoList)));
+      }
+      return;
+    }
     if (widget.groupMentionConversations != null &&
         _remainingAtInfoList.isNotEmpty) {
       _deferredUnreadClear ??= _clearUnreadCount;
@@ -2826,15 +2879,18 @@ class _MessageListState extends State<MessageList>
   ) {
     previous?.removeListener(_syncGroupMentionRead);
     final current = widget.groupMentionConversations;
-    if (current == null) {
+    if (current == null && widget.config.onClearOrdinaryUnread == null) {
       _mentionLifecycle?.dispose();
       _mentionLifecycle = null;
       _deferredUnreadClear = null;
       return;
     }
-    current.addListener(_syncGroupMentionRead);
+    current?.addListener(_syncGroupMentionRead);
     _mentionLifecycle ??= AppLifecycleListener(
-      onResume: _flushDeferredUnreadClear,
+      onResume: () {
+        _flushDeferredUnreadClear();
+        _scheduleOrdinaryEntryRead();
+      },
     );
     _syncGroupMentionRead();
   }
@@ -2862,6 +2918,8 @@ class _MessageListState extends State<MessageList>
 
   /// 跟随同账号的群已读序号，仅移除已覆盖的提及，保留较新的原有跳转目标。
   void _syncGroupMentionRead() {
+    // 宿主管理的提及只能按原消息逐条扣减，普通清零也会推进 SDK 群序号。
+    if (widget.config.onGroupMentionsRead != null) return;
     final conversation = widget.groupMentionConversations?.value
         .where((item) => item.conversationID == widget.conversationID)
         .firstOrNull;
@@ -2890,6 +2948,11 @@ class _MessageListState extends State<MessageList>
       return;
     }
     if (!_remainingAtInfoList.any((info) => info.msgSeq == sequence)) return;
+    final report = widget.config.onGroupMentionsRead;
+    if (widget.config.onClearOrdinaryUnread != null && report != null) {
+      report({sequence});
+      return;
+    }
     _remainingAtInfoList.removeWhere((info) => info.msgSeq == sequence);
     _activateAtMentionTongueIfNeeded();
   }
@@ -2901,6 +2964,12 @@ class _MessageListState extends State<MessageList>
     if (!mounted ||
         sequence == null ||
         !_remainingAtInfoList.any((item) => item.msgSeq == sequence)) return;
+    final report = widget.config.onGroupMentionsRead;
+    if (widget.config.onClearOrdinaryUnread != null && report != null) {
+      // 已撤回的提及不再有跳转目标，仍按原序号更新持久化提醒。
+      report({sequence});
+      return;
+    }
     _remainingAtInfoList.removeWhere((item) => item.msgSeq == sequence);
     _activateAtMentionTongueIfNeeded();
   }
@@ -2935,7 +3004,8 @@ class _MessageListState extends State<MessageList>
           clipped >= height * 0.8 &&
           !widget.config.groupMentionReadSequences.contains(sequence) &&
           (pending.contains(sequence) ||
-              (!message.isSentBySelf &&
+              (widget.config.onClearOrdinaryUnread == null &&
+                  !message.isSentBySelf &&
                   resolveGroupAtType(message.atUserList, currentUserId) !=
                       null))) {
         visible.add(sequence);
@@ -2943,7 +3013,8 @@ class _MessageListState extends State<MessageList>
     }
     if (visible.isEmpty) return;
     // 先更新本地提示，宿主收到本批已读后可以同步其他设备。
-    if (visible.any(pending.contains)) {
+    if (widget.config.onClearOrdinaryUnread == null &&
+        visible.any(pending.contains)) {
       _remainingAtInfoList.removeWhere((info) => visible.contains(info.msgSeq));
       _activateAtMentionTongueIfNeeded();
     }
@@ -2952,19 +3023,7 @@ class _MessageListState extends State<MessageList>
 
   /// 缓存入场时确认的提及，列表布局完成后才开放跳转。
   void _initAtMentionTongue() {
-    final atInfoList = widget.groupAtInfoList;
-    if (atInfoList == null || atInfoList.isEmpty) return;
-
-    // Sort by msgSeq ascending (oldest first) for sequential navigation
-    //
-    // 按 msgSeq 升序排序（最旧的在前）以便顺序浏览
-    _remainingAtInfoList = {
-      for (final item in atInfoList)
-        if (item.msgSeq > 0 &&
-            !widget.config.groupMentionReadSequences.contains(item.msgSeq))
-          item.msgSeq: item,
-    }.values.toList()
-      ..sort((a, b) => a.msgSeq.compareTo(b.msgSeq));
+    _mergeEntryMentions();
     if (_remainingAtInfoList.isEmpty) return;
 
     // 最早的提及作为首次跳转目标，后续按同一顺序消费。
@@ -2975,6 +3034,27 @@ class _MessageListState extends State<MessageList>
     //
     // 存储 atType 以备后续文本解析
     _pendingAtType = oldest.atType;
+  }
+
+  /// 恢复和补查可能重复交付同一条提及，只合并尚未确认的序号。
+  bool _mergeEntryMentions() {
+    final pending = {
+      for (final item in _remainingAtInfoList) item.msgSeq: item
+    };
+    final previous = pending.length;
+    for (final item in [
+      ...?widget.groupAtInfoList,
+      ...widget.config.retainedGroupMentions,
+    ]) {
+      if (item.msgSeq > 0 &&
+          !widget.config.groupMentionReadSequences.contains(item.msgSeq)) {
+        pending.putIfAbsent(item.msgSeq, () => item);
+      }
+    }
+    if (pending.length == previous) return false;
+    _remainingAtInfoList = pending.values.toList()
+      ..sort((a, b) => a.msgSeq.compareTo(b.msgSeq));
+    return true;
   }
 
   /// 恢复已有视口的未读提示，或登记本次入场的首屏未读批次。
@@ -3043,8 +3123,9 @@ class _MessageListState extends State<MessageList>
     // 以入场的最新普通消息固定未读区间，后续实时插入不改变这批消息的范围。
     final newest = _messages.where(_canCountEntryUnread).firstOrNull;
     if (newest != null) {
-      final reuseProgress =
-          widget.startAtLatest && widget.initialSelection == null;
+      final reuseProgress = widget.config.onClearOrdinaryUnread == null &&
+          widget.startAtLatest &&
+          widget.initialSelection == null;
       final previous =
           reuseProgress ? _entryUnreadProgressCache[_viewportAnchorKey] : null;
       final progress = previous != null &&
@@ -3057,7 +3138,8 @@ class _MessageListState extends State<MessageList>
               seenMessageIds: <String>{},
             );
       _entryUnreadProgress = progress;
-      if (reuseProgress) _entryUnreadProgressCache[_viewportAnchorKey] = progress;
+      if (reuseProgress)
+        _entryUnreadProgressCache[_viewportAnchorKey] = progress;
     }
 
     final positions = _itemPositionsListener.itemPositions.value;
@@ -3137,7 +3219,8 @@ class _MessageListState extends State<MessageList>
     if (!_showEntryUnreadDivider || !widget.config.isSupportTongue) return -1;
     final loadedMessageId = _loadedUnreadMessageId;
     if (loadedMessageId != null) {
-      return _messages.indexWhere((message) => message.msgID == loadedMessageId);
+      return _messages
+          .indexWhere((message) => message.msgID == loadedMessageId);
     }
     final restored = _restoredUnreadSequence;
     if (restored != null && restored > 0) {
@@ -3237,6 +3320,7 @@ class _MessageListState extends State<MessageList>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _atomicLocale = AppLocalization.of(context);
+    _scheduleOrdinaryEntryRead();
     if (widget.groupMentionConversations != null &&
         ModalRoute.isCurrentOf(context) != false &&
         _deferredUnreadClear != null) {
@@ -3292,6 +3376,7 @@ class _MessageListState extends State<MessageList>
     if (entered && _traceEntry) {
       ChatEntryTrace.mark('list.entry_animation.end');
     }
+    if (entered) _scheduleOrdinaryEntryRead();
     setState(() => _entryAnimation = null);
   }
 
@@ -3347,7 +3432,8 @@ class _MessageListState extends State<MessageList>
       try {
         await _loadUnreadBoundary(navigation);
       } on Object catch (error) {
-        debugPrint('messageList, unread boundary load failed: ${error.runtimeType}');
+        debugPrint(
+            'messageList, unread boundary load failed: ${error.runtimeType}');
       }
     }
     if (!mounted || !identical(_navigationState, navigation)) return;
