@@ -6,6 +6,9 @@ import 'emoji_picker_model.dart';
 ///
 /// 不包含内置表情或旧编码映射；未注册的令牌始终按普通文字处理。
 class EmojiManager {
+  /// 聊天消息正文中的业务表情边长，单位为逻辑像素。
+  static const double messageEmojiExtent = 22;
+
   /// 当前已注册的完整目录，替换时整体更新，避免各展示入口持有不同映射。
   static Map<String, EmojiPickerModelItem> _emojis = const {};
 

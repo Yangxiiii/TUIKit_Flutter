@@ -286,13 +286,15 @@ class _ConversationItemState extends State<ConversationItem> {
     final style = _subtitleStyle.copyWith(
       color: colorsTheme.textColorSecondary,
     );
+    // 富文本只取解析后的可见文字，链接和正文共用会话行样式及整行点击。
     final richPreview = customPreview == null
         ? richContentConversationPreview(
             context,
             lastMessage,
             style,
             cache: _richPreviewCache,
-          )
+            plainText: true,
+          )?.toPlainText()
         : null;
     // 以会话归属核对自定义公告，在线消息和离线缓存使用相同的摘要。
     final announcement = GroupAnnouncementMessage.fromConversation(
@@ -307,17 +309,16 @@ class _ConversationItemState extends State<ConversationItem> {
         ? _adminNoticeText(context, notice!)
         : null;
     final multipartPreview = notice?.multipartPreview;
-    String replaceText = messagePreview?.content ??
+    String replaceText = richPreview ??
+        messagePreview?.content ??
         announcement?.preview ??
         multipartPreview ??
         groupInfo?.text ??
         adminNotice ??
-        (richPreview != null
-            ? ''
-            : EmojiManager.createLocalizedStringFromEmojiCodes(
-                context,
-                MessageUtil.getMessageAbstract(lastMessage, context),
-              ));
+        EmojiManager.createLocalizedStringFromEmojiCodes(
+          context,
+          MessageUtil.getMessageAbstract(lastMessage, context),
+        );
 
     replaceText = singleLineConversationPreview(replaceText);
     // 在线SDK与离线还原都从同一个音频载荷取秒数；草稿和撤回摘要继续优先。
@@ -370,16 +371,15 @@ class _ConversationItemState extends State<ConversationItem> {
         ? '$senderName：'
         : '';
 
-    // 提及移到摘要外时，只有富文本仍需要按多个文字片段布局。
+    // 只有内联提及需要独立着色，并与未读、发送者和正文一起省略。
     final showMentionPrefix = widget.showMentionPrefix && atPrefix.isNotEmpty;
-    if (showMentionPrefix || richPreview != null) {
+    if (showMentionPrefix) {
       return RichText(
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         text: TextSpan(
           children: [
-            if (showMentionPrefix)
-              ..._mentionSpans(context, atPrefix.trimRight()),
+            ..._mentionSpans(context, atPrefix.trimRight()),
             if (unreadPrefix.isNotEmpty)
               TextSpan(
                 text: unreadPrefix,
@@ -387,11 +387,7 @@ class _ConversationItemState extends State<ConversationItem> {
               ),
             if (senderPrefix.isNotEmpty)
               TextSpan(text: senderPrefix, style: style),
-            richPreview ??
-                TextSpan(
-                  text: replaceText,
-                  style: style,
-                ),
+            TextSpan(text: replaceText, style: style),
           ],
         ),
       );

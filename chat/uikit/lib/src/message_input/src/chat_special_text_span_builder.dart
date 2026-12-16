@@ -42,8 +42,8 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
 
   Color get _linkColor => httpLinkColor ?? colorScheme.textColorLink;
 
-  /// 正文按对应网址的预览结果决定是否收起到两行，编辑区留空。
-  final bool Function(Uri)? hasHttpLinkPreview;
+  /// 消息气泡可按原文位置定制链接的展示，编辑区沿用普通链接样式。
+  final InlineSpan Function(ChatHttpLink link, TextSpan span)? buildHttpLink;
 
   ChatSpecialTextSpanBuilder({
     this.mentionRanges = const {},
@@ -53,7 +53,7 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
     this.linkifyHttpUrls = false,
     this.httpLinkRecognizer,
     this.httpLinkColor,
-    this.hasHttpLinkPreview,
+    this.buildHttpLink,
     required this.onTapUrl,
     required this.colorScheme,
   });
@@ -269,20 +269,14 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
           style: (style ?? const TextStyle()).copyWith(color: _linkColor),
           recognizer: httpLinkRecognizer?.call(link.uri),
         );
-        // 每个成功网址独立限行，保留原文范围和完整跳转地址。
-        yield hasHttpLinkPreview?.call(link.uri) == true
-            ? ExtendedWidgetSpan(
-                actualText: link.text,
-                start: sourceStart + link.start,
-                alignment: PlaceholderAlignment.baseline,
-                baseline: TextBaseline.alphabetic,
-                child: Text.rich(
-                  linkSpan,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              )
-            : linkSpan;
+        // 回调使用当前正文片段的原始偏移，格式标记不改变链接的定位。
+        yield buildHttpLink?.call((
+              start: sourceStart + link.start,
+              end: sourceStart + link.end,
+              text: link.text,
+              uri: link.uri,
+            ), linkSpan) ??
+            linkSpan;
         offset = link.end;
       }
     }
@@ -477,8 +471,8 @@ class EmojiText extends SpecialText {
     return ImageSpan(
       AssetImage(emoji.path, package: EmojiManager.assetPackage),
       actualText: key,
-      imageWidth: 22,
-      imageHeight: 22,
+      imageWidth: EmojiManager.messageEmojiExtent,
+      imageHeight: EmojiManager.messageEmojiExtent,
       semanticLabel: emoji.label,
       start: start!,
       margin: margin,

@@ -49,6 +49,9 @@ class RichContentMarkdown extends StatelessWidget {
   /// 按已校验的提及成员 ID 生成行内回执，普通 Markdown 无需提供。
   final Widget? Function(String)? buildMentionReceipt;
 
+  /// 当前文字块末次出现的链接及已加载的预览，普通正文布局负责确定其位置。
+  final ({Uri uri, Widget card})? linkPreview;
+
   const RichContentMarkdown({
     super.key,
     required this.data,
@@ -62,7 +65,42 @@ class RichContentMarkdown extends StatelessWidget {
     this.highlightedMentionUserId,
     this.onMentionTap,
     this.buildMentionReceipt,
+    this.linkPreview,
   });
+
+  /// 逆序读取聊天 Markdown 的链接节点，跳过代码、附件和不可点击的地址。
+  static Uri? lastLink(String data, {required bool hasLeadingTitle}) {
+    Uri? lastIn(List<md.Node> nodes) {
+      for (final node in nodes.reversed) {
+        if (node is! md.Element) continue;
+        if (node.tag == 'a') {
+          final uri = _richContentLinkUri(node.attributes['href']);
+          if (uri != null) return uri;
+        }
+        final children = node.children;
+        if (children == null) continue;
+        final uri = lastIn(children);
+        if (uri != null) return uri;
+      }
+      return null;
+    }
+
+    return lastIn(parseRichContentMarkdown(
+      data,
+      blockSyntaxes: [
+        const _ChatBlockquoteSyntax(),
+        if (_preservesWhitespace(data, hasLeadingTitle))
+          _ChatParagraphSyntax(hasLeadingTitle),
+      ],
+    ));
+  }
+
+  /// 标题的换行由块样式处理，正文换行和两端输入空格由聊天段落保留。
+  static bool _preservesWhitespace(String data, bool hasLeadingTitle) {
+    final titleBoundary = hasLeadingTitle ? data.indexOf('\n\n') : -1;
+    final body = titleBoundary < 0 ? data : data.substring(titleBoundary + 2);
+    return body.trim() != body || body.contains('\n') || body.contains('\r');
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -128,11 +166,8 @@ class RichContentMarkdown extends StatelessWidget {
           display.replaceRange(mention.startIndex, mention.endIndex - 1, token);
     }
     // 只在正文有换行或段落边缘空格时接管段落，普通单行继续使用原有行内布局。
-    final titleBoundary = hasLeadingTitle ? display.indexOf('\n\n') : -1;
-    final body =
-        titleBoundary < 0 ? display : display.substring(titleBoundary + 2);
     final preserveWhitespace = preserveParagraphWhitespace &&
-        (body.trim() != body || body.contains('\n') || body.contains('\r'));
+        _preservesWhitespace(display, hasLeadingTitle);
     final inlineBuilder = _InlineFormatBuilder(
       textStyle,
       linkColor,
@@ -141,7 +176,9 @@ class RichContentMarkdown extends StatelessWidget {
       highlightedMentionUserId,
       onMentionTap,
       buildMentionReceipt,
+      emojiExtent: useChatBubbleStyle ? EmojiManager.messageEmojiExtent : null,
       quoteColor: useChatBubbleStyle ? style.blockquote?.color : null,
+      linkPreview: linkPreview,
     );
     final hasEmoji = EmojiManager.tokenPattern.hasMatch(display);
     // 富文本保留消息原始字号，仅跟随平台无障碍缩放，不叠加宿主的普通文字档位。
@@ -156,6 +193,7 @@ class RichContentMarkdown extends StatelessWidget {
           enableLinkTap,
           preserveWhitespace,
           hasLeadingTitle,
+          linkPreview?.uri,
         )),
         data: display,
         styleSheet: style,
@@ -187,13 +225,25 @@ class RichContentMarkdown extends StatelessWidget {
           if (mentionsByToken.isNotEmpty) 'zd-mention': inlineBuilder,
           if (hasEmoji) _EmojiSyntax.tag: inlineBuilder,
           // 整段作为同一份 TextSpan 排版，行内格式两侧的换行仍控制同一个文本流。
-          if (preserveWhitespace) 'p': inlineBuilder,
+          if (preserveWhitespace || linkPreview != null) 'p': inlineBuilder,
         },
         // 消息文字中的 Markdown 图片不是附件块，不允许借此读取本地资源。
         imageBuilder: (uri, title, alt) => Text(alt ?? '', style: textStyle),
       ),
     );
   }
+}
+
+/// 正文点击和预览定位共用协议、主机及账号信息校验。
+Uri? _richContentLinkUri(String? href) {
+  final uri = href == null ? null : Uri.tryParse(href);
+  if (uri == null ||
+      (uri.scheme != 'http' && uri.scheme != 'https') ||
+      uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty) {
+    return null;
+  }
+  return uri;
 }
 
 /// 保留 Markdown 的列表内容和换行布局，将气泡的普通列表标记改为按文字占宽。
@@ -426,7 +476,9 @@ class _InlineFormatBuilder extends MarkdownElementBuilder {
     this.highlightedMentionUserId,
     this.onMentionTap,
     this.buildMentionReceipt, {
+    required this.emojiExtent,
     required this.quoteColor,
+    required this.linkPreview,
   });
 
   /// 当前文字块从展示令牌到已校验身份的映射。
@@ -444,6 +496,9 @@ class _InlineFormatBuilder extends MarkdownElementBuilder {
   /// 段落未提供父级样式时沿用聊天正文样式。
   final TextStyle baseStyle;
 
+  /// 聊天气泡的表情边长，独立图文正文缺省时沿用各段字号。
+  final double? emojiExtent;
+
   /// 气泡中的链接色，向下传给嵌套格式。
   final Color? linkColor;
 
@@ -452,11 +507,23 @@ class _InlineFormatBuilder extends MarkdownElementBuilder {
 
   /// 自定义段落也要继承引用文字颜色，链接与提及继续使用自身样式。
   final Color? quoteColor;
+
+  /// 已完成的卡片只绑定到实际渲染树中最后一次出现的目标地址。
+  final ({Uri uri, Widget card})? linkPreview;
+
+  /// Markdown 完成遍历后，承载目标元素的段落才会构建行内样式。
+  md.Element? _previewAnchor;
+
   int _quoteDepth = 0;
 
   @override
   void visitElementBefore(md.Element element) {
     if (element.tag == 'blockquote') _quoteDepth++;
+    if (element.tag == 'a' &&
+        linkPreview != null &&
+        _richContentLinkUri(element.attributes['href']) == linkPreview!.uri) {
+      _previewAnchor = element;
+    }
   }
 
   @override
@@ -470,12 +537,20 @@ class _InlineFormatBuilder extends MarkdownElementBuilder {
     return _InlineFormattedText(
       element: element,
       style: _quoteDepth > 0 ? style.copyWith(color: quoteColor) : style,
+      emojiExtent: emojiExtent,
       linkColor: linkColor,
       enableLinkTap: enableLinkTap,
       mentions: mentions,
       highlightedMentionUserId: highlightedMentionUserId,
       onMentionTap: onMentionTap,
       buildMentionReceipt: buildMentionReceipt,
+      preview: () {
+        final anchor = _previewAnchor;
+        final preview = linkPreview;
+        return anchor == null || preview == null
+            ? null
+            : (anchor: anchor, card: preview.card);
+      },
     );
   }
 }
@@ -485,12 +560,14 @@ class _InlineFormattedText extends StatefulWidget {
   const _InlineFormattedText({
     required this.element,
     required this.style,
+    required this.emojiExtent,
     required this.linkColor,
     required this.enableLinkTap,
     required this.mentions,
     required this.highlightedMentionUserId,
     required this.onMentionTap,
     required this.buildMentionReceipt,
+    required this.preview,
   });
 
   /// 当前消息块中的定位令牌及成员 ID。
@@ -511,11 +588,17 @@ class _InlineFormattedText extends StatefulWidget {
   /// 当前段落继承的文字样式，不缓存主题颜色。
   final TextStyle style;
 
+  /// 有值时用于段落内的全部表情，包括提及令牌前后的文字。
+  final double? emojiExtent;
+
   /// 仅覆盖锚点和链接子节点的颜色。
   final Color? linkColor;
 
   /// 链接颜色与导航权限独立，离线沿用相同的 Markdown 布局。
   final bool enableLinkTap;
+
+  /// 文档完成遍历后返回目标元素和卡片，避免同地址的前一次出现产生卡片。
+  final ({md.Element anchor, Widget card})? Function() preview;
 
   @override
   State<_InlineFormattedText> createState() => _InlineFormattedTextState();
@@ -528,13 +611,45 @@ class _InlineFormattedTextState extends State<_InlineFormattedText> {
 
   @override
   Widget build(BuildContext context) {
+    final preview = widget.preview();
+    if (preview == null || !_containsAnchor(widget.element, preview.anchor)) {
+      return _buildText();
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) => _buildText(
+        anchor: preview.anchor,
+        card: SizedBox(
+          width: constraints.hasBoundedWidth
+              ? constraints.maxWidth
+              : MediaQuery.sizeOf(context).width,
+          child: SelectionContainer.disabled(child: preview.card),
+        ),
+      ),
+    );
+  }
+
+  /// 行内容器和父段落可能都收到同一锚点，只给实际含该节点的样式树插入卡片。
+  bool _containsAnchor(md.Node node, md.Element anchor) =>
+      identical(node, anchor) ||
+      (node is md.Element &&
+          (node.children?.any((child) => _containsAnchor(child, anchor)) ??
+              false));
+
+  Widget _buildText({md.Element? anchor, Widget? card}) {
     // 先释放上一棵样式树的识别器，再按当前消息子树重新建立链接。
     _clearLinkRecognizers();
     return Text.rich(richContentMarkdownSpan(
       widget.element,
       widget.style,
+      emojiExtent: widget.emojiExtent,
       linkColor: widget.linkColor,
       linkRecognizer: widget.enableLinkTap ? _newLinkRecognizer : null,
+      // 占满一行的占位组件紧跟完整链接，后续文字继续在同一段落流中排版。
+      buildLinkSpan: card == null
+          ? null
+          : (node, span) => identical(node, anchor)
+              ? TextSpan(children: [span, WidgetSpan(child: card)])
+              : span,
       mentionSpan: widget.mentions.isEmpty ? null : _mentionSpan,
     ));
   }
@@ -590,20 +705,14 @@ class _InlineFormattedTextState extends State<_InlineFormattedText> {
       EmojiManager.tokenPattern.hasMatch(text)
           ? TextSpan(
               children: EmojiManager.buildInlineSpans(text,
-                  size: style.fontSize ?? 16),
+                  size: widget.emojiExtent ?? style.fontSize ?? 16),
               recognizer: tap)
           : TextSpan(text: text, recognizer: tap);
 
   /// 只为无账号信息的 HTTP(S) 地址创建聊天点击行为。
   GestureRecognizer? _newLinkRecognizer(String? href) {
-    final uri = href == null ? null : Uri.tryParse(href);
-    // 地址来自聊天成员，延续原聊天气泡的协议及主机校验边界。
-    if (uri == null ||
-        (uri.scheme != 'http' && uri.scheme != 'https') ||
-        uri.host.isEmpty ||
-        uri.userInfo.isNotEmpty) {
-      return null;
-    }
+    final uri = _richContentLinkUri(href);
+    if (uri == null) return null;
     final recognizer = TapGestureRecognizer()
       ..onTap = () => launchUrl(uri, mode: LaunchMode.externalApplication);
     _linkRecognizers.add(recognizer);

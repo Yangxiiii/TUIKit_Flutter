@@ -19,6 +19,9 @@ import 'message_text_selection.dart';
 
 typedef BackgroundBuilder = Widget Function(Widget child);
 
+/// 已成功加载的末条链接预览，使用原文偏移区分相同地址的多次出现。
+typedef _TextLinkPreview = ({ChatHttpLink link, Widget card});
+
 /// 为文本、纯表情及通话记录共用气泡，普通文本可附加宿主提供的网页预览。
 class TextMessageWidget extends StatefulWidget {
   /// 当前正文及发送状态的数据来源。
@@ -83,6 +86,9 @@ class TextMessageWidget extends StatefulWidget {
 /// 保留正文链接、格式和手势，按消息配置绘制统一圆角气泡。
 class _TextMessageWidgetState extends State<TextMessageWidget>
     with MessageStatusMixin {
+  /// 大多数消息无网址，先检查协议标记再解析正文样式。
+  static final _httpScheme = RegExp(r'https?://', caseSensitive: false);
+
   // The translation bubble used to be rendered here as a sibling of the
   // text bubble inside a Column. That made the read-receipt and status
   // icon (placed by MessageItem with CrossAxisAlignment.end) drift to
@@ -101,6 +107,11 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
 
   /// 正文链接与成员提及共用当前富文本渲染树的手势生命周期。
   final _urlTaps = <TapGestureRecognizer>[];
+
+  /// 装配宿主链接能力的气泡走统一 HTTP(S) 识别，其他调用方沿用存量链接入口。
+  bool get _linkifyHttpUrls =>
+      widget.config.onOpenTextLink != null ||
+      widget.config.loadLinkPreview != null;
 
   /// 回收上一棵正文的识别器，避免沿用旧消息的联系人或网址。
   void _clearTextTaps() {
@@ -149,16 +160,15 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
         !widget.isInMergedDetailView &&
         widget.message.status == MessageStatus.sendSuccess &&
         linkPreviewLoader != null;
-    final links =
-        canPreview ? chatHttpLinks(text).toList() : const <ChatHttpLink>[];
-    Widget buildBody(bool Function(Uri)? hasPreview) =>
-        _buildTextWithStatusAndTime(
+    final lastLink =
+        canPreview ? _lastPreviewLink(colors, text, mentions) : null;
+    Widget buildBody(_TextLinkPreview? preview) => _buildTextWithStatusAndTime(
           colors,
           text,
           mentions,
           highlightedUserId,
-          linkLayout: links.isNotEmpty,
-          hasPreview: hasPreview,
+          linkLayout: lastLink != null,
+          preview: preview,
         );
 
     final content = Container(
@@ -167,7 +177,7 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
         maxWidth: TextMessageWidget.bubbleMaxWidth(widget.maxWidth),
       ),
       // 链接变体使用 10 像素内边距，普通文本保留原有行距和边距。
-      padding: links.isNotEmpty
+      padding: lastLink != null
           ? const EdgeInsets.all(10)
           : EdgeInsets.symmetric(
               horizontal: 14,
@@ -176,15 +186,16 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
                   : widget.message.conversationType == ConversationType.group
                       ? 10
                       : 8),
-      child: links.isEmpty
+      child: lastLink == null
           ? buildBody(null)
           : ChatLinkPreviewList(
               key: ValueKey(widget.message.msgID),
               messageId: widget.message.msgID,
-              links: links,
+              links: [(text: lastLink.text, uri: lastLink.uri)],
               load: linkPreviewLoader!,
               open: _openHttpLink,
-              bodyBuilder: buildBody,
+              bodyBuilder: (card) =>
+                  buildBody(card == null ? null : (link: lastLink, card: card)),
             ),
     );
 
@@ -204,6 +215,37 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
     );
   }
 
+  /// 只从实际会着色的正文段落定位最后一条链接，跳过代码和提及令牌。
+  ChatHttpLink? _lastPreviewLink(
+      SemanticColorScheme colors, String text, List<MentionInfo> mentions) {
+    if (!_httpScheme.hasMatch(text)) return null;
+    ChatHttpLink? lastLink;
+    var offset = 0;
+    final scanner = ChatSpecialTextSpanBuilder(
+      colorScheme: colors,
+      onTapUrl: _launchUrl,
+      linkifyHttpUrls: true,
+      buildHttpLink: (link, span) {
+        lastLink = (
+          start: offset + link.start,
+          end: offset + link.end,
+          text: link.text,
+          uri: link.uri,
+        );
+        return span;
+      },
+    );
+    // 与气泡绘制使用相同的提及边界，转换回整条消息的 UTF-16 偏移。
+    for (final mention in mentions) {
+      if (offset < mention.startIndex) {
+        scanner.build(text.substring(offset, mention.startIndex));
+      }
+      offset = mention.endIndex - 1;
+    }
+    if (offset < text.length) scanner.build(text.substring(offset));
+    return lastLink;
+  }
+
   /// 只有实际显示内部时间或状态时才预留间隔，普通正文不保留空白尾槽。
   Widget _buildTextWithStatusAndTime(
     SemanticColorScheme colors,
@@ -211,7 +253,7 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
     List<MentionInfo> mentions,
     String? highlightedUserId, {
     required bool linkLayout,
-    bool Function(Uri)? hasPreview,
+    _TextLinkPreview? preview,
   }) {
     final style = FontScheme.caption1Regular.copyWith(
       height: !linkLayout &&
@@ -232,7 +274,7 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
     );
     Widget body = widget.contentBuilder?.call(style) ??
         _buildTextContent(
-            colors, style, text, mentions, highlightedUserId, hasPreview);
+            colors, style, text, mentions, highlightedUserId, preview);
     // 只让正文参与选区，气泡内的时间、回执和链接预览继续处理各自的手势。
     final menu = widget.onTextSelectionMenu;
     final platform = Theme.of(context).platform;
@@ -266,27 +308,32 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
     String text,
     List<MentionInfo> mentions,
     String? highlightedUserId,
-    bool Function(Uri)? hasPreview,
+    _TextLinkPreview? preview,
   ) {
     final config = MessageActionsScope.maybeOf(context)?.config;
     final edited =
         (config?.editedMessageIds.contains(widget.message.msgID) ?? false) ||
             (config?.isArchivedMessageEdited?.call(widget.message) ?? false);
     // 编辑标识仅是展示文本，复制、引用和SDK正文仍使用原messagePayload。
-    final builder = ChatSpecialTextSpanBuilder(
-      colorScheme: colorsTheme,
-      onTapUrl: _launchUrl,
-      showAtBackground: true,
-      spaceMessageEmoji: true,
-      linkifyHttpUrls: widget.config.onOpenTextLink != null,
-      hasHttpLinkPreview: hasPreview,
-      httpLinkColor: context.appColors.chatLink,
-      httpLinkRecognizer: (uri) {
-        final tap = TapGestureRecognizer()..onTap = () => _openHttpLink(uri);
-        _urlTaps.add(tap);
-        return tap;
-      },
-    );
+    ChatSpecialTextSpanBuilder builderAt(int offset) =>
+        ChatSpecialTextSpanBuilder(
+          colorScheme: colorsTheme,
+          onTapUrl: _launchUrl,
+          showAtBackground: true,
+          spaceMessageEmoji: true,
+          linkifyHttpUrls: _linkifyHttpUrls,
+          httpLinkColor: context.appColors.chatLink,
+          httpLinkRecognizer: (uri) {
+            final tap = TapGestureRecognizer()
+              ..onTap = () => _openHttpLink(uri);
+            _urlTaps.add(tap);
+            return tap;
+          },
+          buildHttpLink: preview == null
+              ? null
+              : (link, span) =>
+                  _buildLinkWithPreview(link, span, offset, preview),
+        );
     final editedStyle =
         TextStyle(fontSize: 12, color: context.appColors.chatMessageSecondary);
     _clearTextTaps();
@@ -297,9 +344,8 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
       // 仅有效定位改变正文样式，提及以外的链接及表情继续使用现有解析。
       for (final mention in mentions) {
         if (offset < mention.startIndex) {
-          children.add(builder.build(
-              _getContentSpan(
-                  text.substring(offset, mention.startIndex), colorsTheme),
+          children.add(builderAt(offset).build(
+              _getContentSpan(text.substring(offset, mention.startIndex)),
               textStyle: style));
         }
         offset = mention.endIndex - 1;
@@ -335,16 +381,16 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
         }
       }
       if (offset < text.length) {
-        children.add(builder.build(
-            _getContentSpan(text.substring(offset), colorsTheme),
-            textStyle: style));
+        children.add(builderAt(offset)
+            .build(_getContentSpan(text.substring(offset)), textStyle: style));
       }
       if (edited) {
         children.add(ChatDisplayOnlySpan(text: ' (已编辑)', style: editedStyle));
       }
       return ExtendedText.rich(TextSpan(children: children), style: style);
     }
-    final content = _getContentSpan(text, colorsTheme);
+    final content = _getContentSpan(text);
+    final builder = builderAt(0);
     if (!edited) {
       return ExtendedText(content,
           specialTextSpanBuilder: builder, style: style);
@@ -356,6 +402,33 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
           ChatDisplayOnlySpan(text: ' (已编辑)', style: editedStyle),
         ]),
         style: style);
+  }
+
+  /// 末次出现的链接独立限行，卡片另占一行且不写进正文的复制结果。
+  InlineSpan _buildLinkWithPreview(
+      ChatHttpLink link, TextSpan span, int offset, _TextLinkPreview preview) {
+    if (offset + link.start != preview.link.start ||
+        link.uri != preview.link.uri) {
+      return span;
+    }
+    return TextSpan(children: [
+      ExtendedWidgetSpan(
+        actualText: link.text,
+        start: link.start,
+        alignment: PlaceholderAlignment.baseline,
+        baseline: TextBaseline.alphabetic,
+        child: Text.rich(span, maxLines: 2, overflow: TextOverflow.ellipsis),
+      ),
+      // 占满正文可用宽度，强制在链接下方另起一行，后续文字继续排版。
+      ExtendedWidgetSpan(
+        actualText: '',
+        start: link.end,
+        child: SizedBox(
+          width: double.infinity,
+          child: SelectionContainer.disabled(child: preview.card),
+        ),
+      ),
+    ]);
   }
 
   void _launchUrl(String url) async {
@@ -383,8 +456,8 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
     }
   }
 
-  String _getContentSpan(String text, SemanticColorScheme colors) {
-    if (widget.config.onOpenTextLink != null) return text;
+  String _getContentSpan(String text) {
+    if (_linkifyHttpUrls) return text;
     String contentData = "";
     Iterable<RegExpMatch> matches = UIKitUtil.urlReg.allMatches(text);
 

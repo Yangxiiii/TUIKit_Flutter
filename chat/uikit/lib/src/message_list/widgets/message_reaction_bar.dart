@@ -9,6 +9,47 @@ import '../../chat_display_name.dart';
 /// 原生回应最多在气泡内展示五种，更多条目继续通过明细查看。
 const int _maxDisplayReactions = 5;
 
+/// 为卡片内的回应预留独立底部区域，并向现有回应组件提供卡片布局。
+final class ChatCardReactionFooter extends InheritedWidget {
+  ChatCardReactionFooter({super.key, required Widget reactionBar})
+      : super(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: reactionBar,
+          ),
+        );
+
+  /// 卡片内的回应复用胶囊交互，底色和间距由卡片布局决定。
+  static bool contains(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<ChatCardReactionFooter>() !=
+      null;
+
+  @override
+  bool updateShouldNotify(ChatCardReactionFooter oldWidget) => false;
+}
+
+/// 逐行排列业务与原生回应，卡片内的留白交由底部区域处理。
+final class ChatMessageReactionList extends StatelessWidget {
+  const ChatMessageReactionList({super.key, required this.entries});
+
+  /// 各表情的胶囊，顺序与消息中的回应快照一致。
+  final List<Widget> entries;
+
+  @override
+  Widget build(BuildContext context) {
+    final inCard = ChatCardReactionFooter.contains(context);
+    return Padding(
+      padding: inCard ? EdgeInsets.zero : const EdgeInsets.only(bottom: 10),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: inCard ? 4 : 10,
+        children: entries,
+      ),
+    );
+  }
+}
+
 /// 在没有业务回应组件时逐行展示原生表情，保留成员明细入口。
 class MessageReactionBar extends StatelessWidget {
   /// 与表情编码共同标识当前消息的回应入口。
@@ -17,8 +58,11 @@ class MessageReactionBar extends StatelessWidget {
   /// 当前消息的原生回应快照。
   final List<MessageReaction> reactionList;
 
-  /// 回应底色使用消息归属，不受列表对齐模式影响。
+  /// 默认底色使用消息归属，不受列表对齐模式影响。
   final bool isSelf;
+
+  /// 文件卡可传入当前主题的统一底色，空值沿用消息归属配色。
+  final Color? backgroundColor;
 
   /// 打开完整回应成员名单。
   final VoidCallback onClick;
@@ -32,6 +76,7 @@ class MessageReactionBar extends StatelessWidget {
     required this.reactionList,
     required this.isSelf,
     required this.onClick,
+    this.backgroundColor,
     this.onReactionTap,
   });
 
@@ -40,36 +85,32 @@ class MessageReactionBar extends StatelessWidget {
     if (reactionList.isEmpty) return const SizedBox.shrink();
 
     final colors = context.appColors;
-    final background = colors.chatMessageReactionBackground(isSelf: isSelf);
+    final background = ChatCardReactionFooter.contains(context)
+        ? colors.chatCardReactionBackground
+        : backgroundColor ??
+            colors.chatMessageReactionBackground(isSelf: isSelf);
     final tapReaction = onReactionTap;
 
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        spacing: 10,
-        children: [
-          // 每种表情保留自己的计数和点击动作，宽屏也只占一行。
-          for (final reaction in reactionList.take(_maxDisplayReactions))
-            _buildChip(
-              background: background,
-              identifier: 'emoji.${Uri.encodeComponent(reaction.reactionID)}',
-              onTap:
-                  tapReaction == null ? onClick : () => tapReaction(reaction),
-              child: _ReactionItem(reaction: reaction),
-            ),
-          // 超出气泡展示上限的条目可从明细完整查看。
-          if (reactionList.length > _maxDisplayReactions)
-            _buildChip(
-              background: background,
-              identifier: 'more',
-              onTap: onClick,
-              child: Text(chatDisplayEllipsis,
-                  style: TextStyle(color: colors.chatMessageSecondary)),
-            ),
-        ],
-      ),
+    return ChatMessageReactionList(
+      entries: [
+        // 每种表情保留自己的计数和点击动作，宽屏也只占一行。
+        for (final reaction in reactionList.take(_maxDisplayReactions))
+          _buildChip(
+            background: background,
+            identifier: 'emoji.${Uri.encodeComponent(reaction.reactionID)}',
+            onTap: tapReaction == null ? onClick : () => tapReaction(reaction),
+            child: _ReactionItem(reaction: reaction),
+          ),
+        // 超出气泡展示上限的条目可从明细完整查看。
+        if (reactionList.length > _maxDisplayReactions)
+          _buildChip(
+            background: background,
+            identifier: 'more',
+            onTap: onClick,
+            child: Text(chatDisplayEllipsis,
+                style: TextStyle(color: colors.chatMessageSecondary)),
+          ),
+      ],
     );
   }
 

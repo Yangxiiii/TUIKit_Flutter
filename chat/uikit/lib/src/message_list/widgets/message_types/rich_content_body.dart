@@ -16,6 +16,7 @@ final class RichContentBody extends StatelessWidget {
         isSelf = false,
         receipt = null,
         localPreview = false,
+        _loadLinkPreview = null,
         _onTextSelectionMenu = null,
         _selectionOnly = false,
         _mediaRadius = 4,
@@ -37,11 +38,13 @@ final class RichContentBody extends StatelessWidget {
     required this.localPreview,
     required MessageSelectionMenu? onTextSelectionMenu,
     required bool selectionOnly,
+    required Future<ChatLinkPreview?> Function(Uri)? loadLinkPreview,
     required double mediaRadius,
   })  : standalone = false,
         _conversationMedia = conversationMedia,
         _onTextSelectionMenu = onTextSelectionMenu,
         _selectionOnly = selectionOnly,
+        _loadLinkPreview = loadLinkPreview,
         _mediaRadius = mediaRadius,
         standaloneMediaToolbar = null,
         _standaloneSemantics = null;
@@ -93,11 +96,58 @@ final class RichContentBody extends StatelessWidget {
   /// 离线气泡仅开放文字选区，附件、链接和成员名片沿用原点击限制。
   final bool _selectionOnly;
 
+  /// 普通在线聊天提供网页预览，回复详情及独立正文不发起读取。
+  final Future<ChatLinkPreview?> Function(Uri)? _loadLinkPreview;
+
   String get _semanticsPrefix =>
       _standaloneSemantics ?? 'tim.rich.${message?.msgID}';
 
   @override
   Widget build(BuildContext context) {
+    final load = _loadLinkPreview;
+    final source = message;
+    final last = load == null ? null : _lastLink();
+    if (last == null || source == null) return _buildBody(context);
+
+    // 仅注册末次出现的地址，读取失败时列表不尝试正文中的较早链接。
+    return ChatLinkPreviewList(
+      key: ValueKey(source.msgID),
+      messageId: source.msgID,
+      links: [(text: last.uri.toString(), uri: last.uri)],
+      load: load!,
+      open: (uri) {
+        final open = config.onOpenTextLink;
+        if (open != null) {
+          open(context, uri);
+        } else {
+          launchUrl(uri, mode: LaunchMode.externalApplication);
+        }
+      },
+      bodyBuilder: (card) => _buildBody(
+        context,
+        preview: card == null
+            ? null
+            : (index: last.index, uri: last.uri, card: card),
+      ),
+    );
+  }
+
+  /// 从气泡末尾寻找可点击地址，媒体块和其他协议字段不参与预览定位。
+  ({int index, Uri uri})? _lastLink() {
+    for (var index = content.blocks.length - 1; index >= 0; index--) {
+      if (content.blocks[index] case RichTextBlock(:final text, :final title)) {
+        final uri = RichContentMarkdown.lastLink(text, hasLeadingTitle: title);
+        if (uri != null) return (index: index, uri: uri);
+      }
+    }
+    return null;
+  }
+
+  /// 按原文顺序组装文字、附件和选区，卡片交给命中的文字块排版。
+  Widget _buildBody(
+    BuildContext context, {
+    ({int index, Uri uri, Widget card})? preview,
+  }) {
     final colors = SemanticColorScheme.of(context);
     final foreground = textStyle.color ?? colors.textColorPrimary;
     final receipt = this.receipt;
@@ -134,7 +184,10 @@ final class RichContentBody extends StatelessWidget {
                 ? _buildTitleBlock(text)
                 : _buildRichText(text, textStyle, index,
                     index == receiptIndex ? receipt : null, selectText,
-                    hasLeadingTitle: title),
+                    hasLeadingTitle: title,
+                    linkPreview: preview != null && preview.index == index
+                        ? (uri: preview.uri, card: preview.card)
+                        : null),
             final RichImageBlock image => media(
                 index,
                 image,
@@ -244,7 +297,8 @@ final class RichContentBody extends StatelessWidget {
   /// 聊天正文启用气泡排版。回执附在正文末尾，后续图片继续独立占行。
   Widget _buildRichText(
       String text, TextStyle style, int index, Widget? receipt, bool selectText,
-      {required bool hasLeadingTitle}) {
+      {required bool hasLeadingTitle,
+      required ({Uri uri, Widget card})? linkPreview}) {
     final source = message;
     final mentionReceiptBuilder = config.mentionReceiptBuilder;
     final markdown = RichContentMarkdown(
@@ -253,6 +307,7 @@ final class RichContentBody extends StatelessWidget {
       useChatBubbleStyle: !standalone,
       preserveParagraphWhitespace: !standalone,
       hasLeadingTitle: hasLeadingTitle,
+      linkPreview: linkPreview,
       mentions: message == null
           ? const []
           : MessageMentions.read(message!, text, index),
@@ -325,8 +380,10 @@ final class RichContentBody extends StatelessWidget {
               errorBuilder: (_, __, ___) => SizedBox(
                 width: displayWidth,
                 height: displayHeight ?? 120,
-                child: Icon(Icons.broken_image_outlined,
-                    color: colors.textColorTertiary),
+                child: standalone
+                    ? Icon(Icons.broken_image_outlined,
+                        color: colors.textColorTertiary)
+                    : const ChatMediaPlaceholder.imageFailure(),
               ),
             ),
           ),
@@ -395,6 +452,7 @@ final class RichContentBody extends StatelessWidget {
               ? null
               : videoDuration * Duration.millisecondsPerSecond,
           loadingPlaceholder: config.videoLoadingPlaceholder,
+          showFailurePlaceholder: !standalone,
           // 待发送草稿使用相册封面；收到的消息可在封面缺失或加载失败时从视频取帧。
           fallbackImage: localPreview || standalone || _selectionOnly
               ? null

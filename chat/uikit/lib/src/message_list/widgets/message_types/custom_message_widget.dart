@@ -31,11 +31,13 @@ import '../../../image_viewer/image_element.dart';
 import '../../message_history_config.dart';
 import '../chat_media_placeholder.dart';
 import '../image_viewer_manager.dart';
+import '../../chat_link_preview.dart';
+import 'chat_link_preview_list.dart';
 import 'system_message_widget.dart';
 
 part 'rich_content_body.dart';
 
-/// 按业务标识展示自定义消息，群系统提示的姓名由当前群规则解析。
+/// 按业务标识展示自定义消息，系统通知使用已核对的身份提供名片入口。
 class CustomMessageWidget extends StatelessWidget {
   /// 待展示的消息，图文协议从其自定义数据字段中解析。
   final MessageInfo message;
@@ -71,6 +73,9 @@ class CustomMessageWidget extends StatelessWidget {
   /// 独立大文件的表情回复放入白底文件卡，其余协议由消息气泡自行布局。
   final Widget? fileReactionBar;
 
+  /// 气泡已核对归属的单聊置顶操作人，旧通知没有可用于名片跳转的身份。
+  final String? directStickyOperatorId;
+
   const CustomMessageWidget({
     super.key,
     required this.message,
@@ -84,6 +89,7 @@ class CustomMessageWidget extends StatelessWidget {
     this.replyDetail,
     this.conversationMedia,
     this.fileReactionBar,
+    this.directStickyOperatorId,
   });
 
   /// 普通自定义气泡和图文混排的宽度上限，单位为逻辑像素。
@@ -218,10 +224,13 @@ class CustomMessageWidget extends StatelessWidget {
     final event = StickyMessageEvent.fromMessage(message);
     if (event != null) {
       if (event.isControl) return const SizedBox.shrink();
-      // 群内旧协议只认 SDK 发送人；单聊旧协议只有姓名快照。
-      if (message.conversationType == ConversationType.group) {
+      // 群内使用 SDK 发送人，单聊使用当前气泡已核对的操作人。
+      final operatorId = message.conversationType == ConversationType.group
+          ? message.from.userID
+          : directStickyOperatorId;
+      if (operatorId != null) {
         return _buildStickyNotice(
-            context, message.from.userID, event.operatorName, event.actionText);
+            context, operatorId, event.operatorName, event.actionText);
       }
       final colors = app.AppColorBuildContext(context).appColors;
       // 系统提示只展示姓名和动作，不增加头像、普通气泡或编辑入口。
@@ -337,6 +346,14 @@ class CustomMessageWidget extends StatelessWidget {
     final selectionOnly =
         messageListStore == null && onTextSelectionMenu != null;
     final hasText = content.blocks.any((block) => block is RichTextBlock);
+    // 只让普通会话里已确认的富文本使用宿主提供的预览载入器。
+    final loadLinkPreview = detail == null &&
+            !selectionOnly &&
+            !localPreview &&
+            !config.previewOnly &&
+            message.status == MessageStatus.sendSuccess
+        ? config.loadLinkPreview
+        : null;
     return GestureDetector(
       // 离线附件不响应点击，但气泡仍需接住长按以打开整条消息的菜单。
       behavior: onLongPress == null
@@ -377,6 +394,7 @@ class CustomMessageWidget extends StatelessWidget {
           localPreview: localPreview,
           onTextSelectionMenu: onTextSelectionMenu,
           selectionOnly: selectionOnly,
+          loadLinkPreview: loadLinkPreview,
           mediaRadius: detail == null ? 8 : 0,
         ),
       ),

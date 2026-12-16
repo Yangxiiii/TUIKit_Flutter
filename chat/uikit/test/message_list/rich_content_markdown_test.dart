@@ -318,7 +318,7 @@ void main() {
     }
   });
 
-  testWidgets('群聊和单聊的富文本气泡都渲染正文表情', (tester) async {
+  testWidgets('群聊和单聊的富文本气泡使用与纯表情一致的尺寸', (tester) async {
     final previousEmojis = EmojiManager.emojis.toList();
     final previousAssetPackage = EmojiManager.assetPackage;
     addTearDown(() => EmojiManager.configure(
@@ -334,10 +334,15 @@ void main() {
     ]);
     const text = '收到[ZDEmoji_Like][ZDEmoji_Like] @小张 '
         '**加粗[ZDEmoji_Like]**\n\n- 列表[ZDEmoji_Like] [ZDEmoji_Unknown]😀';
+    final emoji =
+        find.byWidgetPredicate((w) => w is Image && w.semanticLabel == '点赞');
     for (final type in [ConversationType.group, ConversationType.c2c]) {
       final message = MessageInfo(
         conversationType: type,
         messageType: MessageType.custom,
+        status: type == ConversationType.group
+            ? MessageStatus.sendSuccess
+            : MessageStatus.localImported,
         messagePayload: CustomMessagePayload(
             customData:
                 const RichContentMessage([RichTextBlock(text)]).toCustomData()),
@@ -368,21 +373,52 @@ void main() {
             body: CustomMessageWidget(
                 message: message,
                 isSelf: true,
-                maxWidth: 400,
+                maxWidth: type == ConversationType.group ? 144 : 400,
                 config: const ChatMessageListConfig()),
           ),
         ),
       ));
       await tester.pumpAndSettle();
-      expect(
-          find.byWidgetPredicate((w) => w is Image && w.semanticLabel == '点赞'),
-          findsNWidgets(4),
-          reason: type.name);
+      // 连续表情、格式和提及混排的段落走不同渲染分支，逐个量实际尺寸。
+      expect(emoji, findsNWidgets(4), reason: type.name);
+      for (var index = 0; index < 4; index++) {
+        expect(tester.getSize(emoji.at(index)), const Size.square(22));
+      }
       expect(find.textContaining('[ZDEmoji_Unknown]😀', findRichText: true),
           findsOneWidget);
       expect(find.textContaining('@小张', findRichText: true), findsOneWidget);
       expect(tester.takeException(), isNull);
     }
+
+    await tester.pumpWidget(DefaultAssetBundle(
+      bundle: _EmojiAssetBundle(),
+      child: MaterialApp(
+        home: Scaffold(
+          body: Column(children: [
+            TextMessageWidget(
+              message: MessageInfo(
+                messageType: MessageType.face,
+                messagePayload: FaceMessagePayload(faceData: '[ZDEmoji_Like]'),
+              ),
+              isSelf: false,
+              maxWidth: 144,
+              config: const ChatMessageListConfig(),
+            ),
+            const RichContentBody(
+              content: RichContentMessage([RichTextBlock('公告[ZDEmoji_Like]')]),
+              textStyle: TextStyle(fontSize: 14),
+              maxMediaWidth: 144,
+              semanticsPrefix: 'test.announcement',
+            ),
+          ]),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(emoji, findsNWidgets(2));
+    expect(tester.getSize(emoji.first), const Size.square(22));
+    expect(tester.getSize(emoji.last), const Size.square(14));
+    expect(tester.takeException(), isNull);
   });
 
   for (final rich in [false, true]) {

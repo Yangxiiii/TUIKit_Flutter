@@ -1,10 +1,14 @@
 import 'dart:async';
 
 import 'package:app_ui/app_ui.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/common/utils/chat_http_links.dart';
+import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
+import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/message_text_selection.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/text_message_widget.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text/src/extended/rendering/paragraph.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text/src/extended/widgets/rich_text.dart';
@@ -172,7 +176,7 @@ void main() {
     expect(opened, [Uri.parse(url)]);
     opened.clear();
     expect(tester.getTopLeft(find.text('网站标题')).dy,
-        greaterThan(tester.getBottomLeft(paragraph).dy));
+        greaterThan(tester.getBottomLeft(compactLink).dy));
     await tester.ensureVisible(find.text('网页简介'));
     await tester.pumpAndSettle();
     expect(find.byIcon(AppIcons.more), findsNothing);
@@ -229,20 +233,26 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('同一气泡只截断解析成功的链接，失败链接仍完整显示', (tester) async {
+  testWidgets('普通文本末条链接失败后保留全部原链接', (tester) async {
     final path = List.filled(6, 'long-segment').join('/');
-    final successUrl = 'https://success.example.com/$path';
+    final earlierUrl = 'https://earlier.example.com/$path';
     final failedUrl = 'https://failed.example.com/$path?title=甲，乙&ref=1#tail';
     final opened = <Uri>[];
+    final requested = <Uri>[];
     await tester.pumpWidget(_bubble(
-      '说明\n$successUrl\n$failedUrl\n备注',
-      load: (uri) async => uri.host == 'success.example.com'
-          ? const ChatLinkPreview(host: 'success.example.com', title: '标题')
-          : null,
+      '说明\n$earlierUrl\n$failedUrl\n备注',
+      load: (uri) async {
+        requested.add(uri);
+        return null;
+      },
       open: (_, uri) => opened.add(uri),
     ));
     await tester.pumpAndSettle();
-    expect(tester.widget<Text>(find.text(successUrl).first).maxLines, 2);
+    expect(requested, [Uri.parse(failedUrl)]);
+    expect(find.byIcon(AppIcons.link), findsNothing);
+    await tester.drag(
+        find.byType(SingleChildScrollView), const Offset(0, -450));
+    await tester.pumpAndSettle();
     final paragraph = tester.renderObject<ExtendedRenderParagraph>(
       find.descendant(
           of: find.byType(ExtendedText),
@@ -267,6 +277,85 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('普通文本三个蒲公英网址只在安卓链接下生成卡片', (tester) async {
+    const ios = 'https://www.pgyer.com/zhongdeoa-ios';
+    const harmony = 'https://www.pgyer.com/zhongdeoa-harmonyos-y';
+    const android = 'https://www.pgyer.com/zhongdeoa-android';
+    const source = '已更新最新包\n\n$ios\n\n$harmony\n\n$android\n补充说明';
+    final requested = <Uri>[];
+    final opened = <Uri>[];
+    String? copied;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = (call.arguments as Map)['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(() =>
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+
+    await tester.pumpWidget(_bubble(
+      source,
+      load: (uri) async {
+        requested.add(uri);
+        return const ChatLinkPreview(
+          host: 'www.pgyer.com',
+          title: '安卓下载页',
+          description: '预览说明',
+        );
+      },
+      open: (_, uri) => opened.add(uri),
+      onTextSelectionMenu: (readCopy, _, __) async {
+        await readCopy()?.call();
+      },
+    ));
+    await tester.pumpAndSettle();
+    expect(requested, [Uri.parse(android)]);
+    expect(find.text('安卓下载页'), findsOneWidget);
+    final cardTop = tester.getTopLeft(find.text('安卓下载页')).dy;
+    expect(cardTop, greaterThan(tester.getBottomLeft(find.text(android)).dy));
+
+    final paragraph = tester.renderObject<ExtendedRenderParagraph>(
+      find.descendant(
+        of: find.byType(ExtendedText),
+        matching: find.byType(ExtendedRichText),
+      ),
+    );
+    TapGestureRecognizer? firstLink;
+    var offset = 0;
+    var later = 0;
+    paragraph.text.visitChildren((span) {
+      if (span is TextSpan) {
+        if (span.text == ios) {
+          firstLink = span.recognizer as TapGestureRecognizer?;
+        }
+        final start = span.text?.indexOf('补充说明') ?? -1;
+        if (start >= 0) later = offset + start;
+        offset += span.text?.length ?? 0;
+      } else {
+        offset++;
+      }
+      return true;
+    });
+    final after = paragraph
+        .getBoxesForSelection(
+            TextSelection(baseOffset: later, extentOffset: later + 1))
+        .single
+        .toRect()
+        .shift(paragraph.localToGlobal(Offset.zero));
+    expect(after.top, greaterThan(tester.getBottomLeft(find.text('安卓下载页')).dy));
+    expect(firstLink, isNotNull);
+    firstLink!.onTap!();
+    await tester.tap(find.text('安卓下载页'));
+    expect(opened, [Uri.parse(ios), Uri.parse(android)]);
+
+    await tester.longPressAt(after.center);
+    await tester.pumpAndSettle();
+    expect(copied, source);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('屏外气泡不读取网站，显示后只启动一次', (tester) async {
     const url = 'https://example.com';
     final requested = <Uri>[];
@@ -288,13 +377,210 @@ void main() {
     expect(requested, [Uri.parse(url)]);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets('富文本只加载最后一次出现的链接，卡片紧跟折行链接', (tester) async {
+    const first = 'https://example.com/first';
+    const last = 'https://example.org/long-url-for-wrapping-in-the-bubble'
+        '?token=a%2Bb#tail';
+    const source = '已更新最新包\n\n$first\n\n$last\n\n$last\n后续正文';
+    final requests = <Uri>[];
+    final opened = <Uri>[];
+    await tester.pumpWidget(_richBubble(
+      const [
+        RichTextBlock(source, title: true),
+        RichFileBlock('https://example.com/report.pdf', '后续附件.pdf', 1024,
+            'application/pdf'),
+      ],
+      load: (uri) async {
+        requests.add(uri);
+        return const ChatLinkPreview(host: 'example.org', title: '最后链接卡片');
+      },
+      open: (_, uri) => opened.add(uri),
+    ));
+    await tester.pumpAndSettle();
+    expect(requests, [Uri.parse(last)]);
+    expect(find.text('最后链接卡片'), findsOneWidget);
+
+    final body = _richParagraph(tester, '后续正文');
+    final text = body.text.toPlainText();
+    expect(text.indexOf(last), isNot(text.lastIndexOf(last)));
+    final linkEnd = text.lastIndexOf(last) + last.length;
+    final cardTop = tester.getTopLeft(find.text('最后链接卡片')).dy;
+    expect(_glyph(body, linkEnd - 1).bottom, lessThan(cardTop));
+    expect(_glyph(body, text.indexOf('后续正文')).top, greaterThan(cardTop));
+    expect(tester.getTopLeft(find.text('后续附件.pdf')).dy, greaterThan(cardTop));
+    await tester.ensureVisible(find.text('最后链接卡片'));
+    await tester.tap(find.text('最后链接卡片'));
+    expect(opened, [Uri.parse(last)]);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('富文本末条链接失败时保留正文和之前的链接', (tester) async {
+    const source =
+        '[第一个地址](https://example.com)\n[最后地址](https://example.org/?q=1#tail)\n'
+        '`https://example.net/code`';
+    final result = Completer<ChatLinkPreview?>();
+    final requests = <Uri>[];
+    await tester.pumpWidget(_richBubble(
+      const [RichTextBlock(source)],
+      load: (uri) {
+        requests.add(uri);
+        return result.future;
+      },
+    ));
+    await tester.pump();
+    expect(requests, [Uri.parse('https://example.org/?q=1#tail')]);
+    final before = _richParagraph(tester, '最后地址').text.toPlainText();
+    result.complete();
+    await tester.pumpAndSettle();
+    expect(_richParagraph(tester, '最后地址').text.toPlainText(), before);
+    expect(before, contains('第一个地址\n最后地址'));
+    expect(find.byIcon(AppIcons.link), findsNothing);
+    expect(requests, hasLength(1));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('旧富文本跨正文块只预览最后一个蒲公英地址', (tester) async {
+    const last = 'https://www.pgyer.com/zhongdeoa-android';
+    final requests = <Uri>[];
+    final opened = <Uri>[];
+    await tester.pumpWidget(_richBubble(
+      const [
+        RichTextBlock(
+          '已更新最新包\n\nhttps://www.pgyer.com/zhongdeoa-ios\n'
+          'https://www.pgyer.com/zhongdeoa-harmonyos-y',
+          title: true,
+        ),
+        RichTextBlock('[安卓包]($last)'),
+      ],
+      load: (uri) async {
+        requests.add(uri);
+        return const ChatLinkPreview(host: 'www.pgyer.com', title: '安卓下载页');
+      },
+      open: (_, uri) => opened.add(uri),
+    ));
+    await tester.pumpAndSettle();
+    expect(requests, [Uri.parse(last)]);
+    expect(find.text('安卓下载页'), findsOneWidget);
+    await tester.tap(find.text('安卓下载页'));
+    expect(opened, [Uri.parse(last)]);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('富文本回复详情和发送失败的气泡只展示原链接', (tester) async {
+    final requests = <Uri>[];
+    for (final (status, replyDetail) in [
+      (MessageStatus.sendSuccess, true),
+      (MessageStatus.sendFail, false),
+    ]) {
+      await tester.pumpWidget(_richBubble(
+        const [RichTextBlock('[说明](https://example.org)')],
+        load: (uri) async {
+          requests.add(uri);
+          return null;
+        },
+        status: status,
+        replyDetail: replyDetail,
+      ));
+      await tester.pumpAndSettle();
+      expect(_richParagraph(tester, '说明'), isNotNull);
+      expect(requests, isEmpty);
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('富文本预览卡片不会写进长按复制的正文', (tester) async {
+    const source = '正文 https://example.org/path\n后续正文';
+    String? copied;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = (call.arguments as Map)['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(() =>
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+
+    await tester.pumpWidget(_richBubble(
+      const [RichTextBlock(source)],
+      load: (_) async =>
+          const ChatLinkPreview(host: 'example.org', title: '网页标题'),
+      onTextSelectionMenu: (readCopy, _, __) async {
+        await readCopy()?.call();
+      },
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('网页标题'), findsOneWidget);
+    await tester.longPressAt(_glyph(_richParagraph(tester, '后续正文'), 0).center);
+    await tester.pumpAndSettle();
+    expect(copied, source);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 }
+
+/// 从同一个富文本段落取得字形位置，验证卡片确实位于链接与后续文字之间。
+RenderParagraph _richParagraph(WidgetTester tester, String text) =>
+    tester.renderObject<RenderParagraph>(find.byWidgetPredicate((widget) =>
+        widget is RichText && widget.text.toPlainText().contains(text)));
+
+/// 使用屏幕坐标对照字形和预览卡片的实际垂直位置。
+Rect _glyph(RenderParagraph paragraph, int index) {
+  final local = paragraph
+      .getBoxesForSelection(
+          TextSelection(baseOffset: index, extentOffset: index + 1))
+      .single
+      .toRect();
+  return local.shift(paragraph.localToGlobal(Offset.zero));
+}
+
+/// 模拟在线会话的消息列表，长按时允许选择图文正文。
+final class _RichLinkMessageStore extends Fake implements MessageListStore {}
+
+/// 使用真实富文本气泡验证宿主预览回调、消息块顺序和选区协作。
+Widget _richBubble(
+  List<RichContentBlock> blocks, {
+  required Future<ChatLinkPreview?> Function(Uri) load,
+  void Function(BuildContext, Uri)? open,
+  MessageSelectionMenu? onTextSelectionMenu,
+  MessageStatus status = MessageStatus.sendSuccess,
+  bool replyDetail = false,
+}) =>
+    MaterialApp(
+      home: Scaffold(
+        body: SingleChildScrollView(
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: CustomMessageWidget(
+              message: MessageInfo(
+                msgID: 'rich-link-preview-test',
+                messageType: MessageType.custom,
+                messagePayload: CustomMessagePayload(
+                    customData: RichContentMessage(blocks).toCustomData()),
+                status: status,
+              ),
+              isSelf: true,
+              maxWidth: 360,
+              messageListStore: _RichLinkMessageStore(),
+              onTextSelectionMenu: onTextSelectionMenu,
+              replyDetail: replyDetail ? (receipt: null) : null,
+              config: ChatMessageListConfig(
+                loadLinkPreview: load,
+                onOpenTextLink: open ?? (_, __) {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
 
 Widget _bubble(
   String text, {
   required Future<ChatLinkPreview?> Function(Uri) load,
   void Function(BuildContext, Uri)? open,
   bool offstage = false,
+  MessageSelectionMenu? onTextSelectionMenu,
 }) =>
     MaterialApp(
       theme: AppThemeFactory.create(
@@ -316,6 +602,7 @@ Widget _bubble(
                 ),
                 isSelf: false,
                 maxWidth: 240,
+                onTextSelectionMenu: onTextSelectionMenu,
                 config: ChatMessageListConfig(
                   isShowTimeInBubble: false,
                   loadLinkPreview: load,

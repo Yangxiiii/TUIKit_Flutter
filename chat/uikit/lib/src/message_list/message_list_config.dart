@@ -244,6 +244,14 @@ abstract class MessageListConfigProtocol {
   bool get isSupportQuote;
 }
 
+/// 识别并构建宿主卡片，将可选回应区放进卡片边框内部。
+typedef ChatMessageCardBuilder = Widget? Function(
+  BuildContext context,
+  MessageInfo message,
+  double maxWidth,
+  Widget? reactionFooter,
+);
+
 /// 提供消息列表默认外观，并保留宿主显式传入的单项覆盖。
 class ChatMessageListConfig implements MessageListConfigProtocol {
   /// 只读会话仍使用正常媒体加载和历史分页。
@@ -261,6 +269,9 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   @override
   final Widget? Function(BuildContext, MessageInfo, double)?
       customContentBuilder;
+
+  /// 构建可承载内嵌回应的业务卡片，未识别时返回空值以继续渲染原正文。
+  final ChatMessageCardBuilder? customCardBuilder;
 
   /// 由宿主匹配适用独立消息行的卡片正文。
   @override
@@ -573,6 +584,7 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
     this.mergedImagePreviewToolbar,
     this.messageContentWrapper,
     this.customContentBuilder,
+    this.customCardBuilder,
     this.useStandaloneCardLayout,
     this.messageMenuPolicy,
     this.senderNameWrapper,

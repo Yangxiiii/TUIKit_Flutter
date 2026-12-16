@@ -44,14 +44,17 @@ RichContentPreviewLabels richContentPreviewLabels(BuildContext context) {
   );
 }
 
-/// 将有效富文本转为单行样式摘要，发送者由外层按场景决定是否展示。
+/// 将有效富文本转为单行摘要，发送者由外层按场景决定是否展示。
+/// 会话行用 [plainText] 去掉 Markdown 排版，保留链接文字及媒体占位。
 TextSpan? richContentConversationPreview(
   BuildContext context,
   MessageInfo? message,
   TextStyle style, {
   RichContentConversationPreviewCache? cache,
+  bool plainText = false,
 }) =>
-    _richContentPreview(message, style, context: context, cache: cache);
+    _richContentPreview(message, style,
+        context: context, cache: cache, plainText: plainText);
 
 /// 合并卡片只保存文字，沿用会话摘要的完整内容及顺序。
 String? richContentConversationSummary(
@@ -68,6 +71,7 @@ TextSpan? _richContentPreview(
   BuildContext? context,
   RichContentPreviewLabels? labels,
   RichContentConversationPreviewCache? cache,
+  bool plainText = false,
 }) {
   final payload = message?.messagePayload;
   final source = message?.status != MessageStatus.revoked &&
@@ -96,7 +100,7 @@ TextSpan? _richContentPreview(
                 .indexed) ...[
               if (index > 0) const TextSpan(text: ' '),
               richContentMarkdownSpan(node, style,
-                  compactImageLabel: mediaLabels.image),
+                  compactImageLabel: mediaLabels.image, plainText: plainText),
             ],
           ]),
         RichImageBlock() => TextSpan(text: mediaLabels.image),

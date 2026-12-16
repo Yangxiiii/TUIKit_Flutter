@@ -16,6 +16,7 @@ void main() {
       messagePayload: TextMessagePayload(text: '普通摘要'),
     );
     final rich = MessageInfo(
+      from: MessageSenderInfo(userID: 'sender'),
       messageType: MessageType.custom,
       messagePayload: CustomMessagePayload(
         customData: const RichContentMessage([RichTextBlock('**富文本摘要**')])
@@ -24,7 +25,7 @@ void main() {
     );
     for (final (message, draft, mentions, label) in [
       (plain, null, false, '普通摘要'),
-      (plain, '草稿摘要', false, '草稿摘要'),
+      (rich, '草稿摘要', false, '草稿摘要'),
       (rich, null, true, '富文本摘要'),
     ]) {
       await tester.pumpWidget(MaterialApp(
@@ -47,6 +48,7 @@ void main() {
               ],
             ),
             contentBuilder: (_, subtitle) => subtitle,
+            groupSenderNameBuilder: (context, message) => '群昵称',
             config: const ChatConversationActionConfig(),
           ),
         ),
@@ -60,8 +62,12 @@ void main() {
       if (mentions) {
         final locale =
             AppLocalization.of(tester.element(find.byType(ConversationItem)));
-        expect(subtitle.text.toPlainText(),
-            contains(locale.conversationListAtMe));
+        expect(
+            subtitle.text.toPlainText(), contains(locale.conversationListAtMe));
+        expect(subtitle.text.toPlainText(), contains('群昵称：富文本摘要'));
+      }
+      if (draft != null) {
+        expect(subtitle.text.toPlainText(), isNot(contains('富文本摘要')));
       }
       final sizes = _textSpans(subtitle.text)
           .where((span) => span.text?.trim().isNotEmpty == true)
@@ -213,10 +219,11 @@ void main() {
     expect(read(Colors.black), isNull);
   });
 
-  testWidgets('会话行保留富文本格式及全部块顺序，媒体显示占位且点击进入会话', (tester) async {
+  testWidgets('会话行只显示富文本可见文字，媒体显示占位且点击进入会话', (tester) async {
     const content = RichContentMessage([
       RichTextBlock(
-          '**粗体** *斜体* ~下划线~ ~~删除~~ [链接](https://example.com) **~组合~**'),
+          '**粗体** *斜体* ~下划线~ ~~删除~~ [链接](https://example.com) **~组合~** '
+          'https://example.com/a?q=1\n\n> 引用\n\n- 第一项\n- 第二项'),
       RichImageBlock('https://example.com/image.png', 640, 360),
       RichTextBlock('**后续**'),
       RichFileBlock(
@@ -244,24 +251,17 @@ void main() {
       )),
     ));
     final preview = tester.widget<RichText>(find.byType(RichText));
-    expect(preview.text.toPlainText(), '粗体 斜体 下划线 删除 链接 组合 [图片] 后续 [文件] [视频]');
+    expect(
+        preview.text.toPlainText(),
+        '粗体 斜体 下划线 删除 链接 组合 https://example.com/a?q=1 引用 第一项 第二项 '
+        '[图片] 后续 [文件] [视频]');
     expect(preview.maxLines, 1);
     expect(preview.overflow, TextOverflow.ellipsis);
-    final spans = _textSpans(preview.text).toList();
-    TextStyle styleOf(String text) =>
-        spans.singleWhere((span) => span.text == text).style!;
-    expect(styleOf('粗体').fontWeight, FontWeight.bold);
-    expect(styleOf('斜体').fontStyle, FontStyle.italic);
-    expect(
-        styleOf('下划线').decoration!.contains(TextDecoration.underline), isTrue);
-    expect(
-        styleOf('删除').decoration!.contains(TextDecoration.lineThrough), isTrue);
-    expect(
-        styleOf('链接').decoration!.contains(TextDecoration.underline), isTrue);
-    expect(styleOf('组合').fontWeight, FontWeight.bold);
-    expect(
-        styleOf('组合').decoration!.contains(TextDecoration.underline), isTrue);
-    expect(spans.every((span) => span.recognizer == null), isTrue);
+    final span = _textSpans(preview.text).single;
+    expect(span.style?.fontWeight, FontScheme.caption2Regular.fontWeight);
+    expect(span.style?.fontStyle, isNot(FontStyle.italic));
+    expect(span.style?.decoration ?? TextDecoration.none, TextDecoration.none);
+    expect(span.recognizer, isNull);
     await tester.tap(find.byType(RichText));
     expect(openCount, 1);
     expect(tester.takeException(), isNull);

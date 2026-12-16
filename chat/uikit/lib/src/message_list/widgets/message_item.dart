@@ -1065,10 +1065,19 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
       );
     }
     if (message.reactionList.isEmpty) return buildBubble(null);
+
+    // 原生回退也随文件卡使用统一的接收侧回应底色。
+    final payload = message.messagePayload;
+    final isFile = message.messageType == MessageType.file ||
+        (payload is CustomMessagePayload &&
+            BigFileMessage.tryParse(payload.customData) != null);
     return buildBubble(MessageReactionBar(
       messageId: message.msgID,
       reactionList: message.reactionList,
       isSelf: isSelf,
+      backgroundColor: isFile
+          ? context.appColors.chatMessageReactionBackground(isSelf: false)
+          : null,
       onClick: () => _showReactionDetailSheet(context),
     ));
   }

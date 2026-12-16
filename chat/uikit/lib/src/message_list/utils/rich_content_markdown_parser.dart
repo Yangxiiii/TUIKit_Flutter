@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:markdown/markdown.dart' as md;
 
+import '../../common/utils/chat_http_links.dart';
 import 'rich_content_markdown_format.dart';
 
 /// 三处展示共用编辑器格式规则；Markdown 扩展只补充分块、代码、链接等排版。
@@ -11,7 +12,11 @@ final richContentMarkdownExtensionSet = md.ExtensionSet([
 ], [
   _RichContentEditorFormatSyntax(),
   _RichContentUnderlineSyntax(),
-  ...md.ExtensionSet.gitHubFlavored.inlineSyntaxes,
+  for (final syntax in md.ExtensionSet.gitHubFlavored.inlineSyntaxes)
+    if (syntax is md.AutolinkExtensionSyntax)
+      _RichContentEncodedAutolinkSyntax()
+    else
+      syntax,
 ]);
 
 /// 按聊天气泡的 Markdown 语法提取可见文字；摘要默认省略两端空白。
@@ -24,10 +29,36 @@ String richContentMarkdownPlainText(String source,
   return preserveEdgeWhitespace ? text : text.trim();
 }
 
+/// 富文本裸链接延用 Markdown 的起点判断，预编码地址复用聊天网址的规范化。
+class _RichContentEncodedAutolinkSyntax extends md.AutolinkExtensionSyntax {
+  /// 已转义的参数必须原样传给网页请求和点击，避免把百分号再次编码。
+  static final _percentEscape = RegExp(r'%[a-fA-F0-9]{2}');
+
+  @override
+  bool onMatch(md.InlineParser parser, Match match) {
+    final candidate = match[0]!;
+    // 只有带百分号编码的 HTTP(S) 裸链接需要绕开 Markdown 的整串编码。
+    if (parser.encodeHtml || !_percentEscape.hasMatch(candidate)) {
+      return super.onMatch(parser, match);
+    }
+    final link = chatHttpLinks(candidate).firstOrNull;
+    if (link == null || link.start != 0) return super.onMatch(parser, match);
+    parser
+      ..addNode(md.Element.text('a', link.text)
+        ..attributes['href'] = link.uri.toString())
+      ..consume(link.text.length);
+    return true;
+  }
+}
+
 /// 使用与聊天气泡一致的语法解析节点，供摘要保留文字及行内样式。
-List<md.Node> parseRichContentMarkdown(String source) {
+List<md.Node> parseRichContentMarkdown(
+  String source, {
+  List<md.BlockSyntax> blockSyntaxes = const [],
+}) {
   // 与 MarkdownBody 共用扩展和下划线语法；保留转义字符及代码中的字面标记。
   final document = md.Document(
+    blockSyntaxes: blockSyntaxes,
     extensionSet: richContentMarkdownExtensionSet,
     encodeHtml: false,
   );

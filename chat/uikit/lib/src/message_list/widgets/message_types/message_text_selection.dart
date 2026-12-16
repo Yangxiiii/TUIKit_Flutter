@@ -275,13 +275,16 @@ class _MessageTextSelectionState extends State<MessageTextSelection>
         : () => copySelectedMessageText(context, text);
   }
 
-  /// 选中正文的全部可复制字形，跳过末尾的状态标签。
+  /// 选中正文的全部可复制字形，尾部展示标签和卡片不计入选区终点。
   void _selectAll() {
     var offset = 0;
     var end = 0;
     _paragraph.text.visitChildren((span) {
       offset += span is TextSpan ? (span.text?.length ?? 0) : 1;
-      if (span is! ChatDisplayOnlySpan) end = offset;
+      if (span is! ChatDisplayOnlySpan &&
+          (span is! ExtendedWidgetSpan || span.actualText.isNotEmpty)) {
+        end = offset;
+      }
       return true;
     });
     _select(0, end);

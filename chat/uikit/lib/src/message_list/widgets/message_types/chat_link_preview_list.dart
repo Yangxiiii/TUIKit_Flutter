@@ -7,11 +7,10 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 
-import '../../../common/utils/chat_http_links.dart';
 import '../../../third_party/visibility_detector/visibility_detector.dart';
 import '../../chat_link_preview.dart';
 
-/// 在消息原文下方逐个显示已完成的预览，加载或失败时不占气泡高度。
+/// 在消息进入视窗时加载预览，将已完成的卡片交给正文布局。
 final class ChatLinkPreviewList extends StatefulWidget {
   const ChatLinkPreviewList({
     super.key,
@@ -26,7 +25,7 @@ final class ChatLinkPreviewList extends StatefulWidget {
   final String messageId;
 
   /// 按原文顺序排列，重复网址只展示一次。
-  final List<ChatHttpLink> links;
+  final List<({String text, Uri uri})> links;
 
   /// 宿主在聊天窗口内合并请求和管理结果。
   final Future<ChatLinkPreview?> Function(Uri) load;
@@ -34,8 +33,8 @@ final class ChatLinkPreviewList extends StatefulWidget {
   /// 传回原网址，而非网络解析后的重定向地址。
   final ValueChanged<Uri> open;
 
-  /// 正文先渲染，只有当前链接的预览成功后才限制它的显示行数。
-  final Widget Function(bool Function(Uri) hasPreview) bodyBuilder;
+  /// 先绘制正文，解析成功后由气泡决定卡片位置及链接排版。
+  final Widget Function(Widget? cards) bodyBuilder;
 
   @override
   State<ChatLinkPreviewList> createState() => _ChatLinkPreviewListState();
@@ -116,22 +115,18 @@ final class _ChatLinkPreviewListState extends State<ChatLinkPreviewList> {
         _visible = info.visibleFraction > 0;
         _observePreviews();
       },
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          widget.bodyBuilder(_previews.containsKey),
-          if (cards.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 10),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                spacing: 8,
-                children: cards,
+      child: widget.bodyBuilder(
+        cards.isEmpty
+            ? null
+            : Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: 8,
+                  children: cards,
+                ),
               ),
-            ),
-        ],
       ),
     );
   }

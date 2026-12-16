@@ -8,6 +8,7 @@ import 'package:app_ui/app_ui.dart';
 import '../utils/conversation_notice.dart';
 import '../utils/group_announcement_message.dart';
 import '../utils/oa_announcement_message.dart';
+import '../utils/rich_content_message.dart';
 import 'message_types/group_announcement_message_card.dart';
 import 'message_types/oa_announcement_message_card.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
@@ -86,10 +87,16 @@ class DefaultMessageMenuCallbacks implements MessageMenuCallbacks {
       unawaited(copyLocally(context, conversationID, message));
 
   /// 复制来自当前气泡的正文和附件快照，离线也可使用系统剪贴板。
+  /// 媒体预览通过 [selectedBlock] 只复制当前已定位的附件。
   static Future<void> copyLocally(
-      BuildContext context, String conversationID, MessageInfo message) async {
+    BuildContext context,
+    String conversationID,
+    MessageInfo message, {
+    RichContentBlock? selectedBlock,
+  }) async {
     if (message.status == MessageStatus.violation) return;
-    final copied = CopiedChatMessage.fromMessage(message);
+    final copied =
+        CopiedChatMessage.fromMessage(message, selectedBlock: selectedBlock);
     if (copied == null) return;
     try {
       await MessageClipboard.copy(copied, conversationID);
@@ -466,14 +473,38 @@ class _MessageBubbleState extends State<MessageBubble> {
 
     final announcement = _groupAnnouncement;
     final notification = _oaAnnouncement;
+    // 用同一个已校验的操作人决定姓名点击和离线放行，避免过期窗口打开其他会话的名片。
+    final directStickyOperatorId = type == MessageType.custom &&
+            widget.message.conversationType == ConversationType.c2c &&
+            widget.config.onStickyNoticePersonTap != null &&
+            !widget.isInMergedDetailView
+        ? StickyMessageEvent.fromMessage(widget.message)
+            ?.operatorIdForDirectChat(
+              widget.conversationID,
+              AppUserAvatarScope.maybeOf(context)?.accountId,
+            )
+        : null;
     Widget messageWidget;
     // 仅未自行绘制回应的正文需要外层气泡承载。
     var bodyContainsReactions = false;
+    // 卡片拥有独立边框，引用摘要出现时也由卡片承载回应。
+    var cardContainsReactions = false;
 
-    final customContent = widget.message.messageType == MessageType.custom
-        ? widget.config.customContentBuilder
-            ?.call(context, widget.message, widget.maxWidth)
-        : null;
+    final cardReactionFooter = switch (widget.reactionBar) {
+      final Widget bar => ChatCardReactionFooter(reactionBar: bar),
+      _ => null,
+    };
+    final customCard = switch (widget.config) {
+      final ChatMessageListConfig config when type == MessageType.custom =>
+        config.customCardBuilder?.call(
+            context, widget.message, widget.maxWidth, cardReactionFooter),
+      _ => null,
+    };
+    final customContent = customCard ??
+        (type == MessageType.custom
+            ? widget.config.customContentBuilder
+                ?.call(context, widget.message, widget.maxWidth)
+            : null);
     switch (widget.message.messageType) {
       case MessageType.text:
       case MessageType.face:
@@ -586,6 +617,7 @@ class _MessageBubbleState extends State<MessageBubble> {
       case MessageType.custom:
         if (customContent != null) {
           // 宿主只替换正文，原气泡继续处理长按菜单。
+          cardContainsReactions = customCard != null;
           messageWidget = GestureDetector(
             key: _messageKey,
             onLongPress: _longPressCallback,
@@ -617,10 +649,12 @@ class _MessageBubbleState extends State<MessageBubble> {
         if (announcement != null) {
           // 群归属已校验，点击只传公告引用，详情正文交给宿主读取。
           final onOpen = widget.config.onGroupAnnouncementTap;
+          cardContainsReactions = true;
           messageWidget = GroupAnnouncementMessageCard(
             key: _quoteInfo != null ? null : _messageKey,
             summary: announcement.summary,
             maxWidth: widget.maxWidth,
+            reactionFooter: cardReactionFooter,
             onOpen: onOpen == null ? null : () => onOpen(context, announcement),
             onLongPress: _longPressCallback,
           );
@@ -658,6 +692,7 @@ class _MessageBubbleState extends State<MessageBubble> {
             messageListStore: widget.messageListStore,
             replyDetail: widget.replyDetail,
             fileReactionBar: isFile ? bodyReactionBar : null,
+            directStickyOperatorId: directStickyOperatorId,
             conversationMedia:
                 !widget.isInMergedDetailView && widget.conversationID.isNotEmpty
                     ? (
@@ -707,7 +742,7 @@ class _MessageBubbleState extends State<MessageBubble> {
         richTextMenu == null &&
         const {MessageType.file, MessageType.audio, MessageType.custom}
             .contains(widget.message.messageType) &&
-        !_canOpenOfflineNoticeProfile()) {
+        !_canOpenOfflineNoticeProfile(directStickyOperatorId)) {
       messageWidget = IgnorePointer(child: messageWidget);
       // 离线文件仍禁止点击打开，仅在卡片外层响应长按并展示灰态复制。
       final onLongPress = isFile ? _longPressCallback : null;
@@ -757,7 +792,7 @@ class _MessageBubbleState extends State<MessageBubble> {
         children: [
           quotePreview,
           messageWidget,
-          if (reactionBar != null) reactionBar,
+          if (reactionBar != null && !cardContainsReactions) reactionBar,
         ],
       );
       final bubbleContainer = Container(
@@ -776,7 +811,9 @@ class _MessageBubbleState extends State<MessageBubble> {
         onLongPress: _longPressCallback,
         child: bubbleContainer,
       );
-    } else if (reactionBar != null && !bodyContainsReactions) {
+    } else if (reactionBar != null &&
+        !bodyContainsReactions &&
+        !cardContainsReactions) {
       // 媒体的缩略图与表情胶囊共享同一个气泡，缩略图边缘保留设计内距。
       final content =
           isMedia && type != MessageType.file && type != MessageType.custom
@@ -825,11 +862,12 @@ class _MessageBubbleState extends State<MessageBubble> {
       : _handleLongPress;
 
   /// 只为已接入名片入口的系统提示恢复离线点击，其他自定义正文仍需 SDK。
-  bool _canOpenOfflineNoticeProfile() {
+  bool _canOpenOfflineNoticeProfile(String? directStickyOperatorId) {
+    if (directStickyOperatorId != null) return true;
     final config = widget.config;
     final notice = ConversationNotice.fromMessage(widget.message);
     if (notice == null) {
-      // 旧群置顶由 SDK 发送人确认身份，旧单聊载荷只保留姓名快照。
+      // 群置顶仍由 SDK 发送人确认身份。
       return config.onStickyNoticePersonTap != null &&
           widget.message.conversationType == ConversationType.group &&
           StickyMessageEvent.fromMessage(widget.message)?.isControl == false;

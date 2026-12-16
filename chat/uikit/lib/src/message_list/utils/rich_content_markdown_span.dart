@@ -21,15 +21,21 @@ TextStyle richContentMarkdownStyle(TextStyle base, Iterable<String> markers) {
 }
 
 /// 正文与摘要共用的行内样式转换；传入摘要图片标签时压缩块布局和表情。
+/// 会话列表启用 [plainText] 时只保留正文字符和媒体占位，沿用摘要的基础样式。
 /// 链接识别器由聊天组件创建并释放，列表不传入以保留整行点击行为。
 /// 气泡传入链接色时只着色，外层显式格式继续继承。
+/// [emojiExtent] 指定气泡的行内表情边长，缺省时跟随所在文字字号。
+/// 气泡可在指定链接的样式树之后附加预览卡片。
 TextSpan richContentMarkdownSpan(
   md.Node node,
   TextStyle style, {
   String? compactImageLabel,
+  bool plainText = false,
   Color? linkColor,
+  double? emojiExtent,
   GestureRecognizer? Function(String? href)? linkRecognizer,
   GestureRecognizer? inheritedRecognizer,
+  TextSpan Function(md.Element node, TextSpan span)? buildLinkSpan,
   TextSpan? Function(
           String text, TextStyle style, GestureRecognizer? inherited)?
       mentionSpan,
@@ -48,7 +54,8 @@ TextSpan richContentMarkdownSpan(
         text: hasEmoji ? null : text,
         // 富文本正文与普通气泡共享表情资源，格式和链接仍由父级样式继承。
         children: hasEmoji
-            ? EmojiManager.buildInlineSpans(text, size: style.fontSize ?? 16)
+            ? EmojiManager.buildInlineSpans(text,
+                size: emojiExtent ?? style.fontSize ?? 16)
             : null,
         style: style,
         recognizer: inheritedRecognizer);
@@ -60,22 +67,24 @@ TextSpan richContentMarkdownSpan(
   if (node.tag == 'br') return TextSpan(text: compact ? ' ' : '\n');
 
   // 递归叠加样式，装饰必须合并，不能用父节点的纯文字替换已经解析的子节点。
-  final nodeStyle = switch (node.tag) {
-    'strong' ||
-    'h1' ||
-    'h2' ||
-    'h3' ||
-    'h4' ||
-    'h5' ||
-    'h6' =>
-      richContentMarkdownStyle(style, const ['**']),
-    'em' => richContentMarkdownStyle(style, const ['*']),
-    'a' when linkColor != null => style.copyWith(color: linkColor),
-    'a' || 'u' => richContentMarkdownStyle(style, const ['~']),
-    'del' => richContentMarkdownStyle(style, const ['~~']),
-    'code' => style.copyWith(fontFamily: 'monospace'),
-    _ => style,
-  };
+  final nodeStyle = plainText
+      ? style
+      : switch (node.tag) {
+          'strong' ||
+          'h1' ||
+          'h2' ||
+          'h3' ||
+          'h4' ||
+          'h5' ||
+          'h6' =>
+            richContentMarkdownStyle(style, const ['**']),
+          'em' => richContentMarkdownStyle(style, const ['*']),
+          'a' when linkColor != null => style.copyWith(color: linkColor),
+          'a' || 'u' => richContentMarkdownStyle(style, const ['~']),
+          'del' => richContentMarkdownStyle(style, const ['~~']),
+          'code' => style.copyWith(fontFamily: 'monospace'),
+          _ => style,
+        };
   final recognizer = node.tag == 'a'
       ? linkRecognizer?.call(node.attributes['href'])
       : inheritedRecognizer;
@@ -95,19 +104,25 @@ TextSpan richContentMarkdownSpan(
     _ => '',
   };
 
-  // 列表保留条目顺序及引用标识；聊天窗口的块级排版仍由 MarkdownBody 处理。
-  return TextSpan(style: nodeStyle, children: [
-    if (compact && node.tag == 'blockquote') const TextSpan(text: '▎ '),
+  // 块之间保留可读的分隔；默认摘要还展示列表和引用标识。
+  final showBlockMarkers = compact && !plainText;
+  final span = TextSpan(style: nodeStyle, children: [
+    if (showBlockMarkers && node.tag == 'blockquote')
+      const TextSpan(text: '▎ '),
     for (final (index, child) in children.indexed) ...[
       if (index > 0 && separator.isNotEmpty) TextSpan(text: separator),
-      if (compact && isList)
+      if (showBlockMarkers && isList)
         TextSpan(text: node.tag == 'ul' ? '• ' : '${start + index}. '),
       richContentMarkdownSpan(child, nodeStyle,
           compactImageLabel: compactImageLabel,
+          plainText: plainText,
           linkColor: linkColor,
+          emojiExtent: emojiExtent,
           linkRecognizer: linkRecognizer,
           inheritedRecognizer: recognizer,
+          buildLinkSpan: buildLinkSpan,
           mentionSpan: mentionSpan),
     ],
   ]);
+  return node.tag == 'a' ? buildLinkSpan?.call(node, span) ?? span : span;
 }
