@@ -1,8 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="tuicallkit_incoming_call_channel">来电</string>
-    <string name="tuicallkit_incoming_audio">语音来电</string>
-    <string name="tuicallkit_incoming_video">视频来电</string>
-    <string name="tuicallkit_incoming_decline">拒接</string>
+    <string name="tuicallkit_incoming_audio">邀请你语音通话...</string>
+    <string name="tuicallkit_incoming_video">邀请你视频通话...</string>
+    <string name="tuicallkit_invited_multi_audio">邀请你加入多人语音通话…</string>
+    <string name="tuicallkit_invited_multi_video">邀请你加入多人视频通话…</string>
+    <string name="tuicallkit_invited_group_audio">邀请你加入群语音通话…</string>
+    <string name="tuicallkit_invited_group_video">邀请你加入群视频通话…</string>
+    <string name="tuicallkit_locked_voice">语音通话</string>
+    <string name="tuicallkit_locked_video">视频通话</string>
+    <string name="tuicallkit_locked_group_voice">群语音通话</string>
+    <string name="tuicallkit_locked_group_video">群视频通话</string>
+    <string name="tuicallkit_locked_multi_voice">多人语音通话</string>
+    <string name="tuicallkit_locked_multi_video">多人视频通话</string>
+    <string name="tuicallkit_locked_mic_on">麦克风已开启</string>
+    <string name="tuicallkit_locked_mic_off">麦克风已关闭</string>
+    <string name="tuicallkit_locked_speaker_on">扬声器已开启</string>
+    <string name="tuicallkit_locked_speaker_off">扬声器已关闭</string>
+    <string name="tuicallkit_locked_camera_on">摄像头已开启</string>
+    <string name="tuicallkit_locked_camera_off">摄像头已关闭</string>
+    <string name="tuicallkit_locked_flip">切换摄像头</string>
+    <string name="tuicallkit_incoming_decline">拒绝</string>
     <string name="tuicallkit_incoming_accept">接听</string>
+    <string name="tuicallkit_locked_call_connecting">正在接通…</string>
+    <string name="tuicallkit_locked_call_connected">通话中</string>
+    <string name="tuicallkit_locked_call_hangup">挂断</string>
+    <string name="tuicallkit_locked_call_action_failed">通话操作失败，请重试</string>
+    <string name="tuicallkit_incoming_members">通话成员</string>
 </resources>

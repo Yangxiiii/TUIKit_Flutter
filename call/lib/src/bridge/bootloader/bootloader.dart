@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
@@ -29,6 +31,12 @@ class Bootloader extends NavigatorObserver {
     }
     if (topRoute is PageRoute<dynamic>) {
       topRoute.registerPopEntry(_callPopEntry);
+    }
+    if (!kIsWeb && Platform.isAndroid) {
+      // 冷启动时宿主 Navigator 可能晚于 resumed。路由可绘制后补一次通话接管。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        TUICallKitImpl.instance.restoreAndroidLockedCallPresentation();
+      });
     }
   }
 

@@ -219,10 +219,11 @@ class GroupCallControls extends StatelessWidget {
         labelMaxLines: 1,
         semanticsIdentifier: 'call.group.flip',
         // 字体库缺少双循环翻转字形，复用 SDK 既有同语义资源。
-        imgUrl: 'call_assets/switch_camera_group.png',
+        imgUrl: ControlsButton.cameraFlipImage,
+        imgHeight: 60,
         tips: '翻转摄像头',
         textColor: context.appColors.onScrim,
-        backgroundColor: context.appColors.groupCallControlBackground,
+        backgroundColor: Colors.transparent,
         // 摄像头开关尚未确认时不能同时切换镜头。
         onTap: cameraPending ? null : onFlip,
       )

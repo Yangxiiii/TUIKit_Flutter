@@ -105,15 +105,13 @@ class SingleCallControls extends StatelessWidget {
               : [
                   const SizedBox.shrink(),
                   end,
-                  // 翻转图只包含字形，沿用现有独立圆底和 32 像素图标尺寸。
+                  // 镜头翻转与群通话使用相同的完整圆钮。
                   _button(
                     context,
                     'flip',
-                    'call_assets/switch_camera.png',
+                    ControlsButton.cameraFlipImage,
                     l10n.callSwitchCamera,
                     cameraOn ? onFlip : null,
-                    background: context.appColors.scrim.withValues(alpha: .3),
-                    imageSize: 32,
                   ),
                 ],
         ),
@@ -182,18 +180,16 @@ class SingleCallControls extends StatelessWidget {
     String imagePath,
     String label,
     VoidCallback? onTap, {
-    Color background = Colors.transparent,
-    double imageSize = 60,
     VoidCallback? onLongPress,
   }) {
     final colors = context.appColors;
     return ControlsButton(
       imgUrl: imagePath,
-      imgHeight: imageSize,
+      imgHeight: 60,
       dimension: 60,
       tips: label,
       semanticsIdentifier: 'call.$id',
-      backgroundColor: background,
+      backgroundColor: Colors.transparent,
       textColor: colors.onScrim,
       onTap: onTap,
       onLongPress: onLongPress,

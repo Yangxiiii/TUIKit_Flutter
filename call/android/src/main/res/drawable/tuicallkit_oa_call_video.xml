@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- OA AppIcons 的原始字形，用于 Android 锁屏和系统来电通知。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M2.000,8.005 L2.000,15.995 Q2.000,17.210 2.853,18.075 Q3.706,18.939 4.921,18.939 L13.589,18.939 Q14.804,18.939 15.668,18.075 Q16.439,17.304 16.509,16.229 L19.383,18.005 Q20.248,18.519 21.124,18.028 Q22.000,17.537 22.000,16.533 L22.000,8.098 Q22.000,7.187 21.241,6.673 Q20.481,6.159 19.640,6.509 L16.509,7.771 Q16.439,6.696 15.668,5.925 Q14.804,5.061 13.589,5.061 L4.921,5.061 Q3.706,5.061 2.853,5.925 Q2.000,6.790 2.000,8.005 Z" />
+</vector>

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 对齐 OA 通话深色画面使用的背景、图标和接听拒绝色。 -->
+    <color name="tuicallkit_locked_call_background">#19191C</color>
+    <color name="tuicallkit_locked_call_text">#FFFFFF</color>
+    <color name="tuicallkit_locked_call_secondary">#CCFFFFFF</color>
+    <color name="tuicallkit_locked_call_accept">#30D158</color>
+    <color name="tuicallkit_locked_call_decline">#FF4245</color>
+    <color name="tuicallkit_locked_call_pressed">#33FFFFFF</color>
+</resources>

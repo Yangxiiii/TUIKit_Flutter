@@ -21,13 +21,18 @@ abstract class TUICallKitPlatform extends PlatformInterface {
     instance.stopVibration();
   }
 
-  /// 展示和更新同一账号下的原始 Android 来电。
+  /// 展示和更新同一账号下的 Android 来电。成员头像按展示顺序传入，最多三项。
   void openAndroidNotificationView(
     String name,
     String avatar,
     CallMediaType mediaType, {
     required String callId,
     required String userId,
+    bool multi = false,
+    String? callKind,
+    String? subtitle,
+    List<String> memberAvatars = const [],
+    int memberCount = 0,
   }) {
     instance.openAndroidNotificationView(
       name,
@@ -35,17 +40,25 @@ abstract class TUICallKitPlatform extends PlatformInterface {
       mediaType,
       callId: callId,
       userId: userId,
+      multi: multi,
+      callKind: callKind,
+      subtitle: subtitle,
+      memberAvatars: memberAvatars,
+      memberCount: memberCount,
     );
   }
+
+  /// 将当前 SDK 场次及设备状态投影到 Android 锁屏页。
+  void updateAndroidLockedControls(Map<String, Object?> state) {}
 
   /// 前台接管时隐藏系统展示，原场次结束后再作废已交付的通知按钮。
   void closeAndroidNotificationView({String? callId, bool hideOnly = false}) {
     instance.closeAndroidNotificationView(callId: callId, hideOnly: hideOnly);
   }
 
-  void startForegroundService(bool isVideo) {
-    instance.startForegroundService(isVideo);
-  }
+  /// 等待 Android 接受前台服务请求后，才使用锁屏窗口的媒体权限。
+  Future<void> startForegroundService(bool isVideo) =>
+      instance.startForegroundService(isVideo);
 
   void stopForegroundService() {
     instance.stopForegroundService();

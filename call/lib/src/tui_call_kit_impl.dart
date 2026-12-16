@@ -20,6 +20,7 @@ import 'manager/harmony_group_call_records.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import 'manager/group_call_attendance_tracker.dart';
 import 'state/group_call_metadata.dart';
+import 'state/group_control_state.dart';
 
 import 'package:tencent_calls_uikit/src/common/metrics/key_metrics.dart';
 import 'package:tuikit_atomic_x/atomicx.dart';
@@ -34,7 +35,7 @@ import 'package:tencent_calls_uikit/src/tui_call_kit.dart';
 import 'package:tencent_cloud_uikit_core/tencent_cloud_uikit_core.dart';
 import 'package:tencent_calls_uikit/src/manager/call_page_router.dart';
 import 'bridge/bootloader/bootloader.dart';
-import 'package:rtc_room_engine/rtc_room_engine.dart' hide CallEndReason;
+import 'package:rtc_room_engine/rtc_room_engine.dart' hide CallEndReason, DeviceStatus;
 import 'bridge/voip/fcm_data_sync_handler.dart';
 import 'bridge/voip/voip_data_sync_handler.dart';
 import 'common/platform/harmony_call_bridge.dart';
@@ -52,6 +53,15 @@ class TUICallKitImpl implements TUICallKit {
   IosPipFeature? pictureInPictureFeature;
   late final VoIPDataSyncHandler voIPDataSyncHandler;
   late final FcmDataSyncHandler fcmDataSyncHandler;
+
+  /// 解锁恢复中只允许原场次确认首帧，防止旧路由回调关闭下一场锁屏窗口。
+  AndroidCallIdentity? _lockedPageHandoff;
+
+  /// 最初启动视频媒体服务的场次，锁屏期间只有它可以开启相机。
+  AndroidCallIdentity? _androidLockedCameraCall;
+
+  /// 重开摄像头时恢复锁屏纹理，交接后由 OA 通话页使用自己的视图。
+  ({AndroidCallIdentity identity, int view})? _androidLockedLocalView;
 
   /// 仅在 Flutter 通话侧加载联系人，初始化鸿蒙桥时无需访问此 Store。
   late final contactStore = ContactStore.shared;
@@ -744,6 +754,10 @@ class TUICallKitImpl implements TUICallKit {
       openCallPage: prepareSystemIncomingPage,
       accept: CallManager.instance.accept,
       reject: CallManager.instance.reject,
+      acceptLocked: _acceptAndroidLockedCall,
+      hangup: CallManager.instance.hangup,
+      bindVideo: _bindAndroidLockedVideo,
+      changeDevice: _changeAndroidLockedDevice,
       silenceIncomingRing: CallingBellFeature.instance.silenceIncomingCall,
     );
     pageRouter = CallPageRouter(
@@ -1433,6 +1447,7 @@ class TUICallKitImpl implements TUICallKit {
     voIPDataSyncHandler.clear();
     _androidIncomingCallReady = false;
     fcmDataSyncHandler.clear();
+    _clearAndroidLockedVideo();
     CallManager.instance.invalidateDevicePreparation();
     _durationLimit.reset();
     CallingBellFeature.instance.dispose();
@@ -1595,6 +1610,31 @@ class TUICallKitImpl implements TUICallKit {
     }
   }
 
+  /// 生命周期和宿主导航就绪时都可恢复已接通的锁屏场次，等待原通话页首帧再交接。
+  void restoreAndroidLockedCallPresentation() {
+    if (!_androidIncomingCallReady || !AppLifecycle.instance.isForeground) {
+      return;
+    }
+    final identity = fcmDataSyncHandler.connectedLockedCall;
+    if (identity == null ||
+        identity == _lockedPageHandoff ||
+        _readAndroidIncomingCall()?.identity != identity) {
+      return;
+    }
+    _lockedPageHandoff = identity;
+    final requested = pageRouter.restoreLockedCallPage((presented) {
+      if (_lockedPageHandoff != identity) return;
+      _lockedPageHandoff = null;
+      if (presented &&
+          AppLifecycle.instance.isForeground &&
+          fcmDataSyncHandler.completeLockedHandoff(identity)) {
+        _clearAndroidLockedVideo();
+        Logger.info('Android 锁屏通话已交回 OA 首帧');
+      }
+    });
+    if (!requested) _lockedPageHandoff = null;
+  }
+
   /// 从已登录账号和 SDK 场次共同确认来电，旧账号或本机发起的邀请不参与通知。
   AndroidIncomingCall? _readAndroidIncomingCall() {
     if (!_androidIncomingCallReady || _sessionCallEnd != null) return null;
@@ -1613,11 +1653,40 @@ class TUICallKitImpl implements TUICallKit {
         mediaType == null) {
       return null;
     }
+    // 采用 OA 顶部来电横幅的多人判定。锁屏只携带已到达 SDK 的少量成员头像。
+    final group = GlobalState.instance.groupCall.value;
+    final kind = AndroidCallKind.fromInvitation(
+      chatGroupId: active.chatGroupId,
+      inviteeCount: active.inviteeIds.length,
+      hasGroupSnapshot:
+          group != null && !group.ended && group.callId == active.callId,
+    );
+    final multi = kind != AndroidCallKind.single;
+    final members = {
+      if (multi)
+        for (final participant in state.allParticipants.value)
+          if (participant.id.isNotEmpty && participant.id != self.id)
+            participant.id: participant,
+    }.values;
+    final context = Bootloader.instance.navigator?.context;
+    final text = context != null && context.mounted
+        ? AppLocalization.of(context)
+        : null;
+    // Android 为两种多人来源提供独立文案，单聊继续沿用 OA 的来电横幅。
+    final subtitle = multi
+        ? null
+        : mediaType == CallMediaType.video
+            ? text?.callInvitedToVideoCall
+            : text?.callInvitedToAudioCall;
     return (
       identity: (callId: active.callId, userId: userId),
       inviterId: active.inviterId,
       mediaType: mediaType,
       waiting: self.status == CallParticipantStatus.waiting,
+      kind: kind,
+      subtitle: subtitle,
+      memberAvatars: [for (final member in members.take(3)) member.avatarURL],
+      memberCount: members.length,
     );
   }
 
@@ -1627,7 +1696,139 @@ class TUICallKitImpl implements TUICallKit {
     scheduleMicrotask(() {
       if (!_androidIncomingCallReady) return;
       fcmDataSyncHandler.sync(foreground: AppLifecycle.instance.isForeground);
+      _syncAndroidLockedControls();
     });
+  }
+
+  /// 锁屏页只接收同一已接通场次的设备事实和本人会控权限。
+  void _syncAndroidLockedControls() {
+    final identity = fcmDataSyncHandler.connectedLockedCall;
+    if (identity == null) {
+      if (!fcmDataSyncHandler.hasLockedCall) _clearAndroidLockedVideo();
+      return;
+    }
+    final call = _readAndroidIncomingCall();
+    if (call == null || call.identity != identity) return;
+    final devices = DeviceStore.shared.state;
+    final multi = call.kind != AndroidCallKind.single;
+    // 群设备以匹配的本人会控为准，策略尚未到达时仍允许关闭已开启的设备。
+    final policy = GlobalState.instance.groupControl.value;
+    final group = multi &&
+            policy?.callId == identity.callId &&
+            policy?.selfId == identity.userId
+        ? policy
+        : null;
+    final microphoneOn =
+        group?.microphoneOn ?? devices.microphoneStatus.value == DeviceStatus.on;
+    final cameraOn = group?.cameraOn ?? CallManager.instance.localCameraOn;
+    final participants = CallStore.shared.state.allParticipants.value;
+    TUICallKitPlatform.instance.updateAndroidLockedControls({
+      'callId': identity.callId,
+      'userId': identity.userId,
+      'callKind': call.kind.name,
+      'memberAvatars': call.memberAvatars,
+      'memberCount': call.memberCount,
+      'microphoneOn': microphoneOn,
+      'microphoneEnabled': group?.isDevicePending(
+                identity.userId,
+                GroupControlDevice.microphone,
+              ) != true &&
+          (microphoneOn || !multi || group?.canOpenMicrophone == true),
+      'speakerOn': devices.currentAudioRoute.value == AudioRoute.speakerphone,
+      'cameraOn': cameraOn,
+      'cameraEnabled': group?.isDevicePending(
+                identity.userId,
+                GroupControlDevice.camera,
+              ) != true &&
+          (cameraOn ||
+              (_androidLockedCameraCall == identity &&
+                  (!multi || group?.canOpenCamera == true))),
+      'remoteCameraOn': participants.any(
+        (item) => item.id == call.inviterId && item.isCameraOpened,
+      ),
+    });
+  }
+
+  /// 使用已有设备入口。权限复核或系统路由回读后，旧窗口不能再操作别的场次。
+  Future<bool> _changeAndroidLockedDevice(
+    AndroidIncomingCall call,
+    AndroidLockedDevice device,
+  ) async {
+    final identity = call.identity;
+    bool isCurrent() =>
+        fcmDataSyncHandler.connectedLockedCall == identity &&
+        _readAndroidIncomingCall()?.identity == identity;
+    if (!isCurrent()) return false;
+    final manager = CallManager.instance;
+    final devices = DeviceStore.shared.state;
+    final multi = call.kind != AndroidCallKind.single;
+    final controller = manager.groupControl;
+    final group = multi &&
+            controller?.callId == identity.callId &&
+            controller?.selfId == identity.userId
+        ? controller
+        : null;
+    final cameraVisible = multi || call.mediaType == CallMediaType.video;
+    switch (device) {
+      case AndroidLockedDevice.speaker:
+        // SDK 路由与系统出音由 OA 的同一入口确认，解锁后继续沿用本次选择。
+        await manager.selectMobileAudioOutput(
+          devices.currentAudioRoute.value == AudioRoute.speakerphone
+              ? 'earpiece'
+              : 'speaker',
+          connected: true,
+          isRequested: isCurrent,
+        );
+      case AndroidLockedDevice.flip:
+        if (!cameraVisible || !(group?.value.cameraOn ?? manager.localCameraOn)) {
+          return false;
+        }
+        await manager.flipCamera();
+      case AndroidLockedDevice.microphone:
+      case AndroidLockedDevice.camera:
+        final camera = device == AndroidLockedDevice.camera;
+        if (camera && !cameraVisible) return false;
+        final groupDevice = camera
+            ? GroupControlDevice.camera
+            : GroupControlDevice.microphone;
+        final isOn = camera
+            ? group?.value.cameraOn ?? manager.localCameraOn
+            : group?.value.microphoneOn ??
+                devices.microphoneStatus.value == DeviceStatus.on;
+        if (!isOn) {
+          // 锁屏只使用现有授权和已启动的媒体服务，拒绝授权的设备保持关闭。
+          if (camera && _androidLockedCameraCall != identity) return false;
+          final permission = await Permission.check(
+            camera ? PermissionType.camera : PermissionType.microphone,
+          );
+          if (!permission.isUsable || !isCurrent()) return false;
+        }
+        if (multi) {
+          if (group != null && manager.groupControl == group) {
+            return (await group.setSelfDevice(groupDevice, !isOn)).success;
+          }
+          if (!isOn) return false;
+          if (camera) {
+            await manager.closeLocalCamera();
+          } else {
+            await manager.closeLocalMicrophone();
+          }
+        } else if (camera) {
+          final local = _androidLockedLocalView;
+          // SDK 关相机后可能释放本端绑定，重开前恢复当前锁屏纹理。
+          if (!isOn && local != null && local.identity == identity) {
+            await TUICallEngine.instance.callExperimentalAPI({
+              'api': 'setLocalView',
+              'params': {'videoView': local.view},
+            });
+            if (!isCurrent()) return false;
+          }
+          await manager.toggleCamera(checkPermissionOnly: true);
+        } else {
+          await manager.toggleMicrophone(checkPermissionOnly: true);
+        }
+    }
+    return isCurrent();
   }
 
   /// 通知按钮进入原有页面和 CallManager，接听仍需等待 Android 可展示权限界面。
@@ -1641,6 +1842,102 @@ class TUICallKitImpl implements TUICallKit {
       (callId: callId, userId: userId),
       foreground: AppLifecycle.instance.isForeground,
     );
+  }
+
+  /// 执行原生来电窗口请求。OA 在等待接听时恢复前台也可接管最终接通的场次。
+  Future<bool> handleAndroidLockedCallAction(
+    String action,
+    AndroidCallIdentity identity,
+    AndroidLockedVideo? video,
+  ) async {
+    final success = await fcmDataSyncHandler.handleLockedAction(
+      action,
+      identity,
+      video,
+    );
+    if (action == 'accept' && success) {
+      Logger.info('Android 锁屏来电已接听');
+      _onCallLifecycleChanged();
+    }
+    if (fcmDataSyncHandler.connectedLockedCall == identity) {
+      _syncAndroidLockedControls();
+    }
+    return success;
+  }
+
+  /// 在可见窗口启动系统媒体服务，随后沿用 Android 的通话权限和媒体准备顺序。
+  Future<bool> _acceptAndroidLockedCall(AndroidIncomingCall call) async {
+    final owner = Object();
+    // OA 群语音允许成员按会控开启镜头，已授权时先为本场准备相机服务。
+    final cameraService = call.mediaType == CallMediaType.video ||
+        (call.kind != AndroidCallKind.single &&
+            (await Permission.check(PermissionType.camera)).isUsable);
+    final waiting = _readAndroidIncomingCall();
+    if (waiting?.identity != call.identity || waiting?.waiting != true) {
+      return false;
+    }
+    if (!await ForegroundService.startForLockedCall(
+      owner,
+      video: cameraService,
+    )) {
+      return false;
+    }
+    var accepted = false;
+    try {
+      // 前台服务回执可能晚于换场，只有当前邀请仍在振铃才提交接听。
+      final current = _readAndroidIncomingCall();
+      if (current?.identity != call.identity || current?.waiting != true) {
+        return false;
+      }
+      _androidLockedCameraCall = cameraService ? call.identity : null;
+      accepted = await CallManager.instance.accept(lockedCall: call.identity);
+      return accepted;
+    } finally {
+      if (!accepted) {
+        if (_androidLockedCameraCall == call.identity) {
+          _androidLockedCameraCall = null;
+        }
+        ForegroundService.stop(owner: owner);
+      }
+    }
+  }
+
+  /// 锁屏页只渲染本端和邀请人画面，沿用会控决定本地设备是否开启。
+  void _bindAndroidLockedVideo(
+    AndroidIncomingCall call,
+    AndroidLockedVideo video,
+  ) {
+    if (call.mediaType != CallMediaType.video &&
+        call.kind == AndroidCallKind.single) {
+      return;
+    }
+    _androidLockedLocalView = (identity: call.identity, view: video.local);
+    if (call.kind != AndroidCallKind.single) {
+      GlobalState.instance.groupLocalVideoView.value = (
+        callId: call.identity.callId,
+        userId: call.identity.userId,
+        viewId: video.local,
+      );
+    }
+    final engine = TUICallEngine.instance;
+    engine.callExperimentalAPI({
+      'api': 'setLocalView',
+      'params': {'videoView': video.local},
+    }).ignore();
+    engine.startRemoteView(call.inviterId, video.remote).ignore();
+  }
+
+  /// 仅清理原生纹理的投影，避免覆盖已由 OA 通话页绑定的新控件。
+  void _clearAndroidLockedVideo() {
+    _androidLockedCameraCall = null;
+    final previous = _androidLockedLocalView;
+    _androidLockedLocalView = null;
+    final view = GlobalState.instance.groupLocalVideoView;
+    if (previous != null &&
+        view.value?.callId == previous.identity.callId &&
+        view.value?.viewId == previous.view) {
+      view.value = null;
+    }
   }
 
   /// 系统确认收到后台来电后，为匹配的 SDK 邀请提前准备完整通话页。
@@ -1661,6 +1958,15 @@ class TUICallKitImpl implements TUICallKit {
     state.selfInfo.addListener(voIPDataSyncHandler.handleCallStateChanged);
     state.activeCall.addListener(_syncAndroidIncomingCall);
     state.selfInfo.addListener(_syncAndroidIncomingCall);
+    state.allParticipants.addListener(_syncAndroidIncomingCall);
+    if (Platform.isAndroid) {
+      final deviceState = DeviceStore.shared.state;
+      deviceState.microphoneStatus.addListener(_syncAndroidIncomingCall);
+      deviceState.cameraStatus.addListener(_syncAndroidIncomingCall);
+      deviceState.currentAudioRoute.addListener(_syncAndroidIncomingCall);
+      GlobalState.instance.groupControl.addListener(_syncAndroidIncomingCall);
+      GlobalState.instance.groupCall.addListener(_syncAndroidIncomingCall);
+    }
     state.selfInfo.addListener(() async {
       _syncGroupCall();
       final activeCall = state.activeCall.value;
@@ -1697,8 +2003,12 @@ class TUICallKitImpl implements TUICallKit {
     final incoming =
         activeCall.inviterId != self.id &&
         self.status == CallParticipantStatus.waiting;
-    if (Platform.isAndroid && incoming && !AppLifecycle.instance.isForeground) {
-      return;
+    if (Platform.isAndroid) {
+      if (fcmDataSyncHandler.hasLockedCall) {
+        restoreAndroidLockedCallPresentation();
+        return;
+      }
+      if (incoming && !AppLifecycle.instance.isForeground) return;
     }
     if (currentRoute == CallPageType.none && activeCall.inviterId == self.id) {
       _outgoing.handOff();

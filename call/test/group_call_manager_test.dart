@@ -45,6 +45,36 @@ void main() {
     GlobalState.instance.groupControlController = null;
   });
 
+  test('旧来电的拒接尚未回执，新通话仍能提交挂断', () async {
+    final reply = Completer<CompletionHandler>();
+    store.state.activeCall.value = FakeCallInfo(
+      callId: 'old-call',
+      mediaType: CallMediaType.audio,
+      inviterId: 'peer',
+    );
+    store.state.selfInfo.value = FakeParticipant('self');
+    store.operation = () => reply.future;
+    final oldReject = manager.reject();
+    expect(store.responses, ['reject']);
+
+    store.state.activeCall.value = FakeCallInfo(
+      callId: 'locked-call',
+      mediaType: CallMediaType.audio,
+      inviterId: 'peer',
+    );
+    store.state.selfInfo.value =
+        FakeParticipant('self', status: CallParticipantStatus.accept);
+    store.operation = null;
+    final currentHangup = manager.hangup();
+    await Future<void>.delayed(Duration.zero);
+    final hangupsBeforeOldReply = store.hangups;
+    reply.complete(CompletionHandler());
+    expect(await oldReject, isTrue);
+    expect(await currentHangup, isTrue);
+    expect(hangupsBeforeOldReply, 1);
+    expect(store.hangups, 1);
+  });
+
   group('退出仍有待接听成员的真实群通话', () {
     late List<(String, String)> endRequests;
     late Future<bool> Function() endOnServer;
@@ -803,6 +833,34 @@ void main() {
       messenger.setMockMethodCallHandler(channel, null);
       messenger.setMockMethodCallHandler(events, null);
       debugDefaultTargetPlatformOverride = null;
+    });
+
+    test('安卓后台提交未返回时能走系统切换，换场后仍能提交新目标', () async {
+      final pending = Completer<void>();
+      var blocked = true;
+      manager = CallManager.testing(
+        store: store,
+        accountId: () => account,
+        setAudioRoute: sdkSelections.add,
+        androidSubmission: () => blocked ? pending.future : null,
+      );
+      try {
+        await manager
+            .selectMobileAudioOutput('earpiece', connected: true)
+            .timeout(const Duration(seconds: 3));
+        expect(systemSelections, ['earpiece']);
+
+        // 旧提交仍然没有回包，下一场的系统输出不能无限等待它。
+        manager.invalidateDevicePreparation();
+        blocked = false;
+        await manager
+            .selectMobileAudioOutput('speaker', connected: true)
+            .timeout(const Duration(seconds: 2));
+        expect(sdkSelections, [AudioRoute.earpiece, AudioRoute.speakerphone]);
+        expect(systemSelections, ['earpiece']);
+      } finally {
+        pending.complete();
+      }
     });
 
     test('SDK 路由稍晚生效时，不再向系统提交同一目标', () async {

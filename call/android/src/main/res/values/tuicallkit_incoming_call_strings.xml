@@ -1,8 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="tuicallkit_incoming_call_channel">Incoming calls</string>
-    <string name="tuicallkit_incoming_audio">Incoming voice call</string>
-    <string name="tuicallkit_incoming_video">Incoming video call</string>
+    <string name="tuicallkit_incoming_audio">Invited you to audio call</string>
+    <string name="tuicallkit_incoming_video">Invited you to video call</string>
+    <string name="tuicallkit_invited_multi_audio">Invited you to join a multiparty audio call…</string>
+    <string name="tuicallkit_invited_multi_video">Invited you to join a multiparty video call…</string>
+    <string name="tuicallkit_invited_group_audio">Invited you to join a group audio call…</string>
+    <string name="tuicallkit_invited_group_video">Invited you to join a group video call…</string>
+    <string name="tuicallkit_locked_voice">Audio call</string>
+    <string name="tuicallkit_locked_video">Video call</string>
+    <string name="tuicallkit_locked_group_voice">Group audio call</string>
+    <string name="tuicallkit_locked_group_video">Group video call</string>
+    <string name="tuicallkit_locked_multi_voice">Multiparty audio call</string>
+    <string name="tuicallkit_locked_multi_video">Multiparty video call</string>
+    <string name="tuicallkit_locked_mic_on">Mic on</string>
+    <string name="tuicallkit_locked_mic_off">Mic muted</string>
+    <string name="tuicallkit_locked_speaker_on">Speaker on</string>
+    <string name="tuicallkit_locked_speaker_off">Speaker off</string>
+    <string name="tuicallkit_locked_camera_on">Camera on</string>
+    <string name="tuicallkit_locked_camera_off">Camera off</string>
+    <string name="tuicallkit_locked_flip">Switch camera</string>
     <string name="tuicallkit_incoming_decline">Decline</string>
     <string name="tuicallkit_incoming_accept">Accept</string>
+    <string name="tuicallkit_locked_call_connecting">Connecting…</string>
+    <string name="tuicallkit_locked_call_connected">In call</string>
+    <string name="tuicallkit_locked_call_hangup">Hang up</string>
+    <string name="tuicallkit_locked_call_action_failed">Call action failed. Try again.</string>
+    <string name="tuicallkit_incoming_members">Call members</string>
+    <string name="tuicallkit_incoming_more_members" translatable="false">+%1$d</string>
 </resources>

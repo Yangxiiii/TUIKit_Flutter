@@ -46,6 +46,7 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
     methodChannel.invokeMethod('stopVibration', {});
   }
 
+  /// 将当前邀请及展示资料交给原生层。没有已加载的应用文案时由原生资源兜底。
   @override
   void openAndroidNotificationView(
     String name,
@@ -53,6 +54,11 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
     CallMediaType mediaType, {
     required String callId,
     required String userId,
+    bool multi = false,
+    String? callKind,
+    String? subtitle,
+    List<String> memberAvatars = const [],
+    int memberCount = 0,
   }) {
     if (kIsWeb) return;
 
@@ -63,7 +69,19 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
         "name": name,
         "avatar": avatar,
         "isVideo": mediaType == CallMediaType.video,
+        "multi": multi,
+        "callKind": callKind,
+        "subtitle": subtitle,
+        "memberAvatars": memberAvatars,
+        "memberCount": memberCount,
       }).ignore();
+    }
+  }
+
+  @override
+  void updateAndroidLockedControls(Map<String, Object?> state) {
+    if (!kIsWeb && Platform.isAndroid) {
+      methodChannel.invokeMethod<void>('updateLockedCallControls', state).ignore();
     }
   }
 
@@ -80,11 +98,11 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
   }
 
   @override
-  void startForegroundService(bool isVideo) {
+  Future<void> startForegroundService(bool isVideo) async {
     if (kIsWeb) return;
 
     if (Platform.isAndroid) {
-      methodChannel.invokeMethod('startForegroundService', {
+      await methodChannel.invokeMethod<void>('startForegroundService', {
         "isVideo": isVideo,
       });
     }
@@ -198,7 +216,7 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
   }
 
   /// 系统接听回调等待挂断处理结束，iOS 收到回执后才释放后台执行时间。
-  Future<void> _handleNativeCall(MethodCall call) async {
+  Future<Object?> _handleNativeCall(MethodCall call) async {
     switch (call.method) {
       case "videoAudioRoutePickerOpened":
         // iOS 系统面板独立切换蓝牙路由，接通时须保留用户在振铃阶段的选择。
@@ -219,9 +237,39 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
       case "androidIncomingCallAction":
         _handleAndroidIncomingCallAction(call.arguments);
         break;
+      case "androidLockedCallAction":
+        return _handleAndroidLockedCallAction(call.arguments);
       default:
         break;
     }
+    return null;
+  }
+
+  /// Android 锁屏窗口等待明确回执。两个视频引用只能成对提交。
+  Future<bool> _handleAndroidLockedCallAction(Object? arguments) async {
+    if (kIsWeb || !Platform.isAndroid || arguments is! Map<Object?, Object?>) {
+      return false;
+    }
+    final action = arguments['action'];
+    final callId = arguments['callId'];
+    final userId = arguments['userId'];
+    final local = arguments['localView'];
+    final remote = arguments['remoteView'];
+    if (action is! String ||
+        callId is! String ||
+        callId.isEmpty ||
+        userId is! String ||
+        userId.isEmpty) {
+      return false;
+    }
+    final video = local is int && local > 0 && remote is int && remote > 0
+        ? (local: local, remote: remote)
+        : null;
+    if (video == null && (local != null || remote != null)) return false;
+    return TUICallKitImpl.instance.handleAndroidLockedCallAction(action, (
+      callId: callId,
+      userId: userId,
+    ), video);
   }
 
   /// 仅转发具备完整场次和账号标识的 Android 通知动作。

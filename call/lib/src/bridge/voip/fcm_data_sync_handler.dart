@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:tencent_calls_uikit/src/common/platform/call_kit_platform_interface.dart';
 import 'package:tencent_calls_uikit/src/common/utils/logger.dart';
 import 'package:tuikit_atomic_x/atomicx.dart';
@@ -7,15 +8,42 @@ import 'package:tuikit_atomic_x/atomicx.dart';
 /// 同一通话 ID 只在当前登录账号内有效。
 typedef AndroidCallIdentity = ({String callId, String userId});
 
+/// 当前锁屏窗口交给通话引擎的视频控件地址。
+typedef AndroidLockedVideo = ({int local, int remote});
+
+/// 群聊以 SDK 群 ID 为准，临时多人保留独立类型。
+enum AndroidCallKind {
+  single,
+  group,
+  temporaryMulti;
+
+  /// 群成员资料可能迟到，真实群属性以该次邀请的群 ID 为准。
+  static AndroidCallKind fromInvitation({
+    required String chatGroupId,
+    required int inviteeCount,
+    required bool hasGroupSnapshot,
+  }) {
+    if (chatGroupId.isNotEmpty) return group;
+    return inviteeCount > 1 || hasGroupSnapshot ? temporaryMulti : single;
+  }
+}
+
+/// 原生窗口的设备按钮，只向匹配的已接通场次交付。
+enum AndroidLockedDevice { microphone, speaker, camera, flip }
+
 /// 从 SDK 当前场次读取的被叫快照，通知本身不持有通话状态。
 typedef AndroidIncomingCall = ({
   AndroidCallIdentity identity,
   String inviterId,
   CallMediaType mediaType,
   bool waiting,
+  AndroidCallKind kind,
+  String? subtitle,
+  List<String> memberAvatars,
+  int memberCount,
 });
 
-/// 将 Android 系统通知绑定到 SDK 被叫邀请，并协调前台接听与后台拒接。
+/// 将 Android 系统通知和锁屏窗口绑定到同一个 SDK 被叫邀请。
 class FcmDataSyncHandler {
   FcmDataSyncHandler({
     required AndroidIncomingCall? Function() readCall,
@@ -24,12 +52,21 @@ class FcmDataSyncHandler {
     required void Function(String) openCallPage,
     required Future<bool> Function() accept,
     required Future<bool> Function() reject,
+    required Future<bool> Function(AndroidIncomingCall) acceptLocked,
+    required Future<bool> Function() hangup,
+    required Future<bool> Function(AndroidIncomingCall, AndroidLockedDevice)
+    changeDevice,
+    required void Function(AndroidIncomingCall, AndroidLockedVideo) bindVideo,
     required void Function(String) silenceIncomingRing,
   }) : _readCall = readCall,
        _loadCaller = loadCaller,
        _openCallPage = openCallPage,
        _accept = accept,
        _reject = reject,
+       _acceptLocked = acceptLocked,
+       _hangup = hangup,
+       _changeDevice = changeDevice,
+       _bindVideo = bindVideo,
        _silenceIncomingRing = silenceIncomingRing;
 
   final AndroidIncomingCall? Function() _readCall;
@@ -37,6 +74,12 @@ class FcmDataSyncHandler {
   final void Function(String) _openCallPage;
   final Future<bool> Function() _accept;
   final Future<bool> Function() _reject;
+  final Future<bool> Function(AndroidIncomingCall) _acceptLocked;
+  final Future<bool> Function() _hangup;
+  /// 只转交当前已接通窗口的操作，设备状态以通话引擎更新为准。
+  final Future<bool> Function(AndroidIncomingCall, AndroidLockedDevice)
+  _changeDevice;
+  final void Function(AndroidIncomingCall, AndroidLockedVideo) _bindVideo;
   final void Function(String) _silenceIncomingRing;
 
   /// 已发给原生的场次。隐藏通知后仍需校验已交付的按钮，直到场次结束。
@@ -44,6 +87,10 @@ class FcmDataSyncHandler {
 
   /// 当前通知可见期间才接受异步头像更新，回前台或换场都使更新作废。
   AndroidCallIdentity? _visible;
+
+  /// 只记当前可见通知的展示资料，以便更新成员时保留已到达的联系人资料。
+  AndroidIncomingCall? _displayed;
+  ({String name, String avatar})? _caller;
 
   /// 再次进后台会创建新请求，前一次资料回包即使同场也不能覆盖当前通知。
   Object? _contactRequest;
@@ -54,6 +101,22 @@ class FcmDataSyncHandler {
   /// 同场只消费一次通知接听或拒接。失败时用户可在通话页重试。
   AndroidCallIdentity? _submittedAction;
 
+  /// 锁屏窗口从提交接听到交回 OA 期间独占该场。使用独立标记区分同一场的重试。
+  ({AndroidCallIdentity identity, Object attempt})? _lockedCall;
+
+  /// 收到接听成功后才允许同一个锁屏窗口请求挂断和更新视频控件。
+  bool _lockedConnected = false;
+
+  /// 挂断等待 SDK 时合并重复点击，失败后允许重试。
+  bool _lockedHangingUp = false;
+
+  /// Android 引擎后台运行时，整个接听过程由可见的原生窗口处理。
+  bool get hasLockedCall => _lockedCall != null;
+
+  /// 通话页首帧仅可接管已成功接听的原场次。
+  AndroidCallIdentity? get connectedLockedCall =>
+      _lockedConnected ? _lockedCall?.identity : null;
+
   /// 通话状态和 App 前后台变化共用同一个同步入口，避免重复发布通知。
   void sync({required bool foreground}) {
     final call = _readCall();
@@ -62,6 +125,7 @@ class FcmDataSyncHandler {
     if (presented != null && presented != identity) endCall(presented.callId);
     if (call == null) return;
 
+    if (_lockedCall?.identity == identity) return;
     if (!call.waiting || foreground) {
       _hideNotification();
       if (_pendingAccept == identity) {
@@ -70,13 +134,36 @@ class FcmDataSyncHandler {
       }
       return;
     }
-    if (_visible == identity || _submittedAction == identity) return;
+    if (_submittedAction == identity) return;
+    if (_visible == identity) {
+      final previous = _displayed;
+      if (previous == null ||
+          previous.mediaType != call.mediaType ||
+          previous.kind != call.kind ||
+          previous.subtitle != call.subtitle ||
+          previous.memberCount != call.memberCount ||
+          !listEquals(previous.memberAvatars, call.memberAvatars)) {
+        _show(call);
+      }
+      return;
+    }
 
     _presentation = _visible = identity;
+    _caller = null;
     final request = _contactRequest = Object();
     // 冷启动时 IM 资料可能尚未返回，先展示可操作的来电，再尝试补充资料。
-    _show(call, '', '');
+    _show(call);
     unawaited(_updateCaller(call, request));
+  }
+
+  /// OA 确认画出原通话后关闭锁屏窗口。迟到的首帧不得影响已切换的邀请。
+  bool completeLockedHandoff(AndroidCallIdentity identity) {
+    if (connectedLockedCall != identity || _readCall()?.identity != identity) {
+      return false;
+    }
+    _clearLockedCall();
+    _hideNotification();
+    return true;
   }
 
   /// 仅接收原通知对应账号的在振铃邀请。Android 的接听使用 App 自己的音频会话。
@@ -89,6 +176,7 @@ class FcmDataSyncHandler {
     if (_presentation != identity ||
         call?.identity != identity ||
         call?.waiting != true ||
+        _lockedCall != null ||
         _submittedAction == identity) {
       return;
     }
@@ -109,6 +197,79 @@ class FcmDataSyncHandler {
     }
   }
 
+  /// 原生已校验该窗口的凭据和可见性，这里再次核对 SDK 当前邀请与已登录账号。
+  Future<bool> handleLockedAction(
+    String action,
+    AndroidCallIdentity identity,
+    AndroidLockedVideo? video,
+  ) async {
+    final call = _readCall();
+    if (call == null ||
+        call.identity != identity ||
+        _presentation != identity) {
+      return false;
+    }
+    final locked = _lockedCall;
+    if (action == 'accept' &&
+        video == null &&
+        call.waiting &&
+        locked == null &&
+        _visible == identity &&
+        _submittedAction != identity) {
+      final attempt = (identity: identity, attempt: Object());
+      _lockedCall = attempt;
+      try {
+        if (!await _acceptLocked(call) ||
+            _lockedCall != attempt ||
+            _readCall()?.identity != identity) {
+          return false;
+        }
+        _lockedConnected = true;
+        return true;
+      } catch (_) {
+        Logger.error('Android 锁屏接听失败');
+        return false;
+      } finally {
+        // 结束和换场可在回包前到达，迟到的失败只允许清理自己的接听尝试。
+        if (_lockedCall == attempt && !_lockedConnected) _clearLockedCall();
+      }
+    }
+    if (locked?.identity != identity || !_lockedConnected) return false;
+    if (action == 'video' && video != null) {
+      _bindVideo(call, video);
+      return true;
+    }
+    if (video == null && !_lockedHangingUp) {
+      final device = AndroidLockedDevice.values
+          .where((device) => device.name == action)
+          .firstOrNull;
+      if (device != null) {
+        try {
+          return await _changeDevice(call, device);
+        } catch (_) {
+          Logger.error('Android 锁屏设备操作失败');
+          return false;
+        }
+      }
+    }
+    if (action != 'hangup' || video != null || _lockedHangingUp) return false;
+    _lockedHangingUp = true;
+    try {
+      return await _hangup();
+    } catch (_) {
+      Logger.error('Android 锁屏挂断失败');
+      return false;
+    } finally {
+      if (_lockedCall == locked) _lockedHangingUp = false;
+    }
+  }
+
+  /// 归还窗口操作权后，旧锁屏按钮不能影响 OA 内已接通的页面。
+  void _clearLockedCall() {
+    _lockedCall = null;
+    _lockedConnected = _lockedHangingUp = false;
+  }
+
   /// 接听或拒接失败时由通话页保留现有错误提示，迟到的回包不能恢复旧通知。
   Future<void> _submit(Future<bool> Function() action) async {
     try {
@@ -118,13 +279,20 @@ class FcmDataSyncHandler {
     }
   }
 
-  void _show(AndroidIncomingCall call, String name, String avatar) {
+  /// 使用同一邀请更新展示，系统按钮和到期时间继续由 Android 管理。
+  void _show(AndroidIncomingCall call) {
+    _displayed = call;
     TUICallKitPlatform.instance.openAndroidNotificationView(
-      name,
-      avatar,
+      _caller?.name ?? '',
+      _caller?.avatar ?? '',
       call.mediaType,
       callId: call.identity.callId,
       userId: call.identity.userId,
+      multi: call.kind != AndroidCallKind.single,
+      callKind: call.kind.name,
+      subtitle: call.subtitle,
+      memberAvatars: call.memberAvatars,
+      memberCount: call.memberCount,
     );
   }
 
@@ -132,11 +300,18 @@ class FcmDataSyncHandler {
   Future<void> _updateCaller(AndroidIncomingCall call, Object request) async {
     try {
       final caller = await _loadCaller(call.inviterId);
+      final latest = _readCall();
       if (caller != null &&
           _contactRequest == request &&
+          _lockedCall == null &&
           _visible == call.identity &&
-          _readCall() == call) {
-        _show(call, caller.name, caller.avatar);
+          latest != null &&
+          latest.identity == call.identity &&
+          latest.inviterId == call.inviterId &&
+          latest.waiting) {
+        // 联系人回包只补名字和头像，成员和文案应取此时的最新快照。
+        _caller = caller;
+        _show(latest);
       }
     } catch (_) {
       Logger.info('Android 来电资料暂不可用');
@@ -147,6 +322,8 @@ class FcmDataSyncHandler {
     final visible = _visible;
     if (visible == null) return;
     _visible = null;
+    _displayed = null;
+    _caller = null;
     _contactRequest = null;
     TUICallKitPlatform.instance.closeAndroidNotificationView(
       callId: visible.callId,
@@ -158,6 +335,9 @@ class FcmDataSyncHandler {
   void endCall(String callId) {
     if (_presentation?.callId != callId) return;
     _visible = _presentation = _pendingAccept = _submittedAction = null;
+    _clearLockedCall();
+    _displayed = null;
+    _caller = null;
     _contactRequest = null;
     TUICallKitPlatform.instance.closeAndroidNotificationView(callId: callId);
   }

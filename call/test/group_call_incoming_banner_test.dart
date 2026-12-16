@@ -34,6 +34,48 @@ import 'package:tuikit_atomic_x/permission/permission.dart';
 import 'support/call_fakes.dart';
 
 void main() {
+  testWidgets('解锁交接在 OA 全屏路由的首帧确认', (tester) async {
+    final (router, _, _) = await _mountBackHost(tester);
+    final results = <bool>[];
+    expect(router.restoreLockedCallPage(results.add), isTrue);
+    expect(results, isEmpty);
+    await tester.pump();
+    expect(results, [true]);
+    expect(router.getCurrentPageRoute(), CallPageType.calling);
+  }, variant: const TargetPlatformVariant({TargetPlatform.android}));
+
+  testWidgets('解锁交接到 OA 单聊语音页后，点击红色按钮提交挂断', (tester) async {
+    final (router, _, _) = await _mountBackHost(tester);
+    final engine = TUICallEngine.instance as _Engine;
+    final im = TencentImSDKPlugin.v2TIMManager;
+    TencentImSDKPlugin.v2TIMManager = _IMMetrics();
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = im);
+    final state = CallStore.shared.state;
+    final lifecycle = AppLifecycle.instance;
+    final originalLifecycle = lifecycle.currentState.value;
+    if (originalLifecycle != null) {
+      addTearDown(() => lifecycle.didChangeAppLifecycleState(originalLifecycle));
+    }
+    lifecycle.didChangeAppLifecycleState(AppLifecycleState.detached);
+    (state.activeCall as ValueNotifier<CallInfo>).value =
+        _Call('', id: 'locked-voice');
+    (state.selfInfo as ValueNotifier<CallParticipantInfo>).value =
+        _Participant('self', status: CallParticipantStatus.accept);
+    lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    final presented = <bool>[];
+    expect(router.restoreLockedCallPage(presented.add), isTrue);
+    await tester.pump();
+    expect(presented, [true]);
+
+    final end = find.bySemanticsIdentifier('call.end');
+    expect(end.hitTestable(), findsOneWidget);
+    await tester.tap(end);
+    await tester.pump();
+    expect(engine.operations.where((operation) => operation == 'hangup'), [
+      'hangup',
+    ]);
+  }, variant: const TargetPlatformVariant({TargetPlatform.android}));
+
   testWidgets(
     '安卓主叫首帧使用本场路由，系统确认前不播放拨号音',
     (tester) async {
@@ -1201,12 +1243,12 @@ void main() {
         );
       }
 
-      // 来电按钮保持原有配色，底层首页仍能切换到深色。
+      // 挂断底色来自完整图片，主题切换时没有额外的圆底覆盖原素材。
       await pumpApp(ThemeMode.dark);
       final rejectButton = tester.widget<Material>(find.descendant(
           of: find.bySemanticsIdentifier('call.banner.reject'),
           matching: find.byType(Material)));
-      expect(rejectButton.color, const AppNormalColorScheme().danger);
+      expect(rejectButton.color, Colors.transparent);
       expect(Theme.of(tester.element(find.text('首页'))).brightness,
           Brightness.dark);
       await pumpApp(ThemeMode.light);
@@ -1770,6 +1812,12 @@ class _Engine extends Fake implements TUICallEngine {
   @override
   Future<TUIActionCallback> reject() async {
     operations.add('reject');
+    return TUIActionCallback(code: TUIError.success, message: null);
+  }
+
+  @override
+  Future<TUIActionCallback> hangup() async {
+    operations.add('hangup');
     return TUIActionCallback(code: TUIError.success, message: null);
   }
 

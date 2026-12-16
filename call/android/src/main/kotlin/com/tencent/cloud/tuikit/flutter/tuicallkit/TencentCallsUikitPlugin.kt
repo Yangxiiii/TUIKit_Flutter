@@ -7,6 +7,10 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import com.tencent.cloud.tuikit.flutter.tuicallkit.view.IncomingCallDisplay
+import com.tencent.cloud.tuikit.flutter.tuicallkit.view.LockedCallActions
+import com.tencent.cloud.tuikit.flutter.tuicallkit.view.LockedCallControlState
+import com.tencent.cloud.tuikit.flutter.tuicallkit.view.LockedCallKind
 import com.tencent.cloud.tuikit.flutter.tuicallkit.view.NotificationView
 import com.tencent.cloud.tuikit.flutter.tuicallkit.utils.CallingVibrator
 import com.tencent.qcloud.tuicore.TUIConstants
@@ -109,6 +113,7 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
       }
       "getCameraCount" -> getCameraCount(result)
       "openNotificationView" -> openNotificationView(call, result)
+      "updateLockedCallControls" -> updateLockedCallControls(call, result)
       "closeNotificationView" -> closeNotificationView(call, result)
       "startVibration" -> startVibration(call, result)
       "stopVibration" -> stopVibration(call, result)
@@ -140,13 +145,7 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
   /** 只统计前后朝向，避免多枚后置镜头被误判为可翻转到前置。 */
   private fun getCameraCount(result: MethodChannel.Result) {
     try {
-      val manager = appContext.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-      val facing = manager.cameraIdList.mapNotNull {
-        manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)
-      }.filter {
-        it == CameraCharacteristics.LENS_FACING_FRONT || it == CameraCharacteristics.LENS_FACING_BACK
-      }.toSet()
-      result.success(facing.size)
+      result.success(callCameraFacingCount(appContext))
     } catch (error: Exception) {
       result.error("CAMERA_QUERY_FAILED", "无法读取摄像头能力", null)
     }
@@ -160,13 +159,56 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
       result.error("INVALID_INCOMING_CALL", "来电缺少通话或账号标识", null)
       return
     }
-    NotificationView.getInstance(appContext).show(
-      this, callId, userId, call.argument<String>("name").orEmpty(),
-      call.argument<String>("avatar").orEmpty(), call.argument<Boolean>("isVideo") == true,
-    ) { action, expectedCallId, expectedUserId ->
+    // 新的展示字段只用于布局和文案，旧引擎缺少这些字段时仍可展示原始邀请。
+    val avatars = (call.argument<Any>("memberAvatars") as? List<*>)
+      ?.filterIsInstance<String>()?.take(3).orEmpty()
+    val kind = LockedCallKind.fromWire(call.argument<String>("callKind"), call.argument<Boolean>("multi") == true)
+    val display = IncomingCallDisplay(
+      name = call.argument<String>("name").orEmpty(),
+      avatarUrl = call.argument<String>("avatar").orEmpty(),
+      isVideo = call.argument<Boolean>("isVideo") == true,
+      isMulti = kind != LockedCallKind.SINGLE,
+      subtitle = call.argument<String>("subtitle"),
+      memberAvatars = avatars,
+      memberCount = (call.argument<Number>("memberCount")?.toInt() ?: 0).coerceAtLeast(avatars.size),
+      kind = kind,
+    )
+    val lockedActions = LockedCallActions { action, expectedCallId, expectedUserId, video, complete ->
+      channel.invokeMethod("androidLockedCallAction", mapOf(
+        "action" to action, "callId" to expectedCallId, "userId" to expectedUserId,
+        "localView" to video?.local, "remoteView" to video?.remote,
+      ), object : MethodChannel.Result {
+        override fun success(result: Any?) = complete(result == true)
+        override fun error(code: String, message: String?, details: Any?) = complete(false)
+        override fun notImplemented() = complete(false)
+      })
+    }
+    NotificationView.getInstance(appContext).show(this, callId, userId, display, lockedActions) { action, expectedCallId, expectedUserId ->
       channel.invokeMethod("androidIncomingCallAction", mapOf(
         "action" to action, "callId" to expectedCallId, "userId" to expectedUserId,
       ))
+    }
+    result.success(null)
+  }
+
+  /** 缺失场次和账号的快照不参与锁屏更新，失效场次由窗口统一丢弃。 */
+  private fun updateLockedCallControls(call: MethodCall, result: MethodChannel.Result) {
+    val callId = call.argument<String>("callId")
+    val userId = call.argument<String>("userId")
+    if (!callId.isNullOrBlank() && !userId.isNullOrBlank()) {
+      val kind = LockedCallKind.fromWire(call.argument<String>("callKind"), false)
+      val avatars = (call.argument<Any>("memberAvatars") as? List<*>)
+        ?.filterIsInstance<String>()?.take(3).orEmpty()
+      val count = (call.argument<Number>("memberCount")?.toInt() ?: 0).coerceAtLeast(avatars.size)
+      val controls = LockedCallControlState(
+        microphoneOn = call.argument<Boolean>("microphoneOn") == true,
+        microphoneEnabled = call.argument<Boolean>("microphoneEnabled") == true,
+        speakerOn = call.argument<Boolean>("speakerOn") == true,
+        cameraOn = call.argument<Boolean>("cameraOn") == true,
+        cameraEnabled = call.argument<Boolean>("cameraEnabled") == true,
+        remoteCameraOn = call.argument<Boolean>("remoteCameraOn") == true,
+      )
+      NotificationView.getInstance(appContext).updateLockedControls(this, callId, userId, kind, avatars, count, controls)
     }
     result.success(null)
   }
@@ -188,15 +230,21 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
     result.success(null)
   }
 
+  /** Android 拒绝创建媒体服务时向调用方返回失败，由原来电页恢复接听操作。 */
   private fun startForegroundService(call: MethodCall, result: MethodChannel.Result) {
     val args = call.arguments as? Map<*, *>
     val isVideo = args?.get("isVideo") as? Boolean ?: false
-    if (isVideo) {
-      VideoForegroundService.start(appContext, "", "", 0)
-    } else {
-      AudioForegroundService.start(appContext, "", "", 0)
+    try {
+      if (isVideo) {
+        VideoForegroundService.start(appContext, "", "", R.drawable.tuicallkit_oa_call_video)
+      } else {
+        AudioForegroundService.start(appContext, "", "", R.drawable.tuicallkit_oa_call_voice)
+      }
+      result.success(null)
+    } catch (error: RuntimeException) {
+      android.util.Log.w("OALockedCall", "启动通话媒体服务失败：${error.javaClass.simpleName}")
+      result.error("CALL_FOREGROUND_SERVICE_FAILED", "无法启动通话媒体服务", null)
     }
-    result.success(null)
   }
 
   private fun stopForegroundService(call: MethodCall, result: MethodChannel.Result) {
@@ -234,4 +282,14 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
       }
     }
   }
+}
+
+/** 设备设置和锁屏窗口均按真实前后朝向判断是否可翻转。 */
+internal fun callCameraFacingCount(context: Context): Int {
+  val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+  return manager.cameraIdList.mapNotNull {
+    manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)
+  }.filter {
+    it == CameraCharacteristics.LENS_FACING_FRONT || it == CameraCharacteristics.LENS_FACING_BACK
+  }.toSet().size
 }

@@ -25,6 +25,9 @@ class ControlsButton extends StatelessWidget {
     super.key,
   }) : assert(icon != null || imgUrl != '', '字体图标和既有图片至少提供一种');
 
+  /// 单聊和群聊共用的前后摄像头翻转素材，图片本身包含完整圆底。
+  static const cameraFlipImage = 'call_assets/switch_camera_group.png';
+
   /// 以字体绘制的操作图标；为空时使用对应的 SDK 图片。
   final IconData? icon;
 

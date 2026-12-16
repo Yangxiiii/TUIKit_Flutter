@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
     show MissingPluginException, PlatformException;
@@ -28,7 +28,10 @@ import 'package:rtc_room_engine_impl/rtc_room_engine_impl.dart'
 
 /// 统一校验通话入口、权限及设备操作，SDK 负责信令与通话状态。
 class CallManager {
-  CallManager._() : _switchCameraOverride = null, _setAudioRouteOverride = null;
+  CallManager._()
+    : _switchCameraOverride = null,
+      _setAudioRouteOverride = null,
+      _androidSubmissionOverride = null;
 
   /// 测试通过显式依赖验证权限等待、账号切换及 SDK 失败，不连接真实媒体。
   @visibleForTesting
@@ -41,6 +44,7 @@ class CallManager {
     DeviceStore? ringingDevices,
     void Function(bool)? switchCamera,
     void Function(AudioRoute)? setAudioRoute,
+    Future<void>? Function()? androidSubmission,
   }) : _storeOverride = store,
        _accountOverride = accountId,
        _permissionOverride = requestPermission,
@@ -48,7 +52,8 @@ class CallManager {
        _suspendGroupDevicesOverride = suspendGroupDevices ?? (() async {}),
        _ringingDevicesOverride = ringingDevices,
        _switchCameraOverride = switchCamera,
-       _setAudioRouteOverride = setAudioRoute;
+       _setAudioRouteOverride = setAudioRoute,
+       _androidSubmissionOverride = androidSubmission;
 
   /// 当前真实入会的会控入口；无策略时仍允许关闭设备，但不得自行开启。
   GroupControlController? get groupControl =>
@@ -101,6 +106,13 @@ class CallManager {
 
   /// 测试记录 SDK 收到的出音目标，模拟系统和引擎各自持有路由的场景。
   final void Function(AudioRoute)? _setAudioRouteOverride;
+
+  /// 测试可独立阻塞安卓后台提交，模拟 SDK 已接收目标但没有返回的情况。
+  final Future<void>? Function()? _androidSubmissionOverride;
+
+  Future<void>? get _androidSubmission => _androidSubmissionOverride == null
+      ? CallEngineNative.androidPlaybackSubmitted
+      : _androidSubmissionOverride();
 
   CallStore get _store => _storeOverride ?? CallStore.shared;
   DeviceStore get _devices => _ringingDevicesOverride ?? DeviceStore.shared;
@@ -261,7 +273,7 @@ class CallManager {
         CallAudioOutput.supported;
     if (android) {
       CallEngineNative.discardQueuedAndroidPlayback();
-      final submitted = CallEngineNative.androidPlaybackSubmitted;
+      final submitted = _androidSubmission;
       if (releaseSystemOutput || submitted != null) {
         final cleanup = _finishAndroidAudioOutput(submitted, releaseSystemOutput);
         _androidAudioCleanup = cleanup;
@@ -293,21 +305,24 @@ class CallManager {
     _joiningCallId = null;
   }
 
-  /// 等已开始的 SDK 路由指令返回，本场使用过系统设备菜单时再归还设备。
+  /// 按顺序归还旧场次的设备，SDK 丢失回执也不能永久阻塞后续通话。
   Future<void> _finishAndroidAudioOutput(
     Future<void>? submitted,
     bool releaseSystemOutput,
   ) async {
     final previous = _androidAudioCleanup;
     if (previous != null) await previous;
-    if (submitted != null) await submitted;
+    if (submitted != null) await _waitForAndroidSubmission(submitted);
     if (releaseSystemOutput) await _releaseAudioOutput();
   }
 
   /// 旧宿主没有设备通道时仍可完成 SDK 的离场流程。
   Future<void> _releaseAudioOutput() async {
     try {
-      await CallAudioOutput.release();
+      final release = CallAudioOutput.release();
+      await (defaultTargetPlatform == TargetPlatform.android
+          ? release.timeout(_androidRouteConfirmation)
+          : release);
     } catch (error) {
       debugPrint('Call audio output cleanup: $error');
     }
@@ -839,23 +854,36 @@ class CallManager {
     ..errorMessage = message;
 
   /// 按邀请合并接听。系统接听可能先于 App 回到前台，首次授权需等页面可交互。
-  Future<bool> accept({bool fromSystem = false}) {
+  Future<bool> accept({
+    bool fromSystem = false,
+    ({String callId, String userId})? lockedCall,
+  }) {
     final callId = _store.state.activeCall.value.callId;
+    if (lockedCall != null &&
+        (lockedCall.callId != callId || lockedCall.userId != _accountId)) {
+      return Future.value(false);
+    }
     return AppServiceLocator.get<ActionGuard>().singleFlight(
       ('tim.call.accept', callId),
-      () => _accept(fromSystem: fromSystem),
+      () => _accept(fromSystem: fromSystem, lockedCall: lockedCall),
     );
   }
 
   /// 校验对应邀请的接听权限，再按单聊或群通话的媒体顺序提交接听。
-  Future<bool> _accept({required bool fromSystem}) async {
+  Future<bool> _accept({
+    required bool fromSystem,
+    required ({String callId, String userId})? lockedCall,
+  }) async {
     final activeCall = _store.state.activeCall.value;
     final callId = activeCall.callId;
     final mediaType = activeCall.mediaType;
     final self = _store.state.selfInfo.value;
+    final waitingEpoch = _deviceEpoch;
     // SDK 接听针对当前邀请，必须先确认本机是仍在等待的被叫。
     if (callId.isEmpty ||
         mediaType == null ||
+        (lockedCall != null &&
+            (lockedCall.callId != callId || lockedCall.userId != _accountId)) ||
         activeCall.inviterId == self.id ||
         self.status != CallParticipantStatus.waiting) {
       return false;
@@ -875,8 +903,11 @@ class CallManager {
       callId: callId,
       mediaType: permissionMediaType,
       fromSystem: fromSystem,
+      checkOnly: lockedCall != null,
     );
     bool isStillWaiting() =>
+        (lockedCall == null ||
+            (waitingEpoch == _deviceEpoch && lockedCall.userId == _accountId)) &&
         _activeCallMatching(callId) != null &&
         _store.state.selfInfo.value.status == CallParticipantStatus.waiting;
     if (!canProceed || !isStillWaiting()) return false;
@@ -888,8 +919,7 @@ class CallManager {
     // 群通话仍需在接听前关闭已有采集，等会控下发本端策略。
     final isGroup = _groupPolicyRequired;
     final isGroupVoice = isGroup && mediaType == CallMediaType.audio;
-    if (isGroup &&
-        !await _openDevices(mediaType, preserveSelections: true)) {
+    if (isGroup && !await _openDevices(mediaType, preserveSelections: true)) {
       return false;
     }
     if (!isStillWaiting()) return false;
@@ -907,7 +937,11 @@ class CallManager {
     if (!usesSystemAudio && !isStillWaiting()) return false;
     if (!usesSystemAudio &&
         !isGroup &&
-        !await _openDevices(mediaType, preserveSelections: true)) {
+        !await _openDevices(
+          mediaType,
+          preserveSelections: true,
+          checkPermissionOnly: lockedCall != null,
+        )) {
       return false;
     }
     // 原生动作或媒体准备返回时，邀请可能已经取消或由其他设备处理。
@@ -1012,9 +1046,16 @@ class CallManager {
     }
   }
 
-  /// 拒绝与挂断共享结束守卫，只有 SDK 确认成功才返回 true。
+  /// 防重复只作用于当前账号的原场次。主叫尚无通话 ID 时使用本次设备代次。
+  Object _endActionKey(String action) {
+    final callId = _store.state.activeCall.value.callId;
+    return (action, _accountId, callId, callId.isEmpty ? _deviceEpoch : null);
+  }
+
+  /// 同场的拒绝与挂断共享结束守卫，旧场次的回执不能占住新来电。
   Future<bool> reject() => AppServiceLocator.get<ActionGuard>().singleFlight(
-      'tim.call.end', () async => _checkResult(await _store.reject()));
+      _endActionKey('tim.call.end'),
+      () async => _checkResult(await _store.reject()));
 
   /// 接听系统电话后结束原生监听绑定的已接通场次，忽略旧场次的迟到事件。
   Future<void> endForSystemPhone(String callId) async {
@@ -1077,7 +1118,8 @@ class CallManager {
   /// 普通离开先交接，发起人提交挂断时并行结束录制；到期直接释放媒体。
   Future<bool> hangup({bool transferHost = true}) =>
       AppServiceLocator.get<ActionGuard>().singleFlight(
-          transferHost ? 'tim.call.end' : 'tim.call.deadline.end', () async {
+          _endActionKey(transferHost ? 'tim.call.end' : 'tim.call.deadline.end'),
+          () async {
         final account = _accountId;
         final epoch = _deviceEpoch;
         final state = _store.state;
@@ -1120,7 +1162,10 @@ class CallManager {
           finishGroupRecording(callId, callEnded: false);
         }
         // 主持交接未确认不能困住用户，SDK 挂断始终优先释放本端媒体。
-        final success = _checkResult(await _sdkResult(_store.hangup));
+        if (kDebugMode) debugPrint('OA 已提交 SDK 挂断');
+        final result = await _sdkResult(_store.hangup);
+        if (kDebugMode) debugPrint('OA 收到 SDK 挂断结果 ${result.errorCode}');
+        final success = _checkResult(result);
         // SDK 回包可能先清空通话快照，仍使用挂断前的场次标识收尾。
         if (success && account == _accountId && epoch == _deviceEpoch) {
           finishGroupRecording(callId, reservationKey: reservationKey);
@@ -1241,8 +1286,8 @@ class CallManager {
     }));
   }
 
-  /// 权限及 SDK 返回成功后才视为麦克风开启，失败不更改界面状态。
-  Future<bool> openLocalMicrophone() async {
+  /// 有效权限及 SDK 回包共同确认麦克风开启。锁屏检查失败时由原生窗口提示。
+  Future<bool> openLocalMicrophone({bool checkPermissionOnly = false}) async {
     if (_groupPolicyRequired) {
       final control = groupControl;
       if (control == null) return false;
@@ -1251,12 +1296,15 @@ class CallManager {
     }
     final epoch = _deviceEpoch;
     final callId = _store.state.activeCall.value.callId;
-    final permission = await Permission.authorize(PermissionType.microphone);
+    final permission = checkPermissionOnly
+        ? await Permission.check(PermissionType.microphone)
+        : await Permission.authorize(PermissionType.microphone);
     if (epoch != _deviceEpoch || _activeCallMatching(callId) == null) {
       return false;
     }
     if (!permission.isUsable) {
-      if (permission == PermissionStatus.permanentlyDenied) {
+      if (!checkPermissionOnly &&
+          permission == PermissionStatus.permanentlyDenied) {
         await showMediaPermissionAlert(PermissionType.microphone);
       }
       return false;
@@ -1265,7 +1313,7 @@ class CallManager {
   }
 
   /// 来电等待期间的主动选择在接听时保留，避免默认准备重新开启已关闭设备。
-  Future<void> toggleMicrophone() async {
+  Future<void> toggleMicrophone({bool checkPermissionOnly = false}) async {
     if (_store.state.selfInfo.value.status == CallParticipantStatus.waiting) {
       await toggleRingingDevice(GroupControlDevice.microphone);
       return;
@@ -1284,7 +1332,7 @@ class CallManager {
     if (DeviceStore.shared.state.microphoneStatus.value == DeviceStatus.on) {
       await closeLocalMicrophone();
     } else {
-      await openLocalMicrophone();
+      await openLocalMicrophone(checkPermissionOnly: checkPermissionOnly);
     }
   }
 
@@ -1304,7 +1352,7 @@ class CallManager {
   }
 
   /// 按与本机预览相同的状态切换，接通复核不能覆盖此后的本人选择。
-  Future<void> toggleCamera() async {
+  Future<void> toggleCamera({bool checkPermissionOnly = false}) async {
     if (_store.state.selfInfo.value.status == CallParticipantStatus.waiting) {
       await toggleRingingDevice(GroupControlDevice.camera);
       return;
@@ -1331,7 +1379,7 @@ class CallManager {
     if (wasOn) {
       await closeLocalCamera();
     } else {
-      await _openLocalCamera();
+      await _openLocalCamera(checkPermissionOnly: checkPermissionOnly);
     }
   }
 
@@ -1381,13 +1429,20 @@ class CallManager {
       preserveAudioRouteSelection();
     }
     if (!isCurrent()) return;
-    if (confirmSdkOutput && await _waitForAndroidAudioOutput(id, isCurrent)) {
-      return;
+    if (confirmSdkOutput) {
+      // SDK 提交已用尽等待时间时只回读一次，避免再等一轮相同的确认窗口。
+      final confirmed = _androidSubmission != null
+          ? await _readCurrentAudioOutput() == id
+          : await _waitForAndroidAudioOutput(id, isCurrent);
+      if (confirmed) return;
     }
     if (!isCurrent()) return;
 
     // 同场仍未切到目标时保留原生降级，兼容设备接管和旧系统的路由差异。
-    await CallAudioOutput.select(id);
+    final selection = CallAudioOutput.select(id);
+    await (defaultTargetPlatform == TargetPlatform.android
+        ? selection.timeout(_androidRouteConfirmation)
+        : selection);
   }
 
   /// 优先消费系统切换回执。旧安卓的内置路由可能没有回调，超时后再回读一次。
@@ -1608,17 +1663,20 @@ class CallManager {
   }
 
   /// 摄像头权限结果只作用于触发操作的当前通话。
-  Future<void> _openLocalCamera() async {
+  Future<void> _openLocalCamera({bool checkPermissionOnly = false}) async {
     if (_groupPolicyRequired) {
       await groupControl?.setSelfDevice(GroupControlDevice.camera, true);
       return;
     }
     final epoch = _deviceEpoch;
     final callId = _store.state.activeCall.value.callId;
-    final permission = await Permission.authorize(PermissionType.camera);
+    final permission = checkPermissionOnly
+        ? await Permission.check(PermissionType.camera)
+        : await Permission.authorize(PermissionType.camera);
     if (epoch != _deviceEpoch || _activeCallMatching(callId) == null) return;
     if (!permission.isUsable) {
-      if (permission == PermissionStatus.permanentlyDenied) {
+      if (!checkPermissionOnly &&
+          permission == PermissionStatus.permanentlyDenied) {
         await showMediaPermissionAlert(PermissionType.camera);
       }
       return;
@@ -1763,10 +1821,23 @@ class CallManager {
     if (cleanup != null) await cleanup;
     if (epoch != _deviceEpoch) return;
     (_setAudioRouteOverride ?? DeviceStore.shared.setAudioRoute)(route);
-    // DeviceStore 立即更新提交状态；等待后台 FFI 返回后才能开始系统路由确认。
+    // DeviceStore 立即更新提交状态，安卓后台返回或等待到期后仍需核对系统实际出音。
     if (defaultTargetPlatform == TargetPlatform.android) {
-      final submitted = CallEngineNative.androidPlaybackSubmitted;
-      if (submitted != null) await submitted;
+      final submitted = _androidSubmission;
+      if (submitted != null) await _waitForAndroidSubmission(submitted);
+    }
+  }
+
+  /// 超时只停止等待，已进入原生的调用仍按顺序完成，未开始的旧目标不得延迟重放。
+  Future<void> _waitForAndroidSubmission(Future<void> submitted) async {
+    try {
+      await submitted.timeout(_androidRouteConfirmation);
+    } on TimeoutException {
+      // 新场次或后续选择已有自己的提交，不能清除它们的排队目标。
+      if (identical(submitted, CallEngineNative.androidPlaybackSubmitted)) {
+        CallEngineNative.discardQueuedAndroidPlayback();
+      }
+      if (kDebugMode) debugPrint('OA 安卓音频路由提交超时，继续核对系统设备');
     }
   }
 
@@ -2088,6 +2159,7 @@ class CallManager {
     required String callId,
     required CallMediaType mediaType,
     bool fromSystem = false,
+    bool checkOnly = false,
   }) async {
     final epoch = _deviceEpoch;
     bool stillWaiting() =>
@@ -2098,19 +2170,21 @@ class CallManager {
     final deniedPermission = await _deniedMediaPermission(
       mediaType,
       fromSystem: fromSystem,
+      checkOnly: checkOnly,
       beforeRequest: fromSystem
           ? () => _waitForCallForeground(stillWaiting)
           : null,
     );
     if (epoch != _deviceEpoch ||
         _activeCallMatching(callId) == null ||
-        (fromSystem && !stillWaiting())) {
+        ((fromSystem || checkOnly) && !stillWaiting())) {
       return false;
     }
     if (deniedPermission == null) return true;
 
     // 关闭设置提示只结束这次接听尝试，SDK 继续管理原邀请的等待和超时。
-    if (deniedPermission.status == PermissionStatus.permanentlyDenied) {
+    if (!checkOnly &&
+        deniedPermission.status == PermissionStatus.permanentlyDenied) {
       await showMediaPermissionAlert(deniedPermission.type);
     }
     return false;
@@ -2149,6 +2223,7 @@ class CallManager {
     bool preserveSelections = true,
     bool waitForCameraForeground = false,
     bool checkDeferredCameraPermission = false,
+    bool checkPermissionOnly = false,
   }) async {
     if (_groupPolicyRequired) {
       // 快速接通时，迟到的准备任务不能关闭已由会控初始化的设备。
@@ -2176,7 +2251,7 @@ class CallManager {
                     false)) &&
         !(reuseRingingMedia &&
             DeviceStore.shared.state.microphoneStatus.value == DeviceStatus.on) &&
-        !await openLocalMicrophone()) {
+        !await openLocalMicrophone(checkPermissionOnly: checkPermissionOnly)) {
       return false;
     }
     bool isCurrent() =>
@@ -2266,6 +2341,7 @@ class CallManager {
     CallMediaType mediaType, {
     Future<bool> Function()? beforeRequest,
     bool fromSystem = false,
+    bool checkOnly = false,
   }) async {
     if (_permissionOverride case final override?) {
       final denied = await override(mediaType);
@@ -2276,11 +2352,14 @@ class CallManager {
       PermissionType.microphone,
       if (mediaType == CallMediaType.video) PermissionType.camera,
     ]) {
-      final status = await Permission.authorize(
-        type,
-        beforeRequest: beforeRequest,
-        retryBlockedOnAndroid: !fromSystem,
-      );
+      // 原生锁屏页没有 Flutter 权限界面。期间授权被撤销时保留邀请供用户重试。
+      final status = checkOnly
+          ? await Permission.check(type)
+          : await Permission.authorize(
+              type,
+              beforeRequest: beforeRequest,
+              retryBlockedOnAndroid: !fromSystem,
+            );
       if (!status.isUsable) return (type: type, status: status);
     }
     return null;

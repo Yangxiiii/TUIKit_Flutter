@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 来电人资料和底部按钮覆盖在本地预览上时仍需清晰可读。 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <gradient android:angle="270"
+        android:startColor="#CC000000"
+        android:centerColor="#30000000"
+        android:endColor="#CC000000" />
+</shape>

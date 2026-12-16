@@ -674,6 +674,16 @@ void main() {
       final flip = find.bySemanticsIdentifier('call.group.flip');
       expect(flip, incoming ? findsNothing : findsOneWidget);
       if (!incoming) {
+        final flipImage = find.descendant(of: flip, matching: find.byType(Ink));
+        expect(tester.getSize(flipImage), const Size.square(60));
+        final decoration = tester.widget<Ink>(flipImage).decoration as BoxDecoration;
+        expect(
+          decoration.image?.image,
+          const AssetImage(
+            'call_assets/switch_camera_group.png',
+            package: 'tuikit_atomic_x',
+          ),
+        );
         final record = tester
             .getSemantics(find.bySemanticsIdentifier('call.group.record'))
             .getSemanticsData();

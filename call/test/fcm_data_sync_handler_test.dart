@@ -15,13 +15,26 @@ void main() {
   late Completer<({String name, String avatar})?> caller;
   late FcmDataSyncHandler handler;
   late List<String> actions;
+  late Future<bool> Function(AndroidIncomingCall) acceptLocked;
+  late Future<bool> Function() hangup;
 
   setUp(() {
     TUICallKitPlatform.instance = platform;
     platform.events.clear();
+    platform.displays.clear();
     call = _incoming(first);
     caller = Completer<({String name, String avatar})?>();
     actions = [];
+    acceptLocked = (incoming) async {
+      actions.add('locked accept ${incoming.identity.callId}');
+      call = _incoming(incoming.identity, waiting: false);
+      handler.sync(foreground: false);
+      return true;
+    };
+    hangup = () async {
+      actions.add('hangup');
+      return true;
+    };
     handler = FcmDataSyncHandler(
       readCall: () => call,
       loadCaller: (_) => caller.future,
@@ -34,6 +47,14 @@ void main() {
         actions.add('reject');
         return true;
       },
+      acceptLocked: (incoming) => acceptLocked(incoming),
+      hangup: () => hangup(),
+      changeDevice: (incoming, device) async {
+        actions.add('${device.name} ${incoming.identity.callId}');
+        return true;
+      },
+      bindVideo: (incoming, video) =>
+          actions.add('video ${incoming.identity.callId} ${video.remote}'),
       silenceIncomingRing: (id) => actions.add('silence $id'),
     );
   });
@@ -47,6 +68,95 @@ void main() {
     caller.complete((name: '联系人', avatar: ''));
     await Future<void>.delayed(Duration.zero);
     expect(platform.events, ['show call-1 ', 'close call-1']);
+  });
+
+  test('同场成员更新沿用来电，迟到的联系人资料不覆盖新成员', () async {
+    handler.sync(foreground: false);
+    call = _incoming(first, avatars: ['avatar-1', 'avatar-2']);
+    handler.sync(foreground: false);
+    handler.sync(foreground: false);
+    expect(platform.events, ['show call-1 ', 'show call-1 ']);
+    caller.complete((name: '联系人', avatar: 'caller-avatar'));
+    await Future<void>.delayed(Duration.zero);
+    expect(platform.events.last, 'show call-1 联系人');
+    final display = platform.displays.last;
+    expect(display.multi, isTrue);
+    expect(display.callKind, 'temporaryMulti');
+    expect(display.subtitle, '邀请你加入多人语音通话…');
+    expect(display.memberAvatars, ['avatar-1', 'avatar-2']);
+    expect(display.memberCount, 2);
+  });
+
+  test('群 ID 优先于邀请人数，三种来电类型分别传给 Android', () {
+    for (final count in [0, 1]) {
+      expect(
+        AndroidCallKind.fromInvitation(
+          chatGroupId: 'group-1',
+          inviteeCount: count,
+          hasGroupSnapshot: false,
+        ),
+        AndroidCallKind.group,
+      );
+    }
+    final single = AndroidCallKind.fromInvitation(
+      chatGroupId: '',
+      inviteeCount: 1,
+      hasGroupSnapshot: false,
+    );
+    final temporary = AndroidCallKind.fromInvitation(
+      chatGroupId: '',
+      inviteeCount: 2,
+      hasGroupSnapshot: false,
+    );
+    expect(
+      AndroidCallKind.fromInvitation(
+        chatGroupId: '',
+        inviteeCount: 1,
+        hasGroupSnapshot: true,
+      ),
+      temporary,
+    );
+    for (final kind in [single, AndroidCallKind.group, temporary]) {
+      call = _incoming(first, kind: kind);
+      handler.sync(foreground: false);
+    }
+    expect(
+      platform.displays.map((display) => (display.callKind, display.multi)),
+      [('single', false), ('group', true), ('temporaryMulti', true)],
+    );
+    expect(platform.displays[1].memberCount, 0);
+  });
+
+  test('只向已接通的锁屏场次下发设备操作，交回 OA 后旧窗口失效', () async {
+    handler.sync(foreground: false);
+    expect(
+      await handler.handleLockedAction('microphone', first, null),
+      isFalse,
+    );
+    expect(await handler.handleLockedAction('accept', first, null), isTrue);
+    expect(await handler.handleLockedAction('speaker', second, null), isFalse);
+    expect(
+      await handler.handleLockedAction('camera', (
+        callId: first.callId,
+        userId: 'other',
+      ), null),
+      isFalse,
+    );
+    for (final device in AndroidLockedDevice.values) {
+      expect(
+        await handler.handleLockedAction(device.name, first, null),
+        isTrue,
+      );
+    }
+    expect(handler.completeLockedHandoff(first), isTrue);
+    expect(await handler.handleLockedAction('flip', first, null), isFalse);
+    expect(actions, [
+      'locked accept call-1',
+      'microphone call-1',
+      'speaker call-1',
+      'camera call-1',
+      'flip call-1',
+    ]);
   });
 
   test('通知接听只执行一次，恢复前台才提交给 Android 通话引擎', () {
@@ -83,18 +193,102 @@ void main() {
       'reject',
     ]);
   });
+
+  test('锁屏直接接听后保留来电窗口，回 OA 时交还同场控制', () async {
+    handler.sync(foreground: false);
+    expect(await handler.handleLockedAction('accept', first, null), isTrue);
+    expect(handler.hasLockedCall, isTrue);
+    expect(platform.events, ['show call-1 ']);
+    expect(
+      await handler.handleLockedAction('video', first, (local: 10, remote: 20)),
+      isTrue,
+    );
+    handler.sync(foreground: true);
+    expect(handler.hasLockedCall, isTrue);
+    expect(platform.events, ['show call-1 ']);
+    expect(handler.completeLockedHandoff(second), isFalse);
+    expect(handler.completeLockedHandoff(first), isTrue);
+    expect(handler.hasLockedCall, isFalse);
+    expect(platform.events.last, 'hide call-1');
+    expect(await handler.handleLockedAction('hangup', first, null), isFalse);
+    expect(actions, ['locked accept call-1', 'video call-1 20']);
+  });
+
+  test('锁屏拒绝重复接听和挂断，挂断后结束回调关闭窗口', () async {
+    final answer = Completer<bool>();
+    final detach = Completer<bool>();
+    acceptLocked = (_) => answer.future;
+    hangup = () => detach.future;
+    handler.sync(foreground: false);
+    final accepting = handler.handleLockedAction('accept', first, null);
+    expect(await handler.handleLockedAction('accept', first, null), isFalse);
+    expect(await handler.handleLockedAction('hangup', first, null), isFalse);
+    handler.handleAction('reject', first, foreground: false);
+    call = _incoming(first, waiting: false);
+    handler.sync(foreground: false);
+    answer.complete(true);
+    expect(await accepting, isTrue);
+    final hangingUp = handler.handleLockedAction('hangup', first, null);
+    expect(await handler.handleLockedAction('hangup', first, null), isFalse);
+    handler.endCall(first.callId);
+    detach.complete(true);
+    expect(await hangingUp, isTrue);
+    expect(handler.hasLockedCall, isFalse);
+    expect(platform.events, ['show call-1 ', 'close call-1']);
+    expect(actions, isEmpty);
+  });
+
+  test('锁屏接听失败后允许重试，换账号后旧接听回包作废', () async {
+    acceptLocked = (_) async => false;
+    handler.sync(foreground: false);
+    expect(await handler.handleLockedAction('accept', first, null), isFalse);
+    expect(handler.hasLockedCall, isFalse);
+    final answer = Completer<bool>();
+    acceptLocked = (_) => answer.future;
+    final accepting = handler.handleLockedAction('accept', first, null);
+    call = _incoming((callId: first.callId, userId: 'other'));
+    handler.sync(foreground: false);
+    answer.complete(true);
+    expect(await accepting, isFalse);
+    expect(handler.hasLockedCall, isFalse);
+    expect(await handler.handleLockedAction('hangup', first, null), isFalse);
+    expect(platform.events, ['show call-1 ', 'close call-1', 'show call-1 ']);
+  });
 }
 
-AndroidIncomingCall _incoming(AndroidCallIdentity identity) => (
+AndroidIncomingCall _incoming(
+  AndroidCallIdentity identity, {
+  List<String> avatars = const [],
+  bool waiting = true,
+  AndroidCallKind? kind,
+}) => (
   identity: identity,
   inviterId: 'caller',
   mediaType: CallMediaType.audio,
-  waiting: true,
+  waiting: waiting,
+  kind:
+      kind ??
+      (avatars.isEmpty
+          ? AndroidCallKind.single
+          : AndroidCallKind.temporaryMulti),
+  subtitle: avatars.isNotEmpty ? '邀请你加入多人语音通话…' : null,
+  memberAvatars: avatars,
+  memberCount: avatars.length,
 );
 
 /// 记录通知通道，验证业务层对同场通知的操作顺序。
 class _RecordingPlatform extends TUICallKitPlatform {
   final events = <String>[];
+  final displays =
+      <
+        ({
+          bool multi,
+          String? callKind,
+          String? subtitle,
+          List<String> memberAvatars,
+          int memberCount,
+        })
+      >[];
 
   @override
   void openAndroidNotificationView(
@@ -103,8 +297,20 @@ class _RecordingPlatform extends TUICallKitPlatform {
     CallMediaType mediaType, {
     required String callId,
     required String userId,
+    bool multi = false,
+    String? callKind,
+    String? subtitle,
+    List<String> memberAvatars = const [],
+    int memberCount = 0,
   }) {
     events.add('show $callId $name');
+    displays.add((
+      multi: multi,
+      callKind: callKind,
+      subtitle: subtitle,
+      memberAvatars: memberAvatars,
+      memberCount: memberCount,
+    ));
   }
 
   @override

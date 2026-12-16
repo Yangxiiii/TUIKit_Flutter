@@ -187,7 +187,7 @@ void main() {
           'camera': 'camera_off',
           'end': 'hangup',
           'accept': 'dialing',
-          'flip': 'switch_camera',
+          'flip': 'switch_camera_group',
         };
         for (final MapEntry(key: id, value: asset) in assets.entries) {
           final button = find.bySemanticsIdentifier('call.$id');
@@ -206,6 +206,9 @@ void main() {
               const Size.square(60),
             );
             final ink = tester.widget<Ink>(imageInk);
+            if (id == 'flip') {
+              expect(tester.getSize(imageInk), const Size.square(60));
+            }
             final image = (ink.decoration as BoxDecoration).image!.image;
             expect(
               image,

@@ -1,4 +1,5 @@
 import 'package:atomic_x_core/atomicxcore.dart';
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
@@ -40,9 +41,17 @@ class SingleCallControlsWidget extends StatelessWidget {
             speakerOn: DeviceStore.shared.state.currentAudioRoute.value ==
                 AudioRoute.speakerphone,
             cameraOn: CallManager.instance.localCameraOn,
-            onEnd: incoming
-                ? CallManager.instance.reject
-                : CallManager.instance.hangup,
+            onEnd: () {
+              // 调试包区分按钮是否命中、SDK 是否已提交，日志不携带场次和账号。
+              if (kDebugMode) {
+                debugPrint(incoming ? 'OA 单聊页点击拒接' : 'OA 单聊页点击挂断');
+              }
+              if (incoming) {
+                CallManager.instance.reject();
+              } else {
+                CallManager.instance.hangup();
+              }
+            },
             onAccept: connecting ? null : CallManager.instance.accept,
             onMicrophone: CallManager.instance.toggleMicrophone,
             onSpeaker: CallManager.instance.toggleSpeaker,

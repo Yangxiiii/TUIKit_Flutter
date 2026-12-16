@@ -148,7 +148,6 @@ class IncomingBannerContent extends StatelessWidget {
                     'reject',
                     text.callRejectAction,
                     'call_assets/hangup.png',
-                    colors.danger,
                     onReject,
                   ),
                   const SizedBox(width: 16),
@@ -156,8 +155,8 @@ class IncomingBannerContent extends StatelessWidget {
                     'accept',
                     text.callAcceptAction,
                     'call_assets/dialing.png',
-                    colors.success,
                     onAccept,
+                    background: video ? colors.success : Colors.transparent,
                     icon: video
                         ? Icon(
                             AppIcons.cameraOnFilled,
@@ -231,13 +230,13 @@ class IncomingBannerContent extends StatelessWidget {
     );
   }
 
-  /// 实心圆钮复用 40 像素命中区域和独立语义，视频接听可覆盖电话图样。
+  /// 电话图片已经包含实心圆底，视频图标沿用接听色圆底。两者均保留 40 像素命中区域。
   Widget _action(
     String id,
     String label,
     String imagePath,
-    Color background,
     VoidCallback onTap, {
+    Color background = Colors.transparent,
     Widget? icon,
   }) => Semantics(
     identifier: 'call.banner.$id',

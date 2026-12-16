@@ -341,6 +341,25 @@ class CallPageRouter {
     );
   }
 
+  /// 回到 OA 时立即创建原通话的全屏路由，并在首帧构建后确认原生窗口可以退出。
+  bool restoreLockedCallPage(ValueChanged<bool> onPresented) {
+    if (_navigatorGetter()?.overlay?.mounted != true) return false;
+    if (_currentPageType != CallPageType.calling) _removeCallOverlay();
+    showCallingPage();
+    final entry = _callOverlayEntry;
+    if (entry == null) return false;
+    final binding = WidgetsBinding.instance;
+    binding.addPostFrameCallback((_) {
+      onPresented(
+        identical(entry, _callOverlayEntry) &&
+            entry.mounted &&
+            _callingRoute?.isCurrent == true,
+      );
+    });
+    binding.ensureVisualUpdate();
+    return true;
+  }
+
   /// 全屏页可见后重新核对场次和前台状态，横幅及小窗不触发默认采集。
   void prepareVisibleWaitingMedia() {
     final presentation = _callOverlayEntry;

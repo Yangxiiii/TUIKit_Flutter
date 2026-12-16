@@ -87,6 +87,9 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
   static const _routeCheckInterval = Duration(milliseconds: 100);
   static const _routeChecks = 6;
 
+  /// 安卓回读可能被系统音频服务阻塞，给正常的慢查询留出时间，过期快照不再更新界面。
+  static const _androidReadTimeout = Duration(milliseconds: 750);
+
   /// 蓝牙建立通话音频链路通常比内置设备慢，预留更长的系统回读窗口。
   static const _externalRouteChecks = 30;
 
@@ -176,7 +179,7 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
   }
 
   /// 只回读系统值。通话切走后丢弃迟到的结果，避免覆盖下一场。
-  Future<CallAudioOutput?> _refresh() async {
+  Future<CallAudioOutput?> _refresh({bool confirming = false}) async {
     final manager = CallManager.instance;
     final epoch = manager.sessionEpoch;
     final initial = _output == null && _initialSpeaker != null;
@@ -188,14 +191,25 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
             : manager.initialAndroidAudioReady);
         if (!mounted || manager.sessionEpoch != epoch) return null;
       }
+      // 首次查询与菜单打开都不占用切换队列，迟到时不能覆盖已经确认的新路由。
       final eventsBeforeRead = _routeEvents;
-      final result = await CallAudioOutput.read();
+      final previous = _output;
+      final read = CallAudioOutput.read();
+      final result =
+          await (confirming && defaultTargetPlatform == TargetPlatform.android
+              ? read.timeout(_androidReadTimeout)
+              : read);
       if (!mounted || manager.sessionEpoch != epoch) return null;
-      if (eventsBeforeRead == _routeEvents) _showOutput(result);
-      return result;
+      if (eventsBeforeRead == _routeEvents && identical(previous, _output)) {
+        _showOutput(result);
+      }
+      return _output;
     } on PlatformException {
       return null;
     } on MissingPluginException {
+      return null;
+    } on TimeoutException {
+      if (kDebugMode) debugPrint('OA 安卓音频设备回读超时');
       return null;
     } finally {
       if (initial && mounted && manager.sessionEpoch == epoch) {
@@ -251,6 +265,11 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
   void _requestOutput(String id, {bool fromShortTap = false}) {
     if (!mounted) return;
     final start = _requestedOutput == null;
+    // 仅记录内置目标和排队情况，便于真机对照系统路由，不输出外设和通话标识。
+    if (kDebugMode && defaultTargetPlatform == TargetPlatform.android) {
+      final target = id == 'speaker' || id == 'earpiece' ? id : '外设';
+      debugPrint('OA 安卓音频输出${start ? '请求' : '更新'} $target');
+    }
     _requestedOutput = (
       id: id,
       epoch: CallManager.instance.sessionEpoch,
@@ -264,9 +283,21 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
     final manager = CallManager.instance;
     while (mounted && _requestedOutput != null) {
       final request = _requestedOutput!;
-      final success =
-          manager.sessionEpoch == request.epoch &&
-          await _select(request.id, request.epoch);
+      var success = false;
+      try {
+        if (manager.sessionEpoch == request.epoch) {
+          success = await _select(request.id, request.epoch);
+        }
+      } catch (error, stack) {
+        // SDK 同步抛错或通道返回异常数据时也要收尾，避免所有后续点按只替换目标。
+        FlutterError.reportError(
+          FlutterErrorDetails(
+            exception: error,
+            stack: stack,
+            context: ErrorDescription('切换通话音频设备时发生异常'),
+          ),
+        );
+      }
       if (!mounted) return;
 
       // 中间点按已经被覆盖；只在最终目标改变时重新执行设备切换。
@@ -327,15 +358,28 @@ class _CallAudioRouteButtonState extends State<CallAudioRouteButton> {
         if (!isCurrent()) break;
         if (actions != null) {
           if (widget.speakerOn == (id == 'speaker')) return true;
-        } else if ((await _refresh())?.current == id) {
-          return true;
+        } else {
+          final output = await _refresh(confirming: true);
+          if (output?.current == id) return true;
+          // 安卓通道无回包时不再串行等六次，允许重新点按或从菜单选择。
+          if (output == null &&
+              defaultTargetPlatform == TargetPlatform.android) {
+            return isCurrent() && _output?.current == id;
+          }
         }
       }
+    } on TimeoutException {
+      // 系统可能已经切换成功但丢失了提交回包，优先采用同场回执或重新读取。
+      if (kDebugMode) debugPrint('OA 安卓音频设备切换超时');
+      return actions == null &&
+          isCurrent() &&
+          (_output?.current == id ||
+              (await _refresh(confirming: true))?.current == id);
     } on PlatformException {
       // 内置切换已提交给 SDK，辅助系统指令失败时仍以实际路由确认结果。
       return actions == null &&
           isCurrent() &&
-          (await _refresh())?.current == id;
+          (await _refresh(confirming: true))?.current == id;
     } on MissingPluginException {
       // 原生插件不可用时保持当前选中项，统一显示失败。
     }

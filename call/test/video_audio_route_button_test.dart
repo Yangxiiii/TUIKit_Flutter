@@ -20,6 +20,111 @@ Widget _app(Widget child, {ThemeData? theme}) => MaterialApp(
 );
 
 void main() {
+  for (final blocked in [
+    '首次查询',
+    'getCallAudioOutputs',
+    'selectCallAudioOutput',
+  ]) {
+    testWidgets(
+      '安卓单聊视频 $blocked 未回包时仍能再次切换',
+      (tester) async {
+        final messenger = tester.binding.defaultBinaryMessenger;
+        final pending = Completer<void>();
+        var current = 'speaker';
+        final selections = <String>[];
+        messenger.setMockMethodCallHandler(_events, (_) async => null);
+        messenger.setMockMethodCallHandler(_channel, (call) async {
+          // 只阻塞指定阶段，分别模拟进页面、切换和确认出音时丢失回包。
+          if (call.method == 'getCallAudioOutputs') {
+            final snapshot = current;
+            if ((blocked == '首次查询' && selections.isEmpty) ||
+                (blocked == call.method && selections.length == 1)) {
+              await pending.future;
+            }
+            return {'current': snapshot};
+          }
+          if (call.method == 'selectCallAudioOutput') {
+            selections.add(call.arguments as String);
+            if (blocked == call.method && selections.length == 1) {
+              await pending.future;
+            } else if (blocked == '首次查询' || selections.length > 1) {
+              current = selections.last;
+            }
+          }
+          return null;
+        });
+        await tester.pumpWidget(
+          _app(
+            SingleCallControls(
+              video: true,
+              incoming: false,
+              accepted: true,
+              microphoneOn: true,
+              speakerOn: true,
+              cameraOn: true,
+              onSpeaker: () {},
+              onEnd: () {},
+              onAccept: null,
+              onMicrophone: () {},
+              onCamera: () {},
+              onFlip: () {},
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final button = find.bySemanticsIdentifier('call.speaker');
+        expect(button.hitTestable(), findsOneWidget);
+        if (blocked == '首次查询') {
+          // 首次快照没有到达时仍可从菜单明确指定设备。
+          await tester.longPress(button);
+          await tester.pumpAndSettle();
+          await tester.tap(
+            find.bySemanticsIdentifier('call.audio.output.earpiece'),
+          );
+        } else {
+          await tester.tap(button);
+        }
+        await tester.pump();
+        for (var i = 0; i < 30; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        expect(selections, ['earpiece']);
+        if (blocked == '首次查询') {
+          pending.complete();
+          await tester.pumpAndSettle();
+          expect(find.text('扬声器已关'), findsOneWidget);
+          await tester.pumpWidget(const SizedBox());
+          return;
+        }
+        expect(find.text('扬声器已开'), findsOneWidget);
+        expect(find.text('暂时无法切换音频输出'), findsOneWidget);
+
+        // 真正切换成功后再返回第一条旧快照，图标不能退回外放。
+        if (blocked == 'selectCallAudioOutput') {
+          // 长按菜单复用短按队列，第一次失败不能让菜单选择一并失效。
+          await tester.longPress(button);
+          await tester.pumpAndSettle();
+          await tester.tap(
+            find.bySemanticsIdentifier('call.audio.output.earpiece'),
+          );
+        } else {
+          await tester.tap(button);
+        }
+        await tester.pump();
+        for (var i = 0; i < 12; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        expect(selections, ['earpiece', 'earpiece']);
+        pending.complete();
+        await tester.pumpAndSettle();
+        expect(find.text('扬声器已关'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump(const Duration(seconds: 3));
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+  }
+
   for (final group in [false, true]) {
     for (final video in [false, true]) {
       testWidgets(
