@@ -1,8 +1,15 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show AppLifecycleState;
 
 import 'package:flutter/foundation.dart'
-    show TargetPlatform, ValueListenable, ValueNotifier, defaultTargetPlatform;
+    show
+        TargetPlatform,
+        ValueListenable,
+        ValueNotifier,
+        debugPrint,
+        defaultTargetPlatform,
+        kDebugMode;
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:app_core/app_core.dart';
 import 'package:app_service/app_service.dart';
@@ -36,6 +43,8 @@ import 'package:tencent_cloud_uikit_core/tencent_cloud_uikit_core.dart';
 import 'package:tencent_calls_uikit/src/manager/call_page_router.dart';
 import 'bridge/bootloader/bootloader.dart';
 import 'package:rtc_room_engine/rtc_room_engine.dart' hide CallEndReason, DeviceStatus;
+import 'package:rtc_room_engine_impl/rtc_room_engine_impl.dart'
+    show CallEngineNative;
 import 'bridge/voip/fcm_data_sync_handler.dart';
 import 'bridge/voip/voip_data_sync_handler.dart';
 import 'common/platform/harmony_call_bridge.dart';
@@ -509,6 +518,16 @@ class TUICallKitImpl implements TUICallKit {
     },
     onCallReceived:
         (String callId, CallMediaType mediaType, String userData) {
+          _traceAndroidIncomingState('Store 来电事件');
+          final attemptId = GroupCallMetadata.attemptId(userData);
+          if (_androidCallIdentity(callId) case final identity?) {
+            final wasEnded = fcmDataSyncHandler.hasEnded(identity);
+            if (!fcmDataSyncHandler.recordInvitation(identity, attemptId)) return;
+            if (wasEnded) {
+              CallingBellFeature.instance.refreshAndroidIncomingCall();
+              _syncAndroidIncomingCall();
+            }
+          }
           // 来电事件可能先于可见状态，立即阻止旧准备页继续发邀请。
           _outgoing.invalidate();
           // 同场重新邀请表示新的接听机会，清除上一次邀请的跨端结果。
@@ -527,7 +546,6 @@ class TUICallKitImpl implements TUICallKit {
           }
           // 腾讯真实群来源优先；展示标识只能补充独立多人，不能改写群关系或权限。
           final call = CallStore.shared.state.activeCall.value;
-          final attemptId = GroupCallMetadata.attemptId(userData);
           _callMessageDeviceTracker.invited(
             callId,
             attemptId,
@@ -563,6 +581,11 @@ class TUICallKitImpl implements TUICallKit {
           KeyMetrics.instance.countUV(EventId.received);
         },
     onCallEnded: (callId, mediaType, reason, userId) {
+      // SDK 调用监听器后才清空 Store。先使 Android 旧场次失效，避免清理期间再触发展示。
+      if (_androidCallIdentity(callId) case final identity?) {
+        fcmDataSyncHandler.endCall(identity);
+        CallingBellFeature.instance.stopEndedAndroidCall(callId);
+      }
       if (_sessionCall?.callId == callId) _sessionCall = null;
       final groupEndConfirmation = CallManager.instance.takeGroupEndConfirmation(
         callId,
@@ -579,7 +602,6 @@ class TUICallKitImpl implements TUICallKit {
       _callMessageDeviceTracker.ended(callId);
       if (_systemIncomingCallId == callId) _systemIncomingCallId = null;
       voIPDataSyncHandler.handleCallEnded(callId);
-      fcmDataSyncHandler.endCall(callId);
       CallingBellFeature.instance.clearSilencedIncomingCall(callId);
       if (CallStore.shared.state.activeCall.value.callId == callId) {
         GlobalState.instance.callPeerOrganization.clear();
@@ -658,7 +680,13 @@ class TUICallKitImpl implements TUICallKit {
       final call = CallStore.shared.state.activeCall.value;
       if (call.inviteeIds.length > 1 || call.chatGroupId.isNotEmpty) return;
       final local = CallStore.shared.state.selfInfo.value.id == userId;
-      final text = AppLocalization.of(Global.appContext());
+      // FCM 可在没有 OA 页面时完成整通来电，提示文案不能阻断 SDK 重置 Store。
+      final context = Bootloader.instance.navigator?.context;
+      if (context == null || !context.mounted ||
+          (Platform.isAndroid && !AppLifecycle.instance.isForeground)) {
+        return;
+      }
+      final text = AppLocalization.of(context);
       final String? message = switch (reason) {
         CallEndReason.hangup => text.resolve(
           'chat.uikit.callEndedToast',
@@ -679,7 +707,7 @@ class TUICallKitImpl implements TUICallKit {
         _ => null,
       };
       if (message != null) {
-        AppToast.show(message, duration: const Duration(seconds: 3));
+        AppToast.show(message, context: context, duration: const Duration(seconds: 3));
       }
     },
   );
@@ -845,6 +873,23 @@ class TUICallKitImpl implements TUICallKit {
     return CompletionHandler()
       ..errorCode = result.code.rawValue
       ..errorMessage = result.message;
+  }
+
+  /// 只恢复已完成通话登录的同一账号，避免后台唤醒或退出过程改绑其他会话。
+  @override
+  void restoreAndroidCallCallbacks(String userId) {
+    if (!Platform.isAndroid ||
+        !_androidIncomingCallReady ||
+        _sessionCallEnd != null ||
+        userId.isEmpty) {
+      return;
+    }
+    final login = LoginStore.shared.loginState;
+    if (login.loginStatus == LoginStatus.logined &&
+        login.loginUserInfo?.userID == userId &&
+        CallStore.shared.state.selfInfo.value.id == userId) {
+      CallEngineNative.restoreAndroidCallbackPort();
+    }
   }
 
   /// 先结束当前通话再释放通话资源，Flutter 聊天的退出由宿主负责。
@@ -1303,7 +1348,9 @@ class TUICallKitImpl implements TUICallKit {
     // 先撤销旧观察者，避免同一会话重复收到群通话回调。
     await TUICallEngine.instance.removeObserver(_groupObserver);
     await TUICallEngine.instance.addObserver(_groupObserver);
-    CallingBellFeature.instance.init();
+    CallingBellFeature.instance.init(
+      hasAndroidCallEnded: Platform.isAndroid ? _hasAndroidCallEnded : null,
+    );
     CallStore.shared.state.activeCall.removeListener(_checkDurationLimit);
     CallStore.shared.state.activeCall.addListener(_checkDurationLimit);
     GlobalState.instance.groupControl.removeListener(_checkDurationLimit);
@@ -1312,6 +1359,7 @@ class TUICallKitImpl implements TUICallKit {
     AppLifecycle.instance.currentState.addListener(_onCallLifecycleChanged);
     if (Platform.isAndroid) {
       _androidIncomingCallReady = true;
+      _restoreCurrentAndroidCallCallbacks();
       _syncAndroidIncomingCall();
     }
     if (Platform.isAndroid || Platform.isIOS) {
@@ -1593,8 +1641,12 @@ class TUICallKitImpl implements TUICallKit {
     TUICallKitPlatform.instance.observeSystemPhoneDuring(callId);
   }
 
-  /// 回到前台时复核通话截止，并补齐系统来电尚未展示的通话页。
+  /// 将生命周期转换绑定到原回调端口，再恢复来电展示和通话时限检查。
   void _onCallLifecycleChanged() {
+    final state = AppLifecycle.instance.currentState.value;
+    if (state == AppLifecycleState.resumed || state == AppLifecycleState.paused) {
+      _restoreCurrentAndroidCallCallbacks();
+    }
     _syncAndroidIncomingCall();
     if (!AppLifecycle.instance.isForeground) return;
     pageRouter.prepareVisibleWaitingMedia();
@@ -1602,12 +1654,19 @@ class TUICallKitImpl implements TUICallKit {
     if (!Platform.isAndroid && defaultTargetPlatform != TargetPlatform.iOS) {
       return;
     }
-    final state = CallStore.shared.state;
+    final callState = CallStore.shared.state;
     if ((Platform.isAndroid && _readAndroidIncomingCall() != null) ||
-        state.selfInfo.value.status == CallParticipantStatus.accept ||
-        _systemIncomingCallId == state.activeCall.value.callId) {
+        callState.selfInfo.value.status == CallParticipantStatus.accept ||
+        _systemIncomingCallId == callState.activeCall.value.callId) {
       _showPage();
     }
+  }
+
+  /// 在息屏前先补齐绑定，实时信令有时会早于 FCM 唤醒回调抵达。
+  void _restoreCurrentAndroidCallCallbacks() {
+    if (!Platform.isAndroid || !_androidIncomingCallReady) return;
+    final userId = LoginStore.shared.loginState.loginUserInfo?.userID;
+    if (userId != null) restoreAndroidCallCallbacks(userId);
   }
 
   /// 生命周期和宿主导航就绪时都可恢复已接通的锁屏场次，等待原通话页首帧再交接。
@@ -1650,7 +1709,8 @@ class TUICallKitImpl implements TUICallKit {
         active.callId.isEmpty ||
         active.inviterId.isEmpty ||
         active.inviterId == userId ||
-        mediaType == null) {
+        mediaType == null ||
+        _hasAndroidCallEnded(active.callId)) {
       return null;
     }
     // 采用 OA 顶部来电横幅的多人判定。锁屏只携带已到达 SDK 的少量成员头像。
@@ -1690,14 +1750,51 @@ class TUICallKitImpl implements TUICallKit {
     );
   }
 
+  /// 通话 ID 只在当前 SDK 已登录的账号内参与 Android 来电结束处理。
+  AndroidCallIdentity? _androidCallIdentity(String callId) {
+    if (!Platform.isAndroid || callId.isEmpty) return null;
+    final account = LoginStore.shared.loginState.loginUserInfo?.userID;
+    if (account == null || account.isEmpty) return null;
+    return (callId: callId, userId: account);
+  }
+
+  /// 后台和前台都忽略同账号已结束场次在 Store 残留的状态。
+  bool _hasAndroidCallEnded(String callId) {
+    final identity = _androidCallIdentity(callId);
+    return identity != null && fcmDataSyncHandler.hasEnded(identity);
+  }
+
   /// SDK 分步写入场次和本人状态，等当轮同步完成再决定是否发布或撤销通知。
   void _syncAndroidIncomingCall() {
     if (!_androidIncomingCallReady) return;
     scheduleMicrotask(() {
       if (!_androidIncomingCallReady) return;
+      if (kDebugMode &&
+          Platform.isAndroid &&
+          CallStore.shared.state.selfInfo.value.status ==
+              CallParticipantStatus.waiting) {
+        _traceAndroidIncomingState('同步待接听状态');
+      }
       fcmDataSyncHandler.sync(foreground: AppLifecycle.instance.isForeground);
       _syncAndroidLockedControls();
     });
+  }
+
+  /// 只记录来电判断所需的状态和字段是否齐备，便于对照原生回调与界面入口。
+  void _traceAndroidIncomingState(String stage) {
+    if (!kDebugMode || !Platform.isAndroid) return;
+    final state = CallStore.shared.state;
+    final active = state.activeCall.value;
+    final self = state.selfInfo.value;
+    final loginId = LoginStore.shared.loginState.loginUserInfo?.userID;
+    debugPrint(
+      'OA来电诊断 $stage '
+      '通话就绪=$_androidIncomingCallReady 退出中=${_sessionCallEnd != null} '
+      '前台=${AppLifecycle.instance.isForeground} 本人状态=${self.status.name} '
+      '有场次=${active.callId.isNotEmpty} 有媒体=${active.mediaType != null} '
+      '有主叫=${active.inviterId.isNotEmpty} 本机发起=${active.inviterId == self.id} '
+      '登录匹配=${loginId != null && loginId.isNotEmpty && loginId == self.id}',
+    );
   }
 
   /// 锁屏页只接收同一已接通场次的设备事实和本人会控权限。
@@ -1973,6 +2070,7 @@ class TUICallKitImpl implements TUICallKit {
       final callStatus = state.selfInfo.value.status;
       // SDK 可能先清空媒体类型再通知本人空闲；此时仍须撤下旧页面。
       if (callStatus == CallParticipantStatus.none) {
+        if (Platform.isAndroid) fcmDataSyncHandler.observeIdle();
         if (GlobalState.instance.groupCall.value?.canRetry != true) _closePage();
       } else if (activeCall.mediaType == null) {
         return;
@@ -1993,7 +2091,8 @@ class TUICallKitImpl implements TUICallKit {
     final activeCall = CallStore.shared.state.activeCall.value;
     final self = CallStore.shared.state.selfInfo.value;
     if (activeCall.mediaType == null ||
-        self.status == CallParticipantStatus.none) {
+        self.status == CallParticipantStatus.none ||
+        (Platform.isAndroid && _hasAndroidCallEnded(activeCall.callId))) {
       return;
     }
     final currentRoute = pageRouter.getCurrentPageRoute();
@@ -2040,6 +2139,9 @@ class TUICallKitImpl implements TUICallKit {
         CallStore.shared.state.selfInfo.value.status ==
             CallParticipantStatus.waiting) {
       pageRouter.showIncomingBanner();
+      if (kDebugMode && Platform.isAndroid) {
+        debugPrint('OA来电诊断 前台横幅路由 ${pageRouter.getCurrentPageRoute().name}');
+      }
     } else {
       pageRouter.showCallingPage();
     }

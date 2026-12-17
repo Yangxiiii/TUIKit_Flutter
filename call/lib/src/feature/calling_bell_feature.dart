@@ -52,14 +52,18 @@ class CallingBellFeature {
   /// 由 iOS 系统提示的来电，回到前台或收到迟到的等待事件时也不重新播放。
   String? _silencedIncomingCallId;
 
+  /// Android 用同一场次的结束记录拦截迟到的等待状态，登录结束时解除绑定。
+  bool Function(String)? _hasAndroidCallEnded;
+
   CallingBellFeature._();
 
   /// 监听通话状态，iOS 退到后台时同步把被叫提示交给系统。
-  void init() {
+  void init({bool Function(String)? hasAndroidCallEnded}) {
     if (_initialized) {
       return;
     }
     _initialized = true;
+    _hasAndroidCallEnded = hasAndroidCallEnded;
     _selfInfoListener = _onSelfInfoChanged;
     CallStore.shared.state.selfInfo.addListener(_selfInfoListener!);
     if (defaultTargetPlatform == TargetPlatform.iOS) {
@@ -83,6 +87,7 @@ class CallingBellFeature {
       AppLifecycle.instance.currentState.removeListener(_onSelfInfoChanged);
     }
     _initialized = false;
+    _hasAndroidCallEnded = null;
     _silencedIncomingCallId = null;
     _stopRing();
   }
@@ -102,10 +107,21 @@ class CallingBellFeature {
     if (_silencedIncomingCallId == callId) _silencedIncomingCallId = null;
   }
 
+  /// Android 收到结束事件时先停止原场次的铃声和振动，无需等待 SDK 写回空闲。
+  void stopEndedAndroidCall(String callId) {
+    if (callId.isNotEmpty && CallStore.shared.state.activeCall.value.callId == callId) {
+      unawaited(_stopRing());
+    }
+  }
+
+  /// 同场新邀请由 SDK 确认时，本机可能已经是等待状态，需重新检查铃声。
+  void refreshAndroidIncomingCall() => _onSelfInfoChanged();
+
   /// 等待期间按当前场次及系统前后台状态决定是否播放 App 铃声。
   void _onSelfInfoChanged() {
     final activeCall = CallStore.shared.state.activeCall.value;
-    if (activeCall.mediaType == null) {
+    if (activeCall.mediaType == null ||
+        _hasAndroidCallEnded?.call(activeCall.callId) == true) {
       _stopRing();
       return;
     }

@@ -1,6 +1,7 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart'
+    show debugPrint, kDebugMode, listEquals;
 import 'package:tencent_calls_uikit/src/common/platform/call_kit_platform_interface.dart';
 import 'package:tencent_calls_uikit/src/common/utils/logger.dart';
 import 'package:tuikit_atomic_x/atomicx.dart';
@@ -76,11 +77,25 @@ class FcmDataSyncHandler {
   final Future<bool> Function() _reject;
   final Future<bool> Function(AndroidIncomingCall) _acceptLocked;
   final Future<bool> Function() _hangup;
+
   /// 只转交当前已接通窗口的操作，设备状态以通话引擎更新为准。
   final Future<bool> Function(AndroidIncomingCall, AndroidLockedDevice)
   _changeDevice;
   final void Function(AndroidIncomingCall, AndroidLockedVideo) _bindVideo;
   final void Function(String) _silenceIncomingRing;
+
+  /// 来电结束缓存上限，避免随登录时间持续增长。
+  static const _retainedEndCount = 16;
+
+  /// 当前登录期间保留最近的结束场次，防止迟到的 Store 快照恢复来电。
+  final _endedCalls =
+      <AndroidCallIdentity, ({String? attemptId, int idleGeneration})>{};
+
+  /// 旧端没有邀请标识时，须看到 SDK 先结束等待，再允许同场发生新邀请。
+  int _idleGeneration = 0;
+
+  /// SDK 的真实邀请事件携带的请求标识，结束时与当前账号和场次一起登记。
+  ({AndroidCallIdentity identity, String? attemptId})? _latestInvitation;
 
   /// 已发给原生的场次。隐藏通知后仍需校验已交付的按钮，直到场次结束。
   AndroidCallIdentity? _presentation;
@@ -117,13 +132,36 @@ class FcmDataSyncHandler {
   AndroidCallIdentity? get connectedLockedCall =>
       _lockedConnected ? _lockedCall?.identity : null;
 
+  /// 前台横幅、铃声和系统来电共用同一个结束判断。
+  bool hasEnded(AndroidCallIdentity identity) =>
+      _endedCalls.containsKey(identity);
+
+  /// SDK 进入空闲后可确认无请求标识的旧端邀请与上一通属于不同代次。
+  void observeIdle() => _idleGeneration++;
+
+  /// 只有 SDK 的邀请事件能恢复同场新邀请，重复事件与状态快照均不能撤销结束记录。
+  bool recordInvitation(AndroidCallIdentity identity, String? attemptId) {
+    final ended = _endedCalls[identity];
+    if (ended != null) {
+      final fresh = attemptId != null
+          ? attemptId != ended.attemptId
+          : _idleGeneration != ended.idleGeneration;
+      if (!fresh) return false;
+      _endedCalls.remove(identity);
+    }
+    _latestInvitation = (identity: identity, attemptId: attemptId);
+    return true;
+  }
+
   /// 通话状态和 App 前后台变化共用同一个同步入口，避免重复发布通知。
   void sync({required bool foreground}) {
     final call = _readCall();
     final identity = call?.identity;
     final presented = _presentation;
-    if (presented != null && presented != identity) endCall(presented.callId);
-    if (call == null) return;
+    if (presented != null && presented != identity) {
+      _closePresentation(presented);
+    }
+    if (call == null || hasEnded(call.identity)) return;
 
     if (_lockedCall?.identity == identity) return;
     if (!call.waiting || foreground) {
@@ -152,6 +190,7 @@ class FcmDataSyncHandler {
     _caller = null;
     final request = _contactRequest = Object();
     // 冷启动时 IM 资料可能尚未返回，先展示可操作的来电，再尝试补充资料。
+    if (kDebugMode) debugPrint('OA来电诊断 Dart 提交系统来电');
     _show(call);
     unawaited(_updateCaller(call, request));
   }
@@ -331,20 +370,43 @@ class FcmDataSyncHandler {
     );
   }
 
-  /// 主叫取消、超时、其他设备接听或 SDK 换场时，只撤销原邀请的系统通知。
-  void endCall(String callId) {
-    if (_presentation?.callId != callId) return;
+  /// 主叫取消、超时或其他设备接听时，即使还在前台也先登记结束，再撤掉原邀请。
+  void endCall(AndroidCallIdentity identity) {
+    if (identity.callId.isEmpty || identity.userId.isEmpty) return;
+    if (!hasEnded(identity)) {
+      final invitation = _latestInvitation;
+      _endedCalls[identity] = (
+        attemptId: invitation?.identity == identity
+            ? invitation?.attemptId
+            : null,
+        idleGeneration: _idleGeneration,
+      );
+      if (_endedCalls.length > _retainedEndCount) {
+        _endedCalls.remove(_endedCalls.keys.first);
+      }
+    }
+    _closePresentation(identity);
+  }
+
+  /// 只撤下匹配账号和场次的窗口，换场与前后台切换不代表 SDK 已结束通话。
+  void _closePresentation(AndroidCallIdentity identity) {
+    if (_presentation != identity) return;
     _visible = _presentation = _pendingAccept = _submittedAction = null;
     _clearLockedCall();
     _displayed = null;
     _caller = null;
     _contactRequest = null;
-    TUICallKitPlatform.instance.closeAndroidNotificationView(callId: callId);
+    TUICallKitPlatform.instance.closeAndroidNotificationView(
+      callId: identity.callId,
+    );
   }
 
   /// 账号失效或登出时作废仍在等待前台的通知动作。
   void clear() {
     final presented = _presentation;
-    if (presented != null) endCall(presented.callId);
+    if (presented != null) _closePresentation(presented);
+    _endedCalls.clear();
+    _latestInvitation = null;
+    _idleGeneration = 0;
   }
 }

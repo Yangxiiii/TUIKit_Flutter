@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.drawable.Drawable
@@ -124,7 +125,11 @@ internal class NotificationView private constructor(private val context: Context
         lockedActions: LockedCallActions? = null,
         onAction: (String, String, String) -> Unit,
     ) {
-        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+            traceIncoming("原生通知权限关闭")
+            return
+        }
+        traceIncoming("原生收到来电展示请求")
         val call = current?.takeIf { it.owner === owner && it.callId == callId && it.userId == userId } ?: run {
             close()
             IncomingCall(owner, callId, userId, display, lockedActions, onAction)
@@ -478,6 +483,7 @@ internal class NotificationView private constructor(private val context: Context
                     .setStyle(style)
                     .setFullScreenIntent(fullScreen, true)
                 manager?.notify(NOTIFICATION_ID, notification.build())
+                traceIncoming("原生提交系统来电模板")
                 return
             } catch (_: IllegalArgumentException) {
                 // 有些系统直接拒绝无可用全屏权限的 CallStyle，沿同一渠道改发带操作的通知。
@@ -495,6 +501,7 @@ internal class NotificationView private constructor(private val context: Context
                 .setCustomHeadsUpContentView(content)
             if (fullScreen != null) notification.setFullScreenIntent(fullScreen, true)
             manager?.notify(NOTIFICATION_ID, notification.build())
+            traceIncoming("原生提交自定义通知")
             return
         } catch (_: IllegalArgumentException) {
             // 个别系统拒绝自定义通知或全屏请求时仍使用标准通知提供接听和拒接。
@@ -508,9 +515,18 @@ internal class NotificationView private constructor(private val context: Context
                 .addAction(R.drawable.tuicallkit_oa_call_decline, context.getString(R.string.tuicallkit_incoming_decline), decline)
                 .addAction(display.mediaIcon, context.getString(R.string.tuicallkit_incoming_accept), accept)
             manager?.notify(NOTIFICATION_ID, notification.build())
+            traceIncoming("原生提交普通来电通知")
         } catch (_: SecurityException) {
+            traceIncoming("原生提交被系统拒绝")
             // 系统权限可能在检查后被撤销，等待中的邀请仍交给应用内通话界面。
             call.visible = false
+        }
+    }
+
+    /** 仅在调试包输出固定的发布阶段，避免把通知或系统操作内容写进日志。 */
+    private fun traceIncoming(stage: String) {
+        if (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            Log.d(TAG, "OA来电诊断 $stage")
         }
     }
 

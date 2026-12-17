@@ -76,6 +76,9 @@ abstract class TUICallKit {
   /// 结束当前通话后释放引擎和监听，Flutter 聊天的退出由宿主负责。
   Future<void> logoutCallOnly();
 
+  /// Android 推送唤醒时恢复当前账号通话引擎的 Dart 回调绑定。
+  void restoreAndroidCallCallbacks(String userId);
+
   /// logout TUICallKit
   ///
   ///

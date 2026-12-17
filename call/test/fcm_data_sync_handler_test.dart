@@ -64,10 +64,49 @@ void main() {
   test('联系人迟到前已显示通知，取消后迟到资料不能恢复旧通知', () async {
     handler.sync(foreground: false);
     expect(platform.events, ['show call-1 ']);
-    handler.endCall(first.callId);
+    handler.endCall(first);
+    // 真机先撤窗，SDK 暂时仍处于待接听。切前后台与迟到资料都不能再发布。
+    expect(handler.hasEnded(first), isTrue);
+    handler.sync(foreground: true);
+    handler.sync(foreground: false);
     caller.complete((name: '联系人', avatar: ''));
     await Future<void>.delayed(Duration.zero);
     expect(platform.events, ['show call-1 ', 'close call-1']);
+  });
+
+  test('前台结束保留结束记录，拒绝重复邀请并放行不同请求标识的同场新邀请', () {
+    expect(handler.recordInvitation(first, 'old-attempt'), isTrue);
+    handler.sync(foreground: true);
+    handler.endCall(first);
+    expect(handler.recordInvitation(first, 'old-attempt'), isFalse);
+    handler.sync(foreground: false);
+    expect(platform.events, isEmpty);
+
+    expect(handler.recordInvitation(first, 'new-attempt'), isTrue);
+    expect(handler.hasEnded(first), isFalse);
+    handler.sync(foreground: false);
+    expect(platform.events, ['show call-1 ']);
+  });
+
+  test('旧端同场重新邀请需要先空闲，其他场次或账号不受旧结束影响', () {
+    handler.recordInvitation(first, null);
+    handler.sync(foreground: false);
+    handler.endCall(first);
+    expect(handler.recordInvitation(first, null), isFalse);
+    handler.observeIdle();
+    handler.sync(foreground: false);
+    expect(platform.events, ['show call-1 ', 'close call-1']);
+    expect(handler.recordInvitation(first, null), isTrue);
+    handler.sync(foreground: false);
+    expect(platform.events.last, 'show call-1 ');
+
+    call = _incoming(second);
+    handler.sync(foreground: false);
+    handler.endCall(first);
+    expect(platform.events.last, 'show call-2 ');
+    call = _incoming((callId: first.callId, userId: 'next-user'));
+    handler.sync(foreground: false);
+    expect(platform.events.last, 'show call-1 ');
   });
 
   test('同场成员更新沿用来电，迟到的联系人资料不覆盖新成员', () async {
@@ -168,7 +207,7 @@ void main() {
     handler.sync(foreground: true);
     expect(actions, ['silence call-1', 'open call-1', 'accept']);
     expect(platform.events, ['show call-1 ', 'hide call-1']);
-    handler.endCall(first.callId);
+    handler.endCall(first);
     expect(platform.events.last, 'close call-1');
   });
 
@@ -230,7 +269,7 @@ void main() {
     expect(await accepting, isTrue);
     final hangingUp = handler.handleLockedAction('hangup', first, null);
     expect(await handler.handleLockedAction('hangup', first, null), isFalse);
-    handler.endCall(first.callId);
+    handler.endCall(first);
     detach.complete(true);
     expect(await hangingUp, isTrue);
     expect(handler.hasLockedCall, isFalse);

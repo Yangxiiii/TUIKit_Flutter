@@ -108,6 +108,25 @@ void main() {
     expect(find.text(confirmed), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets('没有宿主导航时，远端取消回调能完成以便 SDK 清理等待状态', (tester) async {
+    TUICallEngine.instance = _Engine();
+    await AppServiceLocator.registerOrReplace(ActionGuard());
+    final kit = TUICallKitImpl.instance;
+    expect(Bootloader.instance.navigator, isNull);
+
+    expect(
+      () => kit.callEventListener.onCallEnded!(
+        'cold-start-call',
+        CallMediaType.audio,
+        CallEndReason.canceled,
+        'caller',
+      ),
+      returnsNormally,
+    );
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+  });
 }
 
 /// 允许通话 Store 注册观察者和清理麦克风，测试不依赖原生媒体。
