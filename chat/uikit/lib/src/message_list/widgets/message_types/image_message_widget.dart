@@ -142,6 +142,7 @@ class _ImageMessageWidgetState extends State<ImageMessageWidget>
     widget.onTap?.call();
     if (widget.localOnly) {
       ImageViewer.viewLocalMessage(context, widget.message,
+          stickerImageExtent: widget.config.stickerImageExtent,
           mediaMessages: widget.mergedMediaMessages,
           imagePreviewToolbar: widget.config.imagePreviewToolbar);
       return;
@@ -179,14 +180,20 @@ class _ImageMessageWidgetState extends State<ImageMessageWidget>
     ].whereType<String>().where((path) => path.isNotEmpty).firstOrNull;
 
     // SDK 下载完成会补齐地址；正在等待或已经失败时使用同一个加载盒子。
-    if (displayPath == null &&
-        !widget.localOnly &&
+    // 仅有静态缩略图的历史表情先显示可用图，同时补齐原始动画。
+    final needsOriginal = stickerExtent != null &&
+        (originalImagePath?.isEmpty ?? true) &&
+        (originalImageURL?.isEmpty ?? true);
+    final canDownload = !widget.localOnly &&
         widget.messageListStore != null &&
-        widget.message.rawMessage != null) {
+        widget.message.rawMessage != null;
+    if (canDownload && (displayPath == null || needsOriginal)) {
       requestThumbnail(
         widget.message,
         stickerExtent == null ? MediaQuality.thumbnail : MediaQuality.original,
       );
+    }
+    if (displayPath == null && canDownload) {
       return Container(
         width: stickerExtent ?? 200,
         height: stickerExtent ?? ImageMessageWidget.kImageFixedHeight,
@@ -250,6 +257,7 @@ class _ImageMessageWidgetState extends State<ImageMessageWidget>
     final preset = widget.mergedMediaMessages ??
         (widget.message.rawMessage == null ? [widget.message] : null);
     final manager = ImageViewerManager(
+      stickerImageExtent: widget.config.stickerImageExtent,
       conversationID: widget.conversationID,
       currentMessage: widget.message,
       context: context,

@@ -14,6 +14,7 @@ class ImageViewer {
     BuildContext context,
     MessageInfo message, {
     List<MessageInfo>? mediaMessages,
+    double? Function(MessageInfo)? stickerImageExtent,
     ChatImagePreviewToolbarBuilder? imagePreviewToolbar,
   }) async {
     final elements = <ImageElement>[];
@@ -21,7 +22,8 @@ class ImageViewer {
     var initialIndex = -1;
     // 本机窗口不触发远端分页，并以消息标识定位用户点击的媒体。
     for (final candidate in mediaMessages ?? [message]) {
-      final media = _localMedia(candidate);
+      final media = _localMedia(candidate,
+          preferOriginal: stickerImageExtent?.call(candidate) != null);
       if (media == null ||
           (media.isImage ? media.imagePath.isEmpty : !media.hasVideoFile)) {
         continue;
@@ -48,7 +50,8 @@ class ImageViewer {
   }
 
   /// 离线预览只从当前设备取得资源，缺失文件不会展示为空白页。
-  static ImageElement? _localMedia(MessageInfo message) =>
+  static ImageElement? _localMedia(MessageInfo message,
+          {required bool preferOriginal}) =>
       switch (message.messagePayload) {
         ImageMessagePayload(
           :final largeImagePath,
@@ -58,8 +61,9 @@ class ImageViewer {
           ImageElement(
             type: 0,
             mediaId: message.msgID.isEmpty ? null : message.msgID,
-            imagePath: _firstLocalFile(
-                [largeImagePath, originalImagePath, thumbImagePath]),
+            imagePath: _firstLocalFile(preferOriginal
+                ? [originalImagePath, largeImagePath, thumbImagePath]
+                : [largeImagePath, originalImagePath, thumbImagePath]),
           ),
         VideoMessagePayload(:final videoSnapshotPath, :final videoPath) =>
           ImageElement(

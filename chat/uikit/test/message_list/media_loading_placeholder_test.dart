@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tencent_chat_uikit/src/message_list/message_list_config.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/chat_media_placeholder.dart';
+import 'package:tencent_chat_uikit/src/message_list/widgets/image_viewer_manager.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/custom_message_widget.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/image_message_widget.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/video_message_widget.dart';
@@ -20,6 +21,30 @@ import 'package:tuikit_atomic_x/album_picker/album_picker.dart';
 
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  test('同一历史预览窗口中表情先使用原图，普通图片仍优先标准大图', () async {
+    MessageInfo image(String id) => MessageInfo(
+          msgID: id,
+          messageType: MessageType.image,
+          messagePayload: ImageMessagePayload(
+            originalImageURL: 'https://img.test/$id.webp',
+            largeImageURL: 'https://img.test/$id.jpg',
+          ),
+        );
+    final ordinary = image('picture');
+    final manager = ImageViewerDataManager(
+      currentMessage: ordinary,
+      conversationID: 'test',
+      presetMediaMessages: [ordinary, image('sticker')],
+      stickerImageExtent: (msg) => msg.msgID == 'sticker' ? 96 : null,
+    );
+    addTearDown(manager.dispose);
+    final media = (await manager.loadInitialData()).mediaElements;
+    expect(media.first.imagePath, 'https://img.test/picture.jpg');
+    expect(media.last.imagePath, 'https://img.test/sticker.webp');
+    expect(media.last.fallbackImagePaths,
+        contains('https://img.test/sticker.jpg'));
+  });
 
   testWidgets('编辑器图片和视频均使用灰底进度环，并支持整体删除', (tester) async {
     for (final type in AlbumMediaType.values) {

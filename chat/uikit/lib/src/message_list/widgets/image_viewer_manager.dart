@@ -1,8 +1,8 @@
 import 'dart:io';
 
-import 'package:atomic_x_core/api/message/message_action_store.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
+import 'package:tencent_cloud_chat_sdk/enum/image_types.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_video_elem.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 
@@ -10,7 +10,6 @@ import '../../image_viewer/image_element.dart';
 import '../../image_viewer/image_viewer.dart';
 import '../../message_input/chat_media_sender.dart';
 import '../../video_player/video_player.dart';
-import '../message_history_config.dart';
 import '../message_list.dart';
 import '../utils/rich_content_media_viewer.dart';
 import '../utils/rich_content_message.dart';
@@ -38,10 +37,14 @@ class ImageViewerManager {
   ImageViewerDataManager? _imageViewerDataManager;
   final MessageInfo _currentMessage;
 
+  /// 与气泡共用宿主的表情判定，覆盖点击相邻图片或视频后滑动的预览。
+  final double? Function(MessageInfo)? stickerImageExtent;
+
   /// 合并记录、离线窗口或本机补齐的现有媒体。只有提供归档查询时才继续向旧侧翻页。
   final List<MessageInfo>? _presetMediaMessages;
 
   ImageViewerManager({
+    this.stickerImageExtent,
     required String conversationID,
     required MessageInfo currentMessage,
     required BuildContext context,
@@ -74,6 +77,7 @@ class ImageViewerManager {
   /// 初次预览与后续分页复用同一份会话媒体窗口。
   ImageViewerDataManager get _dataManager =>
       _imageViewerDataManager ??= ImageViewerDataManager(
+        stickerImageExtent: stickerImageExtent,
         conversationID: _conversationID,
         currentMessage: _currentMessage,
         presetMediaMessages: _presetMediaMessages,
@@ -303,7 +307,11 @@ class ImageViewerDataManager {
   /// SDK 地址和下载回执超过此时长后，继续尝试其他图片规格。
   static const _imageRequestTimeout = Duration(seconds: 10);
 
+  /// 仅表情优先读取原件，防止 SDK 生成的大图丢掉动画帧。
+  final double? Function(MessageInfo)? stickerImageExtent;
+
   ImageViewerDataManager({
+    this.stickerImageExtent,
     required this.conversationID,
     required this.currentMessage,
     MessageListStore? messageListStore,
@@ -651,9 +659,10 @@ class ImageViewerDataManager {
       if (path.isNotEmpty) paths.add(path);
     }
 
-    await addLocal(imagePayload?.largeImagePath);
+    final preferOriginal = stickerImageExtent?.call(msg) != null;
+    if (!preferOriginal) await addLocal(imagePayload?.largeImagePath);
     await addLocal(imagePayload?.originalImagePath);
-    addRemote(imagePayload?.largeImageURL);
+    if (!preferOriginal) addRemote(imagePayload?.largeImageURL);
     addRemote(imagePayload?.originalImageURL);
 
     // 跨端消息可能缺少直接网址，先取可预览地址，避免等待完整文件下载。
@@ -664,7 +673,15 @@ class ImageViewerDataManager {
             .getMessageOnlineUrl(message: rawMessage, msgID: msg.msgID)
             .timeout(_imageRequestTimeout);
         if (result.code == 0) {
-          for (final image in result.data?.imageElem?.imageList ?? const []) {
+          final images = result.data?.imageElem?.imageList;
+          if (preferOriginal && images != null) {
+            for (final image in images) {
+              if (image?.type == V2TIM_IMAGE_TYPE.V2TIM_IMAGE_TYPE_ORIGIN) {
+                addRemote(image?.url);
+              }
+            }
+          }
+          for (final image in images ?? const []) {
             addRemote(image?.url);
           }
         }
@@ -672,13 +689,18 @@ class ImageViewerDataManager {
         // 无在线地址时仍尝试本机缩略图，打开失败保留原会话可再次点开。
       }
     }
+    if (preferOriginal) {
+      await addLocal(imagePayload?.largeImagePath);
+      addRemote(imagePayload?.largeImageURL);
+    }
     await addLocal(imagePayload?.thumbImagePath);
     addRemote(imagePayload?.thumbImageURL);
     // 没有可读文件或地址时才下载，单个规格失败不影响剩余候选。
     if (resolveFromSdk && paths.isEmpty && rawMessage != null) {
       for (final quality in [
+        if (preferOriginal) MediaQuality.original,
         MediaQuality.standard,
-        MediaQuality.original,
+        if (!preferOriginal) MediaQuality.original,
         MediaQuality.thumbnail,
       ]) {
         try {

@@ -1380,8 +1380,13 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  for (final conversation in ['c2c_test', 'group_test']) {
-    testWidgets('$conversation 图片表情直接发送并保留草稿、引用和选中分类', (tester) async {
+  for (final (conversation, dynamicCatalog) in [
+    ('c2c_test', true),
+    ('group_test', true),
+    ('c2c_test', false),
+  ]) {
+    testWidgets('$conversation 图片表情直接发送并保留草稿、引用和选中分类（动态目录 $dynamicCatalog）',
+        (tester) async {
       final store = LoginStore.shared;
       final previous = store.loginState.loginUserInfo;
       await store.setSelfInfo(userInfo: UserProfile(userID: 'sender'));
@@ -1401,25 +1406,40 @@ void main() {
       var now = DateTime(2026);
       var prepared = 0;
       final requests = <ChatMediaSendRequest>[];
+      const stickers = [
+        ChatImageSticker(id: 'happy_birthday', label: '生日快乐', image: image),
+      ];
+      final path =
+          dynamicCatalog ? '/test/sample.webp' : '/test/happy_birthday.png';
+      Future<ImageMessagePayload> prepareImage(String id) async {
+        expect(id, 'happy_birthday');
+        prepared++;
+        return ImageMessagePayload(
+            originalImagePath: path,
+            originalImageWidth: 96,
+            originalImageHeight: 96);
+      }
+
       await mount(
         tester,
         conversationID: conversation,
         actionGuard: ActionGuard(now: () => now),
-        imageStickerPack: ChatImageStickerPack(
-          label: '创始人表情',
-          cover: image,
-          defaultEmojiCover: defaultEmojiCover,
-          stickers: const [
-            ChatImageSticker(id: 'happy_birthday', label: '生日快乐', image: image),
-          ],
-          prepareImage: (_) async {
-            prepared++;
-            return ImageMessagePayload(
-                originalImagePath: '/test/happy_birthday.png',
-                originalImageWidth: 96,
-                originalImageHeight: 96);
-          },
-        ),
+        imageStickerPack: dynamicCatalog
+            ? ChatImageStickerPack.catalog(
+                defaultCover: defaultEmojiCover,
+                builder: (_, render) => render(const [
+                  ChatImageStickerGroup(
+                      id: '23', label: '新表情', cover: image, stickers: stickers),
+                ]),
+                prepareImage: prepareImage,
+              )
+            : ChatImageStickerPack(
+                label: '固定分类',
+                cover: image,
+                defaultEmojiCover: defaultEmojiCover,
+                stickers: stickers,
+                prepareImage: prepareImage,
+              ),
         mediaSender: (request) {
           requests.add(request);
           return request.send(request.payload);
@@ -1455,8 +1475,9 @@ void main() {
       expect(toolbarSmile, findsOneWidget);
       expect(
           tester.widget<Image>(defaultCategoryImage).image, defaultEmojiCover);
-      await tester
-          .tap(find.bySemanticsIdentifier('tim.emoji.category.image_stickers'));
+      await tester.tap(find.bySemanticsIdentifier(dynamicCatalog
+          ? 'tim.emoji.category.23'
+          : 'tim.emoji.category.image_stickers'));
       await tester.pumpAndSettle();
       expect(toolbarSmile, findsOneWidget);
       expect(
@@ -1470,7 +1491,7 @@ void main() {
       expect(requests, hasLength(1));
       expect(requests.single.message.messageType, MessageType.image);
       expect(requests.single.option.quotedMessage, isNull);
-      expect(sdk.messages.mediaPaths, ['/test/happy_birthday.png']);
+      expect(sdk.messages.mediaPaths, [path]);
       expect(sdk.messages.receivers.single,
           conversation.startsWith('c2c_') ? 'test' : '');
       expect(sdk.messages.groupIDs.single,

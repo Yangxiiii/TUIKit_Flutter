@@ -12,6 +12,7 @@ final class ChatImageSticker {
     required this.id,
     required this.label,
     required this.image,
+    this.thumbnail,
   });
 
   /// 批内唯一的稳定标识，用于发送节流及无障碍定位。
@@ -22,9 +23,38 @@ final class ChatImageSticker {
 
   /// 面板用的透明图片；资源归宿主管理。
   final ImageProvider image;
+
+  /// 动画首帧到达前或动画加载失败时显示，旧资源无需提供。
+  final ImageProvider? thumbnail;
 }
 
-/// 为普通聊天输入配置一个直发图片的表情分类。
+/// 一份可见分组，改名或调整顺序不影响分类选中态。
+final class ChatImageStickerGroup {
+  const ChatImageStickerGroup({
+    required this.id,
+    required this.label,
+    required this.cover,
+    required this.stickers,
+  });
+
+  /// 跨刷新保持稳定的分组标识。
+  final String id;
+
+  /// 分组名称兼作读屏标签。
+  final String label;
+
+  /// 底部分类栏的小图标。
+  final ImageProvider cover;
+
+  /// 只包含当前可用的图片。
+  final List<ChatImageSticker> stickers;
+}
+
+/// 宿主负责目录生命周期，面板只接收当前可见分组。
+typedef ChatStickerCatalogBuilder = Widget Function(
+    BuildContext context, Widget Function(List<ChatImageStickerGroup>) render);
+
+/// 聊天输入的图片目录，保留原有固定单组构造方式。
 final class ChatImageStickerPack {
   const ChatImageStickerPack({
     required this.label,
@@ -32,7 +62,21 @@ final class ChatImageStickerPack {
     required this.stickers,
     required this.prepareImage,
     this.defaultEmojiCover,
-  });
+  }) : catalogBuilder = null;
+
+  /// 动态来源加载失败时只展示默认表情，不使用旧资源。
+  const ChatImageStickerPack.catalog({
+    required ImageProvider defaultCover,
+    required ChatStickerCatalogBuilder builder,
+    required this.prepareImage,
+  })  : catalogBuilder = builder,
+        defaultEmojiCover = defaultCover,
+        label = '',
+        cover = defaultCover,
+        stickers = const [];
+
+  /// 面板展示时挂载，关闭时随选择器释放。
+  final ChatStickerCatalogBuilder? catalogBuilder;
 
   /// 分类标签供读屏和自动化识别。
   final String label;

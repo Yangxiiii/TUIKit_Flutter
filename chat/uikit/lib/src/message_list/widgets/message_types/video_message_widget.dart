@@ -105,6 +105,7 @@ class _VideoMessageWidgetState extends State<VideoMessageWidget>
   void _initializeImageViewerManager() {
     if (widget.localOnly) return;
     _imageViewerManager = ImageViewerManager(
+      stickerImageExtent: widget.config.stickerImageExtent,
       conversationID: widget.conversationID,
       currentMessage: widget.message,
       context: context,
@@ -216,6 +217,7 @@ class _VideoMessageWidgetState extends State<VideoMessageWidget>
       ImageViewer.viewLocalMessage(
         context,
         widget.message,
+        stickerImageExtent: widget.config.stickerImageExtent,
         imagePreviewToolbar: widget.config.imagePreviewToolbar,
       );
       return;

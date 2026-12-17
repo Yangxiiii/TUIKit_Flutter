@@ -257,6 +257,7 @@ final class RichContentBody extends StatelessWidget {
       return;
     }
     final manager = ImageViewerManager(
+      stickerImageExtent: config.stickerImageExtent,
       conversationID: media.conversationId,
       currentMessage: source,
       context: context,
