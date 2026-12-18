@@ -172,6 +172,9 @@ final class RichContentInputToolbar extends StatelessWidget {
   final VoidCallback? _onImage;
   final VoidCallback? _onFile;
 
+  /// 抖一抖只在普通单聊快捷栏中紧跟文字格式。
+  final VoidCallback? _onWindowShake;
+
   /// 普通输入区提供的更多动作，展开编辑器不持有该面板。
   final VoidCallback? _onMore;
 
@@ -205,6 +208,7 @@ final class RichContentInputToolbar extends StatelessWidget {
     required VoidCallback? onVideo,
     required VoidCallback? onImage,
     required VoidCallback? onFile,
+    VoidCallback? onWindowShake,
     VoidCallback? onMore,
     bool moreOpen = false,
     required VoidCallback onShowFormatting,
@@ -228,6 +232,7 @@ final class RichContentInputToolbar extends StatelessWidget {
         _onVideo = onVideo,
         _onImage = onImage,
         _onFile = onFile,
+        _onWindowShake = onWindowShake,
         _onMore = onMore,
         _moreOpen = moreOpen,
         _onShowFormatting = onShowFormatting,
@@ -319,6 +324,14 @@ final class RichContentInputToolbar extends StatelessWidget {
             ),
           _formatButton(
               AppIcons.format, '文字格式', 'show', _onShowFormatting, colors),
+          if (_onWindowShake != null)
+            MergeSemantics(
+              child: Semantics(
+                identifier: 'tim.$_keyPrefix.shake',
+                child:
+                    _iconButton(AppIcons.shake, '抖一抖', _onWindowShake, colors),
+              ),
+            ),
           if (_onMore != null)
             Semantics(
               identifier: 'tim.$_keyPrefix.more',

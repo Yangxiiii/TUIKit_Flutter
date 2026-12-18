@@ -244,6 +244,9 @@ abstract class MessageInputConfigProtocol {
 
   /// 组合 @ 的业务发送入口，未提供时不使用业务代发。
   ChatRichMentionSender? get richMentionSender;
+
+  /// 普通单聊独立发送抖一抖，未配置时不显示入口。
+  Future<void> Function()? get onWindowShake;
   bool get enableVoiceToTextOnRecord;
 
   /// 开启后提前松手进入识别预览并支持续录；累计达到60秒时自动发送原音。
@@ -302,6 +305,10 @@ class ChatMessageInputConfig implements MessageInputConfigProtocol {
   /// 组合正文的业务发送适配，成功时返回真实 SDK 消息。
   @override
   final ChatRichMentionSender? richMentionSender;
+
+  /// 宿主负责校验在线身份、发送自定义消息和反馈失败。
+  @override
+  final Future<void> Function()? onWindowShake;
 
   final bool? _userIsShowAudioRecorder;
   final bool? _userIsShowMore;
@@ -372,6 +379,7 @@ class ChatMessageInputConfig implements MessageInputConfigProtocol {
     this.previewVoiceBeforeSend = false,
     this.mentionPicker,
     this.richMentionSender,
+    this.onWindowShake,
     bool? isShowAudioRecorder,
     bool? isShowMore,
     bool? enableReadReceipt,

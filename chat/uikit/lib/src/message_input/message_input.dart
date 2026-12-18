@@ -222,6 +222,9 @@ class MessageInputState extends State<MessageInput>
   late final ActionGuard _textSendGuard =
       widget.config.actionGuard ?? ActionGuard();
 
+  /// SDK 等待时间可能超过节流窗口，原请求结束前不再创建抖一抖消息。
+  Future<void>? _windowShakeTask;
+
   /// 每次正文或展开草稿实际变化时递增，阻止迟到的旧草稿覆盖新编辑。
   int _draftRevision = 0;
 
@@ -4036,6 +4039,12 @@ class MessageInputState extends State<MessageInput>
       onFile: !_isRichContentEditorOpen && widget.config.isShowFile
           ? _onPickFile
           : null,
+      // 展开编辑器与普通输入共用工具栏，独立消息不进入编辑器。
+      onWindowShake: !_isRichContentEditorOpen &&
+              !_isGroupChat &&
+              widget.config.onWindowShake != null
+          ? _sendWindowShake
+          : null,
       moreOpen: _showMorePanel,
       onMore: !_isRichContentEditorOpen &&
               widget.config.isShowMore &&
@@ -4057,6 +4066,23 @@ class MessageInputState extends State<MessageInput>
               ? null
               : _handleInputSend,
     );
+  }
+
+  /// 独立提交抖一抖，保持当前草稿、引用和键盘状态。
+  Future<void> _sendWindowShake() async {
+    final send = widget.config.onWindowShake;
+    if (send == null || widget.sendMuted || _windowShakeTask != null) return;
+    final account = LoginStore.shared.loginState.loginUserInfo?.userID;
+    // 短时间重复点击复用同一任务，慢请求结束后再释放当前输入区。
+    try {
+      _windowShakeTask = _textSendGuard.throttleAsync<void>(
+        ('tim.windowShake.send', account, widget.conversationID),
+        send,
+      );
+      await _windowShakeTask;
+    } finally {
+      _windowShakeTask = null;
+    }
   }
 
   /// 根据输入状态创建文本框，空闲时移除文本输入连接以便键盘及时收起。

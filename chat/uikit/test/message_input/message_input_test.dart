@@ -111,6 +111,7 @@ void main() {
           ChatFileIconBuilder? fileIconBuilder,
           ChatMediaSender? mediaSender,
           ChatImageStickerPack? imageStickerPack,
+          Future<void> Function()? onWindowShake,
           ActionGuard? actionGuard,
           String conversationID = 'c2c_test',
           Widget? message,
@@ -134,6 +135,8 @@ void main() {
                 replyConfig: replyConfig,
                 config: ChatMessageInputConfig(
                     actionGuard: actionGuard ?? ActionGuard(),
+                    onWindowShake: onWindowShake,
+                    isShowVideoCall: onWindowShake != null ? true : null,
                     mentionPicker: mentionPicker,
                     fileSelector: fileSelector,
                     mediaSender: mediaSender,
@@ -2723,6 +2726,79 @@ void main() {
     }
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
+
+  testWidgets('普通单聊抖一抖紧随文字格式，保留草稿并防止重复投递', (tester) async {
+    tester.view.physicalSize = const Size(320, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final first = Completer<void>();
+    var calls = 0;
+    var now = DateTime(2026);
+    await mount(tester, actionGuard: ActionGuard(now: () => now),
+        onWindowShake: () async {
+      if (++calls == 1) await first.future;
+    });
+    sdk.conversations.completeDraft('');
+    await tester.pump();
+    await enter(tester, '保留草稿');
+    await tester.pumpAndSettle();
+
+    // 完整快捷栏在窄屏仍按相同顺序分配触控区，iOS 不保留发送占位。
+    final shake = find.bySemanticsIdentifier('tim.message_input_toolbar.shake');
+    expect(shake, findsOneWidget);
+    expect(
+        tester
+            .getSemantics(shake)
+            .getSemanticsData()
+            .hasAction(SemanticsAction.tap),
+        isTrue);
+    expect(tester.getCenter(find.byIcon(AppIcons.shake)).dx,
+        greaterThan(tester.getCenter(find.byIcon(AppIcons.format)).dx));
+    if (Theme.of(tester.element(shake)).platform == TargetPlatform.iOS) {
+      expect(find.byIcon(AppIcons.send1), findsNothing);
+    } else {
+      expect(tester.getCenter(shake).dx,
+          lessThan(tester.getCenter(find.byIcon(AppIcons.send1)).dx));
+    }
+
+    // 首次请求跨过节流窗口仍在途，完成后重新放行并验证短时连点。
+    await tester.tap(shake);
+    now = now.add(const Duration(seconds: 1));
+    await tester.tap(shake);
+    expect(calls, 1);
+    first.complete();
+    await tester.pump();
+    await tester.tap(shake);
+    await tester.pump();
+    await tester.tap(shake);
+    await tester.pump();
+    expect(calls, 2);
+    final draft =
+        tester.widget<ExtendedTextField>(find.byType(ExtendedTextField).first);
+    expect(draft.controller!.text, '保留草稿');
+    await tester.tap(find.byTooltip('文字格式'));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(AppIcons.shake), findsNothing);
+    await tester.tap(find.byTooltip('关闭文字格式'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(AppIcons.shake), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 1));
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
+
+  testWidgets('群聊即使收到回调也不展示抖一抖', (tester) async {
+    await mount(tester,
+        conversationID: 'group_test', onWindowShake: () async {});
+    sdk.conversations.completeDraft('');
+    await tester.pump();
+    expect(find.byIcon(AppIcons.shake), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('320宽输入与格式工具栏保持可切换且不溢出', (tester) async {
     tester.view.physicalSize = const Size(320, 800);
