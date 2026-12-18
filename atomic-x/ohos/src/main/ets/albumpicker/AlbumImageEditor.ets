@@ -9,18 +9,15 @@ import { AlbumEditorSwatch, AlbumTextInputPanel } from './AlbumTextInputPanel';
 
 const RED_PEN: AlbumEditorSwatch = { label: '红色', value: '#F44336' };
 
+/// 相册和独立预览共用色序，首项也是新画笔的默认色。
 const PEN_COLORS: AlbumEditorSwatch[] = [
-  { label: '白色', value: '#FFFFFF' }, { label: '黑色', value: '#171717' },
-  RED_PEN, { label: '橙色', value: '#FF9800' },
+  RED_PEN, { label: '白色', value: '#FFFFFF' }, { label: '黑色', value: '#171717' },
+  { label: '橙色', value: '#FF9800' },
   { label: '黄色', value: '#FDD835' }, { label: '绿色', value: '#29BA68' },
   { label: '青色', value: '#2DD4CF' }, { label: '蓝色', value: '#287AF1' },
   { label: '紫色', value: '#864DE3' }, { label: '洋红', value: '#EA5DA8' },
   { label: '灰色', value: '#969696' },
 ];
-
-// 独立图片预览将已有红色移到首位，发送相册仍沿用原有色序。
-const PREVIEW_PEN_COLORS: AlbumEditorSwatch[] =
-  [RED_PEN, ...PEN_COLORS.filter((swatch: AlbumEditorSwatch) => swatch !== RED_PEN)];
 
 // 保留原始图标的透明度，将各库的单色图标统一染白以适配深色工具栏。
 const TOOLBAR_ICON_FILTER = drawing.ColorFilter.createBlendModeColorFilter(
@@ -42,8 +39,6 @@ function albumEditorButton() {
 export struct AlbumImageEditor {
   /// 本次编辑的沙盒路径或已授权的图库 URI，挂载期间保持不变。
   @Prop sourcePath: string = '';
-  /// 独立图片预览使用红色起笔，发送相册采用原有默认色。
-  @Prop redBrushFirst: boolean = false;
   /// 文字工具只在独立图片预览开放，发送相册继续使用原工具栏。
   @Prop allowText: boolean = false;
   /// 关闭编辑页并返回相册预览。
@@ -59,7 +54,7 @@ export struct AlbumImageEditor {
   @State private cropping: boolean = false;
   /// 橡皮擦只影响涂鸦，选取新颜色时恢复画笔。
   @State private eraser: boolean = false;
-  /// 同一次编辑保留最后选色，新编辑按入口重置。
+  /// 同一次编辑保留最后选色，每次打开编辑器都从红色起笔。
   @State private penColor: string = PEN_COLORS[0].value;
   @State private canUndo: boolean = false;
   @State private canRedo: boolean = false;
@@ -88,7 +83,7 @@ export struct AlbumImageEditor {
 
   aboutToAppear(): void {
     this.active = true;
-    this.penColor = this.brushPalette()[0].value;
+    this.penColor = PEN_COLORS[0].value;
     void this.load();
   }
 
@@ -97,10 +92,6 @@ export struct AlbumImageEditor {
     if (!this.saving) {
       this.releaseBitmap();
     }
-  }
-
-  private brushPalette(): AlbumEditorSwatch[] {
-    return this.redBrushFirst ? PREVIEW_PEN_COLORS : PEN_COLORS;
   }
 
   /// 读取授权的图库文件或编辑稿，位图只在当前编辑页存活时使用。
@@ -199,7 +190,7 @@ export struct AlbumImageEditor {
   @Builder
   private textPanel() {
     AlbumTextInputPanel({
-      colors: PREVIEW_PEN_COLORS,
+      colors: PEN_COLORS,
       initialText: this.session.current.texts[this.textIndex]?.text ?? '',
       initialColor: this.session.current.texts[this.textIndex]?.color ?? RED_PEN.value,
       initialBackground: this.session.current.texts[this.textIndex]?.background ?? false,
@@ -341,7 +332,7 @@ export struct AlbumImageEditor {
         .enabled(!this.saving).onClick(() => { this.eraser = !this.eraser; })
       Scroll() {
         Row({ space: 12 }) {
-          ForEach(this.brushPalette(), (swatch: AlbumEditorSwatch) => {
+          ForEach(PEN_COLORS, (swatch: AlbumEditorSwatch) => {
             Button()
               .id(`atomic.album.editor.color.${swatch.value.slice(1).toLowerCase()}`)
               .type(ButtonType.Circle)

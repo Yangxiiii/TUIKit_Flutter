@@ -616,8 +616,8 @@ private class AlbumPickerHostViewController: UIViewController {
 /// 全屏承载腾讯相册编辑视图，并在关闭后把独立副本的路径回传给 Flutter。
 private final class AlbumImageEditController: UIViewController, ImageEditDelegate {
     private let image: UIImage
-    private let brushPalette = AlbumPreviewBrushPalette()
-    private let textPalette = AlbumPreviewTextPalette()
+    /// 与本次预览的编辑器同生命周期，保留切换工具前的选色。
+    private var palette: AlbumEditorPalette?
 
     /// 关闭或完成时消费一次，避免系统退出和 SDK 回调重复提交。
     private var result: FlutterResult?
@@ -633,38 +633,13 @@ private final class AlbumImageEditController: UIViewController, ImageEditDelegat
     override func loadView() {
         let editor = ImageEditView(sourceImage: image)
         editor.editDelegate = self
+        palette = AlbumEditorPalette(editor: editor)
         view = editor
-    }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(textDidBegin(_:)), name: UITextView.textDidBeginEditingNotification, object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(textDidEnd(_:)), name: UITextView.textDidEndEditingNotification, object: nil
-        )
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        brushPalette.apply(to: view)
-        textPalette.apply(to: view)
-    }
-
-    /// 键盘可能在编辑器完成布局后取得焦点，此时也需配置同一文字面板。
-    @objc private func textDidBegin(_ notification: Notification) {
-        guard let input = notification.object as? UITextView, input.isDescendant(of: view) else { return }
-        textPalette.apply(to: view)
-    }
-
-    /// SDK 结束编辑后才收起面板，待它更新显隐再释放本次选色状态。
-    @objc private func textDidEnd(_ notification: Notification) {
-        guard let input = notification.object as? UITextView, input.isDescendant(of: view) else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.textPalette.apply(to: self.view)
-        }
+        palette?.apply()
     }
 
     override var prefersStatusBarHidden: Bool { true }
@@ -698,111 +673,5 @@ private final class AlbumImageEditController: UIViewController, ImageEditDelegat
         guard let callback = result else { return }
         result = nil
         dismiss(animated: true) { callback(value) }
-    }
-}
-
-/// 适配独立预览的 AlbumPickerCore 1.0.8 文字面板，保留 SDK 的文字图层和手势。
-@MainActor
-private final class AlbumPreviewTextPalette {
-    /// 文字面板有独立的色块入口，与同时存在的画笔色板区分。
-    private let selectColor = NSSelectorFromString("colorTapped:")
-    private weak var activeInput: UITextView?
-    private weak var redSwatch: UIView?
-
-    /// 只在可见文字面板重排原有色块，使用原回调使选中色同步到导出结果。
-    func apply(to editor: UIView) {
-        guard let panel = editor.subviews.last(where: {
-                  !$0.isHidden && $0.alpha > 0 && $0.responds(to: selectColor)
-              }),
-              let input = panel.subviews.compactMap({ $0 as? UITextView }).first
-        else {
-            activeInput = nil
-            return
-        }
-        input.tintColor = .systemBlue
-        input.accessibilityIdentifier = "atomic.album.editor.text.input"
-
-        // 色块 tag 仍指向 SDK 的原始色号，交换显示顺序时保留手势和选中约束。
-        guard let scroll = panel.subviews.compactMap({ $0 as? UIScrollView }).first(where: { $0 !== input }),
-              let row = scroll.subviews.compactMap({ $0 as? UIStackView }).first
-        else { return }
-        let swatches = row.arrangedSubviews
-        let red = redSwatch?.superview === row
-            ? redSwatch
-            : swatches.first { isRed($0.backgroundColor) || $0.subviews.contains { isRed($0.backgroundColor) } }
-        guard let red,
-              Set(swatches.map(\.tag)).count == swatches.count,
-              swatches.allSatisfy({ $0.gestureRecognizers?.contains { $0 is UITapGestureRecognizer } == true }),
-              let tap = red.gestureRecognizers?.compactMap({ $0 as? UITapGestureRecognizer }).first
-        else { return }
-        redSwatch = red
-        red.accessibilityIdentifier = "atomic.album.editor.text.color.red"
-        if swatches.first !== red {
-            row.removeArrangedSubview(red)
-            row.insertArrangedSubview(red, at: 0)
-            scroll.setContentOffset(CGPoint(x: -scroll.adjustedContentInset.left, y: scroll.contentOffset.y),
-                                    animated: false)
-        }
-        // SDK 在键盘取得焦点前会填回历史文字及颜色，只对空白新图层选择红色。
-        if input.isFirstResponder && activeInput !== input {
-            activeInput = input
-            if input.text.isEmpty {
-                _ = panel.perform(selectColor, with: tap)
-            }
-        }
-    }
-
-    /// 兼容 SDK 色值的红色深浅，排除橙色和洋红。
-    private func isRed(_ color: UIColor?) -> Bool {
-        var red: CGFloat = 0
-        var green: CGFloat = 0
-        var blue: CGFloat = 0
-        var alpha: CGFloat = 0
-        return color?.getRed(&red, green: &green, blue: &blue, alpha: &alpha) == true &&
-            alpha > 0.5 && red > 0.7 && green < red * 0.42 && blue < red * 0.42
-    }
-}
-
-/// 在独立预览重排 AlbumPickerCore 1.0.8 的现有画笔色块，并通过原有回调选择颜色。
-@MainActor
-private final class AlbumPreviewBrushPalette: NSObject {
-    /// SDK 的色块点击入口同时更新选中态与实际笔迹。
-    private let selectColor = NSSelectorFromString("onColorTapped:")
-    /// 一次编辑可能重建工具栏，后续继续使用手动选中的原始色号。
-    private var selectedTag: Int?
-    private weak var palette: UIStackView?
-
-    /// 确认工具栏和色块结构符合当前 SDK 后，首次布局时同步色序及笔迹。
-    func apply(to editor: UIView) {
-        guard let toolbar = editor.subviews.reversed().first(where: { $0.responds(to: selectColor) }),
-              let scroller = toolbar.subviews.compactMap({ $0 as? UIScrollView }).first,
-              let row = scroller.subviews.compactMap({ $0 as? UIStackView }).first,
-              row !== palette else { return }
-
-        let swatches = row.arrangedSubviews
-        guard swatches.count > 2,
-              swatches.enumerated().allSatisfy({ $0.offset == $0.element.tag }),
-              let red = swatches.first(where: { $0.subviews.first?.backgroundColor == .red })
-        else { return }
-        let taps = swatches.compactMap { $0.gestureRecognizers?.first as? UITapGestureRecognizer }
-        guard taps.count == swatches.count else { return }
-
-        // SDK 使用原始 tag 查找颜色。只移动色块，不修改 tag 或替换手势。
-        palette = row
-        if swatches.first !== red {
-            row.removeArrangedSubview(red)
-            row.insertArrangedSubview(red, at: 0)
-        }
-        // 保留 SDK 的点击处理，同时记住手动选色供工具栏重建时恢复。
-        for tap in taps {
-            tap.addTarget(self, action: #selector(rememberColor(_:)))
-        }
-        let tag = selectedTag ?? red.tag
-        let selectedTap = taps.first { $0.view?.tag == tag } ?? taps[red.tag]
-        _ = toolbar.perform(selectColor, with: selectedTap)
-    }
-
-    @objc private func rememberColor(_ tap: UITapGestureRecognizer) {
-        selectedTag = tap.view?.tag
     }
 }

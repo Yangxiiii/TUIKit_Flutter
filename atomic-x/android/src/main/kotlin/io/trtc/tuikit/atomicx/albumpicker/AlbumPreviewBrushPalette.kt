@@ -19,7 +19,7 @@ import io.trtc.tuikit.albumpickercore.R
 import io.trtc.tuikit.albumpickercore.api.ImageEditView
 import kotlin.math.roundToInt
 
-/** 在独立预览中适配 SDK 的画笔色板与文字面板，沿用原生输入及选色回调。 */
+/** 为相册选图与独立预览适配 SDK 的画笔色板与文字面板，沿用原生输入及选色回调。 */
 internal class AlbumPreviewBrushPalette(private val editor: ImageEditView) :
     View.OnAttachStateChangeListener, ViewTreeObserver.OnPreDrawListener {
     private val sdkColors = editor.resources.getIntArray(R.array.album_picker_edit_palette_colors).toList()
@@ -35,6 +35,8 @@ internal class AlbumPreviewBrushPalette(private val editor: ImageEditView) :
     init {
         if (red in sdkColors && sdkColors.toSet().size == sdkColors.size) {
             editor.addOnAttachStateChangeListener(this)
+            // 相册的子视图回调发生在挂载后，独立预览则在挂载前创建适配器。
+            if (editor.isAttachedToWindow) editor.viewTreeObserver.addOnPreDrawListener(this)
         }
     }
 
@@ -55,6 +57,7 @@ internal class AlbumPreviewBrushPalette(private val editor: ImageEditView) :
             // 色块与 SDK 色表逐一对应。移动视图仍保留原点击回调，选中态和笔迹一起更新。
             swatches = sdkColors.zip(row.children.toList()).toMap()
             val redSwatch = swatches.getValue(red)
+            if (redSwatch.id == View.NO_ID) redSwatch.id = AtomicR.id.album_preview_brush_color_red
             palette = row
             if (row.getChildAt(0) !== redSwatch) {
                 row.removeView(redSwatch)

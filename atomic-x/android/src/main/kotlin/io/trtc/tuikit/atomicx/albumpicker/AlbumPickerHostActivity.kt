@@ -15,8 +15,9 @@ import io.trtc.tuikit.albumpickercore.api.AlbumPickerMediaType
 import io.trtc.tuikit.albumpickercore.api.AlbumPickerStore
 import io.trtc.tuikit.albumpickercore.api.AlbumMediaModel
 import io.trtc.tuikit.albumpickercore.api.CompressQuality
+import io.trtc.tuikit.albumpickercore.api.ImageEditView
 
-/// 承载腾讯相册界面，协调录像入口及确认时的原件导出。
+/// 承载腾讯相册界面，协调图片编辑色板、录像入口及确认时的原件导出。
 class AlbumPickerHostActivity : AppCompatActivity() {
 
     companion object {
@@ -50,6 +51,16 @@ class AlbumPickerHostActivity : AppCompatActivity() {
         pickerView = picker
         setContentView(picker)
         picker.initialize(config = config, theme = theme, listener = listener)
+        // 1.0.0.9 初始化时依次挂载网格页和预览页，两种样式均在预览页直接添加编辑器。
+        val preview = picker.getChildAt(1) as? ViewGroup
+        preview?.setOnHierarchyChangeListener(object : ViewGroup.OnHierarchyChangeListener {
+            override fun onChildViewAdded(parent: View, child: View) {
+                // 每次打开都创建新的编辑器，选色状态只跟随当前图片。
+                if (child is ImageEditView) AlbumPreviewBrushPalette(child)
+            }
+
+            override fun onChildViewRemoved(parent: View, child: View) = Unit
+        })
         AlbumPickerHandler.pendingCameraPrompt?.takeIf { config.showsCameraItem }
             ?.let { installCameraPermission(picker, it) }
     }

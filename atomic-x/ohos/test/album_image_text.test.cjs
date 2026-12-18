@@ -119,3 +119,36 @@ test('旋转裁剪后的 PNG 保留多行文字及底色，输出独立文件', 
   assert.deepEqual(drawn(), [['红色文字', '#FFFFFF'], ['第二行', '#FFFFFF']]);
   assert.equal(output, '/cache/album_edit_edited.png');
 });
+
+test('相册和预览首笔为红色，换为蓝色再撤销保留红色首笔', () => {
+  // 只执行组件色表和挂载逻辑，跳过需要 ArkUI 运行时的界面与文件读取。
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/ets/albumpicker/AlbumImageEditor.ets'), 'utf8');
+  const palette = source.slice(source.indexOf('const RED_PEN'), source.indexOf('const TOOLBAR_ICON_FILTER'));
+  const mount = source.slice(source.indexOf('aboutToAppear()'), source.indexOf('aboutToDisappear()'));
+  const { outputText } = ts.transpileModule(`${palette}
+    class Editor { load() {} ${mount} }
+    const editor = new Editor();
+    editor.aboutToAppear();
+    ({ editor, colors: PEN_COLORS.map(item => item.value) });
+  `, { compilerOptions: { target: ts.ScriptTarget.ES2020 } });
+  const { editor, colors } = vm.runInNewContext(outputText);
+  assert.deepEqual([...colors], [
+    '#F44336', '#FFFFFF', '#171717', '#FF9800', '#FDD835', '#29BA68',
+    '#2DD4CF', '#287AF1', '#864DE3', '#EA5DA8', '#969696',
+  ]);
+  assert.equal(editor.penColor, colors[0]);
+
+  const { session } = editing();
+  for (const color of [editor.penColor, '#287AF1']) {
+    editor.penColor = color;
+    session.touchDown({ x: 50, y: 50 }, true, false, editor.penColor);
+    session.touchMove({ x: 80, y: 50 });
+    session.touchEnd(false);
+  }
+  assert.equal(session.strokes()[1].color, '#287AF1');
+  session.undoEdit();
+  assert.equal(session.strokes().length, 1);
+  assert.equal(session.strokes()[0].color, '#F44336');
+  editor.aboutToAppear();
+  assert.equal(editor.penColor, '#F44336');
+});
