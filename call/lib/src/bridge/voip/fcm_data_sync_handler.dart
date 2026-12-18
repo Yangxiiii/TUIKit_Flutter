@@ -91,7 +91,7 @@ class FcmDataSyncHandler {
   final _endedCalls =
       <AndroidCallIdentity, ({String? attemptId, int idleGeneration})>{};
 
-  /// 旧端没有邀请标识时，须看到 SDK 先结束等待，再允许同场发生新邀请。
+  /// 同场群邀请可复用请求标识，旧端也可能没有标识。以 SDK 回到空闲区分前后两次参与。
   int _idleGeneration = 0;
 
   /// SDK 的真实邀请事件携带的请求标识，结束时与当前账号和场次一起登记。
@@ -136,17 +136,30 @@ class FcmDataSyncHandler {
   bool hasEnded(AndroidCallIdentity identity) =>
       _endedCalls.containsKey(identity);
 
-  /// SDK 进入空闲后可确认无请求标识的旧端邀请与上一通属于不同代次。
+  /// 只记录本机已经离场，空闲状态本身不能恢复来电。
   void observeIdle() => _idleGeneration++;
 
-  /// 只有 SDK 的邀请事件能恢复同场新邀请，重复事件与状态快照均不能撤销结束记录。
-  bool recordInvitation(AndroidCallIdentity identity, String? attemptId) {
+  /// 主动重入没有新邀请。仅在引擎确认群通话再次接通后解除上一次离场记录。
+  bool resumeGroupCall(AndroidCallIdentity identity) {
+    final ended = _endedCalls[identity];
+    if (ended == null || ended.idleGeneration == _idleGeneration) return false;
+    _endedCalls.remove(identity);
+    return true;
+  }
+
+  /// 只接受 SDK 的邀请事件，迟到的状态快照不能撤销结束记录。
+  bool recordInvitation(
+    AndroidCallIdentity identity,
+    String? attemptId, {
+    bool isGroupInvitation = false,
+  }) {
     final ended = _endedCalls[identity];
     if (ended != null) {
-      final fresh = attemptId != null
-          ? attemptId != ended.attemptId
-          : _idleGeneration != ended.idleGeneration;
-      if (!fresh) return false;
+      // 群内再次邀请可能沿用整场的请求标识，单聊仍按原规则拒绝重复邀请。
+      final newAttempt = attemptId != null && attemptId != ended.attemptId;
+      final reinvited = _idleGeneration != ended.idleGeneration &&
+          (isGroupInvitation || attemptId == null);
+      if (!newAttempt && !reinvited) return false;
       _endedCalls.remove(identity);
     }
     _latestInvitation = (identity: identity, attemptId: attemptId);

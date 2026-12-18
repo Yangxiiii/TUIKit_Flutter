@@ -88,6 +88,50 @@ void main() {
     expect(platform.events, ['show call-1 ']);
   });
 
+  test('离场后群内再次邀请可复用原标识，空闲或迟到的等待状态不能单独恢复通知', () async {
+    call = _incoming(first, kind: AndroidCallKind.group);
+    bool invite() => handler.recordInvitation(
+      first,
+      'same-attempt',
+      isGroupInvitation: true,
+    );
+    expect(invite(), isTrue);
+    handler.sync(foreground: false);
+    handler.endCall(first);
+    expect(invite(), isFalse);
+    handler.observeIdle();
+    handler.sync(foreground: false);
+    expect(platform.events, ['show call-1 ', 'close call-1']);
+
+    // 仅新邀请恢复后台通知和锁屏接听，接听后再次结束仍能正常收起。
+    expect(invite(), isTrue);
+    expect(handler.hasEnded(first), isFalse);
+    handler.sync(foreground: false);
+    expect(platform.events.last, 'show call-1 ');
+    expect(await handler.handleLockedAction('accept', first, null), isTrue);
+    expect(actions, contains('locked accept call-1'));
+    handler.endCall(first);
+    expect(handler.hasLockedCall, isFalse);
+    expect(handler.hasEnded(first), isTrue);
+  });
+
+  test('群通话重入要求先离场且账号和场次一致，单聊重复邀请仍被拦截', () {
+    handler.recordInvitation(first, 'same-attempt');
+    handler.endCall(first);
+    expect(handler.resumeGroupCall(first), isFalse);
+    handler.observeIdle();
+    expect(handler.recordInvitation(first, 'same-attempt'), isFalse);
+    expect(handler.resumeGroupCall(second), isFalse);
+    expect(
+      handler.resumeGroupCall((callId: first.callId, userId: 'other')),
+      isFalse,
+    );
+    expect(handler.hasEnded(first), isTrue);
+    expect(handler.resumeGroupCall(first), isTrue);
+    expect(handler.hasEnded(first), isFalse);
+    expect(handler.resumeGroupCall(first), isFalse);
+  });
+
   test('旧端同场重新邀请需要先空闲，其他场次或账号不受旧结束影响', () {
     handler.recordInvitation(first, null);
     handler.sync(foreground: false);
