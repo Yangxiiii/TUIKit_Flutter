@@ -46,6 +46,12 @@ class InlineVideoPlayerPlatformView(
     private val textureView: TextureView
     private val player: ExoPlayer
     private var methodChannel: MethodChannel? = null
+
+    /** 仅全屏预览指定铺满模式，旧调用与嵌入播放器仍完整显示视频。 */
+    private val cover = creationParams?.get("cover") == true
+
+    /** 记录已提交的视频首帧，供迟接入的播放通道补取。 */
+    private var firstFrameRendered = false
     
     private val handler = Handler(Looper.getMainLooper())
     private var positionUpdateRunnable: Runnable? = null
@@ -63,7 +69,6 @@ class InlineVideoPlayerPlatformView(
 
         // 预览底色由 Flutter 绘制，原生留白透明才能随下拉露出原页面。
         containerView = FrameLayout(context)
-        
         // Create TextureView for video rendering (avoids SurfaceView buffer conflicts)
         //
         // 创建用于视频渲染的 TextureView（避免 SurfaceView 缓冲冲突）
@@ -101,6 +106,12 @@ class InlineVideoPlayerPlatformView(
                     }
                 }
                 
+                override fun onRenderedFirstFrame() {
+                    if (isDisposed || firstFrameRendered) return
+                    firstFrameRendered = true
+                    notifyFirstFrame()
+                }
+
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     sendToFlutter("onPlayingChanged", isPlaying)
                     if (isPlaying) {
@@ -127,14 +138,19 @@ class InlineVideoPlayerPlatformView(
         }
     }
     
-    /**
-     * Update TextureView size to maintain aspect ratio
-     *
-     * 更新 TextureView 尺寸以保持宽高比
-     */
+    /** 首帧携带解码尺寸，确保 Flutter 在同一次合成中完成居中裁切和封面切换。 */
+    private fun notifyFirstFrame() {
+        sendToFlutter("onRenderedFirstFrame", mapOf(
+            "width" to videoWidth,
+            "height" to videoHeight
+        ))
+    }
+
+    /** 全屏纹理始终使用整个视口，只有嵌入模式才需要按比例缩小原生视图。 */
     private fun updateTextureViewSize() {
-        if (videoWidth <= 0 || videoHeight <= 0) return
-        
+        // 全屏裁切由平台视图的合成变换完成，原生缓冲区内各帧必须使用同一坐标系。
+        if (cover || videoWidth <= 0 || videoHeight <= 0) return
+
         containerView.post {
             if (isDisposed) return@post
             val containerWidth = containerView.width
@@ -176,6 +192,8 @@ class InlineVideoPlayerPlatformView(
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "play" -> {
+                // 首帧可能在通道创建前画完，播放指令到达时补发绘制完成通知。
+                if (firstFrameRendered) notifyFirstFrame()
                 // If playback ended, seek to start before playing
                 if (player.playbackState == Player.STATE_ENDED) {
                     player.seekTo(0)

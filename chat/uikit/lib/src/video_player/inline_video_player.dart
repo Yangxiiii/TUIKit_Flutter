@@ -40,6 +40,10 @@ class InlineVideoPlayerController extends ChangeNotifier {
 
   /// 播放完成即切换到暂停态，可接收重播操作。
   bool _isPlaying = false;
+
+  /// 安卓封面交接需要单独等待视频输出，播放状态也可能先于首帧到达。
+  bool _firstFrameRendered = false;
+
   bool _isReady = false;
 
   /// 控制条使用的位置，播完复位期间忽略迟到的尾段进度。
@@ -49,6 +53,12 @@ class InlineVideoPlayerController extends ChangeNotifier {
 
   bool get isPlaying => _isPlaying;
   bool get isReady => _isReady;
+
+  /// 安卓需确认首帧已渲染，其他平台沿用原有的播放状态判断。
+  bool get canRevealPicture =>
+      _isPlaying &&
+      (defaultTargetPlatform != TargetPlatform.android ||
+          (_firstFrameRendered && _nativeAspectRatio != null));
 
   /// 平台视图接通后可排队播放；纹理播放器必须先初始化完成。
   bool get canStart => _channel != null || _isReady;
@@ -134,6 +144,15 @@ class InlineVideoPlayerController extends ChangeNotifier {
           _nativeAspectRatio ??=
               _positiveAspectRatio(args['videoWidth'], args['videoHeight']);
         }
+        notifyListeners();
+        break;
+      case 'onRenderedFirstFrame':
+        // 预解码的尺寸通知可能早于通道接入，首帧补带尺寸，不能用零值覆盖有效比例。
+        if (call.arguments case final Map args) {
+          _nativeAspectRatio ??=
+              _positiveAspectRatio(args['width'], args['height']);
+        }
+        _firstFrameRendered = true;
         notifyListeners();
         break;
       case 'onPlayingChanged':
@@ -349,6 +368,15 @@ class _InlineVideoPlayerState extends State<InlineVideoPlayer> {
               : math.max(bounds.maxWidth, bounds.maxHeight * aspectRatio);
           final height =
               aspectRatio == null ? bounds.maxHeight : width / aspectRatio;
+          // 安卓纹理固定填满平台视图。仅在合成时还原比例，封面与画面在同一帧交接。
+          // 已排队的视频帧也会应用相同变换，避免先看到未经裁切的拉伸画面。
+          if (defaultTargetPlatform == TargetPlatform.android) {
+            return Transform.scale(
+              scaleX: bounds.maxWidth > 0 ? width / bounds.maxWidth : 1,
+              scaleY: bounds.maxHeight > 0 ? height / bounds.maxHeight : 1,
+              child: SizedBox.expand(child: picture),
+            );
+          }
           return OverflowBox(
             minWidth: width,
             maxWidth: width,
@@ -380,11 +408,13 @@ class _InlineVideoPlayerState extends State<InlineVideoPlayer> {
     }
   }
 
+  /// 创建时只给安卓传递裁切模式，嵌入式播放保留完整画面。
   Widget _buildAndroidView() {
     const String viewType = 'tencent_chat_uikit/inline_video_player';
 
     final Map<String, dynamic> creationParams = {
       'videoPath': widget.controller.videoPath,
+      'cover': widget.fit == BoxFit.cover,
       'width': widget.controller.width.toDouble(),
       'height': widget.controller.height.toDouble(),
     };

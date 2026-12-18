@@ -58,7 +58,7 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
   /// 普通预览的进度条和中央按钮在播放中可以暂时隐藏。
   bool _showControls = true;
 
-  /// 首次播放前使用消息封面，开始播放后封面不再覆盖解码画面。
+  /// 首次播放且画面可见后撤下消息封面，暂停和重播不再使用该封面。
   bool _showThumbnail = true;
 
   /// 只在播放中自动隐藏控件，暂停或播完保留操作入口。
@@ -101,7 +101,7 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
     _maybeAutoPlay();
 
     setState(() {
-      if (_controller.isPlaying) {
+      if (_controller.canRevealPicture) {
         _showThumbnail = false;
       } else if (!_showThumbnail && _controller.position == Duration.zero) {
         // 播完回到起点时重新显示重播按钮。

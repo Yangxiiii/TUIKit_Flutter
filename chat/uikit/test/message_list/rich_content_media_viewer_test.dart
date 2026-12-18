@@ -813,6 +813,97 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   }, variant: const TargetPlatformVariant({TargetPlatform.android}));
 
+  for (final frameFirst in [false, true]) {
+    testWidgets('安卓长屏视频首帧前保持封面和视口不变（首帧先到：$frameFirst）', (tester) async {
+      // 三星内屏与现场视频的比例不同，解码尺寸到达时不能触发平台视图二次缩放。
+      tester.view.devicePixelRatio = 3;
+      tester.view.physicalSize = const Size(1080, 2640);
+      addTearDown(tester.view.reset);
+      const provider = CachedNetworkImageProvider(cover);
+      final cache = PaintingBinding.instance.imageCache;
+      final image =
+          await tester.runAsync(() => createTestImage(width: 72, height: 156));
+      cache.putIfAbsent(
+          provider,
+          () => OneFrameImageStreamCompleter(
+              Future.value(ImageInfo(image: image!))));
+      final messenger = tester.binding.defaultBinaryMessenger;
+      late MethodChannel player;
+      final commands = <String>[];
+      final params = <Object?, Object?>{};
+      messenger.setMockMethodCallHandler(SystemChannels.platform_views,
+          (call) async {
+        if (call.method == 'resize') {
+          final args = call.arguments as Map;
+          return {'width': args['width'], 'height': args['height']};
+        }
+        if (call.method != 'create') return null;
+        final args = call.arguments as Map;
+        params.addAll(const StandardMessageCodec().decodeMessage(
+            ByteData.sublistView(args['params'] as Uint8List)) as Map);
+        player = MethodChannel(
+            'tencent_chat_uikit/inline_video_player_${args["id"]}');
+        messenger.setMockMethodCallHandler(player, (call) async {
+          commands.add(call.method);
+          return null;
+        });
+        return 1;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(SystemChannels.platform_views, null);
+        messenger.setMockMethodCallHandler(player, null);
+        cache.evict(provider);
+      });
+      Future<void> emit(String method, [Object? value]) async {
+        await messenger.handlePlatformMessage(
+            player.name,
+            const StandardMethodCodec()
+                .encodeMethodCall(MethodCall(method, value)),
+            (_) {});
+        await tester.pump();
+      }
+
+      await tester.pumpWidget(MaterialApp(
+        home: VideoPlayerWidget(
+          video: VideoData(localPath: '/tmp/portrait.mp4', snapshotUrl: cover),
+          autoPlay: true,
+        ),
+      ));
+      await tester.pump();
+      final thumbnail = find.byWidgetPredicate(
+          (widget) => widget is Image && widget.image == provider);
+      final surface = find.byType(AndroidView);
+      final viewport = tester.getRect(surface);
+      expect(viewport.size, const Size(360, 880));
+      expect(commands, ['play']);
+      const size = {'width': 720, 'height': 1558};
+      if (!frameFirst) await emit('onVideoSizeChanged', size);
+      // 解码器可能在播放前预先渲染，也可能先报告播放状态。
+      if (frameFirst) {
+        await emit('onRenderedFirstFrame', size);
+      } else {
+        await emit('onPlayingChanged', true);
+      }
+      expect(thumbnail, findsOneWidget);
+      // 纹理缓冲区尺寸不变，裁切后的画面覆盖整个长屏，切换前后使用同一比例。
+      final decoded = tester.getRect(surface);
+      expect(tester.getSize(surface), viewport.size);
+      expect(decoded.width, closeTo(880 * 720 / 1558, .01));
+      expect(decoded.height, closeTo(880, .01));
+      expect(decoded.center.dx, closeTo(viewport.center.dx, .01));
+      expect(params['cover'], isTrue);
+      if (frameFirst) {
+        await emit('onPlayingChanged', true);
+      } else {
+        await emit('onRenderedFirstFrame');
+      }
+      expect(thumbnail, findsNothing);
+      expect(tester.getRect(surface), decoded);
+      expect(tester.getSize(surface), viewport.size);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }, variant: const TargetPlatformVariant({TargetPlatform.android}));
+  }
+
   testWidgets('无封面视频播完回到首帧，播放和暂停按钮与画面同心', (tester) async {
     final messenger = tester.binding.defaultBinaryMessenger;
     final calls = <MethodCall>[];
@@ -906,6 +997,8 @@ void main() {
     );
     final viewport = tester.getRect(picture);
     final portraitVideo = tester.getRect(platformPicture);
+    final android = defaultTargetPlatform == TargetPlatform.android;
+    if (android) expect(tester.getSize(platformPicture), viewport.size);
     expect(portraitVideo.width, viewport.width);
     expect(portraitVideo.height, closeTo(viewport.width * 1920 / 1080, .01));
     expect(portraitVideo.center, viewport.center);
@@ -916,6 +1009,10 @@ void main() {
     // 横视频等比铺满高度并居中裁去两侧，原生播放器不用重新创建。
     await emit('onVideoSizeChanged', {'width': 1920, 'height': 1080});
     final landscapeVideo = tester.getRect(platformPicture);
+    if (android) {
+      expect(tester.getSize(platformPicture), viewport.size);
+      await emit('onRenderedFirstFrame');
+    }
     expect(landscapeVideo.height, viewport.height);
     expect(landscapeVideo.width, closeTo(viewport.height * 1920 / 1080, .01));
     expect(landscapeVideo.center, viewport.center);
