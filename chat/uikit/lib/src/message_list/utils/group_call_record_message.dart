@@ -57,7 +57,7 @@ abstract final class GroupCallRecordMessage {
     if (record.reporterId != viewerId &&
         !record.isAttendance &&
         !_isDirectCalleeResult(record)) {
-      final outcome = _outcomeForViewer(record, viewerId);
+      final outcome = outcomeForViewer(record, viewerId);
       // 群内和临时多人的被叫均等待本人结果，避免把主叫时长当成被叫的。
       if (outcome == GroupCallRecordOutcome.completed ||
           outcome == GroupCallRecordOutcome.interrupted) {
@@ -297,7 +297,7 @@ abstract final class GroupCallRecordMessage {
     final showsDuration = record.reporterId == viewerId ||
         (caller && _isDirectCalleeResult(record)) ||
         (record.isAttendance && record.calleeId == viewerId);
-    final outcome = _outcomeForViewer(record, viewerId);
+    final outcome = outcomeForViewer(record, viewerId);
     // 历史记录保留累计时长，并按文档补足小时位。
     final duration = Duration(seconds: record.durationSeconds);
     final time = [
@@ -318,11 +318,26 @@ abstract final class GroupCallRecordMessage {
     };
   }
 
-  /// 主叫本人可汇总多人未接通结果；被叫查看主叫记录时采用对应的邀请状态。
-  static GroupCallRecordOutcome _outcomeForViewer(
+  /// 按查看人和会话对端确定展示结果，供通话气泡、图标及会话摘要共用。
+  static GroupCallRecordOutcome outcomeForViewer(
       GroupCallRecordData record, String viewerId) {
     if (record.reporterId != viewerId) {
       return record.outcomesByUserId[viewerId] ?? record.outcome;
+    }
+    // 主叫与其他人接通过，当前单聊的被叫仍可能未接通。
+    // 只用明确的未接通原因替换整场时长，旧记录缺少个人结果时沿用原值。
+    if (record.groupId.isEmpty &&
+        record.callerId == viewerId &&
+        (record.outcome == GroupCallRecordOutcome.completed ||
+            record.outcome == GroupCallRecordOutcome.interrupted)) {
+      const missed = {
+        GroupCallRecordOutcome.unanswered,
+        GroupCallRecordOutcome.rejected,
+        GroupCallRecordOutcome.busy,
+        GroupCallRecordOutcome.cancelled,
+      };
+      final peer = record.outcomesByUserId[record.calleeId];
+      if (peer != null && missed.contains(peer)) return peer;
     }
     return record.callerId == viewerId && record.participantIds.length > 2
         ? _callerFailureOutcome(record)

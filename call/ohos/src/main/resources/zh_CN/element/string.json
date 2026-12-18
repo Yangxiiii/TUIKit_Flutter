@@ -20,7 +20,7 @@
     { "name": "TUICallKit_userHangup", "value": "%s 结束通话" },
     { "name": "TUICallKit_userReject", "value": "%s 拒绝了通话请求" },
     { "name": "TUICallKit_otherPartyHangup", "value": "对方已挂断，通话结束" },
-    { "name": "TUICallKit_otherPartyReject", "value": "对方拒绝了你的通话请求" },
+    { "name": "TUICallKit_otherPartyReject", "value": "对方已拒绝" },
     { "name": "TUICallKit_otherPartyNoResponse", "value": "对方未接听，请稍后再试" },
     { "name": "TUICallKit_otherPartyCanceled", "value": "对方已取消通话" },
     { "name": "TUICallKit_calNotCallYourself", "value": "无法向自己发起呼叫" },

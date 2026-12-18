@@ -422,9 +422,14 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
         mediaSender: config.mediaSender);
   }
 
-  /// 发送状态按 SDK 真实所有权显示；通话来去方向只影响此指示器放在气泡哪一侧。
+  /// 按实际发送方显示状态，通话记录保留发送进度和原有回拨操作。
   Widget? _buildSendStatus(BuildContext context, SemanticColorScheme colors) {
     if (!message.isSentBySelf || isInMergedDetailView) return null;
+    // 通话结果由系统上报，失败时不提供手动重发入口，底层状态仍供同步使用。
+    if (message.status == MessageStatus.sendFail &&
+        CallingMessageDataProvider.isCallMessage(message)) {
+      return null;
+    }
     return buildOutsideBubbleStatusIndicator(
         message: message,
         colorsTheme: colors,

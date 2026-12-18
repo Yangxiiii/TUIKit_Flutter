@@ -6,6 +6,8 @@ import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/call_message_widget.dart';
+import 'package:tencent_chat_uikit/src/widgets/message_send_failure_icon.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 import 'package:tencent_cloud_chat_sdk/manager/v2_tim_manager.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_callback.dart';
@@ -38,6 +40,7 @@ void main() {
           {String alignment = 'two-sided',
           bool merged = false,
           bool offline = false,
+          void Function(String, bool)? onCall,
           void Function(BuildContext, String)? onAvatarTap}) =>
       tester.pumpWidget(MaterialApp(
         builder: AppDialog.init(),
@@ -47,7 +50,11 @@ void main() {
         home: Scaffold(
           body: MessageItem(
             message: message,
-            conversationID: 'c2c_caller',
+            conversationID: message.conversationType == ConversationType.group
+                ? 'group_${message.to}'
+                : 'c2c_caller',
+            isGroup: message.conversationType == ConversationType.group,
+            onCallMessageClick: onCall,
             messageListStore: offline ? null : _ListStore(),
             isHighlighted: false,
             isInMergedDetailView: merged,
@@ -94,42 +101,76 @@ void main() {
       expect(tester.widget<Avatar>(find.byType(Avatar)).userID, caller);
       expect(tester.widget<AppUserAvatar>(find.byType(AppUserAvatar)).name,
           caller);
+      // 历史单聊拒接使用腾讯原始信令，实际发送方可能与气泡方向相反。
+      message.status = MessageStatus.sendFail;
+      await mount(tester, message, offline: true);
+      expect(find.byType(CallMessageWidget), findsOneWidget);
+      expect(find.byType(MessageSendFailureIcon), findsNothing);
     }
   });
 
-  testWidgets('被叫本人失败报告保留来电方向与发起人头像，三个布局都有重发入口', (tester) async {
+  testWidgets('被叫上报失败时三个布局都保留来电头像和回拨，隐藏叹号和重发入口', (tester) async {
     final message = _report();
+    final calls = <(String, bool)>[];
     for (final alignment in ['two-sided', 'left', 'right']) {
-      await mount(tester, message, alignment: alignment);
+      await mount(tester, message,
+          alignment: alignment,
+          onCall: (peer, video) => calls.add((peer, video)));
       expect(tester.widget<MessageBubble>(find.byType(MessageBubble)).isSelf,
           isFalse);
       expect(tester.widget<Avatar>(find.byType(Avatar)).userID, 'caller');
-      expect(find.bySemanticsIdentifier('tim.message.retry.record'),
-          findsOneWidget);
+      expect(find.byType(MessageSendFailureIcon), findsNothing);
+      expect(
+          find.bySemanticsIdentifier('tim.message.retry.record'), findsNothing);
+      expect(message.status, MessageStatus.sendFail);
       expect(message.from.userID, 'callee');
       expect(message.isSentBySelf, isTrue);
     }
-    await tester.tap(find.bySemanticsIdentifier('tim.message.retry.record'));
+    await tester.tap(find.byType(CallMessageWidget));
     await tester.pumpAndSettle();
-    expect(find.bySemanticsIdentifier('tim.message.retry.confirm.confirm'),
-        findsOneWidget);
-    await tester
-        .tap(find.bySemanticsIdentifier('tim.message.retry.confirm.cancel'));
-    await tester.pumpAndSettle();
+    expect(calls, [('caller', false)]);
     expect(sdk.unexpectedCalls, isEmpty);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('确认期间失去真实发送所有权不能删除或重发，远端报告不获得重发入口', (tester) async {
-    final message = _report();
+  testWidgets('群视频通话报告和离线历史保留气泡，不显示失败叹号', (tester) async {
+    final report = _report(groupId: 'room', mediaType: 'video');
+    for (final offline in [false, true]) {
+      await mount(tester, report, offline: offline);
+      expect(find.byType(CallMessageWidget), findsOneWidget);
+      expect(find.byIcon(AppIcons.cameraOn), findsOneWidget);
+      expect(find.byType(MessageSendFailureIcon), findsNothing);
+      expect(
+          find.bySemanticsIdentifier('tim.message.retry.record'), findsNothing);
+    }
+    // 被拦截的群通话记录仍由可见性规则过滤，不能因隐藏叹号而露出正文。
+    await mount(
+        tester, _report(groupId: 'room', status: MessageStatus.violation));
+    expect(find.byType(CallMessageWidget), findsNothing);
+  });
+
+  testWidgets('普通消息重发确认期间失去发送所有权不能删除或重发', (tester) async {
+    final message = MessageInfo(
+        msgID: 'text',
+        isSentBySelf: true,
+        from: MessageSenderInfo(userID: 'callee'),
+        to: 'caller',
+        messageType: MessageType.text,
+        status: MessageStatus.sendFail,
+        messagePayload: TextMessagePayload(text: '普通消息'));
     await mount(tester, message);
-    await tester.tap(find.bySemanticsIdentifier('tim.message.retry.record'));
+    expect(find.byType(MessageSendFailureIcon), findsOneWidget);
+    await tester.tap(find.bySemanticsIdentifier('tim.message.retry.text'));
     await tester.pumpAndSettle();
     message.isSentBySelf = false;
     await tester
         .tap(find.bySemanticsIdentifier('tim.message.retry.confirm.confirm'));
     await tester.pumpAndSettle();
     expect(sdk.unexpectedCalls, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('远端通话报告不因气泡方向变化获得重发入口', (tester) async {
     for (final alignment in ['two-sided', 'left', 'right']) {
       await mount(tester, _report(own: false), alignment: alignment);
       expect(
@@ -197,6 +238,7 @@ void main() {
 MessageInfo _report(
     {bool own = true,
     String groupId = '',
+    String mediaType = 'audio',
     MessageStatus status = MessageStatus.sendFail}) {
   final record = GroupCallRecordData(
       callId: 'call',
@@ -206,7 +248,7 @@ MessageInfo _report(
       calleeId: groupId.isEmpty ? 'callee' : '',
       reporterId: own ? 'callee' : 'caller',
       participantIds: const ['caller', 'callee'],
-      mediaType: 'audio',
+      mediaType: mediaType,
       outcome: GroupCallRecordOutcome.completed,
       durationSeconds: 12,
       endedAtMs: 1000,

@@ -17,6 +17,7 @@ import 'package:tencent_chat_uikit/src/message_list/utils/message_utils.dart';
 MessageInfo _message(String id, String reporter,
     {int revision = 1,
     int seconds = 12,
+    String mediaType = 'video',
     String group = '',
     String caller = 'caller',
     String? attendee,
@@ -36,7 +37,7 @@ MessageInfo _message(String id, String reporter,
           (started && group.isEmpty
               ? const ['caller', 'peer']
               : const ['caller', 'peer', 'third']),
-      mediaType: 'video',
+      mediaType: mediaType,
       outcome: outcome,
       attemptId: attemptId,
       outcomesByUserId: outcomes,
@@ -259,6 +260,77 @@ void main() {
           GroupCallRecordMessage.visibleMessages(
               [rejoined, end, personal, start], 'caller'),
           [rejoined]);
+    }
+  });
+
+  testWidgets('临时多人一人接通三秒后离场，另一人超时的单聊不显示整场时长', (tester) async {
+    const results = {
+      'peer': GroupCallRecordOutcome.completed,
+      'third': GroupCallRecordOutcome.unanswered,
+    };
+    // 主叫继续等到另一人超时，整场时长与已接听成员的个人时长不同。
+    final timeout = _message('timeout', 'caller',
+        attendee: 'third', mediaType: 'audio', seconds: 30, outcomes: results);
+    await tester.pumpWidget(MaterialApp(
+      theme: AppThemeFactory.create(
+          const AppNormalColorScheme(), Brightness.light),
+      home: Scaffold(
+        body: CallMessageWidget(
+          message: timeout,
+          viewerId: 'caller',
+          isSelf: true,
+          maxWidth: 390,
+          config: ChatMessageListConfig(),
+        ),
+      ),
+    ));
+    final context = tester.element(find.byType(Scaffold));
+    final caller =
+        CallingMessageDataProvider(timeout, context, viewerId: 'caller');
+    expect(caller.content, '无人接听');
+    expect(caller.conversationPreview(), '[语音通话] 无人接听');
+    expect(find.text('无人接听'), findsOneWidget);
+    expect(find.byIcon(AppIcons.phone2), findsOneWidget);
+    final missed =
+        CallingMessageDataProvider(timeout, context, viewerId: 'third');
+    expect(missed.conversationPreview(), '[语音通话] 未接听');
+
+    // 同一场的另一条单聊仍优先显示被叫本人报告的三秒。
+    final left = _message('left', 'peer', mediaType: 'audio', seconds: 3);
+    final end = _message('end', 'caller',
+        mediaType: 'audio', seconds: 30, outcomes: results);
+    for (final viewer in ['caller', 'peer']) {
+      final visible =
+          GroupCallRecordMessage.visibleMessages([left, end], viewer);
+      final display =
+          CallingMessageDataProvider(visible.single, context, viewerId: viewer);
+      expect(display.conversationPreview(), '[语音通话] 通话时长 00:03');
+    }
+  });
+
+  testWidgets('临时多人已接通时按当前被叫展示未接通原因，缺少个人结果沿用旧记录', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+    final context = tester.element(find.byType(Scaffold));
+    for (final (outcome, fallback) in [
+      (GroupCallRecordOutcome.completed, '通话时长 00:12'),
+      (GroupCallRecordOutcome.interrupted, '通话中断 00:12'),
+    ]) {
+      for (final (result, text, type) in [
+        (GroupCallRecordOutcome.unanswered, '无人接听', CallProtocolType.timeout),
+        (GroupCallRecordOutcome.rejected, '对方已拒绝', CallProtocolType.reject),
+        (GroupCallRecordOutcome.busy, '忙线未接听', CallProtocolType.lineBusy),
+        (GroupCallRecordOutcome.cancelled, '已取消', CallProtocolType.cancel),
+        (null, fallback, CallProtocolType.hangup),
+      ]) {
+        final message = _message('end', 'caller', outcome: outcome, outcomes: {
+          'third': GroupCallRecordOutcome.completed,
+          if (result != null) 'peer': result,
+        });
+        final display =
+            CallingMessageDataProvider(message, context, viewerId: 'caller');
+        expect(display.conversationPreview(), '[视频通话] $text');
+        expect(display.protocolType, type);
+      }
     }
   });
 
@@ -627,6 +699,50 @@ void main() {
     device.value = const CallMessageDeviceState();
     await show(historicalHandoff);
     expect(find.text('已在其它设备接听'), findsOneWidget);
+    // 冷启动没有在席快照，登录后恢复的参会记录必须同时匹配账号、群和场次。
+    for (final (account, group, call) in [
+      ('other', 'group', 'call'),
+      ('peer', 'other', 'call'),
+      ('peer', 'group', 'other'),
+      ('peer', 'group', 'call'),
+    ]) {
+      device.value = CallMessageDeviceState(
+        joinedGroupCalls: {call: (groupId: group, accountId: account)},
+      );
+      await tester.pump();
+      final expected = account == 'peer' && group == 'group' && call == 'call'
+          ? '已接听'
+          : '已在其它设备接听';
+      expect(find.text(expected), findsOneWidget);
+      expect(preview(historicalHandoff), expected);
+    }
+    // 一小时后只有历史接听事实。本人正常时长晚到时仍由真实终态接管。
+    device.value = const CallMessageDeviceState(
+      pastGroupCalls: {'call': (groupId: 'group', accountId: 'peer')},
+    );
+    await tester.pump();
+    expect(find.text('已接听'), findsOneWidget);
+    expect(preview(historicalHandoff), '已接听');
+    // 主叫汇总中的个人结果也可能保留旧版跨端文案，仍只修正查看者自己的结果。
+    final summary = _message('summary', 'caller',
+        group: 'group',
+        outcomes: const {'peer': GroupCallRecordOutcome.otherDeviceAccepted});
+    await show(summary);
+    expect(find.text('已接听'), findsOneWidget);
+    expect(preview(summary), '已接听');
+    final completed = _message('finished', 'peer', group: 'group');
+    await show(completed);
+    expect(find.text('通话时长 00:12'), findsOneWidget);
+    expect(preview(completed), '通话时长 00:12');
+    await show(historicalHandoff);
+    // 同一场的下一次邀请确实在其他设备接听时，不能用先前参会经历覆盖。
+    device.value = const CallMessageDeviceState(
+      joinedGroupCalls: {'call': (groupId: 'group', accountId: 'peer')},
+      groupAcceptedElsewhere: {'call': 'peer'},
+    );
+    await tester.pump();
+    expect(find.text('已在其它设备接听'), findsOneWidget);
+    expect(preview(historicalHandoff), '已在其它设备接听');
     const localBanner = (
       groupId: 'group',
       callId: 'call',
