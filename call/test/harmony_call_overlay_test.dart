@@ -990,7 +990,10 @@ void main() {
     final waiting = find.bySemanticsIdentifier('call.group.member.waiting');
     final joined = find.bySemanticsIdentifier('call.group.member.joined');
     final gridSize = tester.getSize(joined);
-    expect(waiting, findsNothing);
+    // 等待成员保留头像和圆点，只有三位已加入成员创建视频纹理。
+    expect(waiting, findsOneWidget);
+    expect(find.descendant(of: waiting, matching: find.byType(GroupCallDots)),
+        findsOneWidget);
     expect(creating, 3);
 
     // 放大已加入成员时继续使用同一个鸿蒙纹理。
@@ -1004,14 +1007,14 @@ void main() {
     snapshot['members'] = [inviter, self, member('waiting', joined: false)];
     await renderGroupFrame();
     expect(joined, findsNothing);
-    expect(waiting, findsNothing);
+    expect(waiting, findsOneWidget);
     expect(
       find.bySemanticsIdentifier(RegExp(r'^call.group.thumbnail\.')),
       findsNothing,
     );
     expect(
       find.bySemanticsIdentifier(RegExp(r'^call.group.member\.')),
-      findsNWidgets(2),
+      findsNWidgets(3),
     );
     final localSize = tester.getSize(
       find.bySemanticsIdentifier('call.group.member.self'),

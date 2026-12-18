@@ -5,6 +5,7 @@ import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tencent_calls_uikit/src/common/platform/harmony_call_bridge.dart';
 import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
 import 'package:tencent_calls_uikit/tencent_calls_uikit.dart';
@@ -18,6 +19,48 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late FakeCallGroupAttributes groupAttributes;
   setUp(() => groupAttributes = FakeCallGroupAttributes());
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  for (final caller in ['me', 'peer']) {
+    testWidgets('鸿蒙群通话冷启动恢复${caller == "me" ? "主叫" : "被叫"}实际参会记录', (tester) async {
+      const channel = MethodChannel('harmony_restart_test');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (_) async => null);
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      TUICallKitImpl createKit() => TUICallKitImpl(
+        harmonyBridge: HarmonyCallBridge(
+          _TestLogger(),
+          guard: ActionGuard(),
+          channel: channel,
+        ),
+      );
+      final kit = createKit();
+      await kit.loginCallOnly(123, 'me', 'fixture');
+      for (final joined in [false, true]) {
+        kit.handleHarmonyCallMessageState(
+          account: 'me',
+          callId: joined ? 'joined' : 'waiting',
+          status: 'groupBanner',
+          userData: '',
+          details: {'group': 'group', 'caller': caller, 'video': true, 'joined': joined},
+        );
+      }
+      // 保留存储，重建通话桥，不向新实例发送邀请、结束消息或在席状态。
+      await tester.pump();
+      await (await SharedPreferences.getInstance()).reload();
+      final restarted = createKit();
+      await restarted.loginCallOnly(123, 'me', 'fixture');
+      await tester.pump();
+      final restored = restarted.callMessageDeviceState.value;
+      await restarted.logoutCallOnly();
+      await kit.logoutCallOnly();
+      expect(restored.joinedGroupCalls, {
+        'joined': (groupId: 'group', accountId: 'me'),
+      });
+      expect(restored.localGroupBanner, isNull);
+      expect(restored.invitedAccounts, isEmpty);
+    });
+  }
 
   test('鸿蒙等待状态晚于来电时仍能立即显示跨设备接听，且状态仅属于当前账号', () async {
     const channel = MethodChannel('harmony_ringing_test');

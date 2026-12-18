@@ -377,6 +377,8 @@ class IncomingCallActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun showOverKeyguard() {
+        // 锁屏来电与接听共用独立窗口，交接给宿主或结束时由系统随窗口释放。
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)

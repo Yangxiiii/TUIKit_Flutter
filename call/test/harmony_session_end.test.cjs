@@ -373,9 +373,11 @@ test('群通话追加邀请复核实际账号、场次和等待成员占位', as
 });
 
 /** 从原生 SDK 回调及 Flutter 方法通道驱动同一通话，以操作序列核对关页与注销顺序。 */
-function fixture({ acceptUpdatesStatus = true, onAccept } = {}) {
+function fixture({ acceptUpdatesStatus = true, onAccept, onJoin } = {}) {
   const basicPhoneListeners = new Map();
   const ops = [];
+  // 单独记录播放请求，避免接通后立即停止掩盖短暂的误响。
+  const bells = [];
   let onLoginEvent, callListener, onCallStatus, acknowledge, fail;
   const phoneListeners = new Map();
   const unanswered = [];
@@ -387,6 +389,7 @@ function fixture({ acceptUpdatesStatus = true, onAccept } = {}) {
   };
   const view = { router: 'none', clearPeerOrganization() {} };
   const store = { state, addListener: listener => { callListener = listener; },
+    join: onJoin,
     accept: async () => {
       ops.push('accept');
       if (onAccept) await onAccept();
@@ -396,7 +399,8 @@ function fixture({ acceptUpdatesStatus = true, onAccept } = {}) {
   const login = { state: { loginUserInfo: { userID: 'self' } },
     loginEventEmitter: { unsubscribe() {}, subscribe: (_, cb) => { onLoginEvent = cb; } },
     logout: async () => { ops.push('logout'); } };
-  const resource = { init() {}, start() {}, startDialing() {}, startRinging() {}, publish() {},
+  const resource = { init() {}, start() {}, startDialing() { bells.push('拨号'); },
+    startRinging() { bells.push('来电'); }, publish() {},
     stop() {}, stopAll() {}, destroy() {}, cancel() {}, beginCall() {}, endCall() {}, clear() {},
     addListener() {}, notify() {} };
   const modules = {
@@ -468,7 +472,7 @@ function fixture({ acceptUpdatesStatus = true, onAccept } = {}) {
   const plugin = new Plugin();
   plugin.onAttachedToAbility({ getAbility: () => ({ context: {} }) });
   const firstKick = onLoginEvent;
-  return { state, view, ops, unanswered, status: onCallStatus, call: callListener, kick: () => firstKick(0),
+  return { state, view, ops, bells, unanswered, status: onCallStatus, call: callListener, kick: () => firstKick(0),
     ack: () => acknowledge(), fail: () => fail(new Error('失效账号')),
     attach: () => kit.attach({}), detach: () => kit.detach(),
     submit: (ids, params, onCalls) => {
@@ -727,6 +731,82 @@ test('鸿蒙在正式场次补齐前取消仍保留原邀请并只结算一次',
   f.call.end(room, 1, 6, 'self');
   f.call.end(room, 1, 6, 'self');
   assert.deepEqual(events, [[room, 'groupBegin', '{}'], [room, 'groupResult', 6]]);
+});
+
+test('鸿蒙群通话挂断后主动重入，发起事件早于或晚于加入回包均不拨号', async t => {
+  for (const media of [0, 1]) {
+    for (const caller of ['self', 'peer']) {
+      const f = fixture({ onJoin: async id => {
+        assert.equal(id, 'old');
+        if (media === 0) f.call.start(id, media);
+        f.state.selfInfo.status = 2;
+        f.status(2);
+      } });
+      t.after(() => f.newLogin());
+      Object.assign(f.state.activeCall, { chatGroupId: 'group', inviterId: caller, mediaType: media });
+      f.state.selfInfo.status = 0;
+      f.call.end('old', media, 1, 'self');
+
+      // 使用真实的鸿蒙桥入口，覆盖接通状态先于发起事件的顺序。
+      await f.join({ callId: 'old', mediaType: media ? 'video' : 'audio' });
+      if (media === 1) f.call.start('old', media);
+      assert.equal(f.view.router, 'full');
+      assert.deepEqual(f.bells, []);
+
+      // 同场离开后收到新的邀请，仍要正常响铃。
+      f.state.selfInfo.status = 0;
+      f.call.end('old', media, 1, 'self');
+      f.state.activeCall.inviterId = 'peer';
+      f.state.selfInfo.status = 1;
+      f.call.receive('old', media, '{}');
+      assert.deepEqual(f.bells, ['来电']);
+    }
+  }
+});
+
+test('鸿蒙主动加入失败后同场重试静默，新呼叫正常拨号', async t => {
+  let failed = false;
+  const f = fixture({ onJoin: async id => {
+    if (!failed) {
+      failed = true;
+      throw new Error('模拟加入失败');
+    }
+    f.call.start(id, 0);
+    f.state.selfInfo.status = 2;
+  } });
+  t.after(() => f.newLogin());
+  f.state.activeCall.chatGroupId = 'group';
+  f.state.selfInfo.status = 0;
+  const args = { callId: 'old', mediaType: 'audio' };
+  await assert.rejects(f.join(args), code => code === 'JOIN_FAILED');
+  // 加入失败后，SDK 重新送达的普通发起回调不再受上次请求影响。
+  f.call.start('old', 0);
+  assert.deepEqual(f.bells, ['拨号']);
+  f.call.end('old', 0, 1, 'self');
+  await f.join(args);
+  assert.deepEqual(f.bells, ['拨号']);
+
+  f.state.selfInfo.status = 0;
+  f.call.end('old', 0, 1, 'self');
+  await f.submit(['peer'], { chatGroupId: 'group' }, async () => {
+    Object.assign(f.state.activeCall, { callId: 'next', inviterId: 'self' });
+    f.state.selfInfo.status = 1;
+    f.call.start('next', 1);
+  });
+  assert.deepEqual(f.bells, ['拨号', '拨号']);
+});
+
+test('鸿蒙主动加入只静默本次登录的同场回调', async t => {
+  const f = fixture({ onJoin: async () => { f.state.selfInfo.status = 2; } });
+  t.after(() => f.newLogin());
+  f.state.activeCall.chatGroupId = 'group';
+  f.state.selfInfo.status = 0;
+  await f.join({ callId: 'old', mediaType: 'video' });
+  f.call.start('next', 1);
+  assert.deepEqual(f.bells, ['拨号']);
+  f.newLogin();
+  f.call.start('old', 1);
+  assert.deepEqual(f.bells, ['拨号', '拨号']);
 });
 
 test('鸿蒙仅有群名单时提示账号已参会，已在本机接通则恢复窗口', async () => {

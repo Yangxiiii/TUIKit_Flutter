@@ -18,6 +18,9 @@ public class TencentCallsUikitPlugin: NSObject, FlutterPlugin, VoIPDataSyncHandl
 
     /// 复用已经接通的场次通知，使锁屏、小窗和全屏共用同一音频会话生命周期。
     private let connectedAudioSession = ConnectedCallAudioSession()
+
+    /// 仅当通话关闭了系统自动锁屏时负责恢复，保留宿主原有设置。
+    private var ownsIdleTimer = false
     
     init(channel: FlutterMethodChannel, voipActionChannel: FlutterMethodChannel) {
         voIPDataSyncHandler = VoIPDataSyncHandler.shared
@@ -41,7 +44,26 @@ public class TencentCallsUikitPlugin: NSObject, FlutterPlugin, VoIPDataSyncHandl
         registrar.register(routes, withId: routeType)
         FlutterEventChannel(name: "tencent_calls_uikit/audio_outputs", binaryMessenger: messenger).setStreamHandler(routes)
                 
+        // 引擎提前销毁时也要收到解绑回调，释放本次通话申请的常亮。
+        registrar.publish(instance)
         registrar.addMethodCallDelegate(instance, channel: channel)
+    }
+
+    /// 通话未正常结束就解绑引擎时，归还应用的自动锁屏设置。
+    public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
+        setCallScreenOn(false)
+    }
+
+    /// 在主线程随前台通话切换空闲计时器，不改变手动锁屏行为。
+    private func setCallScreenOn(_ enabled: Bool) {
+        let app = UIApplication.shared
+        if enabled && !app.isIdleTimerDisabled {
+            app.isIdleTimerDisabled = true
+            ownsIdleTimer = true
+        } else if !enabled && ownsIdleTimer {
+            app.isIdleTimerDisabled = false
+            ownsIdleTimer = false
+        }
     }
 
     /// 宿主启动时安装 PushKit 来电标识观察器。
@@ -51,6 +73,9 @@ public class TencentCallsUikitPlugin: NSObject, FlutterPlugin, VoIPDataSyncHandl
 
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         switch call.method {
+        case "setCallScreenOn":
+            setCallScreenOn(call.arguments as? Bool == true)
+            result(nil)
         case "getCallAudioOutputs":
             result(audioOutput.snapshot())
         case "selectCallAudioOutput", "releaseCallAudioOutput":

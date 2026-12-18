@@ -150,6 +150,14 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('立即加入'), findsNothing);
 
+      // 超过重入时限的本机参会记录只能修正旧气泡，不能重新开放加入入口。
+      device.value = const CallMessageDeviceState(
+        pastGroupCalls: {'call-1': (groupId: 'group', accountId: 'former')},
+      );
+      await tester.pump();
+      expect(find.text('立即加入'), findsNothing);
+      expect(find.text('已加入'), findsNothing);
+
       device.value = const CallMessageDeviceState(
         joinedGroupCalls: {'call-1': (groupId: 'group', accountId: 'former')},
       );

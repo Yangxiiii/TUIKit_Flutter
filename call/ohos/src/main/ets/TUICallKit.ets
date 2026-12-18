@@ -142,6 +142,12 @@ class PendingNotificationAction {
   }
 }
 
+/** 主动加入的归属，原发起人和普通成员重入时都无需等待对方接听。 */
+interface ActiveGroupJoin {
+  account: string;
+  callId: string;
+}
+
 /** 管理腾讯原生呼叫、系统来电通知和通话设备生命周期。 */
 class TUICallKitImpl extends TUICallKit {
   /** 只在当前 Flutter 展示通道存活时转交通话消息状态。 */
@@ -168,6 +174,8 @@ class TUICallKitImpl extends TUICallKit {
   private sessionCallEnd: Promise<void> | null = null;
   /** 原生登录会话的代次，阻止换号或重登后使用旧的加入结果。 */
   private joinSessionEpoch: number = 0;
+  /** 从提交加入到本机离场保留，避免晚于接通的发起回调重新播放拨号音。 */
+  private activeGroupJoin: ActiveGroupJoin | null = null;
   /** 只缓存最近一次 SDK 确认的跨设备接听，按账号和场次命中。 */
   private otherDeviceAcceptedAccount: string = '';
   /** 已确认由该账号其他设备接听的 SDK 场次。 */
@@ -344,6 +352,8 @@ class TUICallKitImpl extends TUICallKit {
       throw new Error('通话状态已变更，请重试');
     }
     const callParams = params ?? new CallParams();
+    // 新呼叫已通过空闲和权限检查，即使复用场次也要恢复正常拨号。
+    this.activeGroupJoin = null;
     callParams.timeout = 45;
     // SDK 的发起回调可能早于请求返回，先保留原始邀请再提交呼叫。
     ViewState().temporaryMulti = TUICallKitImpl.isTemporaryMulti(callParams.userData);
@@ -399,6 +409,7 @@ class TUICallKitImpl extends TUICallKit {
       return;
     }
     const epoch = this.joinSessionEpoch;
+    const joining: ActiveGroupJoin = { account: selfId, callId };
     try {
       // 本机仍在同一群的邀请中时复用接听，避免 join 被等待状态的忙线检查拒绝。
       if (state.activeCall.callId === callId && state.activeCall.chatGroupId && state.selfInfo.id === selfId &&
@@ -440,8 +451,12 @@ class TUICallKitImpl extends TUICallKit {
         throw new Error('通话状态已变更，请重试');
       }
       if (this.wasAcceptedOnAnotherDevice(selfId, callId)) return;
+      // SDK 可能先回调发起再返回加入结果，只有主动加入才提前标记静默。
+      this.activeGroupJoin = joining;
       await CallStore.shared().join(callId);
     } catch (error) {
+      // 跨设备确认等待期间可能收到新邀请，旧请求只能清除自己的标记。
+      if (this.activeGroupJoin === joining) this.activeGroupJoin = null;
       // 加入失败和结束信令可能乱序；窗口内收到同场确认时，结束回调负责展示提示。
       if (epoch === this.joinSessionEpoch && !this.wasAcceptedOnAnotherDevice(selfId, callId)) {
         await new Promise<void>((resolve): void => {
@@ -453,10 +468,12 @@ class TUICallKitImpl extends TUICallKit {
     }
     // 只为 SDK 确认的同场恢复窗口，迟到成功不能覆盖随后到达的新场次。
     if (epoch !== this.joinSessionEpoch || LoginStore.shared().state.loginUserInfo?.userID !== selfId) {
+      if (this.activeGroupJoin === joining) this.activeGroupJoin = null;
       throw new Error('通话状态已变更，请重试');
     }
     if (this.wasAcceptedOnAnotherDevice(selfId, callId)) return;
     if (CallStore.shared().state.activeCall.callId !== callId) {
+      if (this.activeGroupJoin === joining) this.activeGroupJoin = null;
       throw new Error('通话状态已变更，请重试');
     }
     this.presentedCallId = callId;
@@ -473,9 +490,17 @@ class TUICallKitImpl extends TUICallKit {
     this.setFramework();
   }
 
+  /** 仅对本账号主动加入的同场回调静默，不能按群号或原主叫身份判断。 */
+  private isActiveGroupJoin(callId: string): boolean {
+    const joining = this.activeGroupJoin;
+    return joining !== null && joining.callId === callId &&
+      joining.account === LoginStore.shared().state.loginUserInfo?.userID;
+  }
+
   /** 使正在等待跨端确认的加入请求与缓存一起失效。 */
   resetJoinFeedback(): void {
     this.clearGroupBanner();
+    this.activeGroupJoin = null;
     this.joinSessionEpoch++;
     this.recordInvitation = null;
     this.recordEvents.clear();
@@ -559,6 +584,7 @@ class TUICallKitImpl extends TUICallKit {
   /** 首个失效来源提交信令并立即撤下页面，重复通知只等待同一结果。 */
   endSessionCall(): Promise<void> {
     if (this.sessionCallEnd !== null) return this.sessionCallEnd;
+    this.activeGroupJoin = null;
     this.joinSessionEpoch++;
     this.recordInvitation = null;
     this.recordEvents.clear();
@@ -731,6 +757,7 @@ class TUICallKitImpl extends TUICallKit {
     }
   }
 
+  /** 发起和主动加入都可能收到开始事件，只有新呼叫需要播放拨号音。 */
   private handleCallStarted(callId: string, mediaType: CallMediaType): void {
     if (this.sessionCallEnd !== null) return;
     this.recordInvitation = null;
@@ -747,7 +774,12 @@ class TUICallKitImpl extends TUICallKit {
     //
     // 如果没有 AVSession + 后台任务，操作系统在通话后台运行时可能会静音麦克风/扬声器。
     void this.avSessionManager.start(mediaType === CallMediaType.video ? 'video_call' : 'voice_call');
-    CallingBellFeature.shared().startDialing();
+    // 接通快照可能已送达，不能依赖下一次状态变化来停止误播的铃声。
+    if (!this.isActiveGroupJoin(callId)) {
+      CallingBellFeature.shared().startDialing();
+    } else {
+      Logger.info('主动加入群通话，跳过拨号音');
+    }
     NetworkQualityToastManager.start();
     RouterManager.showCallingView();
     this.setFramework();
@@ -868,6 +900,8 @@ class TUICallKitImpl extends TUICallKit {
       Logger.warn('本机群来电仍在通话中，忽略冲突的跨设备结束回调', callId);
       return;
     }
+    // 本机离场后同一场通话仍可继续，后续真实邀请不能继承本次静默。
+    if (this.activeGroupJoin?.callId === callId) this.activeGroupJoin = null;
     // 本机可能在等待态回落时已关窗，真实结束原因仍需送达本人记录。
     if (this.recordInvitation?.callId === callId) {
       this.bindIncomingRecord();

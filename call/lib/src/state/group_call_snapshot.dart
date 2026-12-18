@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:tuikit_atomic_x/atomicx.dart';
 
@@ -137,11 +139,110 @@ class GroupCallSession extends ValueNotifier<GroupCallSnapshot?> {
   /// 用真实加入/离开事件去重，避免资料列表先更新时丢失再次加入的次序。
   final Set<String> _joinedEventUsers = {};
 
+  /// 仅保存本场腾讯群属性确认的在席名单。无有效名单时沿用引擎事件。
+  Set<String>? _roster;
+
+  /// 群属性的服务端时间以秒计，同秒内允许连续退出和加入。
+  int _rosterTime = 0;
+
+  /// 离场成员又收到进房事件时先暂存，名单确认后才恢复头像和加入顺序。
+  final Set<String> _pendingRejoins = {};
+
+  /// 有进房事件尚未得到同场名单确认时，允许回查最新群属性。
+  bool get hasPendingRejoin => _pendingRejoins.isNotEmpty;
+
+  /// 待确认的进房不能用于触发接通、参会或录制逻辑。
+  bool isPendingRejoin(String userId) => _pendingRejoins.contains(userId);
+
   /// 返回本场仍在席的 SDK 入会事件，供会控独立于资料加载确认成员。
   List<String> joinedIdsFromSdkEvents(String callId) =>
       value?.callId == callId && value?.ended == false
           ? List.unmodifiable(_joinedEventUsers)
           : const [];
+
+  /// 会控沿用引擎和实时资料的并集，但不能让迟到的接听资料恢复已离场成员。
+  Set<String> controlMemberIds(String callId, Iterable<String> accepted) {
+    final current = value;
+    final ids = {...joinedIdsFromSdkEvents(callId), ...accepted};
+    if (_roster != null && current != null && current.callId == callId) {
+      for (final member in current.members) {
+        if (member._awaitingRejoin) ids.remove(member.id);
+      }
+    }
+    return ids;
+  }
+
+  /// 仅接收当前群、同场且包含本人的完整名单。缺失、损坏或旧格式不能用来删除成员。
+  bool applyGroupRoster(String groupId, String selfId, String raw) {
+    final call = value;
+    if (call == null ||
+        call.ended ||
+        call.callId.isEmpty ||
+        groupId.isEmpty ||
+        call.groupId != groupId ||
+        selfId.isEmpty) {
+      return false;
+    }
+    final Object? data;
+    try {
+      data = jsonDecode(raw);
+    } on FormatException {
+      return false;
+    }
+    if (data is! Map<String, dynamic> ||
+        data['business_type'] != 'callkit' ||
+        data['call_id'] != call.callId ||
+        data['group_id'] != groupId) {
+      return false;
+    }
+    final time = data['time'];
+    final users = data['user_list'];
+    if (time is! int || time <= 0 || time < _rosterTime || users is! List) {
+      return false;
+    }
+    final ids = <String>{};
+    for (final user in users) {
+      if (user is! Map<String, dynamic>) return false;
+      final id = user['userid'];
+      if (id is! String || id.isEmpty || id.trim() != id) return false;
+      ids.add(id);
+    }
+    if (ids.length < 2 || !ids.contains(selfId)) return false;
+
+    // 只认同场名单的减员，首次快照或尚未同步的新增成员不构成离场证据。
+    final previous = _roster;
+    _roster = ids;
+    _rosterTime = time;
+    if (kDebugMode) debugPrint('群通话名单核对：同场在席 ${ids.length} 人');
+    var changed = false;
+    for (final member in call.members) {
+      if (member.id == selfId) continue;
+      if (member.status == GroupCallMemberStatus.joined &&
+          previous?.contains(member.id) == true &&
+          !ids.contains(member.id)) {
+        updateMember(member.id, GroupCallMemberStatus.left);
+        changed = true;
+      } else if (ids.contains(member.id) && _pendingRejoins.remove(member.id)) {
+        // 名单不能单独授予在席身份，必须已有本轮引擎加入事件。
+        updateMember(member.id, GroupCallMemberStatus.joined);
+        changed = true;
+      }
+    }
+    // 首份名单可能晚于离场事件，通知会控重新过滤仍标记为接听的旧资料。
+    if (!changed &&
+        previous == null &&
+        call.members.any((m) => m._awaitingRejoin)) {
+      notifyListeners();
+    }
+    return changed;
+  }
+
+  /// 账号或场次变化后不能沿用旧名单和未确认的进房事件。
+  void _clearRoster() {
+    _roster = null;
+    _rosterTime = 0;
+    _pendingRejoins.clear();
+  }
 
   /// 新场次覆盖旧展示结果，参与者只接受非空且去重后的 ID。
   void begin(
@@ -155,6 +256,7 @@ class GroupCallSession extends ValueNotifier<GroupCallSnapshot?> {
     _generation++;
     _attemptId = attemptId;
     _joinSequence = 0;
+    _clearRoster();
     _joinedEventUsers.clear();
     value = GroupCallSnapshot(
         callId: callId,
@@ -222,6 +324,15 @@ class GroupCallSession extends ValueNotifier<GroupCallSnapshot?> {
         status != GroupCallMemberStatus.joined) {
       return;
     }
+    // 挂断后可能又收到同账号的媒体进房，等待同场名单确认，不能直接恢复在席。
+    if (status == GroupCallMemberStatus.joined &&
+        old?._awaitingRejoin == true &&
+        _roster?.contains(userId) == false) {
+      _pendingRejoins.add(userId);
+      if (kDebugMode) debugPrint('群通话名单核对：暂缓恢复离场成员');
+      return;
+    }
+    _pendingRejoins.remove(userId);
     // 只依赖真实加入事件分配序号，重复事件不改变次序，离开后重入获得新序号。
     final isNewJoin =
         status == GroupCallMemberStatus.joined && _joinedEventUsers.add(userId);
@@ -306,6 +417,7 @@ class GroupCallSession extends ValueNotifier<GroupCallSnapshot?> {
         (previous.callId.isNotEmpty && callId != previous.callId)) {
       return;
     }
+    _clearRoster();
     // 未接通结果仅由 SDK 结束原因收敛，本地没有振铃计时器或留房状态。
     final noAnswer =
         reason == CallEndReason.noResponse || reason == CallEndReason.offline;
@@ -336,6 +448,7 @@ class GroupCallSession extends ValueNotifier<GroupCallSnapshot?> {
   /// 新账号、新来电或用户关闭结果页后丢弃旧展示数据。
   void clear() {
     _generation++;
+    _clearRoster();
     _attemptId = null;
     value = null;
   }

@@ -97,4 +97,7 @@ abstract class TUICallKitPlatform extends PlatformInterface {
 
   /// 在符合平台条件的已接通场次观察系统电话，传空值撤销监听。
   void observeSystemPhoneDuring(String? callId) {}
+
+  /// 前台通话申请常亮，结束或退到后台时只释放通话申请的常亮。
+  void setCallScreenOn(bool enabled) {}
 }

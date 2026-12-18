@@ -70,6 +70,32 @@ void main() {
     expect(session.value!.canRetry, isFalse);
   });
 
+  test('最后一位远端离场后等待引擎结束，迟到名单不能恢复已结束场次', () {
+    const two = '{"business_type":"callkit","group_id":"group","call_id":"first",'
+        '"time":1,"user_list":[{"userid":"self"},{"userid":"b"}]}';
+    const onlySelf = '{"business_type":"callkit","group_id":"group","call_id":"first",'
+        '"time":2,"user_list":[{"userid":"self"}]}';
+    session.updateMember('a', GroupCallMemberStatus.joined);
+    session.updateMember('b', GroupCallMemberStatus.joined);
+    session.updateMember('a', GroupCallMemberStatus.left);
+    session.applyGroupRoster('group', 'self', two);
+    session.updateMember('a', GroupCallMemberStatus.joined);
+    expect(session.hasPendingRejoin, isTrue);
+
+    // 单人名单不能替代引擎挂断，已离场两人的旧接听资料也不能继续授予会控权限。
+    session.applyGroupRoster('group', 'self', onlySelf);
+    expect(session.joinedIdsFromSdkEvents('first'), ['b']);
+    session.updateMember('b', GroupCallMemberStatus.left);
+    expect(session.controlMemberIds('first', ['self', 'a', 'b']), {'self'});
+    expect(session.value!.ended, isFalse);
+    session.end('first', CallEndReason.hangup, isCaller: true);
+    final ended = session.value;
+    expect(ended!.ended, isTrue);
+    expect(session.hasPendingRejoin, isFalse);
+    expect(session.applyGroupRoster('group', 'self', two), isFalse);
+    expect(session.value, same(ended));
+  });
+
   test('SDK 全员未接结束后冻结快照，只允许原主叫重新发起', () {
     session.end('first', CallEndReason.noResponse, isCaller: true);
     expect(session.value!.ended, isTrue);

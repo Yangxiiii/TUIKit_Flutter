@@ -1,10 +1,181 @@
 import 'package:atomic_x_core/atomicxcore.dart' show CallMediaType;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tencent_calls_uikit/src/manager/call_message_device_tracker.dart';
+import 'package:tencent_calls_uikit/src/manager/group_call_participation_store.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart'
     show DirectCallHandoff;
 
 void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  test('群参会恢复隔离应用和账号，迟到的旧读取与接通不能串号', () async {
+    final tracker = CallMessageDeviceTracker();
+    addTearDown(tracker.dispose);
+    final first = GroupCallParticipationStore(1, 'me');
+    await first.record('old-group', 'old');
+    final other = GroupCallParticipationStore(1, 'other');
+    await other.record('other-group', 'other-call');
+    expect(await GroupCallParticipationStore(2, 'me').read(), isEmpty);
+
+    // 在第一次读取返回前切换账号，旧账号不应短暂出现在新会话。
+    final observed = <String>[];
+    tracker.addListener(
+      () => observed.addAll(tracker.value.joinedGroupCalls.keys),
+    );
+    final old = tracker.restoreGroupCalls(first);
+    await tracker.restoreGroupCalls(other);
+    await old;
+    tracker.setLocalGroupBanner((
+      groupId: 'late',
+      callId: 'late',
+      accountId: 'me',
+      callerId: 'peer',
+      mediaType: CallMediaType.audio,
+      joined: true,
+    ));
+    expect(observed, ['other-call']);
+    expect(tracker.value.localGroupBanner, isNull);
+    await tracker.restoreGroupCalls(GroupCallParticipationStore(2, 'other'));
+    expect(tracker.value.joinedGroupCalls, isEmpty);
+    expect(await first.read(), {'old': 'old-group'});
+  });
+
+  test('接通先于恢复时合并同账号记录，连续写入后登出不恢复旧场次', () async {
+    final tracker = CallMessageDeviceTracker();
+    addTearDown(tracker.dispose);
+    final store = GroupCallParticipationStore(1, 'me');
+    await store.record('group', 'old');
+    final restoring = tracker.restoreGroupCalls(store);
+    void connect(String call) => tracker.setLocalGroupBanner((
+      accountId: 'me',
+      callerId: 'peer',
+      groupId: 'group',
+      callId: call,
+      mediaType: CallMediaType.audio,
+      joined: true,
+    ));
+    connect('new');
+    await restoring;
+    expect(tracker.value.joinedGroupCalls.keys, ['old', 'new']);
+    expect(tracker.value.localGroupBanner?.callId, 'new');
+
+    // 重新绑定引擎保留已写入的事实，明确退出则清除所有待写场次。
+    tracker.clear(forgetParticipation: false);
+    await tracker.restoreGroupCalls(GroupCallParticipationStore(1, 'me'));
+    expect(tracker.value.joinedGroupCalls.keys, ['old', 'new']);
+    connect('another');
+    tracker.clear();
+    await tracker.restoreGroupCalls(GroupCallParticipationStore(1, 'me'));
+    expect(tracker.value.joinedGroupCalls, isEmpty);
+    expect(await store.read(), isEmpty);
+  });
+
+  test('被叫接听后冷启动恢复历史文案，一小时后不恢复重入资格', () async {
+    var now = DateTime.utc(2026, 12, 17);
+    GroupCallParticipationStore store() =>
+        GroupCallParticipationStore(1, 'me', now: () => now);
+    final first = CallMessageDeviceTracker();
+    await first.restoreGroupCalls(store());
+    first.setLocalGroupBanner((
+      accountId: 'me',
+      callerId: 'caller',
+      groupId: 'group',
+      callId: 'call',
+      mediaType: CallMediaType.audio,
+      joined: true,
+    ));
+    // 不派发挂断或退出事件，等待已提交的写入完成后用全新实例恢复。
+    first.dispose();
+    await Future<void>.delayed(Duration.zero);
+    final restarted = CallMessageDeviceTracker();
+    addTearDown(restarted.dispose);
+    await restarted.restoreGroupCalls(store());
+    const local = (groupId: 'group', accountId: 'me');
+    expect(restarted.value.joinedGroupCalls['call'], local);
+    expect(restarted.value.localGroupBanner, isNull);
+    expect(restarted.value.connectedCallId, isNull);
+
+    // 跨过重入时限再写入新场次，前一次接听仍能纠正历史消息。
+    now = now.add(const Duration(hours: 1));
+    await store().record('other-group', 'next');
+    final later = CallMessageDeviceTracker();
+    addTearDown(later.dispose);
+    await later.restoreGroupCalls(store());
+    expect(later.value.joinedGroupCalls.keys, ['next']);
+    expect(later.value.pastGroupCalls, {'call': local});
+    expect(later.value.invitedAccounts, isEmpty);
+    expect(later.value.localGroupBanner, isNull);
+    await later.restoreGroupCalls(GroupCallParticipationStore(1, 'other'));
+    expect(later.value.pastGroupCalls, isEmpty);
+    await later.restoreGroupCalls(store());
+    later.clear();
+    await later.restoreGroupCalls(store());
+    expect(later.value.pastGroupCalls, isEmpty);
+    expect(later.value.joinedGroupCalls, isEmpty);
+  });
+
+  test('群参会记录限制容量和时效，损坏的列表不授予重入资格', () async {
+    var now = DateTime.utc(2026, 12, 17);
+    final store = GroupCallParticipationStore(1, 'me', now: () => now);
+    for (var i = 0; i <= GroupCallParticipationStore.limit; i++) {
+      await store.record('group:/', 'call:$i');
+    }
+    expect(await store.read(), hasLength(GroupCallParticipationStore.limit));
+    expect((await store.read()).containsKey('call:0'), isFalse);
+    now = now.add(const Duration(minutes: 10));
+    await store.record('group:/', 'call:1');
+    now = now.add(const Duration(minutes: 50));
+    expect(await store.read(), {'call:1': 'group:/'});
+
+    // 不完整记录、错类型、未来时间和空标识均不可用于恢复。
+    final prefs = await SharedPreferences.getInstance();
+    final key = prefs.getKeys().single;
+    await prefs.setString(key, 'broken');
+    expect(await store.read(), isEmpty);
+    await prefs.setStringList(key, ['123', 'group']);
+    expect(await store.read(), isEmpty);
+    final ms = now.millisecondsSinceEpoch;
+    await prefs.setStringList(key, [
+      'invalid',
+      'group',
+      'bad',
+      '${ms + 1}',
+      'group',
+      'future',
+      '$ms',
+      '',
+      'empty',
+      '$ms',
+      'group',
+      ' ',
+    ]);
+    expect(await store.read(), isEmpty);
+  });
+
+  test('本地读写异常不丢失本次接通，也不阻止后续恢复', () async {
+    final tracker = CallMessageDeviceTracker();
+    addTearDown(tracker.dispose);
+    final failed = GroupCallParticipationStore(
+      1,
+      'me',
+      preferences: () async => throw StateError('模拟本地访问失败'),
+    );
+    await tracker.restoreGroupCalls(failed);
+    tracker.setLocalGroupBanner((
+      groupId: 'group',
+      callId: 'live',
+      accountId: 'me',
+      callerId: 'me',
+      mediaType: CallMediaType.video,
+      joined: true,
+    ));
+    final working = GroupCallParticipationStore(1, 'me');
+    await working.record('group', 'previous');
+    await tracker.restoreGroupCalls(working);
+    expect(tracker.value.joinedGroupCalls.keys, ['previous', 'live']);
+  });
+
   test('群通话离场保留本人实际参会的场次，等待和登出不保留资格', () {
     final tracker = CallMessageDeviceTracker();
     addTearDown(tracker.dispose);
@@ -25,8 +196,9 @@ void main() {
     update('ongoing', joined: true);
     tracker.ended('ongoing');
     expect(tracker.value.localGroupBanner, isNull);
-    expect(tracker.value.joinedGroupCalls,
-        {'ongoing': (accountId: 'host', groupId: 'group')});
+    expect(tracker.value.joinedGroupCalls, {
+      'ongoing': (accountId: 'host', groupId: 'group'),
+    });
     expect(tracker.value.invitedAccounts, isEmpty);
 
     tracker.clear();
@@ -36,11 +208,14 @@ void main() {
   test('临时多人接听事实随当前场次更新，旧场结束及重复快照不影响当前状态', () {
     final tracker = CallMessageDeviceTracker();
     addTearDown(tracker.dispose);
-    tracker.connected('current', outgoingMulti: (
-      accountId: 'caller',
-      attemptId: 'attempt',
-      peerIds: {'first'},
-    ));
+    tracker.connected(
+      'current',
+      outgoingMulti: (
+        accountId: 'caller',
+        attemptId: 'attempt',
+        peerIds: {'first'},
+      ),
+    );
     final first = tracker.value;
     tracker.connected('current');
     tracker.ended('previous');

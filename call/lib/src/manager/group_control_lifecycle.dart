@@ -85,15 +85,15 @@ class GroupControlLifecycle {
       clear();
       return;
     }
-    // SDK 成员资料可能延迟或缺失，真实加入事件已足以确认在席。
+    // 资料和引擎事件可能先后到达，离场后的旧资料与宫格使用相同的重入限制。
     final joinedIds = <String>{
       self.id,
-      ...GlobalState.instance.groupCallSession.joinedIdsFromSdkEvents(
+      ...GlobalState.instance.groupCallSession.controlMemberIds(
         call.callId,
+        CallStore.shared.state.allParticipants.value
+            .where((p) => p.status == CallParticipantStatus.accept)
+            .map((p) => p.id),
       ),
-      ...CallStore.shared.state.allParticipants.value
-          .where((p) => p.status == CallParticipantStatus.accept)
-          .map((p) => p.id),
     }.toList();
     final joinOrder = {
       for (final member in group.members) member.id: member.joinOrder,

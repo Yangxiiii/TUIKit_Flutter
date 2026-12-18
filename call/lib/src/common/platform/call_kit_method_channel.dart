@@ -215,6 +215,17 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
     }
   }
 
+  /// Android 和 iOS 共用前台常亮开关，旧插件不支持时不阻断通话。
+  @override
+  void setCallScreenOn(bool enabled) {
+    if (kIsWeb ||
+        (defaultTargetPlatform != TargetPlatform.android &&
+            defaultTargetPlatform != TargetPlatform.iOS)) {
+      return;
+    }
+    methodChannel.invokeMethod<void>('setCallScreenOn', enabled).ignore();
+  }
+
   /// 系统接听回调等待挂断处理结束，iOS 收到回执后才释放后台执行时间。
   Future<Object?> _handleNativeCall(MethodCall call) async {
     switch (call.method) {

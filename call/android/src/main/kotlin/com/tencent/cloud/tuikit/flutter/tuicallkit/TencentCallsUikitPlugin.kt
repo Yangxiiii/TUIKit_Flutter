@@ -7,6 +7,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.view.WindowManager
 import com.tencent.cloud.tuikit.flutter.tuicallkit.view.IncomingCallDisplay
 import com.tencent.cloud.tuikit.flutter.tuicallkit.view.LockedCallActions
 import com.tencent.cloud.tuikit.flutter.tuicallkit.view.LockedCallControlState
@@ -34,6 +35,13 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
 
   /** 仅在 Activity 挂接期间接收通知 Intent，已预热的引擎无需持有 Activity。 */
   private var activityBinding: ActivityPluginBinding? = null
+
+  /** 引擎可能先于窗口就绪，重建 Activity 时还要把当前请求交给新窗口。 */
+  private var callScreenOnRequested = false
+
+  /** 只移除通话在当前窗口添加的标记，保留宿主原有的常亮设置。 */
+  private var ownsScreenOnFlag = false
+
   private val incomingIntentListener = NewIntentListener { intent ->
     NotificationView.getInstance(appContext).handleActivityIntent(intent)
   }
@@ -78,6 +86,8 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
   }
 
   override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+    callScreenOnRequested = false
+    updateCallScreen(false)
     NotificationView.getInstance(appContext).dismiss(this, null, false)
     observeSystemPhoneDuring(null)
     dialingTone.stop()
@@ -88,6 +98,7 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
 
   override fun onAttachedToActivity(binding: ActivityPluginBinding) {
     activityBinding = binding
+    updateCallScreen(callScreenOnRequested)
     binding.addOnNewIntentListener(incomingIntentListener)
     // 冷启动没有 onNewIntent，挂接预热的 Flutter 引擎时处理启动 Intent。
     binding.activity.intent?.let(incomingIntentListener::onNewIntent)
@@ -99,12 +110,31 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
 
   override fun onDetachedFromActivity() {
     val binding = activityBinding ?: return
+    updateCallScreen(false)
     binding.removeOnNewIntentListener(incomingIntentListener)
     activityBinding = null
   }
 
+  /** 只对当前可见窗口保持常亮，不主动唤醒已锁定的设备。 */
+  private fun updateCallScreen(enabled: Boolean) {
+    val window = activityBinding?.activity?.window ?: return
+    val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+    if (enabled && (window.attributes.flags and flag) == 0) {
+      window.addFlags(flag)
+      ownsScreenOnFlag = true
+    } else if (!enabled && ownsScreenOnFlag) {
+      window.clearFlags(flag)
+      ownsScreenOnFlag = false
+    }
+  }
+
   override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
     when (call.method) {
+      "setCallScreenOn" -> {
+        callScreenOnRequested = call.arguments == true
+        updateCallScreen(callScreenOnRequested)
+        result.success(null)
+      }
       "getCallAudioOutputs", "selectCallAudioOutput", "releaseCallAudioOutput" -> callAudioOutput.handle(call, result)
       "playCallDialingTone" -> playDialingTone(call, result)
       "stopCallDialingTone" -> {

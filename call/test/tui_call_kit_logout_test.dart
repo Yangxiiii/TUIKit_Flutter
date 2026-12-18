@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:app_core/app_core.dart';
 import 'package:app_service/app_service.dart';
@@ -6,13 +7,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rtc_room_engine/rtc_room_engine.dart';
+import 'package:rtc_room_engine_impl/bindings/tui_call_engine_native.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tencent_calls_uikit/src/bridge/bootloader/bootloader.dart';
+import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
+import 'package:tencent_calls_uikit/src/feature/calling_bell_feature.dart';
 import 'package:tencent_calls_uikit/src/manager/call_page_router.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
 import 'package:tencent_calls_uikit/src/view/callview/call_view.dart';
 import 'package:tencent_calls_uikit/src/view/component/incoming_banner/incoming_banner_widget.dart';
 import 'package:tencent_cloud_chat_sdk/enum/V2TimSDKListener.dart';
+import 'package:tencent_cloud_chat_sdk/enum/V2TimGroupListener.dart';
 import 'package:tencent_cloud_chat_sdk/enum/log_level_enum.dart';
 import 'package:tencent_cloud_chat_sdk/enum/v2_tim_plugins.dart';
 import 'package:tencent_cloud_chat_sdk/manager/v2_tim_manager.dart';
@@ -26,6 +32,233 @@ import 'support/call_fakes.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  for (final media in CallMediaType.values) {
+    testWidgets(
+      '安卓群通话离场后迟到进房不恢复头像，真实重入恢复一次（$media）',
+      (tester) async {
+        final (kit, engine, im) = await _startCallee(media);
+        final attributes = FakeCallGroupAttributes()..code = 1;
+        final state = CallStore.shared.state;
+        final active = state.activeCall as ValueNotifier<CallInfo>;
+        final people =
+            state.allParticipants as ValueNotifier<List<CallParticipantInfo>>;
+        active.value = _OutgoingGroupCall(
+          'call',
+          'group',
+          ['callee', 'other', 'ringing'],
+          inviter: 'caller',
+          mediaType: media,
+        );
+        final observer = engine.lastObserver!;
+        final session = GlobalState.instance.groupCallSession;
+        GroupCallMember member(String id) =>
+            session.value!.members.singleWhere((m) => m.id == id);
+        Map<String, String> snapshot(
+          int time,
+          List<String> ids, {
+          String call = 'call',
+          String group = 'group',
+        }) => {
+          'inner_attr_kit_info': jsonEncode({
+            'business_type': 'callkit',
+            'group_id': group,
+            'call_id': call,
+            'time': time,
+            'user_list': ids.map((id) => {'userid': id}).toList(),
+          }),
+        };
+        void roster(
+          int time,
+          List<String> ids, {
+          String call = 'call',
+          String group = 'group',
+        }) {
+          im.groupListener?.onGroupAttributeChanged(
+            group,
+            snapshot(time, ids, call: call, group: group),
+          );
+        }
+
+        // 真机先确认三人在场，主叫离开后名单减至两人，随后又迟到一个媒体进房。
+        const three = ['callee', 'other', 'caller'];
+        const two = ['callee', 'other'];
+        observer.onUserJoin!('caller');
+        observer.onUserJoin!('other');
+        roster(1, three);
+        observer.onUserLeave!('caller');
+        roster(2, two);
+        observer.onUserJoin!('caller');
+        people.value = [
+          for (final id in three)
+            FakeParticipant(id, status: CallParticipantStatus.accept),
+        ];
+        await tester.pump();
+        final afterLateJoin = member('caller').status;
+        final afterLateIds = session.joinedIdsFromSdkEvents('call');
+        final controlIds = session.controlMemberIds('call', three);
+        final waiting = member('ringing').status;
+
+        // 上一轮名单、其他群或场次、缺少本人和损坏的属性都不能恢复离场成员。
+        roster(1, three);
+        roster(3, three, group: 'another');
+        roster(3, three, call: 'next');
+        roster(3, ['other', 'caller']);
+        im.groupListener?.onGroupAttributeChanged('group', {
+          'inner_attr_kit_info': '{',
+        });
+        final afterStale = member('caller').status;
+
+        // 真实重入可先收到媒体事件，再收到同场名单。重复的加入不改变顺序。
+        roster(4, three);
+        final restored = member('caller');
+        observer.onUserJoin!('caller');
+        final order = member('caller').joinOrder;
+        // 缺少引擎离场通知时，名单减少也必须收回旧头像。
+        roster(5, two);
+        final removed = member('caller').status;
+        observer.onUserInviting!('caller');
+        final reinvited = member('caller').status;
+        roster(6, three);
+        final beforeJoin = member('caller').status;
+        observer.onUserJoin!('caller');
+        final rejoined = member('caller').status;
+
+        // 同秒连续退入且未收到新的推送时，可通过回查恢复。迟到的回查不能覆盖新推送。
+        attributes
+          ..code = 0
+          ..attributes = snapshot(6, three);
+        roster(6, two);
+        observer.onUserJoin!('caller');
+        await tester.pump();
+        final recovered = member('caller').status;
+        roster(6, two);
+        observer.onUserJoin!('caller');
+        roster(6, two);
+        await tester.pump();
+        final afterLateQuery = member('caller').status;
+        people.value = [];
+        await kit.logoutCallOnly();
+
+        expect(afterLateJoin, GroupCallMemberStatus.left);
+        expect(attributes.queries, hasLength(3));
+        expect(attributes.queries.first.$2, ['inner_attr_kit_info']);
+        expect(afterLateIds, isNot(contains('caller')));
+        expect(controlIds, two.toSet());
+        expect(waiting, GroupCallMemberStatus.waiting);
+        expect(afterStale, GroupCallMemberStatus.left);
+        expect(restored.status, GroupCallMemberStatus.joined);
+        expect(order, restored.joinOrder);
+        expect(removed, GroupCallMemberStatus.left);
+        expect(reinvited, GroupCallMemberStatus.waiting);
+        expect(beforeJoin, GroupCallMemberStatus.waiting);
+        expect(rejoined, GroupCallMemberStatus.joined);
+        expect(recovered, GroupCallMemberStatus.joined);
+        expect(afterLateQuery, GroupCallMemberStatus.left);
+        expect(session.hasPendingRejoin, isFalse);
+        expect(im.groupListener, isNull);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+  }
+
+  for (final outgoing in [true, false]) {
+    testWidgets('群通话冷启动恢复${outgoing ? "主叫" : "被叫"}实际参会记录', (tester) async {
+      final (kit, _, _) = await _startCallee(
+        CallMediaType.audio,
+        status: CallParticipantStatus.waiting,
+      );
+      final state = CallStore.shared.state;
+      final active = state.activeCall as ValueNotifier<CallInfo>;
+      final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+      active.value = _OutgoingGroupCall('pending', 'group', ['peer']);
+      active.value = outgoing
+          ? _OutgoingGroupCall('joined', 'group', ['peer'])
+          : _IncomingCall(CallMediaType.video, group: 'group');
+      self.value = _Callee(CallParticipantStatus.accept);
+      await tester.pump();
+
+      // 不发结束回调，清空引擎快照并从存储重新加载，模拟进程重建后没有聊天历史。
+      self.value = _Callee(CallParticipantStatus.none);
+      await (await SharedPreferences.getInstance()).reload();
+      final restarted = TUICallKitImpl();
+      await restarted.loginCallOnly(1, 'callee', 'fixture-signature');
+      await tester.pump();
+      final restored = restarted.callMessageDeviceState.value;
+      await restarted.logoutCallOnly();
+      await kit.logoutCallOnly();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(restored.joinedGroupCalls, {
+        (outgoing ? 'joined' : 'incoming-call'): (groupId: 'group', accountId: 'callee'),
+      });
+      expect(restored.localGroupBanner, isNull);
+      expect(restored.connectedCallId, isNull);
+      expect(restored.invitedAccounts, isEmpty);
+    }, variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+    }));
+  }
+
+  for (final media in CallMediaType.values) {
+    testWidgets('通话常亮跟随前台场次，接通不重复申请，退后台和结束后恢复（$media）', (tester) async {
+      final lifecycle = AppLifecycle.instance;
+      final previous = lifecycle.currentState.value;
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const channel = MethodChannel('tencent_calls_uikit');
+      final requests = <bool>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'setCallScreenOn') {
+          requests.add(call.arguments as bool);
+        }
+        return null;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(channel, null);
+        if (previous != null) lifecycle.didChangeAppLifecycleState(previous);
+      });
+
+      // 后台来电不点亮宿主窗口，前台等待和接听共用一次申请。
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.paused);
+      final (kit, _, _) = await _startCallee(
+        media,
+        status: CallParticipantStatus.waiting,
+      );
+      final state = CallStore.shared.state;
+      final active = state.activeCall as ValueNotifier<CallInfo>;
+      final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+      expect(requests, isEmpty);
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      expect(requests, [true]);
+      self.value = _Callee(CallParticipantStatus.accept);
+      await tester.pump();
+      expect(requests, [true]);
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.paused);
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      await CallStore.shared.hangup();
+      self.value = _Callee(CallParticipantStatus.none);
+      expect(requests, [true, false, true, false]);
+
+      // 重拨时还没有场次标识，补齐多人资料不应重复申请，退出账号立即释放。
+      active.value = _IncomingCall(media, outgoing: true);
+      self.value = _Callee(CallParticipantStatus.waiting);
+      expect(requests.last, isTrue);
+      active.value =
+          _OutgoingGroupCall('next', 'group', ['a', 'b'], mediaType: media);
+      self.value = _Callee(CallParticipantStatus.accept);
+      await tester.pump();
+      expect(requests, [true, false, true, false, true]);
+      await kit.logoutCallOnly();
+      expect(requests, [true, false, true, false, true, false]);
+      // 让 Android 主叫的音频路由探测收到退出状态，迟到的设备回调不能再申请常亮。
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(requests.last, isFalse);
+    }, variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+    }));
+  }
 
   testWidgets('单聊主叫和被叫从 SDK 等待状态发布振铃，接通和切号后清除', (tester) async {
     final (kit, _, _) = await _startCallee(
@@ -52,6 +285,9 @@ void main() {
 
     await kit.logoutCallOnly();
     expect(kit.callMessageDeviceState.value.directRinging, isNull);
+    // 等本次主叫的音频路由探测超时，确认退出后迟到的回读不会恢复振铃。
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(CallingBellFeature.instance.isPlaying, isFalse);
   }, variant: const TargetPlatformVariant({
     TargetPlatform.android,
     TargetPlatform.iOS,
@@ -202,6 +438,136 @@ void main() {
     TargetPlatform.android,
     TargetPlatform.iOS,
   }));
+
+  for (final status in [
+    CallParticipantStatus.accept,
+    CallParticipantStatus.waiting,
+  ]) {
+    testWidgets(
+      '安卓群视频二次邀请恢复来电横幅和铃声，旧等待快照保持静默（离场前 $status）',
+      (tester) async {
+        final (kit, _, _) = await _startCallee(CallMediaType.video, status: status);
+        const identity = (callId: 'incoming-call', userId: 'callee');
+        const attempt = '0123456789abcdef0123456789abcdef';
+        final state = CallStore.shared.state;
+        final active = state.activeCall as ValueNotifier<CallInfo>;
+        final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+        final previous = GlobalState.instance.enableIncomingBanner;
+        kit.enableIncomingBanner(true);
+        addTearDown(() => kit.enableIncomingBanner(previous));
+        kit.setGroupCallTitle('group', '测试群');
+        active.value = _IncomingCall(CallMediaType.video, group: 'group');
+        kit.fcmDataSyncHandler.recordInvitation(identity, attempt);
+        // 挂断、拒接和超时的结束回调都先登记离场，再由 SDK 清空本机状态。
+        kit.fcmDataSyncHandler.endCall(identity);
+        await CallStore.shared.hangup();
+        self.value = _Callee(CallParticipantStatus.none);
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorObservers: [Bootloader.instance],
+            home: const Scaffold(body: Text('群聊')),
+          ),
+        );
+
+        // AtomicX 先推送等待状态，收到同一请求标识的真实群邀请后才可再次响铃。
+        active.value = _IncomingCall(CallMediaType.video, group: 'group');
+        self.value = _Callee(CallParticipantStatus.waiting);
+        expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.none);
+        expect(CallingBellFeature.instance.isPlaying, isFalse);
+        kit.callEventListener.onCallReceived!(
+          identity.callId,
+          CallMediaType.video,
+          '{"oaCallAttemptId":"$attempt"}',
+        );
+        final route = kit.pageRouter.getCurrentPageRoute();
+        final ringing = CallingBellFeature.instance.isPlaying;
+        await kit.logoutCallOnly();
+        await tester.pumpWidget(const SizedBox.shrink());
+        expect(route, CallPageType.banner);
+        expect(ringing, isTrue);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+  }
+
+  for (final (media, engineFirst) in [
+    for (final type in CallMediaType.values)
+      for (final first in [true, false]) (type, first),
+  ]) {
+    testWidgets(
+      '安卓群通话挂断后主动重入恢复全屏，引擎先于本人状态=$engineFirst（$media）',
+      (tester) async {
+        final (kit, engine, _) = await _startCallee(media);
+        const identity = (callId: 'incoming-call', userId: 'callee');
+        final state = CallStore.shared.state;
+        final active = state.activeCall as ValueNotifier<CallInfo>;
+        final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+        kit.setGroupCallTitle('group', '测试群');
+        active.value = _IncomingCall(media, group: 'group');
+        // 本机挂断，其他成员仍在原场次。主动加入不会收到新的来电事件。
+        kit.fcmDataSyncHandler.endCall(identity);
+        await CallStore.shared.hangup();
+        self.value = _Callee(CallParticipantStatus.none);
+        GlobalState.instance.groupCallSession.clear();
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorObservers: [Bootloader.instance],
+            home: const Scaffold(body: Text('群聊')),
+          ),
+        );
+
+        // 回放原生消息。本人接通时同步注册会控，仍须把同一事件送达页面观察者。
+        final messages = StreamController<String>(sync: true);
+        final native = CallEngineNative.forTesting(messages.stream);
+        final page = engine.lastObserver!;
+        final control = TUICallObserver();
+        final store = TUICallObserver(
+          onCallBegin: (_, _, _) {
+            active.value = _IncomingCall(media, group: 'group');
+            self.value = _Callee(CallParticipantStatus.accept);
+            unawaited(native.addObserver(control));
+          },
+        );
+        // 两种注册顺序下，单独收到第一个回调都不能恢复旧通话。
+        CallPageType? before;
+        final probe = TUICallObserver(
+          onCallBegin: (_, _, _) =>
+              before = kit.pageRouter.getCurrentPageRoute(),
+        );
+        addTearDown(() async {
+          await messages.close();
+          await native.removeObserver(store);
+          await native.removeObserver(page);
+          await native.removeObserver(control);
+          await native.removeObserver(probe);
+        });
+        await native.addObserver(engineFirst ? page : store);
+        await native.addObserver(probe);
+        await native.addObserver(engineFirst ? store : page);
+        messages.add(
+          jsonEncode({
+            'callback': 'onCallBegin',
+            'data': [
+              0,
+              'test-room',
+              media == CallMediaType.video ? 2 : 1,
+              2,
+              identity.callId,
+              engineFirst ? '' : 'group',
+            ],
+          }),
+        );
+        final route = kit.pageRouter.getCurrentPageRoute();
+        final ended = kit.fcmDataSyncHandler.hasEnded(identity);
+        await kit.logoutCallOnly();
+        await tester.pumpWidget(const SizedBox.shrink());
+        expect(ended, isFalse);
+        expect(before, CallPageType.none);
+        expect(route, CallPageType.calling);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
+  }
 
   for (final group in ['', 'group']) {
     testWidgets(
@@ -569,6 +935,19 @@ final class _MultiDeviceCallEngine extends Fake implements TUICallEngine {
 
 /// 将测试失效事件送入真实的 IM 登录 Store，包括它同步清除通话快照的行为。
 final class _SessionImManager extends V2TIMManager {
+  /// 只接收通话组件注册的群属性通知，登出后不能继续修改场次。
+  V2TimGroupListener? groupListener;
+
+  @override
+  Future<void> addGroupListener({required V2TimGroupListener listener}) async {
+    groupListener = listener;
+  }
+
+  @override
+  Future<void> removeGroupListener({V2TimGroupListener? listener}) async {
+    if (identical(listener, groupListener)) groupListener = null;
+  }
+
   /// 保存注册的 SDK 监听，以便测试注入互踢与凭证失效。
   late V2TimSDKListener listener;
 

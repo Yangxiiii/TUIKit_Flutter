@@ -79,6 +79,7 @@ final class CallMessageDeviceState {
     this.outgoingMultiAcceptance,
     this.localGroupBanner,
     this.joinedGroupCalls = const {},
+    this.pastGroupCalls = const {},
     this.groupAcceptedElsewhere = const {},
     this.directRinging,
     this.directResults = const {},
@@ -103,8 +104,11 @@ final class CallMessageDeviceState {
   /// 本机当前的群通话，群属性尚未同步时也能显示主叫或被叫的横幅。
   final LocalGroupCallBanner? localGroupBanner;
 
-  /// 本次登录里 SDK 已确认实际参加过的群场次，供离场后判断是否可重入。
+  /// 本机实际参加过的群场次，包含登录后恢复的时限内记录，供群横幅核对。
   final Map<String, ({String groupId, String accountId})> joinedGroupCalls;
+
+  /// 超过重入时限的本机参会记录，仅修正历史文案，不代表当前仍在通话。
+  final Map<String, ({String groupId, String accountId})> pastGroupCalls;
 
   /// SDK 确认由其它设备接听的场次及被叫账号，供群横幅和参会气泡核对同场身份。
   final Map<String, String> groupAcceptedElsewhere;
@@ -255,14 +259,22 @@ class CallingMessageDataProvider {
   /// 其它设备接听的临时预览和正式通话记录使用相同文案。
   static const directAcceptedLabel = '已在其它设备接听';
 
+  /// 被叫可能看到本人结果或主叫记录中针对本人的结果，沿用正文的查看人规则。
+  bool get _isGroupHandoff {
+    final record = _personalRecord;
+    return record != null &&
+        record.groupId.isNotEmpty &&
+        participantRole == CallParticipantRole.callee &&
+        GroupCallRecordMessage.outcomeForViewer(record, _viewerId) ==
+            GroupCallRecordOutcome.otherDeviceAccepted;
+  }
+
   /// 单聊设备处理、多人参会和群跨端接听记录都可随本机 SDK 状态更新。
   bool get usesDeviceState =>
       _allowsDirectHandoff ||
       attemptId != null ||
       _personalRecord?.outcome == GroupCallRecordOutcome.joined ||
-      (_personalRecord?.groupId.isNotEmpty == true &&
-          _personalRecord?.outcome ==
-              GroupCallRecordOutcome.otherDeviceAccepted);
+      _isGroupHandoff;
 
   /// 气泡和摘要共用本机同场的设备证据，账号、对端和动作匹配后才覆盖正文。
   String contentForAcceptedAttempt(String? acceptedAttempt,
@@ -300,16 +312,24 @@ class CallingMessageDataProvider {
       return '已接听';
     }
     final record = _personalRecord;
-    final local = deviceState?.localGroupBanner;
-    // 旧群消息可能仍带跨端结果；本机 SDK 确认同账号、同群、同场在席时显示本人接听。
-    if (record != null &&
-        record.outcome == GroupCallRecordOutcome.otherDeviceAccepted &&
-        local != null &&
-        local.joined &&
-        record.callId == local.callId &&
-        record.groupId == local.groupId &&
-        _viewerId == local.accountId) {
-      return '已接听';
+    if (record != null && deviceState != null && _isGroupHandoff) {
+      // 当前本机在席优先。再次邀请由其他设备接听时，新回调优先于此前的本机参会记录。
+      final local = deviceState.localGroupBanner;
+      if (local != null &&
+          local.joined &&
+          record.callId == local.callId &&
+          record.groupId == local.groupId &&
+          _viewerId == local.accountId) {
+        return '已接听';
+      }
+      // 冷启动没有实时横幅。只有本机实际接通过的同账号、同群、同场才能修正旧消息。
+      final joined = deviceState.joinedGroupCalls[record.callId] ??
+          deviceState.pastGroupCalls[record.callId];
+      if (joined?.accountId == _viewerId &&
+          joined?.groupId == record.groupId &&
+          deviceState.groupAcceptedElsewhere[record.callId] != _viewerId) {
+        return '已接听';
+      }
     }
     // 定向参会消息只证明账号已接听。本机接通状态可能稍后到达，离场时也会清除。
     if (deviceState != null &&
@@ -578,7 +598,11 @@ class CallingMessageDataProvider {
           ? CallParticipantRole.caller
           : CallParticipantRole.callee;
       _setDirection();
-      _protocolType = switch (record.outcome) {
+      // 临时多人单聊图标与正文使用同一对端结果，群聊仍按原通话事件处理。
+      final outcome = record.groupId.isEmpty
+          ? GroupCallRecordMessage.outcomeForViewer(record, account)
+          : record.outcome;
+      _protocolType = switch (outcome) {
         GroupCallRecordOutcome.started => CallProtocolType.send,
         GroupCallRecordOutcome.cancelled => CallProtocolType.cancel,
         GroupCallRecordOutcome.unanswered => CallProtocolType.timeout,
