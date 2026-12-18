@@ -2835,7 +2835,7 @@ class MessageInputState extends State<MessageInput>
     // 宿主未接管文件选择时使用 SDK 选择器，仍按独立文件消息逐份发送。
     List<PickerResult> filePickerResults = await FilePicker.pickFiles(
       context: context,
-      config: FilePickerConfig(maxCount: 10),
+      config: FilePickerConfig(maxCount: 10, showLimitToast: true),
     );
 
     if (!isCurrentSelection()) return;

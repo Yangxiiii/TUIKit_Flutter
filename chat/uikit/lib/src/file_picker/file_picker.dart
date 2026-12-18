@@ -34,9 +34,13 @@ class FilePickerConfig {
   /// 鸿蒙先返回授权 URI 与大小，调用方在确认发送时再获取沙盒副本。
   final bool deferSandboxCopy;
 
+  /// 普通文件发送超量时用短时提示，富文本等其他入口默认保留确认弹窗。
+  final bool showLimitToast;
+
   FilePickerConfig({
     this.maxCount,
     this.deferSandboxCopy = false,
+    this.showLimitToast = false,
   });
 }
 
@@ -67,9 +71,14 @@ class FilePicker {
         deferSandboxCopy: config?.deferSandboxCopy ?? false,
       );
       if (results.length > maxCount) {
+        // 仅切换反馈方式，仍整批拒绝，避免重选时用部分结果覆盖原有文件。
         if (context.mounted) {
-          _showErrorDialog(
-              context, AppLocalization.of(context).maxCountFile(maxCount));
+          final message = AppLocalization.of(context).maxCountFile(maxCount);
+          if (config?.showLimitToast == true) {
+            AppToast.show(message, context: context);
+          } else {
+            _showErrorDialog(context, message);
+          }
         }
         return [];
       }
