@@ -1376,13 +1376,28 @@ class MessageInputState extends State<MessageInput>
     final selection = current.selection.isValid
         ? current.selection
         : TextSelection.collapsed(offset: current.text.length);
-    _textEditingController.value = TextEditingValue(
+    final inserted = TextEditingValue(
       text: current.text.replaceRange(selection.start, selection.end, code),
       selection: TextSelection.collapsed(offset: selection.start + code.length),
     );
+    _textEditingController.value = inserted;
+
+    // 面板直接写入草稿不会触发系统键盘的光标跟随。等表情换行排版后，
+    // 由编辑器将表情编码映射到可见位置，只滚动到本次插入后的光标。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          _isRichContentEditorOpen ||
+          !_textEditingFocusNode.hasFocus ||
+          _textEditingController.value != inserted) {
+        return;
+      }
+      _textEditingFocusNode.context
+          ?.findAncestorStateOfType<ExtendedEditableTextState>()
+          ?.bringIntoView(inserted.selection.extent);
+    });
   }
 
-  /// 准备表情原图后仍向同一会话发送，保留正文、附件、引用及面板状态。
+  /// 点选时固定账号和目标。跨端表情只收起面板，旧图片入口继续保留分类。
   Future<void> _sendImageSticker(ChatImageSticker sticker) async {
     final pack = widget.config.imageStickerPack;
     final account = widget.offlineAccountId ??
@@ -3887,7 +3902,7 @@ class MessageInputState extends State<MessageInput>
         child: input);
   }
 
-  /// 准备可独立挂载的表情面板，发送入口由输入工具栏提供。
+  /// 准备可独立挂载的表情面板，沿用当前输入区的发送方式。
   Future<bool> getEmojiPanelWidget() async {
     stickerWidget = _buildComposerEmojiPicker();
     return true;
@@ -3907,9 +3922,24 @@ class MessageInputState extends State<MessageInput>
             ? (sticker) => unawaited(_sendImageSticker(sticker))
             : null,
         onDeleteClick: value.text.isEmpty ? null : _deleteEmojiPanelText,
+        // iOS 切到表情时系统发送键不可见，改由默认表情页提交同一份草稿。
+        onSendClick: _usesSystemKeyboardSend ? _sendFromInlineKeyboard : null,
+        canSend: _usesSystemKeyboardSend &&
+            !widget.readOnly &&
+            (!widget.connectionUnavailable ||
+                widget.offlineAccountId != null) &&
+            _canSendInlineDraft,
       ),
     );
   }
+
+  /// 表情面板和普通工具栏共用草稿校验，附件上传和发送期间保持相同的禁用状态。
+  bool get _canSendInlineDraft =>
+      !widget.sendMuted &&
+      !_isSendingText &&
+      (_inlineRichContentEnabled
+          ? _canSubmitRichContentDraft(_buildInlineRichContentDraft())
+          : _showSendButton);
 
   /// 回复只在普通输入区内增加引用块，输入工具和当前草稿继续复用。
   Widget _buildInputWidget(SemanticColorScheme colorsTheme) {
@@ -4002,13 +4032,11 @@ class MessageInputState extends State<MessageInput>
       activeFormats: _isRichContentEditorOpen
           ? richEditor?.activeFormats ?? _activeInlineFormats
           : _activeInlineFormats,
-      canSend: !widget.sendMuted &&
-          !_isSendingText &&
-          (_isRichContentEditorOpen
-              ? richEditor?.canSend ?? _showSendButton
-              : _inlineRichContentEnabled
-                  ? _canSubmitRichContentDraft(_buildInlineRichContentDraft())
-                  : _showSendButton),
+      canSend: _isRichContentEditorOpen
+          ? !widget.sendMuted &&
+              !_isSendingText &&
+              (richEditor?.canSend ?? _showSendButton)
+          : _canSendInlineDraft,
       // 带分类栏的普通聊天始终保留笑脸，提示和点击动作跟随当前面板切换。
       showKeyboard: _isEmojiPanelVisible &&
           (_isRichContentEditorOpen || widget.config.imageStickerPack == null),
@@ -4389,6 +4417,11 @@ class MessageInputState extends State<MessageInput>
   bool get _usesSystemKeyboardSend =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
 
+  /// 系统键盘与表情面板只提交普通草稿，丢弃展开编辑器接管焦点后迟到的发送动作。
+  void _sendFromInlineKeyboard() {
+    if (!_isRichContentEditorOpen) unawaited(_handleInputSend());
+  }
+
   /// 文本、草稿和富文本入口在回复与普通发送时共用。
   Widget _buildInputTextField({
     required SemanticColorScheme colorsTheme,
@@ -4411,12 +4444,7 @@ class MessageInputState extends State<MessageInput>
       colorsTheme: colorsTheme,
       hintText:
           '发送给 ${widget.conversationDisplayName ?? _conversationInfo?.title ?? widget.conversationID}',
-      onKeyboardSend: _usesSystemKeyboardSend
-          ? () {
-              // 展开编辑器接管焦点时，丢弃普通正文连接上迟到的发送动作。
-              if (!_isRichContentEditorOpen) unawaited(_handleInputSend());
-            }
-          : null,
+      onKeyboardSend: _usesSystemKeyboardSend ? _sendFromInlineKeyboard : null,
       onExpand: _openRichContentEditor,
       onTap: () => _onInlineFieldTap(_textEditingFocusNode),
     );

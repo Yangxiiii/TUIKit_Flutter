@@ -15,6 +15,12 @@ class EmojiPicker extends StatefulWidget {
   /// 退格交由活动输入框处理；为空时仍可保留禁用态。
   final VoidCallback? onDeleteClick;
 
+  /// iOS 普通输入在默认分类提供发送入口，未传入时保留原分类栏布局。
+  final VoidCallback? onSendClick;
+
+  /// 由输入框校验当前草稿，禁用时仍保留发送按钮的位置。
+  final bool canSend;
+
   /// 图片分类仅用于普通聊天输入区，其他选择器仍保留自己的目录。
   final ChatImageStickerPack? imageStickerPack;
 
@@ -28,6 +34,8 @@ class EmojiPicker extends StatefulWidget {
     super.key,
     this.onEmojiClick,
     this.onDeleteClick,
+    this.onSendClick,
+    this.canSend = false,
     this.voicePreview = false,
     this.imageStickerPack,
     this.onImageStickerClick,
@@ -160,6 +168,9 @@ class EmojiPickerState extends State<EmojiPicker> {
               quickEmojis: snapshot.data!,
               onEmojiClick: _onEmojiClick,
               includeBottomSafeArea: pack == null,
+              floatingDeleteButton: pack != null && widget.onSendClick != null
+                  ? _floatingDeleteButton(context)
+                  : null,
             ),
           ),
         // 分类栏统一承载底部安全区，网格不会再为系统留白。
@@ -246,7 +257,52 @@ class EmojiPickerState extends State<EmojiPicker> {
     );
   }
 
-  /// 默认分类和退格固定，图片分类过多时只滚动中间区域。
+  /// 退格与下方发送按钮共用右侧宽度，底色遮住经过按钮下方的表情。
+  Widget _floatingDeleteButton(BuildContext context) {
+    final colors = context.appColors;
+    return _panelButton(
+      identifier: 'tim.emoji.delete',
+      label: '删除表情或文字',
+      onTap: widget.onDeleteClick,
+      child: Container(
+        width: 56,
+        height: 56,
+        color: colors.groupedPageBackground,
+        // 项目字体尚缺退格字形，沿用语音预览表情键盘的退格图标。
+        child: Icon(Icons.backspace_outlined,
+            size: 24,
+            color: widget.onDeleteClick == null
+                ? colors.textTertiary
+                : colors.textPrimary),
+      ),
+    );
+  }
+
+  /// 发送按钮贴合分类栏右侧，底部安全区仍由分类栏统一处理。
+  Widget _sendButton(BuildContext context) {
+    final colors = context.appColors;
+    final label = AppLocalization.of(context).send;
+    return _panelButton(
+      identifier: 'tim.emoji.send',
+      label: label,
+      onTap: widget.canSend ? widget.onSendClick : null,
+      child: Container(
+        width: 56,
+        height: 40,
+        alignment: Alignment.center,
+        color: widget.canSend
+            ? colors.primary
+            : colors.primary.withValues(alpha: .5),
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(label,
+              style: TextStyle(fontSize: 15, color: colors.onPrimary)),
+        ),
+      ),
+    );
+  }
+
+  /// 默认分类和操作按钮固定，图片分类过多时只滚动中间区域。
   Widget _categoryBar(BuildContext context, ChatImageStickerPack pack,
       List<ChatImageStickerGroup> groups) {
     final colors = context.appColors;
@@ -297,8 +353,10 @@ class EmojiPickerState extends State<EmojiPicker> {
                   },
                 ),
               ),
-              // 退格单独占右侧，切换为独立图片时该位置不拦截点击。
-              if (_selectedGroupId == null) ...[
+              // 仅默认表情编辑草稿，图片分类点选直发，右侧空间交还分类列表。
+              if (_selectedGroupId == null && widget.onSendClick != null)
+                _sendButton(context)
+              else if (_selectedGroupId == null)
                 _panelButton(
                   identifier: 'tim.emoji.delete',
                   label: '删除表情或文字',
@@ -318,7 +376,6 @@ class EmojiPickerState extends State<EmojiPicker> {
                     ),
                   ),
                 ),
-              ],
             ],
           ),
         ),
@@ -498,39 +555,54 @@ class EmojiPickerContent extends StatelessWidget {
   /// 普通内容独立挂载时处理安全区，带分类栏时交给分类栏处理。
   final bool includeBottomSafeArea;
 
+  /// 普通输入的固定退格入口，滚到末尾时须为它留出整行空间。
+  final Widget? floatingDeleteButton;
+
   const EmojiPickerContent({
     super.key,
     required this.activeTabIndex,
     this.onEmojiClick,
     this.quickEmojis = const [],
     this.includeBottomSafeArea = true,
+    this.floatingDeleteButton,
   });
 
   @override
   Widget build(BuildContext context) {
     final group =
         EmojiPickerConfig.customStickerLists.elementAtOrNull(activeTabIndex);
+    // 标题和两组网格一起滚动，末行可以完整滑到退格按钮上方。
+    final scrollView = CustomScrollView(
+      primary: false,
+      slivers: [
+        const SliverToBoxAdapter(child: SizedBox(height: 20)),
+        if (quickEmojis.isNotEmpty) ...[
+          _heading(context, '最常使用'),
+          _grid(quickEmojis, 'quick', 7),
+          const SliverToBoxAdapter(child: SizedBox(height: 14)),
+        ],
+        if (group != null) ...[
+          _heading(context, '默认表情'),
+          _grid(group.stickers, 'insert', group.rowNum),
+        ],
+        SliverToBoxAdapter(
+            child: SizedBox(height: floatingDeleteButton == null ? 20 : 64)),
+      ],
+    );
     return Expanded(
       child: SafeArea(
         top: false,
         bottom: includeBottomSafeArea,
-        // 标题和两组网格一起滚动，短面板也能滑到完整目录。
-        child: CustomScrollView(
-          primary: false,
-          slivers: [
-            const SliverToBoxAdapter(child: SizedBox(height: 20)),
-            if (quickEmojis.isNotEmpty) ...[
-              _heading(context, '最常使用'),
-              _grid(quickEmojis, 'quick', 7),
-              const SliverToBoxAdapter(child: SizedBox(height: 14)),
-            ],
-            if (group != null) ...[
-              _heading(context, '默认表情'),
-              _grid(group.stickers, 'insert', group.rowNum),
-            ],
-            const SliverToBoxAdapter(child: SizedBox(height: 20)),
-          ],
-        ),
+        // 退格紧贴下方的分类栏，滚动表情时与发送按钮保持对齐。
+        child: floatingDeleteButton == null
+            ? scrollView
+            : Stack(
+                fit: StackFit.expand,
+                children: [
+                  scrollView,
+                  Positioned(right: 0, bottom: 0, child: floatingDeleteButton!),
+                ],
+              ),
       ),
     );
   }

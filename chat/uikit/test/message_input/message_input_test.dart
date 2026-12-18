@@ -1353,6 +1353,245 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  /// 用七列多行目录复现手机底部安全区和最后一列表情的点击边界。
+  Future<void> openComposerEmojis(WidgetTester tester, String id,
+      {bool withReply = false}) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.padding = const FakeViewPadding(bottom: 34);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetPadding);
+    const image =
+        AssetImage('call_assets/handsfree_on.png', package: 'tuikit_atomic_x');
+    EmojiManager.configure(
+      assetPackage: 'tuikit_atomic_x',
+      emojis: List.generate(
+          42,
+          (i) => EmojiPickerModelItem(
+              name: '[ZDEmoji_Test$i]', label: '表情$i', path: image.assetName)),
+    );
+    // 保留可切换的图片分类，验证两个按钮仅属于默认表情。
+    await mount(tester,
+        conversationID: id,
+        imageStickerPack: ChatImageStickerPack(
+          label: '图片表情',
+          cover: image,
+          stickers: const [],
+          prepareImage: (_) async => throw StateError('不应发送图片'),
+        ));
+    sdk.conversations.completeDraft('');
+    await tester.pump();
+    // 引用和提及会请求输入焦点，先装配草稿再打开表情面板。
+    if (withReply) {
+      final state = tester.state<MessageInputState>(find.byType(MessageInput));
+      state.setQuotedMessage(MessageInfo(
+          msgID: 'quote',
+          status: MessageStatus.sendSuccess,
+          messageType: MessageType.text,
+          messagePayload: TextMessagePayload(text: '原文')));
+      state.insertMention(userID: 'member', displayName: '小张');
+      await tester.pumpAndSettle();
+    }
+    await tester.tap(find.byTooltip('表情'));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('普通输入框连续插入表情后跟随光标，中途编辑不跳到末尾', (tester) async {
+    await openComposerEmojis(tester, 'c2c_test');
+    const code = '[ZDEmoji_Test0]';
+    final emoji = find.bySemanticsIdentifier('tim.emoji.insert.$code');
+    final field = tester.widget<ExtendedTextField>(
+        find.byKey(const Key('message_input_text_field')));
+    final controller = field.controller!;
+    final scroll = field.scrollController!;
+    final render = tester
+        .state<ExtendedEditableTextState>(find.byType(ExtendedEditableText))
+        .renderEditable as ExtendedRenderEditable;
+
+    // 一个表情在草稿里占多个字符，在排版时只占一个位置。
+    void expectInsertedEmojiVisible() {
+      final caret = render.getActualSelection()!.extent;
+      final box = render
+          .getBoxesForSelection(TextSelection(
+            baseOffset: caret.offset - 1,
+            extentOffset: caret.offset,
+          ))
+          .single;
+      expect(box.top, greaterThanOrEqualTo(-0.5),
+          reason: '表情位置 $box，正文滚动偏移 ${scroll.offset}');
+      expect(box.bottom, lessThanOrEqualTo(render.size.height + 0.5));
+      expect(render.getLocalRectForCaret(caret).center.dy,
+          inInclusiveRange(0.0, render.size.height));
+    }
+
+    // 从空输入框连续点选，确保滚动来自表情插入而非系统键盘或焦点变化。
+    for (var i = 0; i < 70; i++) {
+      await tester.tap(emoji);
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    await tester.pumpAndSettle();
+    expect(controller.text, code * 70);
+    expect(scroll.position.maxScrollExtent, greaterThan(0));
+    expect(scroll.offset, closeTo(scroll.position.maxScrollExtent, 0.5));
+    expectInsertedEmojiVisible();
+
+    // 用户手动滚回首行再插入表情，不能强制滚到底部。
+    scroll.jumpTo(0);
+    await tester.pumpAndSettle();
+    controller.selection = TextSelection.collapsed(offset: code.length);
+    await tester.tap(emoji);
+    await tester.pumpAndSettle();
+    expect(controller.selection.extentOffset, code.length * 2);
+    expectInsertedEmojiVisible();
+    await tester.pumpWidget(const SizedBox());
+  },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.iOS,
+        TargetPlatform.android,
+        TargetPlatform.ohos,
+      }));
+
+  testWidgets('群聊普通输入框长文字末尾插入快捷表情后跟随光标', (tester) async {
+    await openComposerEmojis(tester, 'group_test');
+    const text = '第一行\n第二行\n第三行\n第四行\n第五行';
+    await enter(tester, text);
+    final field = tester.widget<ExtendedTextField>(
+        find.byKey(const Key('message_input_text_field')));
+    final scroll = field.scrollController!;
+    expect(scroll.position.maxScrollExtent, greaterThan(0));
+    expect(scroll.offset, 0);
+
+    // 快捷栏与表情网格共用插入路径，退格后仍需保留原有多行正文。
+    await tester
+        .tap(find.bySemanticsIdentifier('tim.emoji.quick.[ZDEmoji_Test0]'));
+    await tester.pumpAndSettle();
+    expect(field.controller!.text, '$text[ZDEmoji_Test0]');
+    expect(scroll.offset, closeTo(scroll.position.maxScrollExtent, 0.5));
+    await tester.tap(find.bySemanticsIdentifier('tim.emoji.delete'));
+    await tester.pumpAndSettle();
+    expect(field.controller!.text, text);
+    expect(field.controller!.selection.extentOffset, text.length);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('普通表情面板仅 iOS 右下角发送，退格固定在上方且不挡末行', (tester) async {
+    await openComposerEmojis(tester, 'c2c_test');
+    final send = find.bySemanticsIdentifier('tim.emoji.send');
+    final delete = find.bySemanticsIdentifier('tim.emoji.delete');
+    final category = find.bySemanticsIdentifier('tim.emoji.category.default');
+    expect(delete, findsOneWidget);
+    final isIOS =
+        Theme.of(tester.element(category)).platform == TargetPlatform.iOS;
+    if (isIOS) {
+      expect(send, findsOneWidget);
+      final sendRect = tester.getRect(send);
+      final deleteRect = tester.getRect(delete);
+      expect(sendRect.right, 390);
+      expect(sendRect.bottom, 844 - 34);
+      expect(deleteRect.bottom, sendRect.top);
+      expect(deleteRect.center.dx, sendRect.center.dx);
+      expect(
+          tester
+              .getSemantics(send)
+              .getSemanticsData()
+              .hasAction(SemanticsAction.tap),
+          isFalse);
+      await tester.tap(send);
+      await tester.pump();
+      expect(sdk.messages.created, 0);
+
+      // 滚至目录末端，最后一个表情必须仍然可以插入和整块删除。
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, -600));
+      await tester.pumpAndSettle();
+      expect(tester.getRect(send), sendRect);
+      expect(tester.getRect(delete), deleteRect);
+      final last =
+          find.bySemanticsIdentifier('tim.emoji.insert.[ZDEmoji_Test41]');
+      expect(tester.getRect(last).bottom, lessThanOrEqualTo(deleteRect.top));
+      await tester.tap(last);
+      await tester.pumpAndSettle();
+      final field =
+          tester.widget<ExtendedTextField>(find.byType(ExtendedTextField));
+      expect(field.controller!.text, '[ZDEmoji_Test41]');
+      expect(
+          tester
+              .getSemantics(send)
+              .getSemanticsData()
+              .hasAction(SemanticsAction.tap),
+          isTrue);
+      await tester.tap(delete);
+      await tester.pump();
+      expect(field.controller!.text, isEmpty);
+      await tester.tap(last);
+      await tester.pumpAndSettle();
+      await tester.tap(send);
+      await tester.tap(send);
+      await tester.pump();
+      expect(sdk.messages.faceMessages, [(index: 0, data: '[ZDEmoji_Test41]')]);
+      sdk.messages.completeSend();
+      await tester.pumpAndSettle();
+    } else {
+      expect(send, findsNothing);
+      expect(tester.getCenter(delete).dy, tester.getCenter(category).dy);
+    }
+    await tester
+        .tap(find.bySemanticsIdentifier('tim.emoji.category.image_stickers'));
+    await tester.pumpAndSettle();
+    expect(delete, findsNothing);
+    expect(send, findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 500));
+  },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.iOS,
+        TargetPlatform.android,
+        TargetPlatform.ohos,
+      }));
+
+  testWidgets('iOS 群聊表情面板连续退格后发送文字和表情', (tester) async {
+    await openComposerEmojis(tester, 'group_test');
+    await enter(tester, '你好👍🏽[ZDEmoji_Test1]');
+    final delete = find.bySemanticsIdentifier('tim.emoji.delete');
+    await tester.tap(delete);
+    await tester.pump();
+    await tester.tap(delete);
+    await tester.pump();
+    final field =
+        tester.widget<ExtendedTextField>(find.byType(ExtendedTextField));
+    expect(field.controller!.text, '你好');
+    await tester
+        .tap(find.bySemanticsIdentifier('tim.emoji.quick.[ZDEmoji_Test0]'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.bySemanticsIdentifier('tim.emoji.send'));
+    await tester.pump();
+    expect(sdk.messages.textMessages, ['你好[ZDEmoji_Test0]']);
+    expect(sdk.messages.groupIDs, ['test']);
+    sdk.messages.completeSend();
+    await tester.pumpAndSettle();
+    expect(field.controller!.text, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
+
+  testWidgets('iOS 群聊表情面板提交提及失败时保留引用与草稿', (tester) async {
+    await openComposerEmojis(tester, 'group_test', withReply: true);
+    await tester
+        .tap(find.bySemanticsIdentifier('tim.emoji.quick.[ZDEmoji_Test0]'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.bySemanticsIdentifier('tim.emoji.send'));
+    await tester.pump();
+    // 模拟的 SDK 拒绝创建提及消息，原成员和表情应保留以便再次提交。
+    final message = sdk.messages.mentionMessages.single;
+    expect(message.text, '@小张 [ZDEmoji_Test0]');
+    expect(message.targets, ['member']);
+    expect(find.textContaining('原文'), findsOneWidget);
+    final field =
+        tester.widget<ExtendedTextField>(find.byType(ExtendedTextField));
+    expect(field.controller!.text, message.text);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpWidget(const SizedBox());
+  }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
+
   testWidgets('空闲区直接打开表情不闪现系统键盘，首次输入没有额外空格', (tester) async {
     EmojiManager.configure(assetPackage: 'tuikit_atomic_x', emojis: const [
       EmojiPickerModelItem(
@@ -1616,8 +1855,8 @@ void main() {
       expect(field.controller!.text, '保留草稿');
       await tester.tap(defaultCategory);
       await tester.pumpAndSettle();
-      await tester.tap(
-          find.bySemanticsIdentifier('tim.emoji.quick.[ZDEmoji_Like]'));
+      await tester
+          .tap(find.bySemanticsIdentifier('tim.emoji.quick.[ZDEmoji_Like]'));
       await tester.pumpAndSettle();
       expect(field.controller!.text, '保留草稿[ZDEmoji_Like]');
       expect(toolbarSmile, findsOneWidget);
@@ -1643,7 +1882,8 @@ void main() {
       expect(field.controller!.selection, selection);
       expect(field.focusNode!.hasFocus, isTrue);
       expect(
-          tester.testTextInput.log.any((call) => call.method == 'TextInput.show'),
+          tester.testTextInput.log
+              .any((call) => call.method == 'TextInput.show'),
           isTrue);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 1));
@@ -2591,7 +2831,8 @@ void main() {
     await tester.pumpAndSettle();
     final collapsed = tester.widget<ExtendedTextField>(inline).controller!;
     expect(collapsed.text, wrapped);
-    expect(collapsed.selection, TextSelection.collapsed(offset: wrapped.length));
+    expect(
+        collapsed.selection, TextSelection.collapsed(offset: wrapped.length));
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 1));
     expect(misaligned, isEmpty);
