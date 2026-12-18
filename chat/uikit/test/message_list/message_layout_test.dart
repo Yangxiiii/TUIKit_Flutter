@@ -3417,7 +3417,147 @@ void main() {
     });
   }
 
-  for (final mode in ['跨页点击和重试', '手动上翻', '未读都在首屏', '搜索定位优先']) {
+  for (final group in [true, false]) {
+    testWidgets('入场未读排除隐藏和系统消息，不借用已读旧气泡（群聊=$group）', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final original = TencentImSDKPlugin.v2TIMManager;
+      final sdk = _Sdk('/layout');
+      TencentImSDKPlugin.v2TIMManager = sdk;
+      addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+      MessageList.clearViewportSnapshots();
+      addTearDown(MessageList.clearViewportSnapshots);
+      final id = group ? 'group_visual' : 'c2c_history_visual';
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 420);
+      addTearDown(tester.view.reset);
+      // 旧消息足够填满首屏，末尾六条中仅有一条普通来信，不能用旧行补足原计数。
+      sdk.messages.chronologicalHistory = [
+        for (var i = 1; i <= 18; i++)
+          _Message('entry-$i',
+              groupId: group ? 'visual' : null,
+              timestampOverride: 1700000000 + i,
+              read: i <= 12,
+              isSelfOverride: i == 13,
+              excluded: i == 14,
+              custom: i == 16 ? V2TimCustomElem(data: '''
+{"businessID":"oa_system_notice","version":1,"eventId":"welcome",
+"type":"group.welcome","occurredAt":"2026-12-02T10:00:00Z",
+"data":{"member":{"userId":"member"},"group":{"groupId":"visual","nameSnapshot":"项目群"}}}
+''') : null),
+      ];
+      await tester.pumpWidget(MaterialApp(
+        home: ProviderScope(
+          child: ChatPage(
+            conversation: ConversationInfo(
+              conversationID: id,
+              type: group ? ConversationType.group : ConversationType.c2c,
+              unreadCount: 6,
+              rawConversation: group
+                  ? V2TimConversation(conversationID: id, groupReadSequence: 12)
+                  : null,
+            ),
+            messageListConfig: ChatMessageListConfig(
+              hiddenMessageIDs: {'entry-15', 'entry-17'},
+            ),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(find.text('entry-18').hitTestable(), findsOneWidget);
+      expect(find.bySemanticsIdentifier('tim.chat.jumpToUnread'), findsNothing);
+      expect(find.text('以下为新消息'), findsNothing);
+    });
+  }
+
+  testWidgets('入场未读按合并后的来电气泡计数，分割线跳过隐藏行和已读旧消息', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/layout');
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    MessageList.clearViewportSnapshots();
+    addTearDown(MessageList.clearViewportSnapshots);
+    final reject = V2TimCustomElem(
+        data: jsonEncode({
+      'businessID': 1,
+      'inviteID': 'same-call',
+      'actionType': 4,
+      'inviter': 'history_visual',
+      'inviteeList': ['callee'],
+      'data': {'businessID': 'rtc_call', 'call_type': 2},
+    }));
+    // 第 3 条本机隐藏，第 5、6 条来自同一次拒接，原始 16 条只显示 14 条。
+    sdk.messages.chronologicalHistory = [
+      for (var i = 1; i <= 18; i++)
+        _Message('merged-$i',
+            timestampOverride: 1700000000 + i,
+            read: i <= 2,
+            custom: i == 5 || i == 6 ? reject : null),
+    ];
+    await tester.pumpWidget(AppUserAvatarScope(
+      accountId: 'callee',
+      requestUsers: null,
+      child: MaterialApp(
+        home: ProviderScope(
+          child: ChatPage(
+            conversation: ConversationInfo(
+              conversationID: 'c2c_history_visual',
+              type: ConversationType.c2c,
+              unreadCount: 16,
+            ),
+            messageListConfig: ChatMessageListConfig(
+              hiddenMessageIDs: {'merged-3'},
+            ),
+          ),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final list = tester.widget<ScrollablePositionedList>(
+        find.byType(ScrollablePositionedList));
+    final visible = list.itemPositionsNotifier!.itemPositions.value
+        .where((p) => p.itemLeadingEdge < 1 && p.itemTrailingEdge > 0);
+    final unread = find.byWidgetPredicate((widget) =>
+        widget is MessageTongueWidget &&
+        widget.tongueState.type == TongueType.unreadMessages);
+    expect(tester.widget<MessageTongueWidget>(unread).tongueState.unreadCount,
+        14 - visible.length);
+    await tester.tap(unread);
+    await tester.pumpAndSettle();
+    final divider = find.text('以下为新消息');
+    expect(divider.hitTestable(), findsOneWidget);
+    expect(tester.getTopLeft(divider).dy,
+        greaterThan(tester.getBottomLeft(find.text('merged-2')).dy));
+    expect(tester.getBottomLeft(divider).dy,
+        lessThan(tester.getTopLeft(find.text('merged-4')).dy));
+  });
+
+  testWidgets('入场未读全部为隐藏行时不保留空提醒', (tester) async {
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/layout');
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    sdk.messages.chronologicalHistory = [
+      _Message('hidden-1', groupId: 'hidden'),
+    ];
+    await tester.pumpWidget(MaterialApp(
+      home: ProviderScope(
+        child: ChatPage(
+          conversation: ConversationInfo(
+            conversationID: 'group_hidden',
+            type: ConversationType.group,
+            unreadCount: 1,
+          ),
+          messageListConfig:
+              ChatMessageListConfig(hiddenMessageIDs: {'hidden-1'}),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsIdentifier('tim.chat.jumpToUnread'), findsNothing);
+  });
+
+  for (final mode in ['跨页点击和重试', '补页后校准原始未读', '手动上翻', '未读都在首屏', '搜索定位优先']) {
     testWidgets('单聊右上未读和分割线（$mode）', (tester) async {
       SharedPreferences.setMockInitialValues({});
       final original = TencentImSDKPlugin.v2TIMManager;
@@ -3432,6 +3572,7 @@ void main() {
 
       // 单聊历史可能没有可用序号，手动上翻按消息 ID 替代序号确定入场边界。
       final scrollManually = mode == '手动上翻';
+      final rawCount = mode == '补页后校准原始未读';
       String id(int number) =>
           'direct-entry-$number${scrollManually ? 'x' : ''}';
       // 第 10 条是首条新消息，夹入本人发送和本机隐藏消息，不能计入 29 条普通未读。
@@ -3442,6 +3583,7 @@ void main() {
           return _Message(
             id(number),
             isSelfOverride: number == 18,
+            read: rawCount && number < 10,
             timestampOverride: 1796890000 + number,
           );
         });
@@ -3454,7 +3596,8 @@ void main() {
             conversation: ConversationInfo(
               conversationID: 'c2c_history_visual',
               type: ConversationType.c2c,
-              unreadCount: fitsOnScreen ? 2 : 29,
+              // 未校准快照含一条隐藏消息，补页确认已读点后才能收窄到 29 条。
+              unreadCount: fitsOnScreen ? 2 : (rawCount ? 30 : 29),
             ),
             message:
                 fromSearch ? ChatUtil.convertToUIMessage(history[5]) : null,
@@ -5126,6 +5269,87 @@ void main() {
     });
   }
 
+  testWidgets('群聊点击星标定位后连续上滑，过半的来信在下一次采样前逐条上报', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 520);
+    addTearDown(tester.view.reset);
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/history');
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    MessageList.clearViewportSnapshots();
+    addTearDown(MessageList.clearViewportSnapshots);
+    final history = sdk.messages.chronologicalHistory = List.generate(
+      20,
+      (index) => _Message('history-${index + 1}',
+          groupId: 'visual',
+          timestampOverride: 1700000000 + index,
+          sender: index == 7 ? 'another-contact' : null,
+          isSelfOverride: index == 8),
+    );
+    final target = ValueNotifier<MessageInfo?>(null);
+    addTearDown(target.dispose);
+    final visible = <String>{};
+    // 使用实际定位入口和固定行高，避免字体差异影响消息过半的判定。
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Column(children: [
+          ValueListenableBuilder(
+            valueListenable: target,
+            builder: (_, selected, __) => MessageList(
+              conversationID: 'group_visual',
+              startAtLatest: true,
+              locateMessage: selected,
+              onMessageVisible: (message) => visible.add(message.msgID),
+              config: ChatMessageListConfig(
+                isShowTimeMessage: false,
+                messageContentWrapper: (_, message, child) =>
+                    SizedBox(height: 120, child: child),
+              ),
+              floatingMessageAction: MessageTongueWidget.highlighted(
+                text: '3 条星标消息',
+                icon: AppIcons.starFull,
+                onTap: () =>
+                    target.value = ChatUtil.convertToUIMessage(history[2]),
+                semanticsIdentifier: 'tim.star.locate',
+                semanticsLabel: '定位最早未读星标消息',
+              ),
+            ),
+          ),
+        ]),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.bySemanticsIdentifier('tim.star.locate'));
+    await tester.pumpAndSettle();
+    VisibilityDetectorController.instance.notifyNow();
+    expect(visible, contains('history-3'));
+    visible.clear();
+
+    // 每次只推进一帧，确保中间消息完全滑出时尚未触发下一轮定时采样。
+    final list = find.byType(ScrollablePositionedList);
+    final viewport = tester.getRect(list);
+    final seventh = find.byKey(const Key('visibility_history-7'));
+    var reachedHalf = false;
+    final gesture = await tester.startGesture(tester.getCenter(list));
+    for (var i = 0; i < 12; i++) {
+      await gesture.moveBy(const Offset(0, -90));
+      await tester.pump(const Duration(milliseconds: 16));
+      // 对照真实行高，屏外缓存不能提前上报，滑出后仍保留已看事实。
+      if (seventh.evaluate().isNotEmpty) {
+        final row = tester.getRect(seventh);
+        reachedHalf |= viewport.intersect(row).height > row.height / 2;
+        expect(visible.contains('history-7'), reachedHalf);
+      }
+    }
+    await gesture.up();
+    expect(visible, containsAll(['history-7', 'history-8', 'history-10']));
+    expect(visible, isNot(contains('history-9')));
+    expect(visible, isNot(contains('history-20')));
+    await tester.pumpWidget(const SizedBox.shrink());
+    VisibilityDetectorController.instance.notifyNow();
+  });
+
   testWidgets('同一发送人连续消息定位到指定气泡，并避开右下角星标入口', (tester) async {
     final original = TencentImSDKPlugin.v2TIMManager;
     final sdk = _Sdk('/history');
@@ -6165,6 +6389,8 @@ final class _Message implements V2TimMessage {
       {this.timestampOverride,
       this.statusOverride = 2,
       this.isSelfOverride = false,
+      this.read = false,
+      this.excluded = false,
       String? sender,
       this.needsReceipt = false,
       this.isMerged = false,
@@ -6176,6 +6402,12 @@ final class _Message implements V2TimMessage {
   final int? timestampOverride;
   final int statusOverride;
   final bool isSelfOverride;
+
+  /// 模拟会话清零前单条消息的已读状态。
+  final bool read;
+
+  /// 模拟仍在聊天窗口显示但不参与未读计数的来信。
+  final bool excluded;
 
   /// 可模拟系统发件人，普通测试仍按原会话生成账号。
   final String? _sender;
@@ -6225,7 +6457,9 @@ final class _Message implements V2TimMessage {
         #userID => msgID.contains('-') ? 'history_visual' : 'visual',
         #isSelf => isSelfOverride,
         #needReadReceipt => needsReceipt,
-        #isRead || #isPeerRead || #isSupportMessageExtension => false,
+        #isRead => read,
+        #isExcludedFromUnreadCount => excluded,
+        #isPeerRead || #isSupportMessageExtension => false,
         #textElem => V2TimTextElem(text: text ?? msgID),
         #toJson => <String, dynamic>{'msgID': msgID},
         _ => null,

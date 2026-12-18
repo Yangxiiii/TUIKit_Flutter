@@ -255,7 +255,7 @@ class MessageList extends StatefulWidget {
   /// SDK批量删除成功后向宿主发布明确的删除事实。
   final ValueChanged<List<String>>? onMessagesDeleted;
 
-  /// 首屏就绪后上报入屏的他人气泡，跟普通回执共用可见比例。
+  /// 首屏就绪后向宿主上报可见面积超过一半的他人气泡，重复入屏由宿主按消息去重。
   final ValueChanged<MessageInfo>? onMessageVisible;
 
   /// Multi-select mode change callback
@@ -408,7 +408,7 @@ class _NavReloadingLatest extends _NavigationState {
   const _NavReloadingLatest();
 }
 
-/// 用入场时最新的普通消息和未读总数识别同一批未读，记录其中已经显示过的消息。
+/// 用入场时的最新消息和未读总数识别同一批未读，记录已经显示过的有效气泡。
 typedef _EntryUnreadProgress = ({
   String newestMessageId,
   int initialCount,
@@ -505,6 +505,7 @@ class _MessageListState extends State<MessageList>
       // 本地删除事实优先于SDK内存窗口，清理快照后返回页面也不会恢复旧行。
       _localWindow.delete(widget.config.hiddenMessageIDs);
       _messages = _visibleMessages(_messages);
+      _refreshEntryUnread();
       _retainSelection(_messages);
       if (widget.initialSelection == null) {
         _viewportSnapshots.remove(_viewportAnchorKey);
@@ -551,14 +552,14 @@ class _MessageListState extends State<MessageList>
     }
     _localWindow.reconcileRevocations(visible);
     return ChatMessageVisibility.visibleMessages(visible,
-        orderUploads: _uploadMessageOrder.apply,
-        // 缓存首帧和来电恢复时，IM 资料可能尚未就绪，与气泡使用同一宿主账号。
-        viewerId: context
-                .getInheritedWidgetOfExactType<AppUserAvatarScope>()
-                ?.accountId ??
-            LoginStore.shared.loginState.loginUserInfo?.userID ??
-            '');
+        orderUploads: _uploadMessageOrder.apply, viewerId: _viewerId);
   }
+
+  /// 缓存首帧可能早于 IM 资料，气泡归属与未读判断优先使用同一宿主账号。
+  String get _viewerId =>
+      context.getInheritedWidgetOfExactType<AppUserAvatarScope>()?.accountId ??
+      LoginStore.shared.loginState.loginUserInfo?.userID ??
+      '';
 
   /// SDK异常不能成为未处理Future；定位或刷新失败保留列表并给出可重试反馈。
   Future<void> _updateStickyWindow(MessageInfo? target) async {
@@ -777,6 +778,12 @@ class _MessageListState extends State<MessageList>
 
   /// 入场普通未读批次的可见进度，缺少稳定消息 ID 时暂不结算。
   _EntryUnreadProgress? _entryUnreadProgress;
+
+  /// 当前已载入的入场普通来信，按新到旧排列。系统提示和合并掉的行不占位置。
+  Set<String> _entryUnreadIds = {};
+
+  /// 未取齐入场区间时保留会话快照上限，确认边界后按实际气泡数收窄。
+  int _entryUnreadTotal = 0;
 
   /// 右上仍待查看的条数，点击定位时将落点之后的待看消息移交右下。
   int _unreadTongueCount = 0;
@@ -1136,9 +1143,50 @@ class _MessageListState extends State<MessageList>
     super.dispose();
   }
 
+  /// 上一帧过半可见的群消息，仅用于避免连续滚动时每帧重复通知宿主。
+  Set<String> _visibleGroupMessageIds = const {};
+
+  /// 在列表布局完成时补报两次定时采样之间滑过的来信，在线与离线窗口共用。
+  void _reportVisibleGroupMessages(Iterable<ItemPosition> positions) {
+    final onVisible = widget.onMessageVisible;
+    if (onVisible == null ||
+        !_isGroupConversation ||
+        !_isInitialViewportReady ||
+        widget.initialSelection != null ||
+        _navigationState is! _NavIdle ||
+        ModalRoute.isCurrentOf(context) == false ||
+        (WidgetsBinding.instance.lifecycleState != null &&
+            WidgetsBinding.instance.lifecycleState !=
+                AppLifecycleState.resumed)) {
+      _visibleGroupMessageIds = const {};
+      return;
+    }
+
+    // 位置以视口高度为单位。只裁切可见部分，超长消息仍按完整行高判断。
+    final visible = <String>{};
+    for (final position in positions) {
+      if (position.index < 0 || position.index >= _messages.length) continue;
+      final start = position.itemLeadingEdge;
+      final end = position.itemTrailingEdge;
+      final height = end - start;
+      final clipped = end.clamp(0.0, 1.0) - start.clamp(0.0, 1.0);
+      if (height <= 0 || clipped <= height / 2) continue;
+      final message = _messages[position.index];
+      // 只对刚过半的消息解析系统通知，避免每帧重复解析相同的自定义消息。
+      if (message.status == MessageStatus.sendSuccess &&
+          visible.add(message.msgID) &&
+          !_visibleGroupMessageIds.contains(message.msgID) &&
+          _isIncomingBubble(message)) {
+        onVisible(message);
+      }
+    }
+    _visibleGroupMessageIds = visible;
+  }
+
   void _scrollListener() {
     _awaitingInsertionLayout = false;
     final positions = _itemPositionsListener.itemPositions.value;
+    _reportVisibleGroupMessages(positions);
     if (widget.offlineMessages != null) {
       final anchor = selectMessageViewportAnchor(
         messages: _messages,
@@ -1723,6 +1771,9 @@ class _MessageListState extends State<MessageList>
 
     setState(() {
       _messages = nextMessages;
+      if (_navigationState is _NavIdle || _navigationState is _NavToUnread) {
+        _refreshEntryUnread();
+      }
       if (preserveViewport) {
         // 消息与索引偏移一起进入布局，保留当前滚动位置和已挂载的气泡。
         _leadingItemsInserted += insertedAtHead;
@@ -1766,8 +1817,8 @@ class _MessageListState extends State<MessageList>
           return;
         }
         // 群系统消息仍进聊天历史，但不增加新消息条数或清空普通未读。
-        final isGroupNotice = _isGroupConversation &&
-            _isEntryUnreadNotice(message, notice, sticky);
+        final isGroupNotice =
+            _isGroupConversation && _isRealtimeNotice(message, notice, sticky);
         // 用户尚未操作时保留定位目标，新增消息交给提醒入口。
         final isAtBottom = _navigationState is! _NavToLoadedMessage &&
             !_locationHighlight.awaitingInteraction &&
@@ -2343,7 +2394,7 @@ class _MessageListState extends State<MessageList>
       ),
     );
 
-    // 宿主消费的是本人的阅读事实，本机历史即使没有请求 SDK 回执也可上报。
+    // 静止或转场后由气泡回调补报，本机历史即使没有请求 SDK 回执也可上报。
     final onVisible = widget.onMessageVisible;
     final canReportVisibility = _isInitialViewportReady &&
         widget.initialSelection == null &&
@@ -3093,6 +3144,7 @@ class _MessageListState extends State<MessageList>
     }
 
     _initialUnreadCount = widget.initialUnreadCount;
+    _entryUnreadTotal = _initialUnreadCount;
     // 单聊没有群已读序号，使用实际来信条数定位，不按消息时间或序号推算。
     final readSequence =
         _isGroupConversation ? widget.initialGroupReadSequence : null;
@@ -3120,8 +3172,9 @@ class _MessageListState extends State<MessageList>
     if (!_pendingUnreadCheck) return;
     _pendingUnreadCheck = false;
 
-    // 以入场的最新普通消息固定未读区间，后续实时插入不改变这批消息的范围。
-    final newest = _messages.where(_canCountEntryUnread).firstOrNull;
+    // 原始末条即使被隐藏也能锚定入场区间，后续实时来信不能补入旧批次。
+    final newest = _messageListStore.state.messageList.value.lastOrNull ??
+        _messages.firstOrNull;
     if (newest != null) {
       final reuseProgress = widget.config.onClearOrdinaryUnread == null &&
           widget.startAtLatest &&
@@ -3138,8 +3191,10 @@ class _MessageListState extends State<MessageList>
               seenMessageIds: <String>{},
             );
       _entryUnreadProgress = progress;
-      if (reuseProgress)
+      _refreshEntryUnread(initial: true);
+      if (reuseProgress) {
         _entryUnreadProgressCache[_viewportAnchorKey] = progress;
+      }
     }
 
     final positions = _itemPositionsListener.itemPositions.value;
@@ -3157,61 +3212,107 @@ class _MessageListState extends State<MessageList>
     });
   }
 
-  /// 入场未读和群聊实时计数均排除不参与计数的系统事件。
-  bool _isEntryUnreadNotice(MessageInfo message, ConversationNotice? notice,
+  /// 群聊实时计数复用收包时已解析的通知，独立于入场批次。
+  bool _isRealtimeNotice(MessageInfo message, ConversationNotice? notice,
           StickyMessageEvent? sticky) =>
       notice != null ||
       sticky != null ||
       message.messageType == MessageType.tips ||
       message.status == MessageStatus.revoked;
 
-  /// 排除不会占用入场未读的系统提示、己方消息和 SDK 静默消息。
-  bool _canCountEntryUnread(MessageInfo message) {
-    // AtomicX 的公开消息模型未暴露排除未读标记，沿用 SDK 原字段。
+  /// AtomicX 的公开消息模型未暴露本机已读和排除未读标记，缺失时不推断已读。
+  ({bool? read, bool excluded}) _entryReadFlags(MessageInfo message) {
     // ignore: invalid_use_of_internal_member
-    final excludedFromUnread = message.rawMessage?.isExcludedFromUnreadCount;
-    return message.msgID.isNotEmpty &&
-        !message.isSentBySelf &&
-        (_isGroupConversation || message.status == MessageStatus.sendSuccess) &&
-        excludedFromUnread != true &&
-        !_isEntryUnreadNotice(message, ConversationNotice.fromMessage(message),
-            StickyMessageEvent.fromMessage(message));
+    final raw = message.rawMessage;
+    return (
+      read: raw?.isRead,
+      excluded: raw?.isExcludedFromUnreadCount == true
+    );
   }
 
-  /// 仅记录本批未读中进入视口的消息，同一消息重复露出也只抵扣一次。
+  /// 排除不会占用入场未读的系统提示、己方消息和 SDK 静默消息。
+  bool _canCountEntryUnread(MessageInfo message) {
+    return message.msgID.isNotEmpty &&
+        !message.isSentBySelf &&
+        (message.status == MessageStatus.sendSuccess ||
+            (_isGroupConversation &&
+                message.status == MessageStatus.localImported)) &&
+        !_entryReadFlags(message).excluded &&
+        !_isSystemMessage(message) &&
+        (message.messageType != MessageType.custom ||
+            !CallingMessageDataProvider.isOwnDirectBubble(message, _viewerId));
+  }
+
+  /// 用原始历史确定未读边界，再和聊天窗口最终保留的气泡取交集。
+  /// 仅在消息窗口更新时重算，滚动期间只检查进入视口的消息标识。
+  void _refreshEntryUnread({bool initial = false}) {
+    final progress = _entryUnreadProgress;
+    if (progress == null || (!initial && _unreadTongueCount == 0)) {
+      return;
+    }
+    final state = _messageListStore.state;
+    final history = state.messageList.value;
+    final start = history
+        .lastIndexWhere((message) => message.msgID == progress.newestMessageId);
+    // 定位到历史窗口时不能按不完整的新窗口清空旧批次。
+    if (start < 0) return;
+    final read = _entryGroupReadSequence;
+    final visible = {for (final message in _messages) message.msgID: message};
+    final ids = <String>{};
+    var complete = !state.hasOlderMessages.value;
+    var hasUnread = false;
+    for (var i = start; i >= 0 && ids.length < _entryUnreadTotal; i--) {
+      final message = history[i];
+      final sequence = message.sequence;
+      if (read != null && sequence != null && sequence > 0) {
+        if (sequence <= read) {
+          complete = true;
+          break;
+        }
+        if (sequence == read + 1) complete = true;
+      } else if (!_isGroupConversation && !message.isSentBySelf) {
+        // 整会话清零后可能全部已读，仅在存在明确未读来信时采信新旧交界。
+        final flags = _entryReadFlags(message);
+        if (hasUnread && flags.read == true && _canCountEntryUnread(message)) {
+          complete = true;
+          break;
+        }
+        if (flags.read == false && !flags.excluded) hasUnread = true;
+      }
+      // 本机恢复可能已将原消息替换为撤回占位，以最终展示行的状态为准。
+      final bubble = visible[message.msgID];
+      if (bubble != null && _canCountEntryUnread(bubble)) {
+        ids.add(message.msgID);
+      }
+    }
+    _entryUnreadIds = ids;
+    if (!complete) return;
+    // 上游可能已扣除了部分系统提示，以有效行数封顶，不能按隐藏数再次相减。
+    _entryUnreadTotal = ids.length;
+    progress.seenMessageIds.retainAll(ids);
+    if (_unreadTongueCount > 0) {
+      _unreadTongueCount = _entryUnreadTotal - progress.seenMessageIds.length;
+      if (_unreadTongueCount == 0) _unreadTongueType = TongueType.none;
+    }
+  }
+
+  /// 同一气泡多次进入视口也只抵扣一次，未加载的旧页继续保留原有未读。
   int _remainingEntryUnread(
       _EntryUnreadProgress progress, Iterable<ItemPosition> positions) {
     final seen = progress.seenMessageIds;
-    if (seen.length >= progress.initialCount) return 0;
-
-    // 历史定位窗可能暂时没有入场锚点，等最新页补齐后再按原范围结算。
-    final first = _messages
-        .indexWhere((message) => message.msgID == progress.newestMessageId);
-    if (first < 0 || !_canClearUnread) {
-      return progress.initialCount - seen.length;
-    }
-    final visible = {
-      for (final position in positions)
-        if (position.index >= first &&
-            position.index < _messages.length &&
-            position.itemLeadingEdge < 1 &&
-            position.itemTrailingEdge > 0)
-          position.index,
-    };
-    // 按实际消息行计数，历史序号缺失或有跳号时也不会漏扣或多扣。
-    var unreadRows = 0;
-    for (var index = first;
-        index < _messages.length && unreadRows < progress.initialCount;
-        index++) {
-      final message = _messages[index];
-      final isVisible = visible.remove(index);
-      if (_canCountEntryUnread(message)) {
-        unreadRows++;
-        if (isVisible) seen.add(message.msgID);
+    if (_canClearUnread) {
+      for (final position in positions) {
+        if (position.index < 0 ||
+            position.index >= _messages.length ||
+            position.itemLeadingEdge >= 1 ||
+            position.itemTrailingEdge <= 0) {
+          continue;
+        }
+        final id = _messages[position.index].msgID;
+        if (_entryUnreadIds.contains(id)) seen.add(id);
       }
-      if (visible.isEmpty || seen.length >= progress.initialCount) break;
     }
-    return progress.initialCount - seen.length;
+    return (_entryUnreadTotal - seen.length).clamp(0, _entryUnreadTotal);
   }
 
   /// 从当前窗口找入场时的首条未读，渲染与右上按钮共用同一落点。
@@ -3229,7 +3330,16 @@ class _MessageListState extends State<MessageList>
       );
     }
 
-    // 序号可能间断。沿真实历史走到已读边界，跳过不计未读的系统消息及己方消息。
+    // 能覆盖入场区间时直接使用计数的最后一个气泡，避免借用更早的已读消息。
+    if (_entryUnreadIds.isNotEmpty &&
+        _entryUnreadIds.length == _entryUnreadTotal) {
+      final id = _entryUnreadIds.last;
+      final index = _messages.indexWhere((message) => message.msgID == id);
+      if (index >= 0) return index;
+    }
+    if (!loadedAtReadSequence) return -1;
+
+    // 跨页跳转可能换掉整个最新窗口，按群已读点核对首条可见来信。
     final readSequence = _entryGroupReadSequence;
     if (readSequence != null) {
       var firstUnread = -1;
@@ -3241,22 +3351,7 @@ class _MessageListState extends State<MessageList>
         if (_canCountEntryUnread(message)) firstUnread = index;
         if (sequence == readSequence + 1) return firstUnread;
       }
-      // 以已读点双向加载的窗口即使没有返回已读行，也从真实边界开始。
-      if (loadedAtReadSequence) return firstUnread;
-    }
-
-    // 单聊和没有已读序号的旧群快照，从入场锚点向旧页按实际普通来信计数。
-    final progress = _entryUnreadProgress;
-    if (progress == null) return -1;
-    final start = _messages.indexWhere(
-      (message) => message.msgID == progress.newestMessageId,
-    );
-    if (start < 0) return -1;
-    var remaining = progress.initialCount;
-    for (var index = start; index < _messages.length; index++) {
-      if (!_canCountEntryUnread(_messages[index])) continue;
-      remaining--;
-      if (remaining == 0) return index;
+      return firstUnread;
     }
     return -1;
   }
@@ -3442,7 +3537,9 @@ class _MessageListState extends State<MessageList>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !identical(_navigationState, navigation)) return;
       final targetIndex = _findUnreadDividerIndex();
-      if (targetIndex == -1 || !_itemScrollController.isAttached) {
+      if (_unreadTongueCount <= 0 ||
+          targetIndex == -1 ||
+          !_itemScrollController.isAttached) {
         setState(() => _navigationState = const _NavIdle());
         return;
       }
