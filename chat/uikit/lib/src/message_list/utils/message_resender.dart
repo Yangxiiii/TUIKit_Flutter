@@ -10,6 +10,7 @@ import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import '../../message_input/chat_media_sender.dart';
 import '../../message_input/chat_send_timeout.dart';
 import '../../message_input/pending_rich_content_message.dart';
+import 'oa_sticker_message.dart';
 import 'big_file_message.dart';
 
 /// 重试失败消息，转发文件复用 SDK 副本，普通媒体校验后再替换旧行。
@@ -30,7 +31,7 @@ class MessageResender {
       await pending.send();
       return;
     }
-    // 转发文件和 COS 已登记文件都有真实 SDK 消息，复用原消息及远端引用。
+    // 有原始对象的表情和已登记文件沿用 SDK 身份，避免超时后重新创建导致重复投递。
     // ignore: invalid_use_of_internal_member
     final rawMessage = message.rawMessage;
     Future<bool> canRetry() async =>
@@ -38,7 +39,8 @@ class MessageResender {
         (!ChatSendTimeout.needsReconciliation(rawMessage) ||
             await _canRetryAfterTimeout(message.msgID, rawMessage!));
     if (rawMessage != null &&
-        (_isBigFile(message.messagePayload) ||
+        (OaStickerMessage.fromMessage(message) != null ||
+            _isBigFile(message.messagePayload) ||
             rawMessage.isForwardMessage == true &&
                 message.messagePayload is FileMessagePayload)) {
       if (!await canRetry()) return;
@@ -116,7 +118,7 @@ class MessageResender {
   /// 只让 OA 的大文件自定义消息复用真实 SDK 发送记录。
   static bool _isBigFile(MessagePayload? payload) =>
       payload is CustomMessagePayload &&
-          BigFileMessage.tryParse(payload.customData) != null;
+      BigFileMessage.tryParse(payload.customData) != null;
 
   static SendMessagePayload? _convertToSendPayload(MessagePayload? payload) {
     if (payload == null) return null;

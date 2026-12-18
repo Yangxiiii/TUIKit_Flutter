@@ -69,6 +69,7 @@ import 'pending_rich_content_message.dart';
 import 'widget/audio_record_overlay.dart';
 import 'widget/voice_record_preview.dart';
 import 'widget/quote_preview_bar.dart';
+import '../message_list/utils/oa_sticker_message.dart';
 import '../message_list/message_recall_config.dart';
 
 export 'mention/mention_info.dart';
@@ -1396,6 +1397,20 @@ class MessageInputState extends State<MessageInput>
       () async {
         try {
           final submittedOffline = _offlineSubmission;
+          final prepare = pack.prepareSticker;
+          if (prepare != null) {
+            // 先从可见目录取得不可变快照，再释放面板。发送不等待原图下载。
+            final payload = prepare(sticker.id).toPayload();
+            collapseAllPanels();
+            _keyboardPanel?.clear();
+            await _sendMessage(
+              MessageInfo(
+                  messageType: MessageType.custom, messagePayload: payload),
+              includeQuote: false,
+              submittedOffline: submittedOffline,
+            );
+            return;
+          }
           final image = await pack.prepareImage(sticker.id);
           // 文件落盘期间可能切换会话、退出账号或收到新的禁言状态。
           if (!mounted ||
@@ -2424,7 +2439,9 @@ class MessageInputState extends State<MessageInput>
                   conversation: conversation,
                 )
             : null,
-        canStart: showQueuedMedia || retryOption != null
+        canStart: showQueuedMedia ||
+                retryOption != null ||
+                OaStickerMessage.fromMessage(messageInfo) != null
             ? () =>
                 !mounted ||
                 (widget.conversationID == conversation &&

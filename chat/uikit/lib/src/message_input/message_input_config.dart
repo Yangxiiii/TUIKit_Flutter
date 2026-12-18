@@ -4,6 +4,7 @@ import 'mention/mention_info.dart';
 import 'package:app_core/app_core.dart';
 import 'package:flutter/painting.dart';
 import 'package:tuikit_atomic_x/base_component/utils/app_builder.dart';
+import '../message_list/utils/oa_sticker_message.dart';
 import 'chat_media_sender.dart';
 
 /// 宿主提供的单张图片表情，展示资源和原生发送原件使用相同业务标识。
@@ -62,18 +63,23 @@ final class ChatImageStickerPack {
     required this.stickers,
     required this.prepareImage,
     this.defaultEmojiCover,
-  }) : catalogBuilder = null;
+  })  : catalogBuilder = null,
+        prepareSticker = null;
 
   /// 动态来源加载失败时只展示默认表情，不使用旧资源。
   const ChatImageStickerPack.catalog({
     required ImageProvider defaultCover,
     required ChatStickerCatalogBuilder builder,
     required this.prepareImage,
+    this.prepareSticker,
   })  : catalogBuilder = builder,
         defaultEmojiCover = defaultCover,
         label = '',
         cover = defaultCover,
         stickers = const [];
+
+  /// 启用跨端协议时在收起面板前同步冻结素材，校验失败不能降级为另一条图片消息。
+  final OaStickerMessage Function(String id)? prepareSticker;
 
   /// 面板展示时挂载，关闭时随选择器释放。
   final ChatStickerCatalogBuilder? catalogBuilder;

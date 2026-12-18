@@ -1,3 +1,4 @@
+import 'package:tencent_chat_uikit/src/message_list/utils/oa_sticker_message.dart';
 import 'package:app_ui/app_ui.dart';
 import 'dart:convert';
 
@@ -381,6 +382,9 @@ class ForwardService {
       case MessageType.merged:
         return '[${locale.chatHistory}]';
       case MessageType.custom:
+        if (OaStickerMessage.fromMessage(message) != null) {
+          return OaStickerMessage.summary;
+        }
         return locale.messageTypeCustom;
       default:
         return '';

@@ -62,6 +62,7 @@ export 'src/message_list/utils/group_announcement_message.dart';
 export 'src/message_list/utils/group_call_control_message.dart';
 export 'src/message_list/utils/group_call_record_message.dart'
     show GroupCallRecordMessage;
+export 'src/message_list/utils/oa_sticker_message.dart';
 export 'src/message_list/utils/oa_announcement_message.dart';
 export 'src/message_list/widgets/message_types/oa_announcement_message_card.dart'
     show OaAnnouncementAvatar;
@@ -97,6 +98,7 @@ export 'src/message_list/message_sticky_config.dart';
 export 'src/message_list/utils/sticky_message_event.dart';
 export 'src/message_list/utils/conversation_notice.dart'
     show ConversationNotice;
+export 'src/message_list/widgets/message_types/oa_sticker_view.dart';
 export 'src/message_list/widgets/message_types/image_message_widget.dart';
 export 'src/message_list/widgets/message_types/system_message_widget.dart'
     show chatSystemMessageTextStyle;

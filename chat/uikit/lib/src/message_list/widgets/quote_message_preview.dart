@@ -1,3 +1,4 @@
+import 'package:tencent_chat_uikit/src/message_list/utils/oa_sticker_message.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/big_file_message.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
 import 'package:app_ui/app_ui.dart' show AppColorBuildContext;
@@ -408,6 +409,9 @@ class QuoteMessagePreview extends StatelessWidget {
             ? p.faceData!
             : locale.messageTypeSticker;
       case CustomMessagePayload p:
+        if (OaStickerMessage.tryParse(p.customData) != null) {
+          return OaStickerMessage.summary;
+        }
         final text =
             RichContentMessage.tryParse(p.customData)?.plainTextPreview;
         if (text != null && text.isNotEmpty) return text;

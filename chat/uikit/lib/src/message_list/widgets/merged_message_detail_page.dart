@@ -166,6 +166,7 @@ class _MergedMessageDetailPageState extends State<MergedMessageDetailPage> {
         fileDownloader: widget.config?.fileDownloader,
         findCachedVideo: widget.config?.findCachedVideo,
         fileIconBuilder: widget.config?.fileIconBuilder,
+        stickerImageExtent: widget.config?.stickerImageExtent,
         customContentBuilder: widget.config?.customContentBuilder,
         // 包内名片等正文沿用来源会话的卡片构建方式。
         customCardBuilder: switch (widget.config) {

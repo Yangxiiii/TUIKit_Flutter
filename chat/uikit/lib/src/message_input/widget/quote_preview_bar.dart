@@ -1,3 +1,4 @@
+import 'package:tencent_chat_uikit/src/message_list/utils/oa_sticker_message.dart';
 import '../../chat_display_name.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/big_file_message.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
@@ -218,6 +219,9 @@ class QuotePreviewBar extends StatelessWidget {
             ? p.faceData!
             : locale.messageTypeSticker;
       case CustomMessagePayload p:
+        if (OaStickerMessage.tryParse(p.customData) != null) {
+          return OaStickerMessage.summary;
+        }
         return BigFileMessage.tryParse(p.customData)?.name ??
             p.description ??
             locale.messageTypeCustom;

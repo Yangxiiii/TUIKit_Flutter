@@ -1380,6 +1380,106 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  for (final conversation in ['c2c_test', 'group_test']) {
+    testWidgets('$conversation 跨端表情只发送一次自定义消息并关闭面板，保留草稿和引用', (tester) async {
+      final store = LoginStore.shared;
+      final previous = store.loginState.loginUserInfo;
+      await store.setSelfInfo(userInfo: UserProfile(userID: 'sender'));
+      addTearDown(() async {
+        await store.setSelfInfo(userInfo: previous ?? UserProfile(userID: ''));
+      });
+      const image = AssetImage('call_assets/handsfree_on.png',
+          package: 'tuikit_atomic_x');
+      final snapshot = OaStickerMessage.validate(
+        id: '90071992547409933',
+        assetId: '90071992547409934',
+        name: '比心',
+        url: 'https://cdn.test/old.webp',
+        sha256: 'a' * 64,
+      )!;
+      await mount(
+        tester,
+        conversationID: conversation,
+        imageStickerPack: ChatImageStickerPack.catalog(
+          defaultCover: image,
+          builder: (_, render) => render(const [
+            ChatImageStickerGroup(
+                id: '23',
+                label: '动态',
+                cover: image,
+                stickers: [
+                  ChatImageSticker(id: 'heart', label: '比心', image: image),
+                ]),
+          ]),
+          prepareImage: (_) async => fail('跨端协议不能上传原图'),
+          prepareSticker: (id) {
+            expect(id, 'heart');
+            return snapshot;
+          },
+        ),
+      );
+      sdk.conversations.completeDraft('');
+      await tester.pump();
+      await enter(tester, '保留草稿');
+      tester
+          .state<MessageInputState>(find.byType(MessageInput))
+          .setQuotedMessage(MessageInfo(
+              msgID: 'quote',
+              status: MessageStatus.sendSuccess,
+              messageType: MessageType.text,
+              messagePayload: TextMessagePayload(text: '保留引用')));
+      await tester.pump();
+      await tester
+          .tap(find.bySemanticsIdentifier('tim.message_input_toolbar.emoji'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsIdentifier('tim.emoji.category.23'));
+      await tester.pumpAndSettle();
+      final sticker = find.bySemanticsIdentifier('tim.emoji.sticker.heart');
+      await tester.tap(sticker);
+      await tester.pump();
+      expect(sticker, findsNothing);
+      expect(sdk.messages.mediaPaths, isEmpty);
+      expect(sdk.messages.customData, [snapshot.toPayload().customData]);
+      expect(sdk.messages.customDescriptions, ['[表情]']);
+      expect(sdk.messages.customExtensions, ['oa_sticker']);
+      expect(sdk.messages.pushDescriptions, ['[表情]']);
+      expect(sdk.messages.receivers.single,
+          conversation.startsWith('c2c_') ? 'test' : '');
+      expect(sdk.messages.groupIDs.single,
+          conversation.startsWith('group_') ? 'test' : '');
+      sdk.messages.completeSend();
+      await tester.pumpAndSettle();
+      expect(find.textContaining('保留引用'), findsOneWidget);
+      final field = tester.widget<ExtendedTextField>(
+          find.byKey(const Key('message_input_text_field')));
+      expect(field.controller!.text, '保留草稿');
+    });
+  }
+
+  testWidgets('跨端表情重发使用原始消息身份，不创建第二条消息', (tester) async {
+    final sticker = OaStickerMessage.validate(
+        id: '1',
+        assetId: '2',
+        name: '比心',
+        url: 'https://cdn.test/old.webp',
+        sha256: 'a' * 64)!;
+    final failed = MessageInfo(
+        msgID: 'failed',
+        messageType: MessageType.custom,
+        messagePayload: sticker.toPayload(),
+        status: MessageStatus.sendFail);
+    // 失败行携带首次发送的 SDK 对象，重试只能走同一个 ID。
+    // ignore: invalid_use_of_internal_member
+    failed.rawMessage = _Message('failed');
+    final retry =
+        MessageResender.resend(message: failed, conversationID: 'c2c_test');
+    await tester.pump();
+    expect(sdk.messages.created, 0);
+    expect(sdk.messages.sentIds, ['failed']);
+    sdk.messages.completeSend();
+    await retry;
+  });
+
   for (final (conversation, dynamicCatalog) in [
     ('c2c_test', true),
     ('group_test', true),
@@ -3103,6 +3203,9 @@ final class _Conversations implements V2TIMConversationManager {
 final class _Messages implements V2TIMMessageManager {
   int created = 0;
   final customData = <String>[];
+
+  /// 保留 SDK 创建自定义消息时收到的扩展字段。
+  final customExtensions = <String?>[];
   final customDescriptions = <String>[];
   final pushDescriptions = <String?>[];
   final textMessages = <String>[];
@@ -3168,6 +3271,7 @@ final class _Messages implements V2TIMMessageManager {
         }
         if (call.memberName == #createCustomMessage) {
           customData.add(call.namedArguments[#data] as String);
+          customExtensions.add(call.namedArguments[#extension] as String?);
           customDescriptions.add(call.namedArguments[#desc] as String);
         }
         if (call.memberName == #createFileMessage) {

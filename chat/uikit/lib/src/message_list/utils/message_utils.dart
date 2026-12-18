@@ -12,6 +12,7 @@ import '../message_recall_config.dart';
 import 'calling_message_data_provider.dart';
 import 'rich_content_message.dart';
 import 'rich_content_markdown_parser.dart';
+import 'oa_sticker_message.dart';
 import 'big_file_message.dart';
 
 /// 汇总消息的展示文案，并为会话列表提供统一的消息摘要。
@@ -386,6 +387,9 @@ class MessageUtil {
             messageInfo.messagePayload as CustomMessagePayload?;
         if (customPayload == null) {
           return localizations.messageTypeCustom;
+        }
+        if (OaStickerMessage.fromMessage(messageInfo) != null) {
+          return OaStickerMessage.summary;
         }
         final notice = ConversationNotice.fromMessage(messageInfo);
         if (notice?.multipartPreview case final preview?) return preview;
