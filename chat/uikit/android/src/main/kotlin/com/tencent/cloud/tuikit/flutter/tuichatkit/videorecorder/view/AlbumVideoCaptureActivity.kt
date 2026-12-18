@@ -15,6 +15,7 @@ import androidx.core.content.IntentCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.viewModelScope
+import com.zhongde.app_platform.AndroidPermissionNotice
 import com.tencent.cloud.tuikit.flutter.tuichatkit.videorecorder.RecordMode
 import com.tencent.cloud.tuikit.flutter.tuichatkit.videorecorder.VideoRecorderConfig
 import com.tencent.cloud.tuikit.flutter.tuichatkit.videorecorder.config.VideoRecorderConfigInternal
@@ -27,6 +28,8 @@ import kotlinx.coroutines.withContext
 
 /// 打开聊天已有的应用内录像预览，用户确认后将成片交回发起请求的相册。
 class AlbumVideoCaptureActivity : ComponentActivity() {
+    /** 透明中转页自行申请录音权限，进入录像预览之前撤下说明。 */
+    private val notice = AndroidPermissionNotice()
     private val output by viewModels<AlbumVideoOutput>()
 
     /** 相册 SDK 为本次录像分配的缓存地址，也是相册生成封面的输入。 */
@@ -53,6 +56,7 @@ class AlbumVideoCaptureActivity : ComponentActivity() {
     private val microphonePermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
+        notice.dismiss()
         if (granted) startVideoRecorder() else finish()
     }
 
@@ -70,11 +74,18 @@ class AlbumVideoCaptureActivity : ComponentActivity() {
             finish()
         }
         if (savedInstanceState == null) {
-            microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+            notice.request(this, listOf(Manifest.permission.RECORD_AUDIO)) {
+                microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+            }
         } else if (savedInstanceState.getBoolean(STATE_COPYING) && !output.copyStarted) {
             // 进程重启后，没有原相册会话来继续接收正在复制的成片。
             finish()
         }
+    }
+
+    override fun onDestroy() {
+        notice.dismiss()
+        super.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

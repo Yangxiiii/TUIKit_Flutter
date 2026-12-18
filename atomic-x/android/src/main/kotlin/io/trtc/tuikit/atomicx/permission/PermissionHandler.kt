@@ -11,14 +11,12 @@ import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.zhongde.app_platform.AndroidPermissionNotice
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.PluginRegistry
 
-/**
- * Handles the actual permission logic for Android platform.
- * Supports version-specific permission handling for Android 13+ (API 33).
- */
+/** 将 Flutter 权限类型映射为对应系统版本的请求，跟踪授权回调和当前窗口的用途说明。 */
 class PermissionHandler(
     private val pluginBinding: FlutterPlugin.FlutterPluginBinding,
 ) : PluginRegistry.RequestPermissionsResultListener {
@@ -46,6 +44,8 @@ class PermissionHandler(
     }
 
     private var activity: Activity? = null
+    /** 仅跟随当前系统请求，转到悬浮窗设置前就要关闭。 */
+    private val notice = AndroidPermissionNotice()
     /** 系统授权和悬浮窗授权页共用的等待结果，回包后释放。 */
     private var pendingResult: MethodChannel.Result? = null
     private var requestedPermissionTypes: List<String>? = null
@@ -82,7 +82,9 @@ class PermissionHandler(
         editor.apply()
     }
 
+    /** 引擎换绑时释放旧窗口中的卡片，保留尚未收到的系统授权结果。 */
     fun setActivity(activity: Activity?) {
+        if (this.activity !== activity) notice.dismiss()
         this.activity = activity
     }
 
@@ -235,6 +237,7 @@ class PermissionHandler(
         return "denied"
     }
 
+    /** 系统请求编号只有一个，已授权和设置类权限沿用原有分发路径。 */
     fun requestPermissions(permissionTypes: List<String>, result: MethodChannel.Result) {
         val currentActivity = activity
         if (currentActivity == null) {
@@ -274,11 +277,19 @@ class PermissionHandler(
         pendingResult = result
         
         if (androidPermissions.isNotEmpty()) {
-            ActivityCompat.requestPermissions(
-                currentActivity,
-                androidPermissions.toTypedArray(),
-                PERMISSION_REQUEST_CODE
-            )
+            // 已有权限和特殊设置不展示，媒体权限沿用 Flutter 原本的逐项申请顺序。
+            try {
+                notice.request(currentActivity, androidPermissions) {
+                    ActivityCompat.requestPermissions(
+                        currentActivity,
+                        androidPermissions.toTypedArray(),
+                        PERMISSION_REQUEST_CODE
+                    )
+                }
+            } catch (error: RuntimeException) {
+                clearPendingRequest()
+                throw error
+            }
         } else {
             // Only overlay permissions left
             requestOverlayPermission(overlayPermissions, result)
@@ -416,6 +427,8 @@ class PermissionHandler(
             return false
         }
 
+        // 空回包也代表系统窗口已关闭，必须先撤下说明再启动后续引导。
+        notice.dismiss()
         val result = pendingResult ?: return false
         val permissionTypes = requestedPermissionTypes
         val overlayPermissions = pendingOverlayPermissionTypes
@@ -488,7 +501,9 @@ class PermissionHandler(
         }
     }
 
+    /** 插件销毁时清理窗口及无法再接收回调的请求。 */
     fun dispose() {
+        notice.dismiss()
         clearPendingRequest()
     }
 

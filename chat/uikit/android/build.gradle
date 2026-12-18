@@ -72,6 +72,8 @@ android {
     }
 
     dependencies {
+        // 录像页单独申请麦克风权限，使用与宿主一致的说明视图。
+        implementation project(':app_platform')
         implementation("com.tencent.liteav.tuikit:tuicore:8.6.7021")
 
         // AndroidX Core
