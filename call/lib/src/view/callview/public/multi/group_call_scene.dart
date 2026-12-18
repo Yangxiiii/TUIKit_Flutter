@@ -22,6 +22,7 @@ class GroupCallScene extends StatelessWidget {
       required this.video,
       required this.controls,
       required this.videoBuilder,
+      this.backgroundBlur,
       this.initialFocusedId,
       this.onManage});
 
@@ -57,6 +58,9 @@ class GroupCallScene extends StatelessWidget {
 
   /// 每个成员只挂载一个视频视图。
   final Widget Function(String id) videoBuilder;
+
+  /// 本人虚化开关，未接入对应引擎的平台不传此操作。
+  final ({bool selected, VoidCallback onTap})? backgroundBlur;
 
   /// 仅恢复展示选择，未提供时从宫格开始。
   final String? initialFocusedId;
@@ -116,6 +120,11 @@ class GroupCallScene extends StatelessWidget {
                         padding: const EdgeInsets.only(top: 16, bottom: 20),
                         child: GroupCallMedia(
                             initialFocusedId: initialFocusedId,
+                            selfId: selfId,
+                            // 语音邀请也能开启摄像头，成员卡片按本人采集状态显示开关。
+                            backgroundBlur: !ended && !incoming
+                                ? backgroundBlur
+                                : null,
                             members: visibleMembers,
                             ended: ended,
                             videoBuilder: videoBuilder,

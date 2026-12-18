@@ -16,6 +16,7 @@ class GroupCallMemberTile extends StatelessWidget {
     this.mainView = false,
     this.showVideo = true,
     this.showOrganization = false,
+    this.backgroundBlur,
   });
 
   /// 从当前场次事实映射的成员资料。
@@ -41,6 +42,9 @@ class GroupCallMemberTile extends StatelessWidget {
 
   /// 大画面可在姓名下加一行任职资料，空资料不占位。
   final bool showOrganization;
+
+  /// 本人视频专属操作，选中状态跟随本场最新的虚化选择。
+  final ({bool selected, VoidCallback onTap})? backgroundBlur;
 
   @override
   Widget build(BuildContext context) {
@@ -93,6 +97,14 @@ class GroupCallMemberTile extends StatelessWidget {
                 )),
           if (member.joined && !mainView)
             Positioned(right: 5, top: 5, child: _microphone(context)),
+          // 操作与视频共用显示条件，独立响应点击，避免同时放大或收起成员卡。
+          if (showVideo && member.joined && member.cameraOn && !thumbnail)
+            if (backgroundBlur case final action?)
+              Positioned(
+                left: 4,
+                top: 4,
+                child: _blurButton(context, action),
+              ),
           if (showInvitationStatus)
             Center(
                 child: AnimatedSwitcher(
@@ -117,6 +129,40 @@ class GroupCallMemberTile extends StatelessWidget {
                     decoration: BoxDecoration(
                         border: Border.all(color: colors.success, width: 2)))),
         ]),
+      ),
+    );
+  }
+
+  /// 两态沿用同一虚化字形，独立的语义节点保留卡片自身的放大操作。
+  Widget _blurButton(
+    BuildContext context,
+    ({bool selected, VoidCallback onTap}) action,
+  ) {
+    final colors = context.appColors;
+    return Semantics(
+      container: true,
+      identifier: 'call.group.backgroundBlur',
+      label: '背景虚化',
+      button: true,
+      toggled: action.selected,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: action.onTap,
+        child: Container(
+          width: 32,
+          height: 32,
+          decoration: BoxDecoration(
+            color: action.selected
+                ? colors.onScrim
+                : colors.scrim.withValues(alpha: .5),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Icon(
+            AppIcons.blur,
+            size: 24,
+            color: action.selected ? colors.callHintBackground : colors.onScrim,
+          ),
+        ),
       ),
     );
   }

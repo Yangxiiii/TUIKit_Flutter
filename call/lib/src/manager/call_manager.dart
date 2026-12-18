@@ -1,5 +1,6 @@
 import 'dart:async';
-import 'package:flutter/foundation.dart' show defaultTargetPlatform, kDebugMode;
+import 'package:flutter/foundation.dart'
+    show ValueListenable, defaultTargetPlatform, kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
     show MissingPluginException, PlatformException;
@@ -22,7 +23,7 @@ import '../state/group_control_state.dart';
 import 'call_peer_organization.dart';
 import 'group_control_controller.dart';
 import 'package:rtc_room_engine/rtc_room_engine.dart'
-    show TUIAudioPlaybackDevice, TUICallEngine;
+    show TUIActionCallback, TUIAudioPlaybackDevice, TUICallEngine, TUIError;
 import 'package:rtc_room_engine_impl/rtc_room_engine_impl.dart'
     show CallEngineNative;
 
@@ -43,6 +44,7 @@ class CallManager {
     Future<void> Function()? suspendGroupDevices,
     DeviceStore? ringingDevices,
     void Function(bool)? switchCamera,
+    Future<TUIActionCallback> Function(int)? setBlurBackground,
     void Function(AudioRoute)? setAudioRoute,
     Future<void>? Function()? androidSubmission,
   }) : _storeOverride = store,
@@ -52,6 +54,7 @@ class CallManager {
        _suspendGroupDevicesOverride = suspendGroupDevices ?? (() async {}),
        _ringingDevicesOverride = ringingDevices,
        _switchCameraOverride = switchCamera,
+       _setBlurBackgroundOverride = setBlurBackground,
        _setAudioRouteOverride = setAudioRoute,
        _androidSubmissionOverride = androidSubmission;
 
@@ -103,6 +106,9 @@ class CallManager {
 
   /// 测试记录提交给 SDK 的镜头方向，不启动摄像头。
   final void Function(bool)? _switchCameraOverride;
+
+  /// 测试注入腾讯引擎回执，生产使用当前已登录的通话引擎。
+  Future<TUIActionCallback> Function(int)? _setBlurBackgroundOverride;
 
   /// 测试记录 SDK 收到的出音目标，模拟系统和引擎各自持有路由的场景。
   final void Function(AudioRoute)? _setAudioRouteOverride;
@@ -256,11 +262,34 @@ class CallManager {
   /// 单聊和会控均从前置开始，通话内沿用用户最后一次切换的方向。
   bool get isFrontCamera => _isFrontCamera;
 
+  /// 虚化属于本场本机采集，切换画面和最小化时不随成员卡片销毁。
+  final _backgroundBlur = ValueNotifier(false);
+
+  /// 通话页立即展示本机选择，腾讯明确返回失败时恢复原状态。
+  ValueListenable<bool> get backgroundBlur => _backgroundBlur;
+
+  /// 同一场次可连续切换，只有最近一次操作的失败回执可以回滚按钮。
+  int _blurRevision = 0;
+
+  /// 开启后到关闭生效前，挂断时需补发关闭，防止本机效果带入下一场。
+  bool _blurNeedsReset = false;
+
+  /// 鸿蒙通话由原生通道持有，当前没有可调用的同等接口。
+  bool get supportsBackgroundBlur =>
+      defaultTargetPlatform == TargetPlatform.android ||
+      defaultTargetPlatform == TargetPlatform.iOS;
+
   /// 新来电、结束及登出使先前尚未完成的设备准备失效。
   void invalidateDevicePreparation({String? incomingCallId}) {
     // SDK 等待快照可能先于来电回调到达，同一邀请已经准备设备时沿用当前代次。
     if (incomingCallId != null && _ringingDeviceCallId == incomingCallId) return;
     _deviceEpoch++;
+    // 已提交的开启即使尚未回执也要清理，避免下一场继续处理本机画面。
+    if (_blurNeedsReset) {
+      _blurNeedsReset = false;
+      _backgroundBlur.value = false;
+      unawaited(_writeBackgroundBlur(false));
+    }
     _ringingDevicePreparation = null;
     _ringingDeviceCallId = null;
     _androidOutgoingAudio = null;
@@ -1802,6 +1831,68 @@ class CallManager {
       callId.isNotEmpty && _store.state.activeCall.value.callId == callId
       ? Map.unmodifiable(_ringingDeviceChoices)
       : const {};
+
+  /// 多人通话中本人开启摄像头后可立即切换虚化，无需等待原生回执。
+  Future<void> toggleBackgroundBlur(String callId) {
+    final epoch = _deviceEpoch;
+    final account = _accountId;
+    bool current() {
+      // 主叫等待时可能尚无通话标识，先核对设备代次，登出后不再读取引擎。
+      if (!supportsBackgroundBlur || epoch != _deviceEpoch) return false;
+      final self = _store.state.selfInfo.value;
+      final call = _activeCallMatching(callId);
+      // 页面点击时已复核本机摄像头。语音通话开启摄像头后，邀请类型仍为语音。
+      return account.isNotEmpty &&
+          account == _accountId &&
+          account == self.id &&
+          call != null &&
+          _groupPolicyRequired &&
+          GlobalState.instance.groupCall.value?.ended != true &&
+          (self.status == CallParticipantStatus.accept ||
+              (self.status == CallParticipantStatus.waiting &&
+                  call.inviterId == self.id));
+    }
+
+    if (!current()) return Future.value();
+    // 每次点击都反转目标，按点击顺序直接提交，不能把关闭合并到上一次开启。
+    final revision = ++_blurRevision;
+    final enabled = !_backgroundBlur.value;
+    if (enabled) _blurNeedsReset = true;
+    _backgroundBlur.value = enabled;
+    unawaited(_writeBackgroundBlur(
+      enabled,
+      current: () => revision == _blurRevision && current(),
+    ));
+    return Future.value();
+  }
+
+  /// 腾讯可能只在失败时回调。挂断清理不传场次校验，禁止它回写页面或弹出提示。
+  Future<void> _writeBackgroundBlur(
+    bool enabled, {
+    bool Function()? current,
+  }) async {
+    try {
+      // 腾讯等级 2 为中等虚化，0 为关闭。原生提交不依赖前一次回执。
+      final setLevel = _setBlurBackgroundOverride ??
+          TUICallEngine.instance.setBlurBackground;
+      final result = await setLevel(enabled ? 2 : 0);
+      if (result.code == TUIError.success) {
+        if (current != null && current()) _blurNeedsReset = enabled;
+        return;
+      }
+    } on TimeoutException {
+      // 原生可能已经生效，回调窗口结束时保留用户选择。
+      return;
+    } catch (error) {
+      debugPrint('背景虚化调用异常：$error');
+    }
+
+    // 只有当前场次最后一次明确失败的操作才需要回滚，允许立即重试。
+    if (current == null || !current()) return;
+    _blurNeedsReset = !enabled;
+    _backgroundBlur.value = !enabled;
+    AppToast.show(enabled ? '开启背景虚化失败，请重试' : '关闭背景虚化失败，请重试');
+  }
 
   /// SDK 不返回切换结果，保留本场已提交的方向供重开使用。
   Future<void> flipCamera() async {

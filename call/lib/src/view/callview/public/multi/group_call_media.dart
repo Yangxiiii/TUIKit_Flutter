@@ -14,10 +14,18 @@ class GroupCallMedia extends StatefulWidget {
     this.ended = false,
     this.showOrganizationFor,
     this.initialFocusedId,
+    this.selfId,
+    this.backgroundBlur,
   });
 
   /// 按当前场次顺序排列的成员，最多显示9人。
   final List<GroupCallMember> members;
+
+  /// 本机身份由通话场次提供，不通过宫格位置推断。
+  final String? selfId;
+
+  /// 仅本人宫格和放大画面提供虚化操作，缩略条只负责切换画面。
+  final ({bool selected, VoidCallback onTap})? backgroundBlur;
 
   /// 结束结果保留卡片的放大操作，单人进行中场次保持宫格。
   final bool ended;
@@ -181,6 +189,9 @@ class _GroupCallMediaState extends State<GroupCallMedia> {
       GroupCallMemberTile(
         key: ValueKey(member.id),
         member: member,
+        backgroundBlur: member.id.isNotEmpty && member.id == widget.selfId
+            ? widget.backgroundBlur
+            : null,
         showOrganization:
             mainView && widget.showOrganizationFor?.call(member.id) == true,
         mainView: mainView,

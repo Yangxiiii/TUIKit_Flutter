@@ -66,6 +66,7 @@ class _CallGridWidgetState extends State<CallGridWidget> {
     GlobalState.instance.systemConnectingCallId,
     GlobalState.instance.groupControl,
     GlobalState.instance.groupCallRecording,
+    CallManager.instance.backgroundBlur,
   ]);
 
   @override
@@ -165,6 +166,8 @@ class _CallGridWidgetState extends State<CallGridWidget> {
           GlobalState.instance.systemConnectingCallId.value == call.callId;
       final inviterId = snapshot?.inviterId ?? call.inviterId;
       final members = _members(context);
+      final manager = CallManager.instance;
+      final epoch = manager.sessionEpoch;
       final title = snapshot?.groupName.isNotEmpty == true
           ? snapshot!.groupName
           : snapshot?.groupId.isNotEmpty == true
@@ -198,6 +201,24 @@ class _CallGridWidgetState extends State<CallGridWidget> {
         connecting: connecting,
         ended: ended,
         video: call.mediaType == CallMediaType.video,
+        // 仅本机可操作，旧路由或摄像头刚被会控关闭时不再提交。
+        backgroundBlur: manager.supportsBackgroundBlur &&
+                cameraOn &&
+                (connected || (waiting && call.inviterId == self.id))
+            ? (
+                selected: manager.backgroundBlur.value,
+                onTap: () async {
+                  final current = CallStore.shared.state.selfInfo.value;
+                  if (!mounted ||
+                      epoch != manager.sessionEpoch ||
+                      !(widget.isCurrentPresentation?.call() ?? true) ||
+                      !_localDeviceStates(current).$2) {
+                    return;
+                  }
+                  await manager.toggleBackgroundBlur(call.callId);
+                },
+              )
+            : null,
         onManage: () => _management().open(),
         videoBuilder: (id) =>
             !ended &&
