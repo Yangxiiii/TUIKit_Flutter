@@ -396,6 +396,25 @@ void main() {
     return '${directory.path}/preview.png';
   }
 
+  /// 在真实异步区完成 120 × 60 测试图的解码，避免清理目录时 Windows 仍占用文件。
+  Future<void> precacheEditorPreview(WidgetTester tester, String path) async {
+    final context = tester.element(find.byType(MessageInput));
+    final scale = MediaQuery.devicePixelRatioOf(context) * 1.5;
+    final preview = ResizeImage(
+      FileImage(File(path)),
+      width: (120 * scale).ceil(),
+      height: (60 * scale).ceil(),
+      policy: ResizeImagePolicy.fit,
+    );
+    await tester.runAsync(() async {
+      Object? readError;
+      await precacheImage(preview, context, onError: (error, _) {
+        readError = error;
+      });
+      expect(readError, isNull, reason: '临时预览图应在挂载附件前成功解码');
+    });
+  }
+
   IconButton sendButton(WidgetTester tester) =>
       tester.widget<IconButton>(find.ancestor(
         of: find.descendant(
@@ -1923,7 +1942,10 @@ void main() {
         uploads++;
         return 'https://example.com/resource-$uploads';
       });
-      if (mode == 'normal') sdk.conversations.completeDraft('');
+      if (mode == 'normal') {
+        await precacheEditorPreview(tester, path);
+        sdk.conversations.completeDraft('');
+      }
       await tester.pump();
       await tester.tap(find.byKey(const Key('open_rich_content_editor')));
       await tester.pumpAndSettle();
@@ -1964,8 +1986,6 @@ void main() {
       dimensions.complete(const ImageSize(120, 60));
       await tester.pump();
       await preparing;
-      await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)));
       await tester.pump();
       expect(loading, findsNothing);
       expect(uploads, 0);
@@ -1986,6 +2006,7 @@ void main() {
       final conversation = 'c2c_return_$mode';
       final path = await createPreview(tester);
       await mount(tester, conversationID: conversation);
+      await precacheEditorPreview(tester, path);
       sdk.conversations.completeDraft('');
       await tester.pump();
       final open = find.byKey(const Key('open_rich_content_editor'));
@@ -2052,8 +2073,6 @@ void main() {
         await tester.pump();
       }
 
-      await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 20)));
       await tester.pump();
       expect(loading, findsNothing);
       expect(
@@ -2064,6 +2083,8 @@ void main() {
       expect(videoDurationIcon, ready ? findsOneWidget : findsNothing);
       expect(sendButton(tester).onPressed, ready ? isNotNull : isNull);
       await tester.pumpWidget(const SizedBox.shrink());
+      // 鸿蒙测试工具链的转场会查询 LTPO，切页后推进模拟时钟以完成该查询的超时回调。
+      await tester.pump(const Duration(milliseconds: 500));
       expect(sdk.conversations.saved.last, isNot(savedWhileLoading));
       expect(tester.takeException(), isNull);
     },
@@ -2087,6 +2108,7 @@ void main() {
       if (attachment.mimeType == 'image/*') return coverUrl.future;
       return imageUpload.future;
     });
+    await precacheEditorPreview(tester, path);
     sdk.conversations.completeDraft('a' * 9750);
     await tester.pump();
     await tester.tap(find.byKey(const Key('open_rich_content_editor')));
@@ -2105,9 +2127,14 @@ void main() {
             duration: 232999),
         readSize: (_) async => const ImageSize(120, 60));
     await tester.pump();
-    await tester
-        .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
-    await tester.pump();
+    // 给真实文件读取和模拟时钟内的上传回调各自推进的机会，直到封面上传开始。
+    final waitForCover = Stopwatch()..start();
+    while (uploads.length < 2 &&
+        waitForCover.elapsed < const Duration(seconds: 5)) {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)));
+      await tester.pump();
+    }
     expect(uploads, hasLength(2));
     expect(editor.canSend, isFalse);
     expect(find.text('输入内容过长'), findsNothing);
@@ -2127,7 +2154,7 @@ void main() {
     expect(sendButton(tester).onPressed, isNull);
     imageUpload.complete(imageUrl);
     await tester.pump();
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(find.text('输入内容过长'), findsOneWidget);
     expect(sendButton(tester).onPressed, isNull);
     expect(sdk.messages.created, 0);
