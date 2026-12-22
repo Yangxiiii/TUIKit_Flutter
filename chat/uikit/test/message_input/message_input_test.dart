@@ -448,6 +448,7 @@ void main() {
       const frameChannel = MethodChannel('tencent_chat_uikit/video_frame');
       const videoUrl = 'https://example.com/a.mp4?signature=test';
       const coverUrl = 'https://example.com/a.jpg';
+      const imagePath = '/data/user/0/test/cache/preview.png';
       final messenger = tester.binding.defaultBinaryMessenger;
       final isImage = route == '系统键盘图片';
       final isRichTextOnly = route == '系统键盘纯富文本';
@@ -469,27 +470,30 @@ void main() {
       final metadataRequests = <MethodCall>[];
       final videoMetadata = Completer<Map<String, int>?>();
       final cache = PaintingBinding.instance.imageCache;
-      Future<void> cacheCover(Size size, Future<ImageInfo> result) async {
+      Future<void> cachePreview(Size size, Future<ImageInfo> result) async {
         final scale = tester.view.devicePixelRatio * 1.5;
-        final cover = ResizeImage(const CachedNetworkImageProvider(coverUrl),
+        final preview = ResizeImage(
+            isImage
+                ? FileImage(File(imagePath))
+                : const CachedNetworkImageProvider(coverUrl),
             width: (size.width * scale).ceil(),
             height: (size.height * scale).ceil(),
             policy: ResizeImagePolicy.fit);
-        cache.putIfAbsent(await cover.obtainKey(ImageConfiguration.empty),
+        cache.putIfAbsent(await preview.obtainKey(ImageConfiguration.empty),
             () => OneFrameImageStreamCompleter(result));
       }
 
-      // 通过缓存模拟可用和过期封面，首帧则从原生通道替身返回。
+      // 图片按手机本地路径预加载，避免测试机盘符影响草稿识别。视频沿用远端封面缓存。
       final brokenCover = Completer<ImageInfo>();
-      if (hasCover) {
-        final coverImage = coverWorks
+      if (isImage || hasCover) {
+        final previewImage = isImage || coverWorks
             ? await tester
                 .runAsync(() => createTestImage(width: 32, height: 16))
             : null;
-        await cacheCover(
+        await cachePreview(
             const Size(120, 60),
-            coverWorks
-                ? Future.value(ImageInfo(image: coverImage!))
+            previewImage != null
+                ? Future.value(ImageInfo(image: previewImage))
                 : brokenCover.future);
       }
       final frameBytes = base64Decode(
@@ -542,7 +546,7 @@ void main() {
       final copied = CopiedChatMessage.fromMessage(MessageInfo(
         messagePayload: isImage
             ? ImageMessagePayload(
-                originalImagePath: await createPreview(tester),
+                originalImagePath: imagePath,
                 originalImageWidth: 120,
                 originalImageHeight: 60,
               )
@@ -580,13 +584,7 @@ void main() {
           selection: TextSelection.collapsed(offset: previewText.length - 1),
         ));
       }
-      if (isImage) {
-        // 文件解码等待实际 I/O，只测输入框已挂载图片，避免占位动画无限等待。
-        await tester.pump();
-        await tester.pump();
-      } else {
-        await tester.pumpAndSettle();
-      }
+      await tester.pumpAndSettle();
       expect(reads, 1);
       if (route == '外部同名剪贴板') {
         expect(field.controller!.text, previewText);
@@ -661,7 +659,7 @@ void main() {
           final resizedCover =
               hasCover && !coverWorks ? Completer<ImageInfo>() : null;
           if (resizedCover != null) {
-            await cacheCover(const Size(90, 160), resizedCover.future);
+            await cachePreview(const Size(90, 160), resizedCover.future);
           }
           // 取回已旋转的竖屏尺寸和毫秒时长，覆盖历史空值或错误的快照信息。
           videoMetadata
