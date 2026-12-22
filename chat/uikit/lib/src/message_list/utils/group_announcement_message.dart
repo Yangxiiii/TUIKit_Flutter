@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:atomic_x_core/atomicxcore.dart';
 
+import '../../emoji_picker/emoji_manager.dart';
 import 'announcement_html.dart';
 import 'rich_content_message.dart';
 
@@ -76,8 +77,11 @@ final class GroupAnnouncementMessage {
   }
 
   /// 将公告图文块或 HTML 整理为带媒体标记的纯文本，首选内容不可用时解析备用字段。
-  static String formatSummary(String? value, {String? fallback}) =>
-      _readSummary(value) ?? _readSummary(fallback) ?? '公告内容暂无法显示';
+  static String formatSummary(String? value, {String? fallback}) {
+    final summary = _readSummary(value) ?? _readSummary(fallback);
+    // 提取可见文字后再替换已注册表情，避免改写图文协议、链接地址和详情原文。
+    return summary == null ? '公告内容暂无法显示' : EmojiManager.previewText(summary);
+  }
 
   /// 保留历史纯文本摘要；结构化内容和后台 HTML 提取可见文字。
   static String? _readSummary(String? value) {

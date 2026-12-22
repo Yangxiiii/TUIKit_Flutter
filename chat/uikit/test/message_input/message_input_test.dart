@@ -991,11 +991,12 @@ void main() {
     await mount(tester);
     sdk.conversations.completeDraft('');
     await tester.pump();
-    for (final source in [
-      '[ZDEmoji_Like]',
-      '[ZDEmoji_Like][ZDEmoji_Smile]',
-      '你好[ZDEmoji_Like]',
-      '[ZDEmoji_Unknown]',
+    for (final (source, preview) in [
+      ('[ZDEmoji_Like]', '[点赞]'),
+      ('[ZDEmoji_Like][ZDEmoji_Smile]', '[点赞][微笑]'),
+      ('你好[ZDEmoji_Like]', '你好[点赞]'),
+      ('[ZDEmoji_Unknown]', '[ZDEmoji_Unknown]'),
+      ('${'字' * 48}[ZDEmoji_Like]', '字' * 48),
     ]) {
       final faces = sdk.messages.faceMessages.length;
       await enter(tester, source);
@@ -1009,9 +1010,34 @@ void main() {
         expect(sdk.messages.faceMessages.length, faces);
         expect(sdk.messages.textMessages.last, source);
       }
+      expect(sdk.messages.pushDescriptions.last, preview);
       sdk.messages.completeSend();
       await tester.pump();
     }
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('富文本推送先按会话摘要转换表情再截取，正文与搜索字段仍保留编码', (tester) async {
+    EmojiManager.configure(assetPackage: 'tuikit_atomic_x', emojis: const [
+      EmojiPickerModelItem(
+          name: '[ZDEmoji_Like]',
+          label: '点赞',
+          path: 'call_assets/handsfree_on.png'),
+    ]);
+    await mount(tester);
+    final prefix = '字' * 42;
+    final body = '$prefix[ZDEmoji_Like]尾巴';
+    sdk.conversations.completeDraft(RichContentDraft(
+      title: '通知',
+      blocks: [RichContentDraftTextBlock(1, body)],
+    ).toPersistedString());
+    await tester.pumpAndSettle();
+    sendButton(tester).onPressed!();
+    await tester.pump();
+    expect(sdk.messages.pushDescriptions.single, '通知 $prefix[点赞]尾');
+    expect(sdk.messages.customData.single, contains(body));
+    expect(sdk.messages.customDescriptions.single, startsWith('**通知**'));
+    sdk.messages.completeSend();
     await tester.pumpWidget(const SizedBox());
   });
 

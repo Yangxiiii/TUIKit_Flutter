@@ -1,4 +1,5 @@
-import '../chat_display_name.dart';
+import '../conversation_list/conversation_preview.dart';
+import '../conversation_list/rich_content_preview.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import 'package:tencent_cloud_chat_sdk/enum/message_status.dart' as sdk_status;
 import 'mention/message_mentions.dart';
@@ -18,12 +19,7 @@ import 'dart:io' show Platform;
 import 'dart:math' as math;
 import 'package:app_core/app_core.dart';
 import 'package:app_ui/app_ui.dart'
-    show
-        AppIcons,
-        AppDialog,
-        AppColorBuildContext,
-        AppToast,
-        AppUserAvatarScope;
+    show AppIcons, AppDialog, AppColorBuildContext, AppToast;
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:atomic_x_core/impl/message/message_input_store_impl.dart';
 import 'package:atomic_x_core/impl/message/message_list_store_impl.dart';
@@ -74,6 +70,47 @@ import '../message_list/message_recall_config.dart';
 
 export 'mention/mention_info.dart';
 export 'message_input_config.dart';
+
+/// 输入框和逐条转发共用会话列表的表情名称。无已注册表情时保留各消息类型原有摘要。
+String? emojiPushDescription({
+  String? text,
+  String? customData,
+  RichContentPreviewLabels? labels,
+}) {
+  final source = text ?? customData;
+  if (source == null || !EmojiManager.tokenPattern.hasMatch(source)) {
+    return null;
+  }
+  // 自定义协议只从可识别的图文块提取可见文字，不能把原始 JSON 或搜索词发到锁屏。
+  final preview = text != null
+      ? EmojiManager.previewText(singleLineConversationPreview(text))
+      : richContentConversationSummary(
+          MessageInfo(
+            messageType: MessageType.custom,
+            messagePayload: CustomMessagePayload(customData: customData!),
+          ),
+          labels: labels,
+        );
+  if (preview == null || preview.trim().isEmpty) return null;
+  // 先转换再截取，末尾放不下完整表情名称时整项省略。搜索字段仍按原文截取。
+  final clipped = _trimPushDescription(preview);
+  final start = clipped.lastIndexOf('[');
+  if (start >= 0 && !clipped.contains(']', start)) {
+    final suffix = preview.trimLeft().substring(start);
+    if (EmojiManager.emojis
+        .any((item) => suffix.startsWith('[${item.label}]'))) {
+      return clipped.substring(0, start).trimRight();
+    }
+  }
+  return clipped;
+}
+
+/// 沿用原有推送和搜索字段的长度限制，调用方分别传入展示文案和原始正文。
+String _trimPushDescription(String text, {int maxLength = 50}) {
+  final normalized = text.trim().replaceAll('\n', ' ').replaceAll('\r', ' ');
+  if (normalized.length <= maxLength) return normalized;
+  return normalized.substring(0, maxLength);
+}
 
 /// Three-state input mode for the message input bar.
 /// - [idle]: Default state on chat entry. Shows hint "发消息或按住说话...", mic icon, keyboard not shown.
@@ -2721,14 +2758,9 @@ class MessageInputState extends State<MessageInput>
     String content;
     switch (message.messageType) {
       case MessageType.text:
-        // Convert emoji codes to localized names
-        //
-        // 将表情代码转换为本地化名称
-        content = EmojiManager.createLocalizedStringFromEmojiCodes(
-          context,
-          (message.messagePayload as TextMessagePayload?)?.text ?? '',
-        );
-        break;
+        final text =
+            (message.messagePayload as TextMessagePayload?)?.text ?? '';
+        return emojiPushDescription(text: text) ?? _trimPushDescription(text);
       case MessageType.image:
         content = atomicLocale.messageTypeImage;
         break;
@@ -2742,13 +2774,20 @@ class MessageInputState extends State<MessageInput>
         content = atomicLocale.messageTypeVoice;
         break;
       case MessageType.face:
-        content = atomicLocale.messageTypeSticker;
-        break;
+        // 纯表情通过 SDK 表情元素发送，其他贴纸仍沿用通用类型文案。
+        final face = (message.messagePayload as FaceMessagePayload?)?.faceData;
+        return emojiPushDescription(text: face) ??
+            atomicLocale.messageTypeSticker;
       case MessageType.merged:
         content = '[${atomicLocale.chatHistory}]';
         break;
       case MessageType.custom:
         final custom = message.messagePayload as CustomMessagePayload?;
+        final preview = emojiPushDescription(
+          customData: custom?.customData,
+          labels: richContentPreviewLabels(context),
+        );
+        if (preview != null) return preview;
         // 富文本推送从已编码正文提取独立摘要，不使用媒体搜索索引。
         final richContent = RichContentMessage.tryParse(custom?.customData);
         content = BigFileMessage.tryParse(custom?.customData) != null
@@ -2773,17 +2812,6 @@ class MessageInputState extends State<MessageInput>
       if (content.mediaBlocks.any((block) => block is RichFileBlock))
         atomicLocale.messageTypeVideo,
     ].join(' ');
-  }
-
-  /// Trim push description to max length
-  ///
-  /// 将推送描述截取到最大长度
-  String _trimPushDescription(String text, {int maxLength = 50}) {
-    final normalized = text.trim().replaceAll('\n', ' ').replaceAll('\r', ' ');
-    if (normalized.length <= maxLength) {
-      return normalized;
-    }
-    return normalized.substring(0, maxLength);
   }
 
   /// Create offline push ext JSON string (same as Swift's createOfflinePushExtJson)

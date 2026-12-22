@@ -5,6 +5,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_actions_scope.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 
+import '../fixtures/emoji_fixture.dart';
+
 const _group = 'group_group-001';
 const _id = '9007199254740993';
 const _summary = '明天下午三点召开项目会议，请准时参加。';
@@ -44,6 +46,31 @@ MessageInfo _message(String data,
     );
 
 void main() {
+  setUp(configureEmojiFixture);
+  tearDown(() =>
+      EmojiManager.configure(assetPackage: 'feature_tim', emojis: const []));
+
+  test('公告摘要在提取可见正文或回退后转换已注册表情，保留未知编码和原始载荷', () {
+    const source =
+        '请查收[ZDEmoji_Like][ZDEmoji_Smile][ZDEmoji_Unknown][TUIEmoji_Smile]🙂';
+    const expected = '请查收[点赞][微笑][ZDEmoji_Unknown][TUIEmoji_Smile]🙂';
+    for (final fields in [
+      {'summary': source},
+      {'content': '[{"type":"image"}]', 'summary': source},
+      {'content': '<p><strong>$source</strong></p>'},
+    ]) {
+      final data = _wireWithContent(fields);
+      final message = _message(data)
+        ..conversationType = ConversationType.group
+        ..to = 'group-001';
+      final card = GroupAnnouncementMessage.fromConversation(message, _group);
+      expect(card?.summary, expected);
+      expect(ChatStickyPreview.fromMessage(message).text, '[群公告]$expected');
+      expect((message.messagePayload as CustomMessagePayload).customData, data);
+    }
+    expect(GroupAnnouncementMessage.formatSummary('[ZDEmoji_Smile]'), '[微笑]');
+  });
+
   test('识别群公告 v1，远端长 ID 保持为字符串，跨群和无效消息不识别', () {
     final card =
         GroupAnnouncementMessage.fromConversation(_message(_wire), _group);
@@ -123,7 +150,9 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: MessageBubble(
-            message: _message(_wireWithContent({'content': _richBody})),
+            message: _message(_wireWithContent({
+              'content': _richBody.replaceFirst('会议通知', '会议通知[ZDEmoji_Like]'),
+            })),
             conversationID: _group,
             isSelf: false,
             maxWidth: 350,
@@ -136,8 +165,9 @@ void main() {
       ),
     );
     expect(find.text('群公告'), findsOneWidget);
-    final preview = find.text('会议通知 [图片]');
+    final preview = find.text('会议通知[点赞] [图片]');
     expect(tester.widget<Text>(preview).maxLines, 2);
+    expect(tester.widget<Text>(preview).overflow, TextOverflow.ellipsis);
     await tester.tap(preview);
     expect(opened?.announcementId, _id);
   });
@@ -152,7 +182,8 @@ void main() {
               type: ConversationType.group,
               title: '项目群',
               avatarURL: '',
-              lastMessage: _message(_wire),
+              lastMessage:
+                  _message(_wireWithContent({'summary': '开会[ZDEmoji_Smile]'})),
             ),
             contentBuilder: (_, subtitle) => subtitle,
             config: const ChatConversationActionConfig(),
@@ -160,22 +191,26 @@ void main() {
         ),
       ),
     );
-    final preview = find.text('发布者：[群公告]$_summary');
+    final preview = find.text('发布者：[群公告]开会[微笑]');
     expect(tester.widget<Text>(preview).maxLines, 1);
   });
 
-  testWidgets('公告菜单保留本地删除，移除复制、撤回和转发', (tester) async {
-    List<String>? actions;
+  testWidgets('含表情的公告菜单保留本地删除，置灰复制和转发且无撤回入口', (tester) async {
+    Map<String, bool>? actions;
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
           body: MessageActionsScope(
             config: null,
             onMessagesChanged: (_) {},
-            showActions: (message, anchor, row, items, react) => actions =
-                items.map((item) => item.id).whereType<String>().toList(),
+            // 固定操作即使置灰也会出现在面板中，按回调是否存在判断可用性。
+            showActions: (message, anchor, row, items, react) => actions = {
+              for (final item in items)
+                if (item.id case final String id) id: item.onTap != null,
+            },
             child: MessageBubble(
-              message: _message(_wire),
+              message:
+                  _message(_wireWithContent({'summary': '开会[ZDEmoji_Like]'})),
               conversationID: _group,
               isSelf: true,
               maxWidth: 350,
@@ -191,10 +226,10 @@ void main() {
         ),
       ),
     );
-    await tester.longPress(find.text(_summary));
-    expect(actions, contains('delete'));
-    expect(actions, isNot(contains('copy')));
+    await tester.longPress(find.text('开会[点赞]'));
+    expect(actions, containsPair('delete', true));
+    expect(actions, containsPair('copy', false));
     expect(actions, isNot(contains('recall')));
-    expect(actions, isNot(contains('forward')));
+    expect(actions, containsPair('forward', false));
   });
 }
