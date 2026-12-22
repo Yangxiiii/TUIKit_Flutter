@@ -961,13 +961,9 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
                   semanticLabel: AppLocalization.of(context).doNotDisturb),
             ],
           ]);
+    // 组织信息和群介绍共用副标题样式，内容为空时不占用第二行。
     final subtitle = widget.subtitle?.trim();
     if (subtitle == null || subtitle.isEmpty) return title;
-    final hasOrganizationMenu = widget.organizationOptions.length >= 2;
-    final subtitleColor =
-        hasOrganizationMenu || Theme.of(context).brightness == Brightness.dark
-            ? colors.textSecondary
-            : colors.textTertiary;
     final description = ExtendedText(formatChatDisplayLabel(subtitle),
         textAlign: TextAlign.center,
         maxLines: 1,
@@ -977,8 +973,9 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
             fontSize: 10,
             height: 14 / 10,
             fontWeight: FontWeight.w400,
-            color: subtitleColor));
-    // 群描述和单条组织只占一行；多条组织才提供展开入口。
+            color: colors.chatHeaderSubtitle));
+    // 仅多条组织提供展开入口。
+    final hasOrganizationMenu = widget.organizationOptions.length >= 2;
     return Column(mainAxisSize: MainAxisSize.min, children: [
       title,
       if (!hasOrganizationMenu)

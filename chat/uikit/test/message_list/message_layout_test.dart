@@ -19,6 +19,7 @@ import 'package:flutter/foundation.dart';
 
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_action_sheet.dart';
+import 'package:tencent_chat_uikit/src/message_list/widgets/message_actions_scope.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/message_edit_composer.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/rich_content_editor_sheet.dart';
 import 'package:app_ui/app_ui.dart';
@@ -643,6 +644,65 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  for (final (type, thumbnail, payload) in [
+    (MessageType.image, ImageMessageWidget, ImageMessagePayload()),
+    (MessageType.video, VideoMessageWidget, VideoMessagePayload()),
+  ]) {
+    testWidgets('引用媒体的回应对齐正文，长按和预览仍指向当前消息（$type）', (tester) async {
+      // 缺少视频封面时会触发 SDK 下载，复用测试管理器隔离原生调用。
+      final original = TencentImSDKPlugin.v2TIMManager;
+      TencentImSDKPlugin.v2TIMManager = _Sdk('/quoted-media');
+      addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+      final message = MessageInfo(
+        msgID: 'media',
+        status: MessageStatus.sendSuccess,
+        conversationType: ConversationType.c2c,
+        messageType: type,
+        messagePayload: payload,
+      );
+      final actions = <String>[];
+      const reaction = ValueKey('reaction');
+      // 提供单条媒体快照，预览只验证入口和目标，不依赖真实会话历史。
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: MessageActionsScope(
+            config: null,
+            onMessagesChanged: (_) {},
+            showActions: (target, anchor, context, items, onReaction) {
+              actions.add(target.msgID);
+            },
+            child: MessageBubble(
+              message: message,
+              conversationID: 'c2c_peer',
+              isSelf: false,
+              maxWidth: 280,
+              config: const ChatMessageListConfig(),
+              messageListStore: _UnusedMenuListStore(),
+              mergedMediaMessages: [message],
+              replyQuote: MessageQuoteInfo(msgID: 'source'),
+              reactionBar: const SizedBox(key: reaction, width: 40, height: 20),
+            ),
+          ),
+        ),
+      ));
+      final body = find.byType(thumbnail);
+      final bar = tester.getRect(find.byKey(reaction));
+      expect(bar.left, tester.getTopLeft(body).dx);
+      expect(bar.top - tester.getBottomLeft(body).dy, 8);
+      await tester.longPress(body);
+      expect(actions, ['media']);
+      await tester.tap(body);
+      await tester.pumpAndSettle();
+      final viewer = find.byType(ImageViewerWidget);
+      expect(
+          tester.widget<ImageViewerWidget>(viewer).imageElements.single.mediaId,
+          message.msgID);
+      Navigator.of(tester.element(viewer)).pop();
+      await tester.pumpAndSettle();
+      expect(viewer, findsNothing);
+    });
+  }
+
   testWidgets('群聊收到图片时先打开缩略图，原图和历史查询随后返回', (tester) async {
     const thumb = 'https://example.com/received-thumb.png';
     const full = 'https://example.com/received-full.png';
@@ -1238,9 +1298,19 @@ void main() {
       type: ConversationType.group,
     );
 
-    Future<void> show({int? count, String? subtitle, bool? muted}) =>
+    Future<void> show({
+      int? count,
+      String? subtitle,
+      bool? muted,
+      AppThemeMode mode = AppThemeMode.light,
+    }) =>
         tester.pumpWidget(
           ProviderScope(
+            key: ValueKey(mode),
+            overrides: [
+              initialAppearanceSelectionProvider.overrideWithValue(
+                  AppAppearanceSelection(themeMode: mode)),
+            ],
             child: MaterialApp(
               home: ChatPage(
                 conversation: conversation,
@@ -1287,9 +1357,15 @@ void main() {
         isTrue);
     expect(tester.widget<Text>(titleText(description)).textAlign,
         TextAlign.center);
+    expect(tester.widget<Text>(titleText(description)).style?.color,
+        const Color(0xFF8E8E99));
     expect(find.descendant(of: header, matching: find.byIcon(AppIcons.expand)),
         findsNothing);
     expect(find.text('发送给 $groupName'), findsOneWidget);
+    await show(subtitle: description, mode: AppThemeMode.dark);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(titleText(description)).style?.color,
+        const Color(0xFF8E8E99));
     expect(tester.takeException(), isNull);
   });
 
@@ -1354,10 +1430,13 @@ void main() {
         widget is Semantics &&
         widget.properties.identifier == 'tim.chat.organizations');
     final panel = find.byKey(const ValueKey('tim.chat.organizations.panel'));
+    final subtitle = find.text(organizations.first);
     await show(organizations.take(1).toList());
     expect(trigger, findsNothing);
+    expect(tester.widget<Text>(subtitle).style?.color, const Color(0xFF8E8E99));
 
     await show(organizations);
+    expect(tester.widget<Text>(subtitle).style?.color, const Color(0xFF8E8E99));
     expect(tester.widget<Semantics>(trigger).properties.expanded, isFalse);
     await tester.tap(trigger);
     await tester.pumpAndSettle();
@@ -1460,7 +1539,7 @@ void main() {
     expect(header.backgroundColor, const Color(0xFF111111));
     expect(header.titleTextStyle?.color, const Color(0xFFD1D1D1));
     expect(tester.widget<Text>(find.text('行政人事部')).style?.color,
-        const Color(0xFF909090));
+        const Color(0xFF8E8E99));
     final line = tester.widget<DecoratedBox>(
         find.byKey(const ValueKey('app.page.appBarDivider')));
     final divider = (line.decoration as BoxDecoration).border as Border;

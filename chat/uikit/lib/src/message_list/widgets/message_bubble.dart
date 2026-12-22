@@ -410,16 +410,22 @@ class _MessageBubbleState extends State<MessageBubble> {
             supportsMessageTextSelection(platform)
         ? _textSelectionMenu
         : null;
-    final isMedia =
-        isFile || type == MessageType.image || type == MessageType.video;
+    final quoteInfo = _quoteInfo;
+    final isMedia = type == MessageType.image || type == MessageType.video;
+    // 引用里的普通图片和视频对齐文字正文，图片表情和转发预览保留原布局。
+    final padQuotedMedia = quoteInfo != null &&
+        !widget.isInMergedDetailView &&
+        isMedia &&
+        (type != MessageType.image ||
+            widget.config.stickerImageExtent?.call(widget.message) == null);
     final reactionBar = widget.reactionBar == null
         ? null
         : Padding(
             // 回应胶囊从正文起点开始，收发两侧使用相同的内边距。
-            padding: EdgeInsets.symmetric(horizontal: isMedia ? 10 : 14),
+            padding: EdgeInsets.symmetric(
+                horizontal: isFile || (isMedia && !padQuotedMedia) ? 10 : 14),
             child: widget.reactionBar!,
           );
-    final quoteInfo = _quoteInfo;
     final bodyReactionBar = quoteInfo == null ? reactionBar : null;
 
     // 文本和通话记录在原背景内追加回应，媒体和卡片由外层气泡承载。
@@ -769,10 +775,9 @@ class _MessageBubbleState extends State<MessageBubble> {
 
     // 引用与正文共享气泡背景，Web 回复使用单行快照，定位仍交给原列表。
     if (quoteInfo != null && quoteWidth != null) {
+      final isGroup = widget.message.conversationType == ConversationType.group;
       final quotePreview = QuoteMessagePreview(
-        groupId: widget.message.conversationType == ConversationType.group
-            ? widget.message.to
-            : null,
+        groupId: isGroup ? widget.message.to : null,
         quoteInfo: quoteInfo,
         compactIdentifier: widget.replyQuote == null ||
                 widget.message.msgID.isEmpty
@@ -791,7 +796,17 @@ class _MessageBubbleState extends State<MessageBubble> {
         mainAxisSize: MainAxisSize.min,
         children: [
           quotePreview,
-          messageWidget,
+          // 在引用外框的宽度限制内留白，避免窄屏缩略图将气泡撑宽。
+          if (padQuotedMedia)
+            Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: 14,
+                vertical: isGroup ? 10 : 8,
+              ),
+              child: messageWidget,
+            )
+          else
+            messageWidget,
           if (reactionBar != null && !cardContainsReactions) reactionBar,
         ],
       );
@@ -815,13 +830,12 @@ class _MessageBubbleState extends State<MessageBubble> {
         !bodyContainsReactions &&
         !cardContainsReactions) {
       // 媒体的缩略图与表情胶囊共享同一个气泡，缩略图边缘保留设计内距。
-      final content =
-          isMedia && type != MessageType.file && type != MessageType.custom
-              ? Padding(
-                  padding: const EdgeInsets.fromLTRB(10, 10, 10, 6),
-                  child: messageWidget,
-                )
-              : messageWidget;
+      final content = isMedia
+          ? Padding(
+              padding: const EdgeInsets.fromLTRB(10, 10, 10, 6),
+              child: messageWidget,
+            )
+          : messageWidget;
       messageWidget = bodyBackground(content);
     }
 

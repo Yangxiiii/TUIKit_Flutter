@@ -453,6 +453,37 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  testWidgets('群聊通话图标保留点击区域并打开媒体选择', (tester) async {
+    var opened = false;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Column(children: [
+          const Spacer(),
+          MessageInput(
+            conversationID: 'group_test',
+            sdkAvailable: false,
+            config: ChatMessageInputConfig(
+              isShowVideoCall: true,
+              callLauncher: (_, mediaType) async {
+                // 公共入口由用户选择通话方式，不预选视频。
+                expect(mediaType, isNull);
+                opened = true;
+              },
+            ),
+          ),
+        ]),
+      ),
+    ));
+    final button = find.bySemanticsIdentifier('tim.message_input_toolbar.call');
+    final icon = find.descendant(
+        of: button, matching: find.byIcon(AppIcons.startVideoConference));
+    expect(tester.getSize(button), const Size.square(44));
+    expect(tester.getSize(icon), const Size.square(24));
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+    expect(opened, isTrue);
+  });
+
   testWidgets('iOS 单聊展开页使用接收昵称，隐藏快捷图标后相册和格式依次前移', (tester) async {
     await tester.binding.setSurfaceSize(const Size(390, 844));
     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -471,7 +502,7 @@ void main() {
     expect(
         find.descendant(
             of: find.bySemanticsIdentifier('tim.message_input_toolbar.call'),
-            matching: find.byIcon(AppIcons.cameraOn)),
+            matching: find.byIcon(AppIcons.startVideoConference)),
         findsOneWidget);
     final normalSend =
         find.bySemanticsIdentifier('tim.message_input_toolbar.send');

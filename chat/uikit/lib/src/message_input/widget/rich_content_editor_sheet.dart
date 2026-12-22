@@ -303,7 +303,8 @@ final class RichContentInputToolbar extends StatelessWidget {
             MergeSemantics(
               child: Semantics(
                 identifier: 'tim.$_keyPrefix.call',
-                child: _iconButton(AppIcons.cameraOn, '视频通话', _onVideo, colors),
+                child: _iconButton(
+                    AppIcons.startVideoConference, '视频通话', _onVideo, colors),
               ),
             ),
           if (_onImage != null)

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/quote_preview_bar.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
+import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/video_message_widget.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/quote_message_preview.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text/src/extended/rendering/paragraph.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text/src/extended/widgets/rich_text.dart';
@@ -97,6 +98,21 @@ void main() {
             CustomMessagePayload(
                 customData: RichContentMessage([block]).toCustomData());
         final file = FileMessagePayload(fileName: '布局测试.pdf', fileSize: 128);
+        // 横向媒体足够宽，能测出引用外框是否在原宽度上限内预留两侧间距。
+        final media = [
+          (
+            'image',
+            ImageMessageWidget,
+            ImageMessagePayload(
+                originalImageWidth: 1600, originalImageHeight: 400)
+          ),
+          (
+            'video',
+            VideoMessageWidget,
+            VideoMessagePayload(
+                videoSnapshotWidth: 1600, videoSnapshotHeight: 400)
+          ),
+        ];
         final richFile = rich(const RichFileBlock(
             'https://files.test/layout.pdf',
             '布局测试.pdf',
@@ -112,6 +128,8 @@ void main() {
                 conversationType:
                     isGroup ? ConversationType.group : ConversationType.c2c,
                 messageType: switch (payload) {
+                  ImageMessagePayload() => MessageType.image,
+                  VideoMessagePayload() => MessageType.video,
                   FileMessagePayload() => MessageType.file,
                   CustomMessagePayload() => MessageType.custom,
                   _ => MessageType.text,
@@ -160,6 +178,11 @@ void main() {
             row('quoted-file', file, compact: quote),
             row('plain-rich-file', richFile),
             row('quoted-rich-file', richFile, compact: quote),
+            for (final (id, _, payload) in media) ...[
+              row(id, payload),
+              row('compact-$id', payload, compact: quote),
+              row('legacy-$id', payload, legacy: true),
+            ],
           ]))),
         ));
         await tester.pumpAndSettle();
@@ -182,6 +205,25 @@ void main() {
         }
         expect(tester.getSize(bubble('short')).width,
             lessThan(tester.getSize(bubble('compact')).width));
+
+        // 按实际缩略图边界测量，引用摘要本身的留白不计入正文内边距。
+        for (final (id, type, _) in media) {
+          Rect thumbnail(String key) => tester.getRect(
+              find.descendant(of: bubble(key), matching: find.byType(type)));
+          expect(thumbnail(id), tester.getRect(bubble(id)));
+          for (final key in ['compact-$id', 'legacy-$id']) {
+            final outer = tester.getRect(bubble(key));
+            final body = thumbnail(key);
+            final preview = tester.getRect(find.descendant(
+                of: bubble(key), matching: find.byType(QuoteMessagePreview)));
+            final vertical = isGroup ? 10.0 : 8.0;
+            expect(outer.width, lessThanOrEqualTo(thumbnail(id).width + .01));
+            expect(body.left - outer.left, closeTo(14, .01));
+            expect(outer.right - body.right, closeTo(14, .01));
+            expect(body.top - preview.bottom, closeTo(vertical, .01));
+            expect(outer.bottom - body.bottom, closeTo(vertical, .01));
+          }
+        }
 
         final summary = find.bySemanticsIdentifier('tim.reply.quote.compact');
         expect(summary, findsOneWidget);
