@@ -530,11 +530,13 @@ internal class NotificationView private constructor(private val context: Context
         }
     }
 
-    /** 熄屏或已锁定且允许全屏时优先保留来电模板。该模板的按钮图形由 Android 绘制。 */
+    /** 允许全屏时，锁屏、熄屏和小米亮屏来电优先使用系统绘制的接听与拒接按钮。 */
     private fun useSystemCallStyle(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
             manager?.canUseFullScreenIntent() == false
         ) return false
+        // 小米系统会折叠自定义来电横幅，解锁时也优先使用原生模板，与推送通道无关。
+        if (Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true)) return true
         val power = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         return power?.isInteractive != true || isScreenLocked()
     }

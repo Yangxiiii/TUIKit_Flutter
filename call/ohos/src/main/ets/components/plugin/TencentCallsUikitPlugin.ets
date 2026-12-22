@@ -251,10 +251,29 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
     const sdkAppId = call.argument('sdkAppId') as number;
     const userId = call.argument('userId') as string;
     const userSig = call.argument('userSig') as string;
+    const xiaomiChannelID = call.argument('xiaomiChannelID') as string | null;
     LoginStore.shared().login(sdkAppId, userId, userSig, context.getApplicationContext())
       .then((): Promise<void> => this.enableMultiDeviceCalls())
+      .then(async (): Promise<void> => {
+        // 老版 Flutter 不传渠道，保留原生默认配置。
+        if (typeof xiaomiChannelID === 'string' && xiaomiChannelID.length > 0) {
+          await this.configureCallPushChannel(xiaomiChannelID);
+        }
+      })
       .then((): void => result.success(null))
       .catch((error: Error): void => result.error('LOGIN_FAILED', error.message, null));
+  }
+
+  /** 原生首次呼叫和追加邀请共用此配置，渠道不可用时不阻断已成功的登录。 */
+  private async configureCallPushChannel(channelId: string): Promise<void> {
+    const params: Record<string, string> = { 'xiaomiChannelID': channelId };
+    const request: Record<string, Object> = { 'api': 'setOfflinePushChannelIDs', 'params': params };
+    const payload: Record<string, string> = { 'jsonStr': JSON.stringify(request) };
+    try {
+      await CallStore.shared().callExperimentalAPI(JSON.stringify(payload));
+    } catch (error) {
+      Logger.warn('小米通话渠道设置失败，沿用 SDK 配置', error);
+    }
   }
 
   /** 鸿蒙 SDK 通过实验接口启用多端信令，收到其他设备接听后由原生结束当前邀请。 */

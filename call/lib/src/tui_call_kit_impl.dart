@@ -18,6 +18,7 @@ import 'package:tencent_chat_uikit/tencent_chat_uikit.dart'
     show CallMessageDeviceState, DirectCallHandoff, queryHasActiveGroupCall;
 import 'manager/call_duration_limit.dart';
 import 'manager/call_message_device_tracker.dart';
+import 'manager/call_push_channel.dart';
 import 'manager/group_call_participation_store.dart';
 import 'manager/call_peer_organization.dart';
 import 'manager/group_member_subtitle_cache.dart';
@@ -1535,6 +1536,10 @@ class TUICallKitImpl implements TUICallKit {
       pictureInPictureFeature = IosPipFeature();
     }
 
+    // 原生登录完成后统一配置，呼叫、重试和追加邀请都使用同一个通话 Store。
+    if (xiaomiCallChannelId.isNotEmpty) {
+      await configureCallPushChannel(CallStore.shared);
+    }
     // 先注册结束监听，再开启跨端信令，确保其他设备接听时本端能收尾。
     final logger = AppServiceLocator.maybeGet<AppLogger>();
     try {

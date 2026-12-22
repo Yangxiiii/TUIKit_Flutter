@@ -8,6 +8,7 @@ import 'package:tencent_chat_uikit/tencent_chat_uikit.dart'
 import 'package:tuikit_atomic_x/atomicx.dart';
 import 'package:tuikit_atomic_x/base_component/utils/tui_event_bus.dart';
 
+import '../../manager/call_push_channel.dart';
 import '../../state/group_call_metadata.dart';
 import '../../tui_call_kit.dart' show GroupMemberSubtitleLoader;
 import '../utils/error_parser.dart';
@@ -146,6 +147,8 @@ final class HarmonyCallBridge implements TUIObserver {
           'sdkAppId': sdkAppId,
           'userId': userId,
           'userSig': userSig,
+          if (xiaomiCallChannelId.isNotEmpty)
+            'xiaomiChannelID': xiaomiCallChannelId,
         });
       } catch (_) {
         // 原生登录失败时回收本次聊天登录；已有新操作排队时由新操作接管。

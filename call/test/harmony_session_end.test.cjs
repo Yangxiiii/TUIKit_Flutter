@@ -15,6 +15,35 @@ function load(file, modules) {
   return exports;
 }
 
+test('鸿蒙通话登录兼容旧参数，设置小米渠道失败仍可拨号', async () => {
+  const requests = [];
+  const store = {
+    async callExperimentalAPI(payload) {
+      const request = JSON.parse(JSON.parse(payload).jsonStr);
+      requests.push(request);
+      if (request.api === 'setOfflinePushChannelIDs') throw new Error('不支持配置渠道');
+    },
+  };
+  const { default: Plugin } = load('components/plugin/TencentCallsUikitPlugin.ets', {
+    atomicxcore: {
+      LoginStore: { shared: () => ({ login: async () => {} }) },
+      CallStore: { shared: () => store },
+    },
+    Logger: { Logger: { warn() {}, info() {} } },
+  });
+  const plugin = new Plugin();
+  const login = args => new Promise((success, error) => plugin.login(
+    { argument: key => args[key] }, { getApplicationContext: () => ({}) }, { success, error },
+  ));
+  await login({});
+  await login({ xiaomiChannelID: '171594' });
+  assert.deepEqual(requests, [
+    { api: 'enableMultiDeviceAbility', params: { enabled: true } },
+    { api: 'enableMultiDeviceAbility', params: { enabled: true } },
+    { api: 'setOfflinePushChannelIDs', params: { xiaomiChannelID: '171594' } },
+  ]);
+});
+
 test('鸿蒙前台全屏等待页按媒体准备设备，横幅和后台来电不启动采集', async () => {
   const operations = [];
   let foreground = false;
