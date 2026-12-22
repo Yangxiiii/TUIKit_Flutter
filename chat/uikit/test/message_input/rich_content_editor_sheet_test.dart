@@ -1258,6 +1258,12 @@ void main() {
     await tester.pumpAndSettle();
     final editor = tester.state<RichContentEditorSheetState>(
         find.byType(RichContentEditorSheet));
+    // 图片和视频封面共用同一文件。插入前先完成读取，避免预览异步读盘占用待清理的文件。
+    await tester.runAsync(() => precacheImage(
+          ResizeImage(FileImage(File(path)),
+              width: 360, height: 480, policy: ResizeImagePolicy.fit),
+          editor.context,
+        ));
     for (final type in AlbumMediaType.values) {
       await editor.insertProcessedMedia(
           AlbumMedia(
@@ -1282,7 +1288,7 @@ void main() {
       expect(provider.allowUpscaling, isFalse);
     }
     final decodedSize = await tester.runAsync(() async {
-      // 清理构建阶段启动的异步缓存任务，让真实解码在当前异步测试区内完成。
+      // 移除预加载结果，使用编辑器实际提供的图片配置重新解码并校验尺寸。
       await image.evict();
       final decoded = Completer<Size>();
       final stream = image.resolve(ImageConfiguration.empty);
