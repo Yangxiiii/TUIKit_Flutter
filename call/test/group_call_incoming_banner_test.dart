@@ -1451,13 +1451,13 @@ void main() {
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       final systemAudio = Completer<bool>();
       final audioRequests = <Object?>[];
-      if (accept && !group) {
-        messenger.setMockMethodCallHandler(callChannel, (call) async {
-          if (call.method != 'waitForVoIPAudio') return null;
-          audioRequests.add(call.arguments);
-          return systemAudio.future;
-        });
-      }
+      // 单聊采集和群语音出音都要等同场系统音频激活，群视频及拒接无需等待。
+      final waitsForAudio = accept && (!group || !video);
+      messenger.setMockMethodCallHandler(callChannel, (call) async {
+        if (call.method != 'waitForVoIPAudio') return null;
+        audioRequests.add(call.arguments);
+        return systemAudio.future;
+      });
       messenger.setMockMethodCallHandler(permissions, (method) async {
         // 群视频即使尚未授权摄像头，也应先按会控策略接通。
         if (group && video && method.arguments['permission'] == 'camera') {
@@ -1473,6 +1473,7 @@ void main() {
         messenger.setMockMethodCallHandler(callChannel, null);
         TencentImSDKPlugin.v2TIMManager = originalIM;
         kit.voIPDataSyncHandler.clear();
+        CallManager.instance.invalidateDevicePreparation();
         kit.pageRouter.closeAllPage();
         active.value = originalCall;
         self.value = originalSelf;
@@ -1516,10 +1517,13 @@ void main() {
       // IM 随后才补齐本人身份，SDK 来电回调没有再次触发。
       self.value = _Participant('self');
       await tester.pump();
-      if (accept && !group) {
-        // 信令先提交，麦克风和摄像头等待原生音频会话就绪。
-        expect(engine.operations, ['accept']);
-        expect(audioRequests, ['background-call']);
+      expect(audioRequests, [if (waitsForAudio) 'background-call']);
+      if (waitsForAudio) {
+        // 激活前已提交接听信令，群语音仍遵守入会时关闭采集的会控策略。
+        expect(engine.operations, [
+          if (group) ...['closeMicrophone', 'closeCamera'],
+          'accept',
+        ]);
         systemAudio.complete(true);
         await tester.pump();
       }

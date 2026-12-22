@@ -167,6 +167,14 @@ void main() {
   });
 
   testWidgets('接通交接结束后的设备关闭不会触发自动开启', (tester) async {
+    // 主叫准备时需要回读系统实际出音，模拟听筒已就绪后再推进摄像头交接计时。
+    const audioChannel = MethodChannel('tencent_calls_uikit');
+    messenger.setMockMethodCallHandler(audioChannel, (call) async {
+      expect(call.method, 'getCallAudioOutputs');
+      return {'current': 'earpiece'};
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(audioChannel, null));
+
     openCall(CallMediaType.audio, 'self', groupId: '');
     await prepare();
     await manager.toggleCamera();
@@ -175,6 +183,7 @@ void main() {
       status: CallParticipantStatus.accept,
     );
     await manager.prepareConnectedCallDevices('ringing');
+    expect(devices.state.cameraStatus.value, DeviceStatus.on);
     await tester.pump(const Duration(seconds: 2));
     devices.state.cameraStatus.value = DeviceStatus.off;
     await manager.prepareConnectedCallDevices('ringing');
