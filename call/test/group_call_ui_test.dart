@@ -514,6 +514,157 @@ void main() {
     semantics.dispose();
   });
 
+  testWidgets('折叠展开只调整宽屏宫格和控件，收起后恢复手机原位', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final taps = <String>[];
+    Finder item(String id) => find.bySemanticsIdentifier('call.group.$id');
+    Rect rect(String id) => tester.getRect(item(id));
+
+    for (final video in [false, true]) {
+      tester.view.physicalSize = const Size(390, 844);
+      await tester.pumpWidget(
+        _app(
+          GroupCallScene(
+            title: '多人通话',
+            status: const SizedBox.shrink(),
+            members: List.generate(
+              4,
+              (i) => GroupCallMember(
+                id: '$i',
+                name: '成员$i',
+                status: GroupCallMemberStatus.joined,
+                cameraOn: video,
+              ),
+            ),
+            inviterId: '0',
+            selfId: '0',
+            incoming: false,
+            video: video,
+            videoBuilder: (_) => const SizedBox.expand(),
+            controls: GroupCallControls(
+              incoming: false,
+              connected: true,
+              ended: false,
+              retryable: false,
+              video: video,
+              microphoneOn: true,
+              cameraOn: video,
+              canFlip: video,
+              onMicrophone: () => taps.add('microphone'),
+              onSpeaker: () => taps.add('speaker'),
+              onCamera: () => taps.add('camera'),
+              onRecord: () => taps.add('record'),
+              onEnd: () => taps.add('end'),
+              onFlip: () => taps.add('flip'),
+              onAccept: null,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      // 记录普通手机的设计尺寸，防止宽屏适配同时改变原来的两行按钮。
+      final phone = rect('member.0');
+      expect(phone, const Rect.fromLTWH(0, 64, 195, 195));
+      expect(rect('microphone').center.dx, 69);
+      expect(rect('camera').center.dx, 321);
+      final end = rect('end');
+
+      // 不重建通话页面，直接改变窗口，覆盖通话中展开和折回。
+      tester.view.physicalSize = const Size(750, 827);
+      await tester.pump();
+      final left = rect('member.0');
+      final right = rect('member.1');
+      expect(left.left, inExclusiveRange(0, 24));
+      expect(750 - right.right, closeTo(left.left, 0.01));
+      expect(right.left, greaterThan(left.right));
+      expect(left.width, greaterThan(left.height));
+      expect(rect('member.3').bottom, lessThan(rect('camera').top));
+      expect(rect('microphone').center.dx, lessThan(180));
+      expect(rect('microphone').center.dx + rect('camera').center.dx, 750);
+      expect(rect('record').center.dx, rect('microphone').center.dx);
+      expect(rect('speaker').center.dx, 375);
+      expect(rect('end').center.dx, 375);
+      if (video) expect(rect('flip').center.dx, rect('camera').center.dx);
+      // 点击头像和视频都能放大，返回宫格时恢复原来分配的卡片位置。
+      await tester.tap(item('member.0'));
+      await tester.pump();
+      expect(item('thumbnail.1'), findsOneWidget);
+      await tester.tap(item('member.0'));
+      await tester.pump();
+      expect(rect('member.0'), left);
+      taps.clear();
+      final actions = [
+        'microphone',
+        'speaker',
+        'camera',
+        'record',
+        if (video) 'flip',
+        'end',
+      ];
+      for (final id in actions) {
+        await tester.tap(item(id));
+        await tester.pump();
+      }
+      expect(taps, actions);
+      tester.view.physicalSize = const Size(390, 844);
+      await tester.pump();
+      expect(rect('member.0'), phone);
+      expect(rect('end'), end);
+      expect(rect('microphone').center.dx, 69);
+      expect(tester.takeException(), isNull);
+    }
+  });
+
+  testWidgets('平板横竖屏覆盖二至九人，手机横屏和分屏保留方形宫格', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    // 同一平板窗口内单独限制组件宽度，验证窄分屏不会套用宽屏布局。
+    for (final (size, width) in const [
+      (Size(1024, 640), 1024.0),
+      (Size(800, 1280), 800.0),
+      (Size(800, 1280), 390.0),
+      (Size(844, 390), 844.0),
+    ]) {
+      tester.view.physicalSize = size;
+      for (final count in [2, 3, 4, 5, 6, 7, 8, 9]) {
+        await tester.pumpWidget(
+          _app(
+            Center(
+              child: SizedBox(
+                width: width,
+                height: size.height > 600 ? size.height - 386 : 200,
+                child: GroupCallMedia(
+                  members: List.generate(count, _member),
+                  videoBuilder: (_) => const SizedBox.shrink(),
+                ),
+              ),
+            ),
+          ),
+        );
+        final media = tester.getRect(find.byType(GroupCallMedia));
+        final cards = List.generate(
+          count,
+          (i) => tester.getRect(
+            find.bySemanticsIdentifier('call.group.member.$i'),
+          ),
+        );
+        if (size.shortestSide >= 600 && width >= 600) {
+          expect(cards.first.left, inExclusiveRange(0, 24));
+          expect(cards.any((card) => card.right > media.right - 24), isTrue);
+          for (final card in cards) {
+            expect(card.bottom, lessThanOrEqualTo(media.bottom + 0.01));
+            expect(card.top, greaterThanOrEqualTo(media.top));
+            expect(card.width, lessThanOrEqualTo(card.height * 2.5));
+          }
+        } else {
+          expect(cards.first.width, closeTo(cards.first.height, 0.01));
+        }
+        expect(tester.takeException(), isNull);
+      }
+    }
+  });
+
   testWidgets('扬声器跟随本机路由，群呼叫与接通可切换，结束后禁用', (tester) async {
     final route = ValueNotifier(false);
     addTearDown(route.dispose);
@@ -704,11 +855,13 @@ void main() {
     semantics.dispose();
   });
 
-  testWidgets('录制入口只在接通后响应，服务器确认开始后显示结束录制',
+  testWidgets('录制入口按可用性处理等待期预约，服务器确认开始后显示结束录制',
       (tester) async {
     var taps = 0;
     Future<void> show({
       bool connected = true,
+      bool canRecord = true,
+      bool scheduled = false,
       bool recording = false,
       bool pending = false,
     }) async {
@@ -727,16 +880,26 @@ void main() {
         onFlip: null,
         onRetry: () {},
         recording: recording,
+        recordingScheduled: scheduled,
         recordingPending: pending,
-        onRecord: () => taps++,
+        onRecord: canRecord ? () => taps++ : null,
       )));
       await tester.pump();
     }
 
     final record = find.bySemanticsIdentifier('call.group.record');
-    await show(connected: false);
+    // 等待时由通话页决定能否预约，已预约后同一位置可取消。
+    await show(connected: false, canRecord: false);
     await tester.tap(record);
     expect(taps, 0);
+    await show(connected: false);
+    await tester.tap(record);
+    expect(taps, 1);
+    await show(connected: false, scheduled: true);
+    expect(find.text('取消录制'), findsOneWidget);
+    await tester.tap(record);
+    expect(taps, 2);
+    taps = 0;
     await show();
     await tester.tap(record);
     expect(taps, 1);

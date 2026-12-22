@@ -507,6 +507,10 @@ void main() {
   });
 
   testWidgets('鸿蒙群通话和多人通话仅在放大的成员画面展示组织岗位', (tester) async {
+    // 明确使用手机窗口，避免测试环境默认的平板尺寸触发宽屏分栏。
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.reset);
     const channel = MethodChannel('tencent_calls_uikit/harmony_presentation');
     final messenger = tester.binding.defaultBinaryMessenger;
     final members = [
@@ -899,6 +903,9 @@ void main() {
   }
 
   testWidgets('鸿蒙多人来电、宫格和小窗复用共享界面，动作仍发送给原生场次', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.reset);
     const channel = MethodChannel('tencent_calls_uikit/harmony_presentation');
     final messenger = tester.binding.defaultBinaryMessenger;
     Map<String, Object?> member(String id, {bool joined = true}) => {
@@ -1020,6 +1027,16 @@ void main() {
       find.bySemanticsIdentifier('call.group.member.self'),
     );
     expect(localSize.height, localSize.width);
+    // 原生场次不变，展开后卡片随窗口变宽，现有视频纹理继续使用。
+    final beforeResize = creating;
+    tester.view.physicalSize = const Size(750, 827);
+    await renderGroupFrame();
+    final expanded = tester.getSize(
+      find.bySemanticsIdentifier('call.group.member.self'),
+    );
+    expect(expanded.width, greaterThan(350));
+    expect(expanded.width, greaterThan(expanded.height));
+    expect(creating, beforeResize);
     await tester.tap(find.bySemanticsIdentifier('call.group.microphone'));
     await renderGroupFrame();
     expect(actions, ['accept', 'microphone']);

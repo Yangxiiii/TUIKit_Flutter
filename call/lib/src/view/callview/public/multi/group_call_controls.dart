@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/common/widget/controls_button.dart';
 import '../controls/call_audio_route_button.dart';
+import 'group_call_layout.dart';
 
 /// 群/多人通话的两排操作区，录制按服务器确认的阶段展示。
 class GroupCallControls extends StatelessWidget {
@@ -256,17 +257,27 @@ class GroupCallControls extends StatelessWidget {
     );
   }
 
-  Widget _row(List<Widget> children) => Center(
-        child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 322),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: children
-                  .map((child) => SizedBox(width: 70, child: child))
-                  .toList(),
-            )),
+  /// 两排共用三列位置，宽屏按可用宽度展开并限制最远按钮的距离，空位仍保留。
+  Widget _row(List<Widget> children) => LayoutBuilder(
+    builder: (context, constraints) {
+      final width = constraints.maxWidth;
+      final rowWidth = useWideGroupCallLayout(context, width)
+          ? (width * 0.75).clamp(0.0, 640.0).toDouble()
+          : 322.0;
+      return Center(
+        child: SizedBox(
+          width: rowWidth,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: children
+                .map((child) => SizedBox(width: 70, child: child))
+                .toList(),
+          ),
+        ),
       );
+    },
+  );
 
   /// 旧版设备和接挂操作使用自带圆底的资源，群通话专有的录制仍使用独立图标。
   Widget _button(

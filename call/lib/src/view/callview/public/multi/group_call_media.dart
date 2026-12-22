@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import 'group_call_layout.dart';
 import 'group_call_member.dart';
 import 'group_call_member_tile.dart';
 
@@ -78,50 +79,59 @@ class _GroupCallMediaState extends State<GroupCallMedia> {
     return focused == null ? _grid(members) : _focused(members, focused);
   }
 
-  /// 宫格同时按宽高限制方形卡片，较矮的窗口也能容纳全部可见成员。
+  /// 手机保留方形宫格；宽屏按实际媒体区域分别分配每列宽度和每行高度。
   Widget _grid(List<GroupCallMember> members) => LayoutBuilder(
-        builder: (context, constraints) {
-          final columns = members.length <= 4 ? 2 : 3;
-          final gap = columns == 3 ? _gap : 0.0;
-          final rows = (members.length / columns).ceil();
-          final horizontalGaps = gap * (columns + 1);
-          final verticalGaps = gap * (rows - 1);
-          final side = math.min(
-            (constraints.maxWidth - horizontalGaps) / columns,
-            (constraints.maxHeight - verticalGaps) / rows,
-          );
-          if (side <= 0) return const SizedBox.shrink();
-          // 一至两张卡片沿用原双列宫格的下移位置，短窗口优先完整显示卡片。
-          final top = members.length <= 2
-              ? math.min(110.0, math.max(0.0, constraints.maxHeight - side))
-              : 0.0;
-          return Align(
-            alignment: Alignment.topCenter,
-            child: Padding(
-              padding: EdgeInsets.only(top: top),
-              child: SizedBox(
-                width: side * columns + horizontalGaps,
-                height: side * rows + verticalGaps,
-                child: GridView.builder(
-                  padding: EdgeInsets.symmetric(horizontal: gap),
-                  physics: const NeverScrollableScrollPhysics(),
-                  itemCount: members.length,
-                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: columns,
-                    mainAxisExtent: side,
-                    mainAxisSpacing: gap,
-                    crossAxisSpacing: gap,
-                  ),
-                  itemBuilder: (context, index) => _tile(
-                    members[index],
-                    canFocus: widget.ended || members.length > 1,
-                  ),
-                ),
+    builder: (context, constraints) {
+      final wide = useWideGroupCallLayout(context, constraints.maxWidth);
+      final columns = wide
+          ? wideGroupCallColumns(members.length, constraints.biggest)
+          : (members.length <= 4 ? 2 : 3);
+      final gap = wide
+          ? (constraints.maxWidth / 96).clamp(6.0, 12.0).toDouble()
+          : (columns == 3 ? _gap : 0.0);
+      final rows = (members.length / columns).ceil();
+      final horizontalGaps = gap * (columns + 1);
+      final verticalGaps = gap * (rows - 1);
+      final cellWidth = (constraints.maxWidth - horizontalGaps) / columns;
+      // 竖屏平板只有一行时限制卡片高度，避免过度裁剪视频和头像。
+      final cellHeight = math.min(
+        wide ? cellWidth * 4 / 3 : cellWidth,
+        (constraints.maxHeight - verticalGaps) / rows,
+      );
+      if (cellHeight <= 0) return const SizedBox.shrink();
+      // 仅手机的一至两张卡片沿用原双列宫格的下移位置。
+      final top = !wide && members.length <= 2
+          ? math.min(110.0, math.max(0.0, constraints.maxHeight - cellHeight))
+          : 0.0;
+      return Align(
+        alignment: wide ? Alignment.center : Alignment.topCenter,
+        child: Padding(
+          padding: EdgeInsets.only(top: top),
+          child: SizedBox(
+            width: wide
+                ? constraints.maxWidth
+                : cellHeight * columns + horizontalGaps,
+            height: cellHeight * rows + verticalGaps,
+            child: GridView.builder(
+              padding: EdgeInsets.symmetric(horizontal: gap),
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: members.length,
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: columns,
+                mainAxisExtent: cellHeight,
+                mainAxisSpacing: gap,
+                crossAxisSpacing: gap,
+              ),
+              itemBuilder: (context, index) => _tile(
+                members[index],
+                canFocus: widget.ended || members.length > 1,
               ),
             ),
-          );
-        },
+          ),
+        ),
       );
+    },
+  );
 
   /// 主图和缩略条使用设计的 340/94 像素高度，额外屏高留在媒体区下方。
   Widget _focused(List<GroupCallMember> members, GroupCallMember focused) =>
