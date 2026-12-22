@@ -2,9 +2,12 @@ package com.tencent.cloud.tuikit.flutter.tuichatkit.filepicker
 import android.app.Activity
 import com.tencent.cloud.tuikit.flutter.tuichatkit.filepicker.impl.SystemFilePicker
 
+/** 在主线程交付本次选择的唯一结果，取消、超限和读取失败分别处理。 */
 interface FilePickerListener {
     fun onPicked(result: List<FilePickerResult>)
     fun onCanceled()
+    fun onLimitExceeded()
+    fun onReadFailed()
 }
 
 data class FilePickerConfig(

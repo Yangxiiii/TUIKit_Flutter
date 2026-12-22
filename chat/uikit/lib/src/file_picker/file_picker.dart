@@ -3,8 +3,8 @@ import 'dart:io';
 
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart' hide AlertDialog;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show PlatformException;
 
-import 'file_open_cache.dart';
 import 'file_picker_platform.dart';
 
 class PickerResult {
@@ -63,35 +63,35 @@ class FilePicker {
     required BuildContext context,
     FilePickerConfig? config,
   }) async {
+    final maxCount = config?.maxCount ?? maxFileCount;
     try {
       // 系统文档选择器按所选资源授予访问权，不能用照片权限阻挡普通文件选择。
-      final maxCount = config?.maxCount ?? maxFileCount;
       final results = await FilePickerPlatform.pickFiles(
         maxCount: maxCount,
         deferSandboxCopy: config?.deferSandboxCopy ?? false,
       );
-      if (results.length > maxCount) {
-        // 仅切换反馈方式，仍整批拒绝，避免重选时用部分结果覆盖原有文件。
+      if (results.length <= maxCount) return results;
+    } catch (e) {
+      // 安卓在复制前拒绝整批文件，其他读取错误仍使用原有失败提示。
+      if (e is! PlatformException || e.code != 'FILE_LIMIT_EXCEEDED') {
         if (context.mounted) {
-          final message = AppLocalization.of(context).maxCountFile(maxCount);
-          if (config?.showLimitToast == true) {
-            AppToast.show(message, context: context);
-          } else {
-            _showErrorDialog(context, message);
-          }
+          AppToast.show(AppLocalization.of(context).appFileChooseFailed,
+              context: context);
         }
         return [];
       }
-      return results;
-    } catch (e) {
-      debugPrint('FilePicker.pickFiles error: $e');
-      // 原生读取失败需要反馈；系统取消仍以正常的空列表返回。
-      if (context.mounted) {
-        AppToast.show(AppLocalization.of(context).appFileChooseFailed,
-            context: context);
-      }
-      return [];
     }
+
+    // 原生超限和旧平台返回过长列表使用同一反馈，均不覆盖已有选择。
+    if (context.mounted) {
+      final message = AppLocalization.of(context).maxCountFile(maxCount);
+      if (config?.showLimitToast == true) {
+        AppToast.show(message, context: context);
+      } else {
+        _showErrorDialog(context, message);
+      }
+    }
+    return [];
   }
 
   /// 将鸿蒙选择器返回的授权文档复制到 SDK 可读的独立沙盒文件。

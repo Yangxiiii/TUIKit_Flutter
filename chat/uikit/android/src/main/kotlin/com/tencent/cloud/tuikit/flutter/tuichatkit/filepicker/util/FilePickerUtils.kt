@@ -7,6 +7,8 @@ import android.webkit.MimeTypeMap
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 object FilePickerUtils {
     
@@ -75,41 +77,31 @@ object FilePickerUtils {
         return mimeType
     }
     
-    fun copyFileToAppDir(context: Context, uri: Uri, directory: String = "files"): File? {
-        val fileName = getFileName(context, uri) ?: return null
-        
-        val targetDir = File(context.filesDir, directory)
-        if (!targetDir.exists() && !targetDir.mkdirs()) {
-            return null
-        }
-        
-        // Generate unique filename with timestamp
-        //
-        // 使用时间戳生成唯一文件名
-        val timestamp = System.currentTimeMillis()
-        val uniqueFileName = "${timestamp}_$fileName"
-        val targetFile = File(targetDir, uniqueFileName)
-        
+    /** 在调用方的 IO 协程中分块复制；读取失败或取消时只删除本次创建的副本。 */
+    suspend fun copyFileToAppDir(context: Context, uri: Uri, fileName: String): File {
+        require(fileName.isNotBlank() && '/' !in fileName)
+        val targetDir = File(context.filesDir, "files")
+        check(targetDir.mkdirs() || targetDir.isDirectory)
+        val targetFile = File.createTempFile("oa_", "_$fileName", targetDir)
+        var complete = false
         try {
-            context.contentResolver.openInputStream(uri)?.use { inputStream ->
+            checkNotNull(context.contentResolver.openInputStream(uri)).use { inputStream ->
                 FileOutputStream(targetFile).use { outputStream ->
-                    val buffer = ByteArray(4 * 1024) // 4KB buffer
-                    var read: Int
-                    while (inputStream.read(buffer).also { read = it } != -1) {
+                    // 限制单次读写为 64 KiB，使大文件复制也能及时响应返回操作。
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = inputStream.read(buffer)
+                        if (read < 0) break
                         outputStream.write(buffer, 0, read)
                     }
-                    outputStream.flush()
                 }
             }
+            complete = true
             return targetFile
-        } catch (e: IOException) {
-            e.printStackTrace()
-            if (targetFile.exists()) {
-                targetFile.delete()
-            }
+        } finally {
+            if (!complete) targetFile.delete()
         }
-        
-        return null
     }
     
     fun formatFileSize(size: Long): String {

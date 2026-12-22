@@ -85,6 +85,17 @@ class FilePickerHandler(
                 pendingResult?.success(emptyList<Map<String, Any>>())
                 pendingResult = null
             }
+
+            override fun onLimitExceeded() {
+                // 由 Flutter 根据当前语言和入口显示数量提示，不返回部分文件。
+                pendingResult?.error("FILE_LIMIT_EXCEEDED", null, null)
+                pendingResult = null
+            }
+
+            override fun onReadFailed() {
+                pendingResult?.error("PICK_FAILED", null, null)
+                pendingResult = null
+            }
         })
     }
 
