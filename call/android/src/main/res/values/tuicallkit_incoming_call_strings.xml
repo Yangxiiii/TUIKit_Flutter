@@ -8,6 +8,8 @@
     <string name="tuicallkit_invited_group_audio">Invited you to join a group audio call…</string>
     <string name="tuicallkit_invited_group_video">Invited you to join a group video call…</string>
     <string name="tuicallkit_locked_voice">Audio call</string>
+    <string name="tuicallkit_ongoing_voice">Audio call in progress</string>
+    <string name="tuicallkit_ongoing_video">Video call in progress</string>
     <string name="tuicallkit_locked_video">Video call</string>
     <string name="tuicallkit_locked_group_voice">Group audio call</string>
     <string name="tuicallkit_locked_group_video">Group video call</string>

@@ -1,5 +1,7 @@
 package com.tencent.cloud.tuikit.flutter.tuicallkit
 import android.app.KeyguardManager
+import android.app.Notification
+import android.app.NotificationManager
 import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
@@ -32,6 +34,8 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
   private lateinit var channel : MethodChannel
   private lateinit var appContext: Context
   private lateinit var callingVibrator: CallingVibrator
+  /** 锁屏和普通通话页共用本引擎的媒体服务通知。 */
+  private lateinit var foregroundNotification: CallForegroundNotification
 
   /** 仅在 Activity 挂接期间接收通知 Intent，已预热的引擎无需持有 Activity。 */
   private var activityBinding: ActivityPluginBinding? = null
@@ -78,6 +82,7 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
     channel = MethodChannel(flutterPluginBinding.binaryMessenger, "tencent_calls_uikit")
     channel.setMethodCallHandler(this)
     appContext = flutterPluginBinding.applicationContext
+    foregroundNotification = CallForegroundNotification(appContext)
     callingVibrator = CallingVibrator(appContext)
     callAudioOutput = CallAudioOutput(appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager)
     callAudioEvents = EventChannel(flutterPluginBinding.binaryMessenger, "tencent_calls_uikit/audio_outputs")
@@ -90,6 +95,7 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
     updateCallScreen(false)
     NotificationView.getInstance(appContext).dismiss(this, null, false)
     observeSystemPhoneDuring(null)
+    foregroundNotification.cancelUpdate()
     dialingTone.stop()
     callAudioEvents.setStreamHandler(null)
     callAudioOutput.close()
@@ -148,6 +154,10 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
       "startVibration" -> startVibration(call, result)
       "stopVibration" -> stopVibration(call, result)
       "startForegroundService" -> startForegroundService(call, result)
+      "updateForegroundNotification" -> {
+        (call.arguments as? Boolean)?.let(foregroundNotification::update)
+        result.success(null)
+      }
       "stopForegroundService" -> stopForegroundService(call, result)
       "observeSystemPhoneDuring" -> {
         observeSystemPhoneDuring(call.arguments as? String)
@@ -265,11 +275,7 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
     val args = call.arguments as? Map<*, *>
     val isVideo = args?.get("isVideo") as? Boolean ?: false
     try {
-      if (isVideo) {
-        VideoForegroundService.start(appContext, "", "", R.drawable.tuicallkit_oa_call_video)
-      } else {
-        AudioForegroundService.start(appContext, "", "", R.drawable.tuicallkit_oa_call_voice)
-      }
+      foregroundNotification.start(isVideo, args?.get("connectedVideo") as? Boolean)
       result.success(null)
     } catch (error: RuntimeException) {
       android.util.Log.w("OALockedCall", "启动通话媒体服务失败：${error.javaClass.simpleName}")
@@ -278,8 +284,7 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
   }
 
   private fun stopForegroundService(call: MethodCall, result: MethodChannel.Result) {
-    VideoForegroundService.stop(appContext)
-    AudioForegroundService.stop(appContext)
+    foregroundNotification.stop()
     result.success(null)
   }
 
@@ -322,4 +327,77 @@ internal fun callCameraFacingCount(context: Context): Int {
   }.filter {
     it == CameraCharacteristics.LENS_FACING_FRONT || it == CameraCharacteristics.LENS_FACING_BACK
   }.toSet().size
+}
+
+/** 复用腾讯媒体服务的通知，让系统通知栏和折叠屏外屏都能读取标准正文。 */
+internal class CallForegroundNotification(private val context: Context) {
+  /** 只调度当前场次的刷新，挂断、换场或引擎解绑时撤销。 */
+  private val handler = Handler(Looper.getMainLooper())
+
+  /** 服务类型由权限决定，通知按接通后的媒体类型展示，不携带联系人信息。 */
+  fun start(cameraService: Boolean, connectedVideo: Boolean?) {
+    val text = content(connectedVideo)
+    val icon = icon(connectedVideo ?: cameraService)
+    if (cameraService) {
+      VideoForegroundService.start(context, "", text, icon)
+    } else {
+      AudioForegroundService.start(context, "", text, icon)
+    }
+  }
+
+  private fun content(video: Boolean?) = context.getString(when (video) {
+    true -> R.string.tuicallkit_ongoing_video
+    false -> R.string.tuicallkit_ongoing_voice
+    null -> R.string.tuicallkit_locked_call_connecting
+  })
+
+  private fun icon(video: Boolean) = if (video) R.drawable.tuicallkit_oa_call_video
+    else R.drawable.tuicallkit_oa_call_voice
+
+  /** SDK 已运行时会忽略重复启动，接通后原位刷新，保留点击行为和服务归属。 */
+  fun update(video: Boolean) {
+    cancelUpdate()
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+    val manager = context.getSystemService(NotificationManager::class.java) ?: return
+    val text = content(video)
+    fun refresh(remaining: Int) {
+      try {
+        // 腾讯 common 的音视频服务共用 1001，只更新它已发布的无标签前台通知。
+        val active = manager.activeNotifications.firstOrNull {
+          it.id == 1001 && it.tag == null &&
+            (it.notification.flags and Notification.FLAG_FOREGROUND_SERVICE) != 0 &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+              it.notification.channelId == "rtc_uikit_foreground_service")
+        }
+        if (active == null) {
+          // Android 12 起可能延迟约十秒展示。最多等待十五秒，不单独创建通知。
+          if (remaining > 0) handler.postDelayed({ refresh(remaining - 1) }, 500L)
+          return
+        }
+        val notification = active.notification
+        if (notification.extras.getCharSequence(Notification.EXTRA_TEXT) == text) return
+        val updated = Notification.Builder.recoverBuilder(context, notification)
+          .setContentText(text)
+          .setSmallIcon(icon(video))
+          .setOnlyAlertOnce(true)
+          .build()
+        manager.notify(active.id, updated)
+      } catch (error: RuntimeException) {
+        android.util.Log.w("OACall", "刷新通话通知失败：${error.javaClass.simpleName}")
+      }
+    }
+    refresh(30)
+  }
+
+  /** 仅取消本实例的刷新，不影响系统电话监听等其他任务。 */
+  fun cancelUpdate() {
+    handler.removeCallbacksAndMessages(null)
+  }
+
+  /** 先取消延迟刷新，避免挂断后影响下次呼叫。 */
+  fun stop() {
+    cancelUpdate()
+    VideoForegroundService.stop(context)
+    AudioForegroundService.stop(context)
+  }
 }

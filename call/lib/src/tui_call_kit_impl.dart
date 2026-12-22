@@ -1522,6 +1522,11 @@ class TUICallKitImpl implements TUICallKit {
     AppLifecycle.instance.currentState.addListener(_onCallLifecycleChanged);
     if (Platform.isAndroid) {
       _androidIncomingCallReady = true;
+      state.activeCall.removeListener(_syncForegroundNotification);
+      _callMessageDeviceTracker.removeListener(_syncForegroundNotification);
+      state.activeCall.addListener(_syncForegroundNotification);
+      _callMessageDeviceTracker.addListener(_syncForegroundNotification);
+      _syncForegroundNotification();
       _restoreCurrentAndroidCallCallbacks();
       _syncAndroidIncomingCall();
     }
@@ -1555,6 +1560,17 @@ class TUICallKitImpl implements TUICallKit {
       // 配置失败只影响跨端联动，保留已完成的通话登录。
       logger?.warning('通话 SDK 多端接听配置失败（${error.runtimeType}）');
     }
+  }
+
+  /// 本机接通事件和通话类型可能先后到达，任一侧更新都重新核对场次。
+  void _syncForegroundNotification() {
+    if (_sessionCallEnd != null) return;
+    final call = CallStore.shared.state.activeCall.value;
+    ForegroundService.syncCall(
+      callId: call.callId,
+      connectedCallId: _callMessageDeviceTracker.value.connectedCallId,
+      mediaType: call.mediaType,
+    );
   }
 
   /// 保存会话退出所需的最后一场，并以当前 SDK 状态更新群聊横幅。
@@ -1726,6 +1742,8 @@ class TUICallKitImpl implements TUICallKit {
     final state = CallStore.shared.state;
     state.activeCall.removeListener(_rememberSessionCall);
     state.selfInfo.removeListener(_rememberSessionCall);
+    state.activeCall.removeListener(_syncForegroundNotification);
+    _callMessageDeviceTracker.removeListener(_syncForegroundNotification);
     // 取消登录失效订阅，后续只能由新会话处理 SDK 登录事件。
     unawaited(_callLoginEvents?.cancel());
     _callLoginEvents = null;

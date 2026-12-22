@@ -57,8 +57,14 @@ abstract class TUICallKitPlatform extends PlatformInterface {
   }
 
   /// 等待 Android 接受前台服务请求后，才使用锁屏窗口的媒体权限。
-  Future<void> startForegroundService(bool isVideo) =>
-      instance.startForegroundService(isVideo);
+  /// isVideo 决定服务权限，connectedVideo 为空表示尚未确认本机接通。
+  Future<void> startForegroundService(bool isVideo, {bool? connectedVideo}) =>
+      instance.startForegroundService(isVideo, connectedVideo: connectedVideo);
+
+  /// 接通或切换媒体时仅刷新当前服务的通知。
+  void updateForegroundNotification(bool connectedVideo) {
+    instance.updateForegroundNotification(connectedVideo);
+  }
 
   void stopForegroundService() {
     instance.stopForegroundService();

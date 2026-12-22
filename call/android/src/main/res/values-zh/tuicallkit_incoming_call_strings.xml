@@ -8,6 +8,8 @@
     <string name="tuicallkit_invited_group_audio">邀请你加入群语音通话…</string>
     <string name="tuicallkit_invited_group_video">邀请你加入群视频通话…</string>
     <string name="tuicallkit_locked_voice">语音通话</string>
+    <string name="tuicallkit_ongoing_voice">语音通话中</string>
+    <string name="tuicallkit_ongoing_video">视频通话中</string>
     <string name="tuicallkit_locked_video">视频通话</string>
     <string name="tuicallkit_locked_group_voice">群语音通话</string>
     <string name="tuicallkit_locked_group_video">群视频通话</string>

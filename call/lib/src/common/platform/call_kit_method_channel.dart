@@ -98,14 +98,27 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
   }
 
   @override
-  Future<void> startForegroundService(bool isVideo) async {
+  Future<void> startForegroundService(
+    bool isVideo, {
+    bool? connectedVideo,
+  }) async {
     if (kIsWeb) return;
 
     if (Platform.isAndroid) {
       await methodChannel.invokeMethod<void>('startForegroundService', {
         "isVideo": isVideo,
+        "connectedVideo": connectedVideo,
       });
     }
+  }
+
+  @override
+  void updateForegroundNotification(bool connectedVideo) {
+    if (kIsWeb || !Platform.isAndroid) return;
+    // 通知不可用时仍保留已接通的媒体服务。
+    methodChannel
+        .invokeMethod<void>('updateForegroundNotification', connectedVideo)
+        .ignore();
   }
 
   @override
