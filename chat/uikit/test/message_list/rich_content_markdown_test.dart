@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:app_ui/app_ui.dart' show AppDarkColorScheme, AppNormalColorScheme;
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/message_input/rich_content_draft.dart';
@@ -318,20 +319,41 @@ void main() {
     }
   });
 
+  final mobilePlatforms = TargetPlatformVariant({
+    TargetPlatform.android,
+    TargetPlatform.iOS,
+    TargetPlatform.ohos,
+  });
+
+  testWidgets('表情后的长句从当前行起排，只把放不下的文字折到下一行', (tester) async {
+    _configureLikeEmoji();
+    const emoji = '[ZDEmoji_Like]';
+    for (final prefix in [emoji, '$emoji$emoji', '好$emoji']) {
+      final paragraph =
+          await _pumpEmojiBubble(tester, '$prefix今天下午三点在会议室讨论方案');
+      final image = tester.getRect(find.byType(Image).last);
+      final first = _characterCenter(paragraph, '今');
+      expect(first.dx, greaterThan(image.right));
+      expect(first.dy, inInclusiveRange(image.top, image.bottom));
+      expect(_characterCenter(paragraph, '案').dy, greaterThan(image.bottom));
+    }
+  }, variant: mobilePlatforms);
+
+  testWidgets('表情后的手动换行和连续空行在宽气泡中原样保留', (tester) async {
+    _configureLikeEmoji();
+    for (final separator in ['\n', '\n\n', '\n\n\n']) {
+      final paragraph = await _pumpEmojiBubble(
+          tester, '[ZDEmoji_Like]$separator今天',
+          width: 400);
+      expect(paragraph.text.toPlainText(includeSemanticsLabels: false),
+          '\uFFFC$separator今天');
+      final image = tester.getRect(find.byType(Image));
+      expect(_characterCenter(paragraph, '今').dy, greaterThan(image.bottom));
+    }
+  }, variant: mobilePlatforms);
+
   testWidgets('群聊和单聊的富文本气泡使用与纯表情一致的尺寸', (tester) async {
-    final previousEmojis = EmojiManager.emojis.toList();
-    final previousAssetPackage = EmojiManager.assetPackage;
-    addTearDown(() => EmojiManager.configure(
-        emojis: previousEmojis,
-        assetPackage: previousAssetPackage.isEmpty
-            ? 'tencent_chat_uikit'
-            : previousAssetPackage));
-    EmojiManager.configure(assetPackage: 'tencent_chat_uikit', emojis: const [
-      EmojiPickerModelItem(
-          name: '[ZDEmoji_Like]',
-          label: '点赞',
-          path: 'chat_assets/icon/loading-blue.png'),
-    ]);
+    _configureLikeEmoji();
     const text = '收到[ZDEmoji_Like][ZDEmoji_Like] @小张 '
         '**加粗[ZDEmoji_Like]**\n\n- 列表[ZDEmoji_Like] [ZDEmoji_Unknown]😀';
     final emoji =
@@ -972,6 +994,59 @@ void main() {
     expect(visibleText, contains('粗体叠加'));
     expect(visibleText, isNot(contains('*')));
   });
+}
+
+/// 只在当前用例注册点赞表情，结束时恢复原目录。
+void _configureLikeEmoji() {
+  final previousEmojis = EmojiManager.emojis.toList();
+  final previousAssetPackage = EmojiManager.assetPackage;
+  addTearDown(() => EmojiManager.configure(
+      emojis: previousEmojis,
+      assetPackage: previousAssetPackage.isEmpty
+          ? 'tencent_chat_uikit'
+          : previousAssetPackage));
+  EmojiManager.configure(assetPackage: 'tencent_chat_uikit', emojis: const [
+    EmojiPickerModelItem(
+        name: '[ZDEmoji_Like]',
+        label: '点赞',
+        path: 'chat_assets/icon/loading-blue.png'),
+  ]);
+}
+
+/// 用真实的气泡宽度约束渲染已发送消息，取正文所在段落测量字形位置。
+Future<RenderParagraph> _pumpEmojiBubble(WidgetTester tester, String text,
+    {double width = 200}) async {
+  final data = RichContentMessage([RichTextBlock(text)]).toCustomData();
+  await tester.pumpWidget(DefaultAssetBundle(
+    bundle: _EmojiAssetBundle(),
+    child: MaterialApp(
+      home: Scaffold(
+        body: CustomMessageWidget(
+          message: MessageInfo(
+            messageType: MessageType.custom,
+            status: MessageStatus.sendSuccess,
+            messagePayload: CustomMessagePayload(customData: data),
+          ),
+          isSelf: true,
+          maxWidth: width,
+        ),
+      ),
+    ),
+  ));
+  await tester.pumpAndSettle();
+  return tester.renderObject<RenderParagraph>(find.byWidgetPredicate((widget) =>
+      widget is RichText && widget.text.toPlainText().contains('今')));
+}
+
+/// 使用占位符计算偏移，避免把表情的无障碍标签长度算入文字位置。
+Offset _characterCenter(RenderParagraph paragraph, String character) {
+  final text = paragraph.text.toPlainText(includeSemanticsLabels: false);
+  final offset = text.indexOf(character);
+  final box = paragraph
+      .getBoxesForSelection(
+          TextSelection(baseOffset: offset, extentOffset: offset + 1))
+      .single;
+  return paragraph.localToGlobal(box.toRect().center);
 }
 
 /// 为表情提供测试图片，避免测试依赖工作区根目录是否打包了 SDK 资源。

@@ -165,7 +165,7 @@ class RichContentMarkdown extends StatelessWidget {
       display =
           display.replaceRange(mention.startIndex, mention.endIndex - 1, token);
     }
-    // 只在正文有换行或段落边缘空格时接管段落，普通单行继续使用原有行内布局。
+    // 只有原文带换行或段落边缘空格时才启用保留空白的解析规则。
     final preserveWhitespace = preserveParagraphWhitespace &&
         _preservesWhitespace(display, hasLeadingTitle);
     final inlineBuilder = _InlineFormatBuilder(
@@ -181,6 +181,10 @@ class RichContentMarkdown extends StatelessWidget {
       linkPreview: linkPreview,
     );
     final hasEmoji = EmojiManager.tokenPattern.hasMatch(display);
+    // 表情和后续文字共用一个段落，避免 Markdown 的 Wrap 把整段文字推到下一行。
+    final inlineParagraph = preserveWhitespace ||
+        linkPreview != null ||
+        (useChatBubbleStyle && hasEmoji);
     // 富文本保留消息原始字号，仅跟随平台无障碍缩放，不叠加宿主的普通文字档位。
     return MediaQuery(
       data: MediaQuery.of(context).copyWith(
@@ -192,6 +196,7 @@ class RichContentMarkdown extends StatelessWidget {
           mentionsByToken.isEmpty ? null : highlightedMentionUserId,
           enableLinkTap,
           preserveWhitespace,
+          inlineParagraph,
           hasLeadingTitle,
           linkPreview?.uri,
         )),
@@ -224,8 +229,7 @@ class RichContentMarkdown extends StatelessWidget {
             if (tag != 'code' || mentionsByToken.isNotEmpty) tag: inlineBuilder,
           if (mentionsByToken.isNotEmpty) 'zd-mention': inlineBuilder,
           if (hasEmoji) _EmojiSyntax.tag: inlineBuilder,
-          // 整段作为同一份 TextSpan 排版，行内格式两侧的换行仍控制同一个文本流。
-          if (preserveWhitespace || linkPreview != null) 'p': inlineBuilder,
+          if (inlineParagraph) 'p': inlineBuilder,
         },
         // 消息文字中的 Markdown 图片不是附件块，不允许借此读取本地资源。
         imageBuilder: (uri, title, alt) => Text(alt ?? '', style: textStyle),
