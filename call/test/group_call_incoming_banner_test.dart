@@ -97,6 +97,7 @@ void main() {
       final manager = CallManager.instance;
       final operations = <String>[];
       Completer<void>? blockedRead;
+      Completer<void>? blockedSelection;
       var output = 'speaker';
       TencentImSDKPlugin.v2TIMManager = _IMMetrics();
       bell.fileSystem = MemoryFileSystem()
@@ -113,6 +114,7 @@ void main() {
             await pending?.future;
             return {'current': output};
           case 'selectCallAudioOutput':
+            await blockedSelection?.future;
             output = call.arguments as String;
             operations.add(output);
           case 'playCallDialingTone':
@@ -195,9 +197,17 @@ void main() {
         // SDK 补齐 ID 时仍沿用首次路由准备，同一场只启动一次拨号音。
         active.value = FakeCallInfo(callId: 'assigned', mediaType: media);
         expect(manager.prepareAndroidOutgoingAudio(), same(ready));
+        // 小米真机在旧的 100 毫秒提交超时后又过了 181 毫秒才切到听筒。
+        if (media == CallMediaType.audio) blockedSelection = Completer<void>();
         starting.complete();
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 100));
+        if (blockedSelection != null) {
+          await tester.pump(const Duration(milliseconds: 281));
+          expect(operations, isEmpty);
+          blockedSelection.complete();
+          blockedSelection = null;
+        }
         await tester.pumpAndSettle();
         expect(operations, [target, 'playCallDialingTone']);
         expect(find.text(label), findsOneWidget);

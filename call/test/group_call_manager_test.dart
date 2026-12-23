@@ -6,6 +6,8 @@ import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:rtc_room_engine/rtc_room_engine.dart' show TUIAudioPlaybackDevice;
+import 'package:rtc_room_engine_impl/rtc_room_engine_impl.dart' show CallEngineNative;
 import 'package:tencent_calls_uikit/src/bridge/bootloader/bootloader.dart';
 import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
 import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
@@ -835,6 +837,107 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     });
 
+    // 只替换底层原生调用，保留设备管理器与安卓共享队列之间的真实等待和清理。
+    void usePlaybackQueue(Future<void> Function(int) submit) {
+      final engine = CallEngineNative.forTesting(
+        const Stream.empty(),
+        submitPlayback: submit,
+      );
+      manager = CallManager.testing(
+        store: store,
+        accountId: () => account,
+        setAudioRoute: (route) {
+          final device = route == AudioRoute.earpiece
+              ? TUIAudioPlaybackDevice.earpiece
+              : TUIAudioPlaybackDevice.speakerphone;
+          unawaited(engine.selectAudioPlaybackDevice(device));
+        },
+      );
+    }
+
+    test('安卓关闭外放超时后向引擎补交听筒，旧请求不阻塞后续切换', () async {
+      final blocked = Completer<void>();
+      final attempts = <int>[];
+      var engineRoute = 'speaker';
+      readOutput = () => engineRoute;
+      usePlaybackQueue((value) async {
+        attempts.add(value);
+        if (attempts.length == 1) return blocked.future;
+        engineRoute = value == 1 ? 'earpiece' : 'speaker';
+      });
+      try {
+        await manager.selectMobileAudioOutput('earpiece', connected: true);
+        expect(engineRoute, 'earpiece');
+        expect(attempts, [1, 1]);
+        expect(systemSelections, isEmpty);
+
+        // 首次回包仍然缺失时，主动开关和下一场的默认路由都应送到腾讯引擎。
+        await manager.selectMobileAudioOutput('speaker', connected: true);
+        manager.invalidateDevicePreparation();
+        await manager.setAudioRoute(AudioRoute.earpiece);
+        expect(attempts, [1, 1, 0, 1]);
+      } finally {
+        blocked.complete();
+      }
+    });
+
+    test('安卓切换期间反向点按，超时后跳过旧听筒目标并放行新外放', () async {
+      final blocked = Completer<void>();
+      final attempts = <int>[];
+      usePlaybackQueue((value) async {
+        attempts.add(value);
+        if (attempts.length == 1) await blocked.future;
+      });
+      var latest = true;
+      try {
+        final switching = manager.selectMobileAudioOutput(
+          'earpiece',
+          connected: true,
+          isRequested: () => latest,
+        );
+        latest = false;
+        await switching;
+        await manager.selectMobileAudioOutput('speaker', connected: true);
+        expect(attempts, [1, 0]);
+        expect(systemSelections, isEmpty);
+      } finally {
+        blocked.complete();
+      }
+    });
+
+    test('安卓连续超时只补交一次，旧回包不能提前结束下一场提交', () async {
+      final old = Completer<void>();
+      final next = Completer<void>();
+      final attempts = <int>[];
+      usePlaybackQueue((value) {
+        attempts.add(value);
+        return value == 1 ? old.future : next.future;
+      });
+      try {
+        await manager.selectMobileAudioOutput('earpiece', connected: true);
+        expect(attempts, [1, 1]);
+        expect(systemSelections, ['earpiece']);
+        expect(CallEngineNative.androidPlaybackSubmitted, isNull);
+
+        // 重拨开启外放后才让旧通话返回，旧任务收尾不能清空新的等待对象。
+        manager.invalidateDevicePreparation();
+        final switching = manager.setAudioRoute(AudioRoute.speakerphone);
+        await Future<void>.delayed(Duration.zero);
+        final pending = CallEngineNative.androidPlaybackSubmitted;
+        expect(pending, isNotNull);
+        old.complete();
+        await Future<void>.delayed(Duration.zero);
+        expect(CallEngineNative.androidPlaybackSubmitted, same(pending));
+        expect(attempts, [1, 1, 0]);
+        next.complete();
+        await switching;
+        expect(CallEngineNative.androidPlaybackSubmitted, isNull);
+      } finally {
+        if (!old.isCompleted) old.complete();
+        if (!next.isCompleted) next.complete();
+      }
+    });
+
     test('安卓后台提交未返回时能走系统切换，换场后仍能提交新目标', () async {
       final pending = Completer<void>();
       var blocked = true;
@@ -963,6 +1066,38 @@ void main() {
         manager.invalidateDevicePreparation();
         sdkSelections.clear();
       }
+    });
+
+    test('安卓主叫系统选择已返回，听筒或外设回执晚到时仍能开始拨号', () async {
+      store.state.selfInfo.value = FakeParticipant('self');
+      for (final output in ['earpiece', 'device_1']) {
+        store.state.activeCall.value = FakeCallInfo(
+          mediaType: CallMediaType.audio,
+          inviteeIds: ['peer', 'other'],
+        );
+        final ready = manager.prepareAndroidOutgoingAudio();
+        // 回读始终停留在扬声器，仅系统事件能确认本次切换。
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+        expect(systemSelections, ['earpiece']);
+        await messenger.handlePlatformMessage(
+          events.name,
+          const StandardMethodCodec().encodeSuccessEnvelope({'current': output}),
+          (_) {},
+        );
+        expect(await ready, isTrue);
+        manager.invalidateDevicePreparation();
+        systemSelections.clear();
+      }
+    });
+
+    test('安卓语音主叫始终未切离扬声器时不放行拨号音', () async {
+      store.state.selfInfo.value = FakeParticipant('self');
+      store.state.activeCall.value = FakeCallInfo(
+        mediaType: CallMediaType.audio,
+        inviteeIds: ['peer'],
+      );
+      expect(await manager.prepareAndroidOutgoingAudio(), isFalse);
+      expect(systemSelections, ['earpiece']);
     });
 
     test('安卓主叫准备期间手动选路或换场，不写回默认路由', () async {

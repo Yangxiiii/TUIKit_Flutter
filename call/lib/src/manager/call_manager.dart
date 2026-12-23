@@ -220,8 +220,8 @@ class CallManager {
   /// 限制单次系统路由查询耗时，也用于拨号音初始路由的回读间隔。
   static const _audioRouteProbeWindow = Duration(milliseconds: 100);
 
-  /// 接通后系统回调实测最迟约 670 毫秒，先留出确认时间再做原生兜底。
-  static const _androidRouteConfirmation = Duration(milliseconds: 750);
+  /// 安卓系统回调实测可延迟约 670 毫秒，主叫拨号和接通后切换共用确认时限。
+  static const _androidRouteConfirmation = CallEngineNative.androidPlaybackTimeout;
 
   /// 安卓主叫的拨号音和等待页共用同一次初始路由，随场次代次失效。
   ({bool speaker, Future<bool> ready})? _androidOutgoingAudio;
@@ -1451,18 +1451,15 @@ class CallManager {
         route != null &&
         defaultTargetPlatform == TargetPlatform.android &&
         connected;
-    if (route != null) {
-      // SDK 仍持有通话音频会话，只改系统输出会被它的旧路由覆盖。
-      await selectBuiltInAudioRoute(route);
-    } else {
-      preserveAudioRouteSelection();
-    }
+    // 手动选择优先于等待中的默认路由，快速反转后不补交已经被替换的目标。
+    preserveAudioRouteSelection();
+    final submitted = route != null && await _submitAudioRoute(route, isCurrent);
     if (!isCurrent()) return;
     if (confirmSdkOutput) {
       // SDK 提交已用尽等待时间时只回读一次，避免再等一轮相同的确认窗口。
-      final confirmed = _androidSubmission != null
-          ? await _readCurrentAudioOutput() == id
-          : await _waitForAndroidAudioOutput(id, isCurrent);
+      final confirmed = submitted
+          ? await _waitForAndroidAudioOutput((output) => output == id, isCurrent)
+          : await _readCurrentAudioOutput() == id;
       if (confirmed) return;
     }
     if (!isCurrent()) return;
@@ -1474,9 +1471,9 @@ class CallManager {
         : selection);
   }
 
-  /// 优先消费系统切换回执。旧安卓的内置路由可能没有回调，超时后再回读一次。
+  /// 事件和回读遵循同一规则。手动切换只认指定设备，主叫初始化还允许正在出音的耳机。
   Future<bool> _waitForAndroidAudioOutput(
-    String id,
+    bool Function(String?) matches,
     bool Function() isCurrent,
   ) async {
     final confirmed = Completer<bool>();
@@ -1484,7 +1481,7 @@ class CallManager {
         confirmed.future.timeout(duration, onTimeout: () => false);
     final subscription = CallAudioOutput.changes.listen(
       (output) {
-        if (output.current == id && !confirmed.isCompleted) {
+        if (matches(output.current) && !confirmed.isCompleted) {
           confirmed.complete(true);
         }
       },
@@ -1494,18 +1491,18 @@ class CallManager {
     );
     try {
       // 首次回读覆盖订阅前已经生效的切换，回执覆盖 SDK 与系统之间的延迟。
-      if (await _readCurrentAudioOutput() == id) return true;
+      if (matches(await _readCurrentAudioOutput())) return true;
       if (!isCurrent()) return false;
       if (await waitForEvent(_audioRouteProbeWindow)) return true;
 
       // 旧安卓没有通信设备切换回调，保留原有的短间隔回读，但回读不符时继续等待。
       if (!isCurrent()) return false;
-      if (await _readCurrentAudioOutput() == id) return true;
+      if (matches(await _readCurrentAudioOutput())) return true;
       if (!isCurrent()) return false;
       if (await waitForEvent(_androidRouteConfirmation - _audioRouteProbeWindow)) {
         return true;
       }
-      return isCurrent() && await _readCurrentAudioOutput() == id;
+      return isCurrent() && matches(await _readCurrentAudioOutput());
     } finally {
       // 取消订阅不影响当前回执，避免等待原生事件通道退出后才提交最终目标。
       unawaited(subscription.cancel());
@@ -1663,15 +1660,22 @@ class CallManager {
       if (!current()) return false;
       if (selected() || matches(output)) return true;
 
+      // 系统选择可能排在 SDK 切换之后。提交超时仍需核对实际设备，不能直接放弃本场拨号音。
       _ownsInitialAndroidAudio = true;
-      await CallAudioOutput.select(target).timeout(_audioRouteProbeWindow);
-      output = await _readCurrentAudioOutput();
+      try {
+        await CallAudioOutput.select(target).timeout(_androidRouteConfirmation);
+      } on TimeoutException {
+        if (kDebugMode) debugPrint('OA 安卓初始路由提交超时，继续核对系统设备');
+      }
       if (!current()) return false;
-      if (selected() || matches(output)) return true;
-      await Future<void>.delayed(_audioRouteProbeWindow);
-      if (!current()) return false;
-      output = await _readCurrentAudioOutput();
-      return current() && (selected() || matches(output));
+      if (selected()) return true;
+
+      // 提交成功时可能仍在外放。收到确认后再校验场次，避免迟到回执启动上一通的铃声。
+      final confirmed = await _waitForAndroidAudioOutput(
+        matches,
+        () => current() && !selected(),
+      );
+      return current() && (selected() || confirmed);
     } on Exception catch (error) {
       // 未确认路由时只跳过拨号音，呼叫信令和接通后的采集继续执行。
       AppServiceLocator.maybeGet<AppLogger>()?.warning(
@@ -1907,28 +1911,54 @@ class CallManager {
 
   /// 将扬声器或听筒目标提交给当前通话的 SDK 设备管理器。
   Future<void> setAudioRoute(AudioRoute route) async {
-    final epoch = _deviceEpoch;
-    final cleanup = _androidAudioCleanup;
-    if (cleanup != null) await cleanup;
-    if (epoch != _deviceEpoch) return;
-    (_setAudioRouteOverride ?? DeviceStore.shared.setAudioRoute)(route);
-    // DeviceStore 立即更新提交状态，安卓后台返回或等待到期后仍需核对系统实际出音。
-    if (defaultTargetPlatform == TargetPlatform.android) {
-      final submitted = _androidSubmission;
-      if (submitted != null) await _waitForAndroidSubmission(submitted);
-    }
+    final manual = _selectedDevices.contains('speaker');
+    await _submitAudioRoute(
+      route,
+      () => manual || !_selectedDevices.contains('speaker'),
+    );
   }
 
-  /// 超时只停止等待，已进入原生的调用仍按顺序完成，未开始的旧目标不得延迟重放。
-  Future<void> _waitForAndroidSubmission(Future<void> submitted) async {
+  /// 返回后台提交是否及时结束。设备实际出音仍由系统回读和事件确认。
+  Future<bool> _submitAudioRoute(
+    AudioRoute route,
+    bool Function() isRequested,
+  ) async {
+    final epoch = _deviceEpoch;
+    bool current() => epoch == _deviceEpoch && isRequested();
+    final cleanup = _androidAudioCleanup;
+    if (cleanup != null) await cleanup;
+    if (!current()) return false;
+    final submit = _setAudioRouteOverride ?? DeviceStore.shared.setAudioRoute;
+    submit(route);
+    if (defaultTargetPlatform != TargetPlatform.android) return true;
+
+    // 只切系统设备时，腾讯引擎会按内部保留的旧目标恢复外放。仅为同场最新请求补交一次。
+    final submitted = _androidSubmission;
+    if (submitted == null) return true;
+    return _waitForAndroidSubmission(submitted, retry: () {
+      if (!current()) return false;
+      if (kDebugMode) debugPrint('OA 安卓路由提交超时，向通话引擎重试 $route');
+      submit(route);
+      return true;
+    });
+  }
+
+  /// 仅队尾超时允许重试。重试及挂断清理均不再传入补交动作。
+  Future<bool> _waitForAndroidSubmission(
+    Future<void> submitted, {
+    bool Function()? retry,
+  }) async {
     try {
       await submitted.timeout(_androidRouteConfirmation);
+      return true;
     } on TimeoutException {
-      // 新场次或后续选择已有自己的提交，不能清除它们的排队目标。
-      if (identical(submitted, CallEngineNative.androidPlaybackSubmitted)) {
-        CallEngineNative.discardQueuedAndroidPlayback();
+      // 新请求可能已替换当前目标，旧等待者不能解除后续请求或重放旧选择。
+      if (CallEngineNative.expireAndroidPlayback(submitted) && retry?.call() == true) {
+        final next = _androidSubmission;
+        return next == null || await _waitForAndroidSubmission(next);
       }
       if (kDebugMode) debugPrint('OA 安卓音频路由提交超时，继续核对系统设备');
+      return false;
     }
   }
 
