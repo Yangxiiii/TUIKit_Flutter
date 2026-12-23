@@ -223,16 +223,25 @@ void main() {
         find.bySemanticsIdentifier('tim.fileMessage.open.${direct.msgID}');
     Finder inCard(Finder card, String text) =>
         find.descendant(of: card, matching: find.text(text));
+    double? fraction(Finder card) => tester
+        .widget<LinearProgressIndicator>(find.descendant(
+            of: card, matching: find.byType(LinearProgressIndicator)))
+        .value;
     await tester.tap(nativeCard);
     await tester.tap(directCard);
     await tester.pump();
     final nativeProgress = progress[native.msgID]!;
     final directProgress = progress[direct.msgID]!;
+    nativeProgress(1, 0);
+    await tester.pump();
+    expect(fraction(nativeCard), isNull);
     nativeProgress(1 * mib, 8 * mib);
     directProgress(20 * mib, 120 * mib);
     nativeProgress(3 * mib, 8 * mib);
     directProgress(24 * mib, 120 * mib);
     await tester.pump(const Duration(seconds: 1));
+    expect(fraction(nativeCard), 3 / 8);
+    expect(fraction(directCard), 24 / 120);
     expect(inCard(nativeCard, '· 16.78 Mb/s'), findsOneWidget);
     expect(inCard(directCard, '· 33.55 Mb/s'), findsOneWidget);
 
@@ -254,6 +263,7 @@ void main() {
     directProgress(120 * mib, 120 * mib);
     completions[native.msgID]!.completeError(StateError('断网'));
     await tester.pump();
+    expect(fraction(directCard), 1);
     expect(find.textContaining('/s'), findsNothing);
     await tester.tap(nativeCard);
     await tester.pump();
@@ -261,6 +271,7 @@ void main() {
     nativeProgress(6 * mib, 8 * mib);
     nativeProgress(7 * mib, 8 * mib);
     await tester.pump(const Duration(seconds: 1));
+    expect(fraction(nativeCard), isNull);
     expect(find.textContaining('/s'), findsNothing);
     progress[native.msgID]!(mib, 8 * mib);
     await tester.pumpWidget(const SizedBox());
@@ -269,6 +280,65 @@ void main() {
     completions[direct.msgID]!.complete(null);
     await tester.pump();
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('重进会话只接回原文件进度，重复点击不下载，完成后清除速率', (tester) async {
+    final progress =
+        ValueNotifier<ChatFileDownloadProgress?>((received: 0, total: 0));
+    addTearDown(progress.dispose);
+    double? fraction() => tester
+        .widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator))
+        .value;
+    var downloads = 0;
+    final config = ChatMessageListConfig(
+      activeFileDownload: (id) => id == 'active' ? progress : null,
+      fileCardDownloader: (_, __, ___) async {
+        downloads++;
+        return null;
+      },
+    );
+    Widget card(String id) => MaterialApp(
+          home: Scaffold(
+            body: FileMessageWidget(
+              message: MessageInfo(
+                msgID: id,
+                messageType: MessageType.file,
+                messagePayload: FileMessagePayload(fileName: '测试.bin'),
+              ),
+              isSelf: false,
+              maxWidth: 284,
+              config: config,
+            ),
+          ),
+        );
+    await tester.pumpWidget(card('active'));
+    expect(fraction(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    // 页面关闭期间到达的进度必须在重进首帧显示，不等下个分片。
+    progress.value = (received: 1000000, total: 4000000);
+    await tester.pumpWidget(card('active'));
+    expect(fraction(), 0.25);
+    await tester.tap(find.bySemanticsIdentifier('tim.fileMessage.open.active'));
+    expect(downloads, 0);
+    progress.value = (received: 2000000, total: 4000000);
+    await tester.pump();
+    expect(fraction(), 0.5);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.textContaining('8.00 Mb/s'), findsOneWidget);
+
+    // 列表复用卡片时不能把上一条的状态带给其他消息。
+    await tester.pumpWidget(card('other'));
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+    await tester.pumpWidget(card('active'));
+    expect(fraction(), 0.5);
+    progress.value = (received: 4000000, total: 4000000);
+    await tester.pump();
+    expect(fraction(), 1);
+    progress.value = null;
+    await tester.pump();
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+    expect(find.textContaining('Mb/s'), findsNothing);
+    expect(downloads, 0);
   });
 
   testWidgets('已有本地文件时不请求下载或展示速率', (tester) async {

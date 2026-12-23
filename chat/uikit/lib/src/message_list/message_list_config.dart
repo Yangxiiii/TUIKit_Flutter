@@ -12,6 +12,9 @@ import 'utils/conversation_notice.dart';
 import '../image_viewer/image_element.dart';
 export 'message_forward_config.dart';
 
+/// 下载的累计接收字节数和总字节数，总数为零表示尚未收到有效进度。
+typedef ChatFileDownloadProgress = ({int received, int total});
+
 /// 宿主为当前预览的图片或视频提供操作栏，富文本使用原消息中的正文块序号。
 typedef ChatImagePreviewToolbarBuilder = Widget? Function(
   BuildContext context,
@@ -187,6 +190,10 @@ abstract class MessageListConfigProtocol {
 
   /// 独立文件卡片的下载进度入口；缺省时沿用原下载方式。
   ChatFileCardDownloader? get fileCardDownloader;
+
+  /// 重建卡片时读取原任务的最新进度，监听值变为空表示下载已结束。
+  ValueListenable<ChatFileDownloadProgress?>? Function(String messageId)?
+      get activeFileDownload;
 
   /// 视频预览打开时按当前账号检查已下载文件。
   ChatCachedVideoLookup? get findCachedVideo;
@@ -426,6 +433,11 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   @override
   final ChatFileCardDownloader? fileCardDownloader;
 
+  /// 未提供时仅展示当前卡片发起的下载。
+  @override
+  final ValueListenable<ChatFileDownloadProgress?>? Function(String messageId)?
+      activeFileDownload;
+
   /// 仅用于预览进入时查询本地视频，未提供时保留手动下载。
   @override
   final ChatCachedVideoLookup? findCachedVideo;
@@ -629,6 +641,7 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
     this.fileIconBuilder,
     this.fileDownloader,
     this.fileCardDownloader,
+    this.activeFileDownload,
     this.findCachedVideo,
     this.loadLinkPreview,
     this.onOpenTextLink,

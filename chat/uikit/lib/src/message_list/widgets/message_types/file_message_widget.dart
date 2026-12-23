@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -81,7 +82,13 @@ class _FileMessageWidgetState extends State<FileMessageWidget> {
   /// 一次打开占用卡片直到结束，旧回调不能更新随后发起的尝试。
   Object? _openAttempt;
 
-  bool get _opening => _openAttempt != null;
+  /// 仅在重建卡片时接回已有任务，取消订阅不取消下载。
+  ValueListenable<ChatFileDownloadProgress?>? _activeDownload;
+
+  /// 当前下载已接收的比例，尚无有效总字节数时保留不定进度。
+  double? _downloadProgress;
+
+  bool get _opening => _openAttempt != null || _activeDownload != null;
 
   /// 仅明确资源失效时锁定，网络异常不改变此值。
   bool _expired = false;
@@ -145,6 +152,7 @@ class _FileMessageWidgetState extends State<FileMessageWidget> {
   void initState() {
     super.initState();
     _sampleTransfer(_uploadBytes);
+    _observeDownload();
   }
 
   @override
@@ -155,14 +163,56 @@ class _FileMessageWidgetState extends State<FileMessageWidget> {
       _expired = false;
       _localPath = null;
       _resetTransferRate();
+      _observeDownload();
     }
     if (!_opening) _sampleTransfer(_uploadBytes);
   }
 
   @override
   void dispose() {
+    _activeDownload?.removeListener(_readDownload);
     _resetTransferRate();
     super.dispose();
+  }
+
+  /// 离页或滚出列表后，按原消息接回进度。完成时不代替原点击打开文件。
+  void _observeDownload() {
+    _activeDownload?.removeListener(_readDownload);
+    _activeDownload = null;
+    _downloadProgress = null;
+    if (widget.attachment != null || widget.message.msgID.isEmpty) return;
+    _activeDownload =
+        widget.config.activeFileDownload?.call(widget.message.msgID);
+    _activeDownload?.addListener(_readDownload);
+    if (_activeDownload != null) _readDownload();
+  }
+
+  /// 首帧直接使用离页期间的最新进度，任务结束时清除进度和速率。
+  void _readDownload() {
+    final sample = _activeDownload?.value;
+    if (sample == null) {
+      _activeDownload?.removeListener(_readDownload);
+      setState(() {
+        _activeDownload = null;
+        _downloadProgress = null;
+        _resetTransferRate();
+      });
+      return;
+    }
+    _updateDownload(sample.received, sample.total);
+  }
+
+  /// 首次下载和重进使用同一字节比例。收齐后保持满格，等待落盘结果。
+  void _updateDownload(int received, int total) {
+    if (received < 0 || total <= 0 || _downloadProgress == 1) return;
+    final fraction = (received / total).clamp(0.0, 1.0);
+    if (_downloadProgress != fraction) {
+      setState(() => _downloadProgress = fraction);
+    }
+    if (received >= total || received < (_lastTransferredBytes ?? 0)) {
+      _clearDownloadRate();
+    }
+    if (received < total) _sampleTransfer(received);
   }
 
   /// 用同一秒级窗口采样上传或下载，分片重开不能沿用旧的累计字节。
@@ -238,17 +288,8 @@ class _FileMessageWidgetState extends State<FileMessageWidget> {
                 ? widget.config.fileCardDownloader
                 : null;
         if (downloadCard != null) {
-          var receivedAll = false;
           path = await downloadCard(message, file, (received, total) {
-            if (!isCurrent() || receivedAll || received < 0 || total <= 0) {
-              return;
-            }
-            // 最后一批字节之后只等待落盘，打开阶段不继续显示下载速率。
-            receivedAll = received >= total;
-            if (receivedAll || received < (_lastTransferredBytes ?? 0)) {
-              _clearDownloadRate();
-            }
-            if (!receivedAll) _sampleTransfer(received);
+            if (isCurrent()) _updateDownload(received, total);
           });
         } else if (file != null) {
           final download = widget.config.fileDownloader;
@@ -295,6 +336,7 @@ class _FileMessageWidgetState extends State<FileMessageWidget> {
       if (isCurrent()) {
         setState(() {
           _openAttempt = null;
+          _downloadProgress = null;
           _resetTransferRate();
         });
       }
@@ -357,10 +399,14 @@ class _FileMessageWidgetState extends State<FileMessageWidget> {
               : preparing
                   ? colors.textSecondary
                   : colors.danger,
-          // 上传及下载进度共用卡片底边，打开文件期间用不定进度提示。
+          // 共用卡片底边，下载按实际接收比例填充，上传仍沿用原进度。
           progressIndicator: sending || _opening
               ? LinearProgressIndicator(
-                  value: _opening || preparing ? null : progress?.clamp(0, 1),
+                  value: _opening
+                      ? _downloadProgress
+                      : preparing
+                          ? null
+                          : progress?.clamp(0, 1),
                   minHeight: 2,
                   color: colors.primary,
                   backgroundColor: Colors.transparent,
