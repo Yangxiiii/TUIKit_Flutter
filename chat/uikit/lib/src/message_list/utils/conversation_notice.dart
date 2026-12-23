@@ -290,11 +290,13 @@ final class ConversationNotice {
     final payload = message.messagePayload;
     if (payload is! TipsMessagePayload) return false;
     final tips = payload.groupTips;
-    return tips != null &&
-        tips.isNotEmpty &&
-        tips.every(
-          inChatWindow ? isHiddenInChatWindowTip : isHiddenInConversationTip,
-        );
+    // 解禁等群自定义字段变更可能被转换为空提示，在聊天时间分组前移除整行。
+    if (tips == null || tips.isEmpty) {
+      return inChatWindow && message.conversationType == ConversationType.group;
+    }
+    return tips.every(
+      inChatWindow ? isHiddenInChatWindowTip : isHiddenInConversationTip,
+    );
   }
 
   /// 过滤聊天窗口隐藏的提示，把同一群事件已收到的分片合成一行。

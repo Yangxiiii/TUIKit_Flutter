@@ -889,6 +889,21 @@ void main() {
     expect(MessageUtil.getMessageAbstract(avatarOnly, context), '张三 修改了群头像');
   });
 
+  test('群聊过滤空白原生提示，保留撤回消息和会话摘要原有规则', () {
+    for (final tips in [null, <GroupTipsInfo>[]]) {
+      final message = MessageInfo(
+        msgID: 'empty-tips',
+        conversationType: ConversationType.group,
+        messageType: MessageType.tips,
+        messagePayload: TipsMessagePayload(groupTips: tips),
+      );
+      expect(ConversationNotice.visibleMessages([message]), isEmpty);
+      expect(ConversationNotice.hidesMessage(message), isFalse);
+      message.status = MessageStatus.revoked;
+      expect(ConversationNotice.visibleMessages([message]), [message]);
+    }
+  });
+
   testWidgets('群聊和摘要过滤两种来源的群描述提示，混合事件保留改名', (tester) async {
     final operator = GroupMember(userID: 'u001', nickname: '张三');
     final avatar =
