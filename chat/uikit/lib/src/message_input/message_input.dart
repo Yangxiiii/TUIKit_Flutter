@@ -1434,7 +1434,7 @@ class MessageInputState extends State<MessageInput>
     });
   }
 
-  /// 点选时固定账号和目标。跨端表情只收起面板，旧图片入口继续保留分类。
+  /// 点选时固定账号和目标会话，保留面板和当前分类以便连续发送。
   Future<void> _sendImageSticker(ChatImageSticker sticker) async {
     final pack = widget.config.imageStickerPack;
     final account = widget.offlineAccountId ??
@@ -1454,10 +1454,8 @@ class MessageInputState extends State<MessageInput>
           final submittedOffline = _offlineSubmission;
           final prepare = pack.prepareSticker;
           if (prepare != null) {
-            // 先从可见目录取得不可变快照，再释放面板。发送不等待原图下载。
+            // 每次点选都从当前目录取得不可变快照，发送不等待原图下载。
             final payload = prepare(sticker.id).toPayload();
-            collapseAllPanels();
-            _keyboardPanel?.clear();
             await _sendMessage(
               MessageInfo(
                   messageType: MessageType.custom, messagePayload: payload),

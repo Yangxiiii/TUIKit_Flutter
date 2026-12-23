@@ -78,7 +78,7 @@ final class ChatImageStickerPack {
         cover = defaultCover,
         stickers = const [];
 
-  /// 启用跨端协议时在收起面板前同步冻结素材，校验失败不能降级为另一条图片消息。
+  /// 启用跨端协议后，点选时同步冻结素材，校验失败不能降级为另一条图片消息。
   final OaStickerMessage Function(String id)? prepareSticker;
 
   /// 面板展示时挂载，关闭时随选择器释放。

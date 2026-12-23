@@ -1666,7 +1666,7 @@ void main() {
   });
 
   for (final conversation in ['c2c_test', 'group_test']) {
-    testWidgets('$conversation 跨端表情只发送一次自定义消息并关闭面板，保留草稿和引用', (tester) async {
+    testWidgets('$conversation 跨端表情连续发送保持面板展开，保留草稿和引用', (tester) async {
       final store = LoginStore.shared;
       final previous = store.loginState.loginUserInfo;
       await store.setSelfInfo(userInfo: UserProfile(userID: 'sender'));
@@ -1675,6 +1675,14 @@ void main() {
       });
       const image = AssetImage('call_assets/handsfree_on.png',
           package: 'tuikit_atomic_x');
+      // 面板需要非空的默认表情目录，独立运行时不能依赖其他用例的注册顺序。
+      EmojiManager.configure(assetPackage: 'tuikit_atomic_x', emojis: const [
+        EmojiPickerModelItem(
+            name: '[ZDEmoji_Like]',
+            label: '点赞',
+            path: 'call_assets/handsfree_on.png'),
+      ]);
+      var now = DateTime(2026);
       final snapshot = OaStickerMessage.validate(
         id: '90071992547409933',
         assetId: '90071992547409934',
@@ -1682,9 +1690,17 @@ void main() {
         url: 'https://cdn.test/old.webp',
         sha256: 'a' * 64,
       )!;
+      final like = OaStickerMessage.validate(
+        id: '35',
+        assetId: '36',
+        name: '点赞',
+        url: 'https://cdn.test/like.webp',
+        sha256: 'b' * 64,
+      )!;
       await mount(
         tester,
         conversationID: conversation,
+        actionGuard: ActionGuard(now: () => now),
         imageStickerPack: ChatImageStickerPack.catalog(
           defaultCover: image,
           builder: (_, render) => render(const [
@@ -1694,13 +1710,11 @@ void main() {
                 cover: image,
                 stickers: [
                   ChatImageSticker(id: 'heart', label: '比心', image: image),
+                  ChatImageSticker(id: 'like', label: '点赞', image: image),
                 ]),
           ]),
           prepareImage: (_) async => fail('跨端协议不能上传原图'),
-          prepareSticker: (id) {
-            expect(id, 'heart');
-            return snapshot;
-          },
+          prepareSticker: (id) => id == 'heart' ? snapshot : like,
         ),
       );
       sdk.conversations.completeDraft('');
@@ -1720,9 +1734,15 @@ void main() {
       await tester.tap(find.bySemanticsIdentifier('tim.emoji.category.23'));
       await tester.pumpAndSettle();
       final sticker = find.bySemanticsIdentifier('tim.emoji.sticker.heart');
+      final field = tester.widget<ExtendedTextField>(
+          find.byKey(const Key('message_input_text_field')));
+      final selection = field.controller!.selection;
+      // 首条消息尚未回包时，原分类仍可点击，同图防重不应阻止另一张表情。
       await tester.tap(sticker);
       await tester.pump();
-      expect(sticker, findsNothing);
+      expect(sticker.hitTestable(), findsOneWidget);
+      await tester.tap(sticker);
+      await tester.pump();
       expect(sdk.messages.mediaPaths, isEmpty);
       expect(sdk.messages.customData, [snapshot.toPayload().customData]);
       expect(sdk.messages.customDescriptions, ['[表情]']);
@@ -1732,13 +1752,36 @@ void main() {
           conversation.startsWith('c2c_') ? 'test' : '');
       expect(sdk.messages.groupIDs.single,
           conversation.startsWith('group_') ? 'test' : '');
+      await tester.tap(find.bySemanticsIdentifier('tim.emoji.sticker.like'));
+      await tester.pump();
+      expect(sdk.messages.customData,
+          [snapshot.toPayload().customData, like.toPayload().customData]);
+      sdk.messages.completeSend();
       sdk.messages.completeSend();
       await tester.pumpAndSettle();
+      expect(sticker.hitTestable(), findsOneWidget);
       expect(find.textContaining('保留引用'), findsOneWidget);
-      final field = tester.widget<ExtendedTextField>(
-          find.byKey(const Key('message_input_text_field')));
       expect(field.controller!.text, '保留草稿');
-    });
+      expect(field.controller!.selection, selection);
+
+      // 防重窗口到期后可再次发送，迟到的回包不能重新打开用户已收起的面板。
+      now = now.add(const Duration(milliseconds: 500));
+      await tester.tap(sticker);
+      await tester.pump();
+      expect(sdk.messages.customData, hasLength(3));
+      expect(sdk.messages.customData.last, snapshot.toPayload().customData);
+      tester
+          .state<MessageInputState>(find.byType(MessageInput))
+          .collapseAllPanels();
+      await tester.pump();
+      sdk.messages.completeSend();
+      await tester.pumpAndSettle();
+      expect(find.byType(EmojiPicker), findsNothing);
+    }, variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+      TargetPlatform.ohos,
+    }));
   }
 
   testWidgets('跨端表情重发使用原始消息身份，不创建第二条消息', (tester) async {
