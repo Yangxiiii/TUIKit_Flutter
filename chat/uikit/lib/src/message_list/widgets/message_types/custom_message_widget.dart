@@ -216,6 +216,7 @@ class CustomMessageWidget extends StatelessWidget {
         message: message,
         customContent: text,
         showBackground: !notice.isGroupBan,
+        previewOnly: config.previewOnly,
         operator:
             groupInfo == null ? null : (id: groupInfo.id, name: groupInfo.name),
         onOperatorTap: config.onGroupInfoOperatorTap,
@@ -346,11 +347,10 @@ class CustomMessageWidget extends StatelessWidget {
     final selectionOnly =
         messageListStore == null && onTextSelectionMenu != null;
     final hasText = content.blocks.any((block) => block is RichTextBlock);
-    // 只让普通会话里已确认的富文本使用宿主提供的预览载入器。
+    // 已发送的正文在封禁时继续显示网页摘要，点击由具体内容块隔离。
     final loadLinkPreview = detail == null &&
             !selectionOnly &&
             !localPreview &&
-            !config.previewOnly &&
             message.status == MessageStatus.sendSuccess
         ? config.loadLinkPreview
         : null;
@@ -392,7 +392,7 @@ class CustomMessageWidget extends StatelessWidget {
           isSelf: isSelf,
           receipt: receipt,
           localPreview: localPreview,
-          onTextSelectionMenu: onTextSelectionMenu,
+          onTextSelectionMenu: config.previewOnly ? null : onTextSelectionMenu,
           selectionOnly: selectionOnly,
           loadLinkPreview: loadLinkPreview,
           mediaRadius: detail == null ? 8 : 0,

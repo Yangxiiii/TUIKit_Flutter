@@ -215,8 +215,14 @@ final class RichContentBody extends StatelessWidget {
                       localPreview: localPreview,
                     ),
                   )),
-            RichFileBlock file => media(index, file,
-                _buildFile(file, foreground, colors, fileOccurrences)),
+            // 图片和视频仍能预览，普通附件在封禁时不能打开或下载。
+            RichFileBlock file => media(
+                index,
+                file,
+                IgnorePointer(
+                    ignoring: config.previewOnly,
+                    child:
+                        _buildFile(file, foreground, colors, fileOccurrences))),
           },
         ],
         if (receipt != null && receiptIndex < 0) nonText(receipt),
@@ -324,8 +330,10 @@ final class RichContentBody extends StatelessWidget {
           ? null
           : (userId) => mentionReceiptBuilder(source, userId),
     );
-    final body =
-        selectText ? RichMessageSelectionBlock(child: markdown) : markdown;
+    // 网页摘要卡片有独立点击入口，与链接、提及同样只保留展示。
+    final body = selectText
+        ? RichMessageSelectionBlock(child: markdown)
+        : IgnorePointer(ignoring: config.previewOnly, child: markdown);
     if (receipt == null) return body;
     return Row(
       mainAxisSize: MainAxisSize.min,

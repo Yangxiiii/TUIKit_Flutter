@@ -29,6 +29,9 @@ class SystemMessageWidget extends StatelessWidget {
   /// 宿主提供的群资料变更操作人名片入口。
   final void Function(BuildContext, String)? onOperatorTap;
 
+  /// 只读聊天保留群名变更的姓名样式，其他未接入名片的窗口沿用原排版。
+  final bool previewOnly;
+
   /// 纯文字通知可关闭默认底色，仍使用同样的正文排版与留白。
   final bool showBackground;
 
@@ -38,6 +41,7 @@ class SystemMessageWidget extends StatelessWidget {
     this.customContent,
     this.operator,
     this.onOperatorTap,
+    this.previewOnly = false,
     this.showBackground = true,
   }) : assert(message != null || customContent != null,
             'Either message or customContent must be provided');
@@ -68,9 +72,9 @@ class SystemMessageWidget extends StatelessWidget {
     final actor = operator ?? _groupInfoOperator(context, tips.firstOrNull);
     final onTap = onOperatorTap;
 
-    // 此处只拼接资料变更姓名，群撤回的名片入口由原消息气泡提供。
+    // 群改名的排版取决于可确认的操作人，封禁只去掉名片动作，保留姓名颜色和留白。
     if (actor != null &&
-        onTap != null &&
+        (onTap != null || previewOnly) &&
         (message?.status != MessageStatus.revoked) &&
         systemContent.startsWith(actor.name)) {
       return Padding(
@@ -83,9 +87,10 @@ class SystemMessageWidget extends StatelessWidget {
                 baseline: TextBaseline.alphabetic,
                 child: Semantics(
                   identifier: 'tim.groupInfo.notice.operator.${message?.msgID}',
-                  button: true,
+                  button: onTap != null,
                   child: InkWell(
-                    onTap: () => onTap(context, actor.id),
+                    onTap:
+                        onTap == null ? null : () => onTap(context, actor.id),
                     child: Text(
                       actor.name,
                       style: style.copyWith(
