@@ -393,6 +393,99 @@ void main() {
     }
   });
 
+  for (final (media, prefix) in [('audio', '[语音通话]'), ('video', '[视频通话]')]) {
+    testWidgets('临时多人$prefix手机接通后，单聊跨端记录与发起摘要一致', (tester) async {
+      final device = ValueNotifier(const CallMessageDeviceState());
+      addTearDown(device.dispose);
+      final key = GlobalKey();
+      final config = ChatMessageListConfig(callMessageDeviceState: device);
+      Future<void> show(MessageInfo message) => tester.pumpWidget(MaterialApp(
+            theme: AppThemeFactory.create(
+                const AppNormalColorScheme(), Brightness.light),
+            home: Scaffold(
+              body: CallMessageWidget(
+                key: key,
+                message: message,
+                viewerId: 'peer',
+                isSelf: false,
+                maxWidth: 390,
+                config: config,
+              ),
+            ),
+          ));
+      String preview(MessageInfo message) => CallingMessageDataProvider(
+            message,
+            key.currentContext!,
+            viewerId: 'peer',
+          ).conversationPreview(null, device.value);
+
+      final start = _message('start', 'caller',
+          mediaType: media,
+          attemptId: 'a',
+          outcome: GroupCallRecordOutcome.started);
+      final synced = _message('synced', 'peer',
+          mediaType: media,
+          attemptId: 'a',
+          seconds: 0,
+          outcome: GroupCallRecordOutcome.otherDeviceAccepted);
+      const connected = CallMessageDeviceState(
+        connectedCallId: 'call',
+        connectedAttempt: 'a',
+        invitedAccounts: {'call': 'peer'},
+      );
+
+      // 消息列表先收到跨端结果，摘要仍指向发起记录。本机接通后已挂载的气泡也要更新。
+      await show(GroupCallRecordMessage.visibleMessages([start, synced], 'peer')
+          .single);
+      expect(find.text('已在其它设备接听'), findsOneWidget);
+      device.value = connected;
+      await tester.pump();
+      expect(preview(start), '$prefix 已接听');
+      expect(find.text('已接听'), findsOneWidget);
+      expect(preview(synced), '$prefix 已接听');
+
+      // 接通后才收到主叫汇总，旧版记录可能缺少请求标识，仍能按账号和场次核对。
+      final summary = _message('summary', 'caller',
+          mediaType: media,
+          outcomes: const {'peer': GroupCallRecordOutcome.otherDeviceAccepted});
+      await show(summary);
+      expect(find.text('已接听'), findsOneWidget);
+      expect(preview(summary), '$prefix 已接听');
+
+      // 真实时长接管跨端提示，即使该提示比挂断消息更晚到达。
+      final ended = _message('end', 'peer', mediaType: media, attemptId: 'a');
+      await show(GroupCallRecordMessage.visibleMessages([ended, synced], 'peer')
+          .single);
+      expect(find.text('通话时长 00:12'), findsOneWidget);
+      expect(preview(ended), '$prefix 通话时长 00:12');
+
+      // PC 接听、切号、其他场次及同场新邀请均不能借用本次接通状态。
+      await show(synced);
+      for (final state in const [
+        CallMessageDeviceState(
+            invitedAccounts: {'call': 'peer'},
+            acceptedElsewhereAttempts: {'a'},
+            groupAcceptedElsewhere: {'call': 'peer'}),
+        CallMessageDeviceState(connectedCallId: 'call'),
+        CallMessageDeviceState(
+            connectedCallId: 'call', invitedAccounts: {'call': 'other'}),
+        CallMessageDeviceState(
+            connectedCallId: 'next',
+            connectedAttempt: 'a',
+            invitedAccounts: {'call': 'peer', 'next': 'peer'}),
+        CallMessageDeviceState(
+            connectedCallId: 'call',
+            connectedAttempt: 'next',
+            invitedAccounts: {'call': 'peer'}),
+      ]) {
+        device.value = state;
+        await tester.pump();
+        expect(find.text('已在其它设备接听'), findsOneWidget);
+        expect(preview(synced), '$prefix 已在其它设备接听');
+      }
+    });
+  }
+
   testWidgets('同一临时多人请求的主叫气泡和摘要按被叫分别显示接听', (tester) async {
     late BuildContext context;
     await tester.pumpWidget(MaterialApp(home: Builder(builder: (value) {

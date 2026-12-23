@@ -259,22 +259,21 @@ class CallingMessageDataProvider {
   /// 其它设备接听的临时预览和正式通话记录使用相同文案。
   static const directAcceptedLabel = '已在其它设备接听';
 
-  /// 被叫可能看到本人结果或主叫记录中针对本人的结果，沿用正文的查看人规则。
-  bool get _isGroupHandoff {
+  /// 群聊和临时多人被叫均可能看到本人报告或主叫汇总中的跨设备接听结果。
+  bool get _isMultiPartyHandoff {
     final record = _personalRecord;
     return record != null &&
-        record.groupId.isNotEmpty &&
         participantRole == CallParticipantRole.callee &&
         GroupCallRecordMessage.outcomeForViewer(record, _viewerId) ==
             GroupCallRecordOutcome.otherDeviceAccepted;
   }
 
-  /// 单聊设备处理、多人参会和群跨端接听记录都可随本机 SDK 状态更新。
+  /// 接通回调可能晚于跨设备记录，气泡和摘要都需要监听本机状态。
   bool get usesDeviceState =>
       _allowsDirectHandoff ||
       attemptId != null ||
       _personalRecord?.outcome == GroupCallRecordOutcome.joined ||
-      _isGroupHandoff;
+      _isMultiPartyHandoff;
 
   /// 气泡和摘要共用本机同场的设备证据，账号、对端和动作匹配后才覆盖正文。
   String contentForAcceptedAttempt(String? acceptedAttempt,
@@ -312,7 +311,20 @@ class CallingMessageDataProvider {
       return '已接听';
     }
     final record = _personalRecord;
-    if (record != null && deviceState != null && _isGroupHandoff) {
+    if (record != null && deviceState != null && _isMultiPartyHandoff) {
+      // 临时多人没有群参会历史。只修正本机正在接听的同账号、同场次记录。
+      if (record.groupId.isEmpty) {
+        final currentAttempt = deviceState.connectedAttempt ?? acceptedAttempt;
+        // 旧记录可能没有邀请标识；双方都有时须一致，避免同场再邀覆盖前一次结果。
+        final sameAttempt = record.attemptId == null ||
+            currentAttempt == null ||
+            record.attemptId == currentAttempt;
+        return record.callId == deviceState.connectedCallId &&
+                deviceState.invitedAccounts[record.callId] == _viewerId &&
+                sameAttempt
+            ? '已接听'
+            : content;
+      }
       // 当前本机在席优先。再次邀请由其他设备接听时，新回调优先于此前的本机参会记录。
       final local = deviceState.localGroupBanner;
       if (local != null &&
