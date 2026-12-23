@@ -8,6 +8,7 @@ final class RichContentBody extends StatelessWidget {
     required this.textStyle,
     required this.maxMediaWidth,
     required String semanticsPrefix,
+    this.announcement,
     this.config = const ChatMessageListConfig(),
     this.standaloneMediaToolbar,
   })  : standalone = true,
@@ -41,6 +42,7 @@ final class RichContentBody extends StatelessWidget {
     required Future<ChatLinkPreview?> Function(Uri)? loadLinkPreview,
     required double mediaRadius,
   })  : standalone = false,
+        announcement = null,
         _conversationMedia = conversationMedia,
         _onTextSelectionMenu = onTextSelectionMenu,
         _selectionOnly = selectionOnly,
@@ -51,6 +53,9 @@ final class RichContentBody extends StatelessWidget {
 
   /// 已通过聊天协议边界校验且保留原顺序的内容块。
   final RichContentMessage content;
+
+  /// HTML 公告使用与 [content] 同源的排版副本。历史内容块和聊天不传此项。
+  final AnnouncementDocument? announcement;
 
   /// 由外层容器决定正文颜色与基础字号。
   final TextStyle textStyle;
@@ -149,6 +154,11 @@ final class RichContentBody extends StatelessWidget {
     ({int index, Uri uri, Widget card})? preview,
   }) {
     final colors = SemanticColorScheme.of(context);
+    // 保留表格和行内样式，媒体仍从快照的原始块序号进入共用预览。
+    final document = announcement;
+    if (document != null) {
+      return _announcementBody(document, colors);
+    }
     final foreground = textStyle.color ?? colors.textColorPrimary;
     final receipt = this.receipt;
     final receiptIndex = receipt == null
@@ -237,6 +247,42 @@ final class RichContentBody extends StatelessWidget {
             child: body,
           )
         : body;
+  }
+
+  /// 依据文档中的位置插入媒体，点击时使用实际显示节点的上下文。
+  Widget _announcementBody(
+      AnnouncementDocument document, SemanticColorScheme colors) {
+    // 同一地址可以重复插入，按正文顺序区分语义标识，避免重建或切页改变编号。
+    final counts = <int, int>{};
+    final suffixes = <RichContentBlock, String>{};
+    for (final block in document.content.mediaBlocks) {
+      final hash = switch (block) {
+        RichImageBlock(:final url) || RichFileBlock(:final url) => url.hashCode,
+        _ => null,
+      };
+      if (hash == null) continue;
+      final occurrence = counts.update(hash, (n) => n + 1, ifAbsent: () => 1);
+      if (occurrence > 1) suffixes[block] = '.$occurrence';
+    }
+
+    // 同一块的点击和预览共用快照，媒体入口保持原始的显示顺序。
+    return _AnnouncementHtmlBody(
+      document: document,
+      style: textStyle,
+      maxWidth: _mediaWidth,
+      mediaBuilder: (tile, index) {
+        void open() => _openMedia(tile, index);
+        final block = document.content.blocks[index];
+        final suffix = suffixes[block] ?? '';
+        return switch (block) {
+          RichImageBlock(:final url, :final width, :final height) =>
+            _buildImage(tile, url, width, height, colors, open, suffix: suffix),
+          final RichFileBlock video =>
+            _buildVideo(tile, video, open, suffix: suffix),
+          _ => const SizedBox.shrink(),
+        };
+      },
+    );
   }
 
   /// 从点中的块打开预览并绑定退场位置，会话工具栏继续对应正在浏览的附件。
@@ -347,6 +393,7 @@ final class RichContentBody extends StatelessWidget {
     SemanticColorScheme colors,
     VoidCallback? onPreview, {
     bool localPreview = false,
+    String suffix = '',
   }) {
     final size = width != null && height != null
         ? _mediaDisplaySize(width, height)
@@ -355,7 +402,7 @@ final class RichContentBody extends StatelessWidget {
     // 无尺寸消息交由图片解码确定比例，仍限制最大高度，避免长图撑满聊天窗口。
     final displayHeight = size?.height;
     return Semantics(
-      identifier: '$_semanticsPrefix.image.${url.hashCode}',
+      identifier: '$_semanticsPrefix.image.${url.hashCode}$suffix',
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: onPreview,
@@ -428,7 +475,7 @@ final class RichContentBody extends StatelessWidget {
   /// 视频气泡点击进入共用媒体预览器，编辑器中的封面仍不提供播放交互。
   Widget _buildVideo(
       BuildContext context, RichFileBlock video, VoidCallback? onPreview,
-      {bool localPreview = false}) {
+      {bool localPreview = false, String suffix = ''}) {
     final RichFileBlock(:url, :thumbnailUrl, :width, :height, :videoDuration) =
         video;
     final findCachedVideo = defaultTargetPlatform == TargetPlatform.ohos
@@ -441,14 +488,15 @@ final class RichContentBody extends StatelessWidget {
             .destination;
     // 消息与资源共同区分点击入口，资源地址只保留散列，避免把签名URL写入语义树。
     return Semantics(
-      identifier: '$_semanticsPrefix.video.${url.hashCode}',
+      identifier: '$_semanticsPrefix.video.${url.hashCode}$suffix',
       child: GestureDetector(
         // 封面自身忽略指针以兼容编辑器，气泡需要由外层显式接管点击命中。
         behavior: HitTestBehavior.opaque,
         onTap: onPreview,
         child: RichContentVideoPreview(
           playIcon: config.videoPlayIcon,
-          showInlineDuration: standalone,
+          // HTML 视频没有时长和首帧时也应显示播放按钮，历史内容块保留时长角标。
+          showInlineDuration: standalone && announcement == null,
           durationMs: videoDuration == null
               ? null
               : videoDuration * Duration.millisecondsPerSecond,

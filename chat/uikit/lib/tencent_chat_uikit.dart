@@ -42,7 +42,7 @@ export 'src/message_input/chat_send_timeout.dart';
 export 'src/message_input/mention/message_mentions.dart'
     show hasDirectCloudMention;
 export 'src/message_list/utils/announcement_html.dart'
-    show parseAnnouncementHtml;
+    show AnnouncementDocument, parseAnnouncementHtml;
 export 'src/message_list/utils/big_file_message.dart';
 export 'src/message_list/utils/call_ui_extension.dart'
     show queryHasActiveGroupCall;

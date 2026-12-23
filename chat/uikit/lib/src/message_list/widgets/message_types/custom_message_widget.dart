@@ -14,11 +14,16 @@ import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart' show GestureRecognizer;
+import 'package:flutter_widget_from_html_core/flutter_widget_from_html_core.dart'
+    as fwfh;
 import 'package:tencent_chat_uikit/src/message_list/message_list_config.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/rich_content_markdown.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../utils/big_file_message.dart';
+import '../../utils/announcement_html.dart';
+import '../../../emoji_picker/emoji_manager.dart';
 import 'chat_mention_span.dart';
 import 'file_message_widget.dart';
 import 'message_text_selection.dart';
@@ -36,6 +41,7 @@ import 'chat_link_preview_list.dart';
 import 'system_message_widget.dart';
 
 part 'rich_content_body.dart';
+part 'announcement_html_body.dart';
 
 /// 按业务标识展示自定义消息，系统通知使用已核对的身份提供名片入口。
 class CustomMessageWidget extends StatelessWidget {

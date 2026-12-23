@@ -3,13 +3,28 @@ import 'package:html/parser.dart' as html;
 
 import 'rich_content_message.dart';
 
+part 'announcement_layout.dart';
+
 /// 识别 TinyMCE 常见标签，避免把纯文本中的比较符号或自定义占位符当作 HTML。
 final _announcementHtmlTag = RegExp(
   r'<!--|<!doctype\s|</?(?:html|head|body|p|div|section|span|br|hr|h[1-6]|'
   r'ul|ol|li|blockquote|a|img|figure|figcaption|strong|b|em|i|u|s|strike|del|'
-  r'table|tr|td|th|pre|code|script|style|template|noscript|iframe)(?=[\s/>])',
+  r'sup|sub|mark|font|video|table|tr|td|th|pre|code|script|style|template|noscript|iframe)(?=[\s/>])',
   caseSensitive: false,
 );
+
+/// 摘要和排版都不能遍历脚本、样式及嵌入页面的子树。
+const _ignoredTags = {
+  'head',
+  'title',
+  'script',
+  'style',
+  'template',
+  'noscript',
+  'iframe',
+  'object',
+  'embed',
+};
 
 /// 将后台 HTML 正文转换成公告使用的图文块。返回 null 表示应按普通文本处理。
 RichContentMessage? parseAnnouncementHtml(String source) {
@@ -19,12 +34,37 @@ RichContentMessage? parseAnnouncementHtml(String source) {
   return builder.finish();
 }
 
-/// 按页面阅读顺序收集 HTML 内容，复用聊天正文的排版、链接和图片预览。
+/// 同一份公告的排版和媒体快照。只有清理过的正文可以进入 HTML 排版组件。
+final class AnnouncementDocument {
+  const AnnouncementDocument._(this.markup, this.content);
+
+  /// 保留文字样式和表格结构，媒体只留下当前快照的块序号。
+  final String markup;
+
+  /// 图片和视频预览、保存、转发所用的原始顺序，排版信息不进入消息协议。
+  final RichContentMessage content;
+
+  /// 只在展示完整正文时生成排版副本，摘要仍走原有文字提取路径。
+  static AnnouncementDocument? tryParse(String source) {
+    if (!_announcementHtmlTag.hasMatch(source)) return null;
+    final fragment = html.parseFragment(source);
+    final indexes = <dom.Element, int>{};
+    final builder = _AnnouncementHtmlBlocks(indexes)..add(fragment);
+    return AnnouncementDocument._(
+        _announcementLayout(fragment, indexes), builder.finish());
+  }
+}
+
+/// 按页面阅读顺序提取摘要文字和可预览的媒体。
 final class _AnnouncementHtmlBlocks {
+  _AnnouncementHtmlBlocks([this._indexes]);
+
+  /// 按节点身份关联快照，避免重复地址导致预览和转发指向第一张图片。
+  final Map<dom.Element, int>? _indexes;
   final _blocks = <RichContentBlock>[];
   final _text = StringBuffer();
 
-  /// 遍历 HTML 节点。嵌套样式跟随文字，图片独立成块并保留原位置。
+  /// 遍历 HTML 节点。嵌套样式跟随文字，图片和视频独立成块并保留原位置。
   void add(
     dom.Node node, {
     Set<String> markers = const {},
@@ -37,20 +77,14 @@ final class _AnnouncementHtmlBlocks {
       return;
     }
     final tag = node is dom.Element ? node.localName : null;
-    // 后台内容只转换为原生排版，跳过脚本、样式表和嵌入页面的整个子树。
+    if (_ignoredTags.contains(tag)) return;
+    // 先处理媒体和列表，避免把子节点再次拼入正文。
     switch (tag) {
-      case 'head' ||
-            'title' ||
-            'script' ||
-            'style' ||
-            'template' ||
-            'noscript' ||
-            'iframe' ||
-            'object' ||
-            'embed':
-        return;
       case 'img':
         _addImage(node as dom.Element, markers, link);
+        return;
+      case 'video':
+        _addVideo(node as dom.Element);
         return;
       case 'br':
         _text.write('  \n$indent');
@@ -178,10 +212,45 @@ final class _AnnouncementHtmlBlocks {
       return;
     }
     _flushText();
+    _indexes?[image] = _blocks.length;
     _blocks.add(RichImageBlock(
       url.toString(),
       _dimension(image.attributes['width']),
       _dimension(image.attributes['height']),
+    ));
+  }
+
+  /// 编辑器只写视频地址，旧内容也可能用子节点列出多个来源。
+  void _addVideo(dom.Element video) {
+    final url = _webUri(video.attributes['src']) ??
+        video.children
+            .where((child) => child.localName == 'source')
+            .map((child) => _webUri(child.attributes['src']))
+            .nonNulls
+            .firstOrNull;
+    if (url == null) {
+      _addText(video.text, const {}, null);
+      return;
+    }
+    // 文件大小未知时沿用旧视频的零值，下载器会校验实际下载的文件。
+    final name =
+        (url.pathSegments.lastOrNull ?? '').split(RegExp(r'[/\\]')).last;
+    final mime = switch (name.split('.').last.toLowerCase()) {
+      'mov' => 'video/quicktime',
+      'webm' => 'video/webm',
+      'm4v' => 'video/x-m4v',
+      _ => 'video/mp4',
+    };
+    _flushText();
+    _indexes?[video] = _blocks.length;
+    _blocks.add(RichFileBlock(
+      url.toString(),
+      name.isEmpty ? '视频.mp4' : name,
+      0,
+      mime,
+      thumbnailUrl: _webUri(video.attributes['poster'])?.toString(),
+      width: _dimension(video.attributes['width']),
+      height: _dimension(video.attributes['height']),
     ));
   }
 
@@ -191,7 +260,7 @@ final class _AnnouncementHtmlBlocks {
     return RichContentMessage(List.unmodifiable(_blocks));
   }
 
-  /// 在图片前结束上一段文字，让媒体继续使用独立的展示和预览入口。
+  /// 在媒体前结束上一段文字，让图片和视频使用独立的预览入口。
   void _flushText() {
     final value = _text.toString().trim();
     if (value.isNotEmpty) _blocks.add(RichTextBlock(value));
