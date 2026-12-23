@@ -43,6 +43,7 @@ void main() {
   Future<void> open(
     String group, {
     bool rejoin = false,
+    bool video = true,
     String id = 'room-call',
     String? userData,
   }) => records.handle(account, id, 'groupBegin', userData ?? data, {
@@ -50,7 +51,7 @@ void main() {
     'caller': 'caller',
     'group': group,
     'invitees': ['peer', 'other'],
-    'video': true,
+    'video': video,
     'rejoin': rejoin,
   });
   Future<void> progress(
@@ -93,6 +94,70 @@ void main() {
     expect(device.value.outgoingMultiAcceptance, isNull);
   });
 
+  for (final reason in [0, 1, 9]) {
+    test('鸿蒙群视频被叫未接听，结束码 $reason 缺少超时标记仍记为未接听', () async {
+      await open('group');
+      // 其他人已入会，本人仍在振铃，结束回调早于本地等待期限。
+      await records.handle(account, 'room-call', 'groupProgress', '', {
+        'atMs': 3000,
+        'joined': ['caller', 'other'],
+        'waiting': [account],
+        'connected': false,
+      });
+      await records.handle(account, 'room-call', 'groupResult', '', {
+        'atMs': 44900,
+        'reason': reason,
+        'missed': false,
+        'user': '',
+      });
+      expect(reports.single.outcome, GroupCallResultOutcome.unanswered);
+      expect(reports.single.durationSeconds, 0);
+      expect(reports.single.joinedUserIds, isNot(contains(account)));
+    });
+  }
+
+  test('鸿蒙群视频接通后同秒异常结束，保留零秒中断', () async {
+    await open('group');
+    await progress(3, joined: ['caller']);
+    await finish(3, 9);
+    expect(reports.single.outcome, GroupCallResultOutcome.interrupted);
+    expect(reports.single.durationSeconds, 0);
+  });
+
+  test('鸿蒙群视频从横幅重新加入未成功，保留上次已接通的正常时长', () async {
+    await open('group');
+    await progress(2, joined: ['caller']);
+    await finish(5, 1);
+    await open('group', rejoin: true);
+    await finish(8, 1);
+    expect(reports, hasLength(2));
+    expect(reports.last.outcome, GroupCallResultOutcome.completed);
+    expect(reports.last.durationSeconds, 3);
+  });
+
+  test('鸿蒙群视频缺失或无法识别的结束码不能单独证明未接听', () async {
+    await open('group');
+    await records.handle(account, 'room-call', 'groupResult', '', {
+      'atMs': 3000,
+    });
+    expect(reports.single.outcome, GroupCallResultOutcome.interrupted);
+    await open('group', id: 'unknown');
+    await finish(3, 99, id: 'unknown');
+    expect(reports, hasLength(2));
+    expect(reports.last.outcome, GroupCallResultOutcome.interrupted);
+  });
+
+  test('鸿蒙群视频主叫及群语音被叫的提前异常结束仍为中断', () async {
+    await open('group', video: false);
+    await finish(3, 0);
+    expect(reports.single.outcome, GroupCallResultOutcome.interrupted);
+    account = 'caller';
+    await open('group', id: 'outgoing');
+    await finish(4, 9, id: 'outgoing', user: account);
+    expect(reports, hasLength(2));
+    expect(reports.last.outcome, GroupCallResultOutcome.interrupted);
+  });
+
   for (final group in ['group', '']) {
     test('群标识「$group」本人等待到期与通用结束码合并为未接听', () async {
       await open(group);
@@ -110,7 +175,8 @@ void main() {
         'atMs': 9000, 'reason': 0, 'missed': true, 'user': account,
       });
       expect(reports.last.outcome, GroupCallResultOutcome.unanswered);
-      await open(group, id: 'early-error');
+      // 用语音校验旧场超时不能影响本场仍需超时证据的判断。
+      await open(group, id: 'early-error', video: false);
       records.signals.onInvitationTimeout('legacy', ['peer']);
       await finish(7, 9, id: 'early-error');
       expect(reports.last.outcome, GroupCallResultOutcome.interrupted);
@@ -148,7 +214,9 @@ void main() {
         (4, GroupCallResultOutcome.unanswered),
         (5, GroupCallResultOutcome.busy),
         (6, GroupCallResultOutcome.cancelled),
-        (0, GroupCallResultOutcome.interrupted),
+        (0, group.isEmpty
+            ? GroupCallResultOutcome.interrupted
+            : GroupCallResultOutcome.unanswered),
       ]) {
         final id = 'call-$reason';
         await open(group, id: id, userData: '');
@@ -207,7 +275,7 @@ void main() {
     );
   });
 
-  test('原主叫仅为中途成员维护参会记录，正常离场与观察结束分别结算', () async {
+  test('原主叫正常挂断，中途成员重入累计的时长正常结算', () async {
     account = 'caller';
     await open('group');
     await progress(1, joined: ['peer', 'late']);
@@ -216,9 +284,18 @@ void main() {
     await finish(4, 1, user: 'caller');
     expect(attendance.map((r) => r.attendeeId), everyElement('late'));
     expect(attendance.map((r) => r.revision), [1, 2, 3, 4]);
-    expect(attendance.last.interrupted, isTrue);
+    expect(attendance.last.interrupted, isFalse);
     expect(attendance.last.elapsed.inSeconds, 2);
     expect(reports.single.durationSeconds, 3);
+  });
+
+  test('原主叫异常结束，中途成员仍保留中断和已观察时长', () async {
+    account = 'caller';
+    await open('group');
+    await progress(1, joined: ['peer', 'late']);
+    await finish(5, 0, user: 'caller');
+    expect(attendance.last.interrupted, isTrue);
+    expect(attendance.last.elapsed.inSeconds, 4);
   });
 
   test('同场回执可关联独立的邀请标识，迟到的超时不会覆盖已接通成员', () async {

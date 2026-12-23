@@ -113,6 +113,65 @@ void main() {
     expect(
         GroupCallRecordMessage.visibleMessages([joined, left], 'peer'), [left]);
   });
+  testWidgets('主叫先挂断，中途成员优先展示本人完整时长，兼容旧中断记录和乱序', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+    final context = tester.element(find.byType(Scaffold));
+    final own = _message('own', 'peer',
+        group: 'group', mediaType: 'audio', seconds: 35);
+    final earlier = _message('earlier', 'caller',
+        group: 'group', attendee: 'peer', participantIds: ['caller', 'peer'],
+        mediaType: 'audio', outcome: GroupCallRecordOutcome.joined, seconds: 0);
+    // 主叫与本人独立计时，两端的版本号不能直接比较。
+    for (final outcome in [
+      GroupCallRecordOutcome.completed,
+      GroupCallRecordOutcome.interrupted,
+    ]) {
+      final partial = _message('partial', 'caller',
+          group: 'group', attendee: 'peer', participantIds: ['caller', 'peer'],
+          mediaType: 'audio', revision: 2, seconds: 12, outcome: outcome);
+      for (final list in [
+        [partial, own, earlier],
+        [own, earlier, partial],
+        [earlier, partial, own],
+      ]) {
+        final visible = GroupCallRecordMessage.visibleMessages(list, 'peer');
+        expect(visible, [own]);
+        final display = CallingMessageDataProvider(
+            visible.single, context, viewerId: 'peer');
+        expect(display.content, '通话时长 00:35');
+        expect(display.conversationPreview(), '通话时长 00:35');
+      }
+      // 没有本人结果时仍保留原始记录，其他群成员看不到定向时长。
+      expect(GroupCallRecordMessage.visibleMessages([partial], 'peer'), [partial]);
+      expect(GroupCallRecordMessage.visibleMessages([partial, own], 'third'), isEmpty);
+    }
+  });
+
+  test('重入和同秒结算保留实际参会状态，已确认的本人中断仍显示中断', () {
+    final ended = _message('ended', 'caller',
+        group: 'group', attendee: 'peer', participantIds: ['caller', 'peer'],
+        revision: 2, seconds: 12);
+    final rejoined = _message('rejoined', 'caller',
+        group: 'group', attendee: 'peer', participantIds: ['caller', 'peer'],
+        revision: 3, seconds: 12, outcome: GroupCallRecordOutcome.joined);
+    final abnormal = _message('abnormal', 'peer', group: 'group',
+        seconds: 12, outcome: GroupCallRecordOutcome.interrupted);
+    final shorter = _message('shorter', 'peer', group: 'group', seconds: 8);
+    final missed = _message('missed', 'peer', group: 'group',
+        seconds: 0, outcome: GroupCallRecordOutcome.unanswered);
+
+    // 旧个人结果不覆盖新一轮入场，短时长和未接通也不抹去已累计的区间。
+    for (final own in [shorter, missed]) {
+      expect(GroupCallRecordMessage.visibleMessages([own, ended], 'peer'), [ended]);
+    }
+    expect(GroupCallRecordMessage.visibleMessages(
+        [rejoined, abnormal, ended], 'peer'), [rejoined]);
+    expect(GroupCallRecordMessage.visibleMessages([ended, abnormal], 'peer'), [abnormal]);
+    expect(GroupCallRecordMessage.content(
+        GroupCallRecordMessage.fromMessage(abnormal, 'peer')!, 'peer'),
+        '通话中断 00:12');
+  });
+
   testWidgets('无主叫的本机记录只对本人可见，可由同场的较新个人记录替换', (tester) async {
     final local = _message('local', 'peer',
         group: 'group', caller: '', participantIds: ['peer'])
@@ -495,6 +554,22 @@ void main() {
     expect(hidden.excludeFromHistory, isTrue);
     expect(hidden.content, isEmpty);
   });
+  testWidgets('群视频本人未接听的气泡和摘要不显示时长，接通后零秒中断仍显示时长', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+    final context = tester.element(find.byType(Scaffold));
+    for (final (outcome, expected) in [
+      (GroupCallRecordOutcome.unanswered, '未接听'),
+      (GroupCallRecordOutcome.interrupted, '通话中断 00:00'),
+    ]) {
+      final message = _message('own', 'peer',
+          group: 'group', seconds: 0, outcome: outcome);
+      final display =
+          CallingMessageDataProvider(message, context, viewerId: 'peer');
+      expect(display.content, expected);
+      expect(display.conversationPreview(), expected);
+    }
+  });
+
   test('群通话已接通的被叫等待本人终态，未接被叫使用自身邀请结果', () {
     final start = _message('start', 'caller',
         group: 'group',
