@@ -768,10 +768,7 @@ class TUICallKitImpl implements TUICallKit {
       );
       aiTranscriberConfigManager.reset(preserveSettings: false);
       if (session.value?.callId == callId) _acceptedCallAttempt.value = null;
-      groupCallAttendance.finish(
-        callId,
-        departingId: reason == CallEndReason.hangup ? userId : null,
-      );
+      groupCallAttendance.finish(callId, reason: reason);
       session.end(
         callId,
         reason,

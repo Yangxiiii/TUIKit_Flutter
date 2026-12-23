@@ -31,6 +31,8 @@ import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import 'package:tencent_cloud_chat_sdk/enum/V2TimAdvancedMsgListener.dart';
 import 'package:tencent_cloud_chat_sdk/enum/V2TimConversationListener.dart';
 import 'package:tencent_cloud_chat_sdk/enum/V2TimGroupListener.dart';
+import 'package:tencent_cloud_chat_sdk/enum/group_change_info_type.dart';
+import 'package:tencent_cloud_chat_sdk/enum/group_tips_elem_type.dart';
 import 'package:tencent_cloud_chat_sdk/enum/history_msg_get_type_enum.dart';
 import 'package:tencent_cloud_chat_sdk/enum/image_types.dart';
 import 'package:tencent_cloud_chat_sdk/manager/v2_tim_manager.dart';
@@ -45,6 +47,9 @@ import 'package:tencent_cloud_chat_sdk/models/v2_tim_conversation.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_conversation_result.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_group_info_result.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_group_at_info.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_group_change_info.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_group_member_info.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_group_tips_elem.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_group_member_full_info.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_msg_create_info_result.dart';
@@ -5671,6 +5676,68 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('群解禁不单独显示时间，实时和历史均按下一条可见消息分组', (tester) async {
+    const groupId = 'visual';
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/history');
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    MessageList.clearViewportSnapshots();
+    addTearDown(MessageList.clearViewportSnapshots);
+
+    // 解禁距上一条消息超过五分钟，下一条正文仅晚一分钟。
+    final now = DateTime.now();
+    final start =
+        DateTime(now.year, now.month, now.day, 10).millisecondsSinceEpoch ~/
+            1000;
+    final previous =
+        _Message('before-1', groupId: groupId, timestampOverride: start);
+    final unban = _Message('unban-2',
+        groupId: groupId,
+        timestampOverride: start + 600,
+        groupTipsElem: V2TimGroupTipsElem(
+          groupID: groupId,
+          type: GroupTipsElemType.V2TIM_GROUP_TIPS_TYPE_GROUP_INFO_CHANGE,
+          opMember: V2TimGroupMemberInfo(userID: 'administrator'),
+          groupChangeInfoList: [
+            V2TimGroupChangeInfo(
+              type: GroupChangeInfoType.V2TIM_GROUP_INFO_CHANGE_TYPE_CUSTOM,
+              key: 'BannedStatus',
+              value: 'Normal',
+            ),
+          ],
+        ));
+    final next =
+        _Message('after-3', groupId: groupId, timestampOverride: start + 660);
+    Future<void> openChat() async {
+      await tester.pumpWidget(const MaterialApp(
+        home: Scaffold(
+          body: Column(children: [MessageList(conversationID: 'group_visual')]),
+        ),
+      ));
+      await tester.pumpAndSettle();
+    }
+
+    sdk.messages.chronologicalHistory = [previous];
+    await openChat();
+    expect(find.text('10:00'), findsOneWidget);
+    sdk.messages.listener!.onRecvNewMessage(unban);
+    await tester.pumpAndSettle();
+    expect(find.text('10:10'), findsNothing);
+    sdk.messages.listener!.onRecvNewMessage(next);
+    await tester.pumpAndSettle();
+    expect(find.text('10:11'), findsOneWidget);
+
+    // 清除窗口快照，让重新打开的群聊从历史记录计算时间分隔。
+    await tester.pumpWidget(const SizedBox.shrink());
+    MessageList.clearViewportSnapshots();
+    sdk.messages.chronologicalHistory = [previous, unban, next];
+    await openChat();
+    expect(find.text('10:00'), findsOneWidget);
+    expect(find.text('10:10'), findsNothing);
+    expect(find.text('10:11'), findsOneWidget);
+  });
+
   testWidgets('群系统提示显示在聊天中，浏览历史时只提醒普通新消息条数', (tester) async {
     final original = TencentImSDKPlugin.v2TIMManager;
     final sdk = _Sdk('/history');
@@ -6474,6 +6541,7 @@ final class _Message implements V2TimMessage {
       this.needsReceipt = false,
       this.isMerged = false,
       this.groupId,
+      this.groupTipsElem,
       this.custom,
       this.image,
       this.text})
@@ -6499,6 +6567,11 @@ final class _Message implements V2TimMessage {
   final bool needsReceipt;
   final bool isMerged;
   final String? groupId;
+
+  /// 让原生群资料变更经过实际的消息转换逻辑。
+  @override
+  final V2TimGroupTipsElem? groupTipsElem;
+
   final V2TimCustomElem? custom;
   final V2TimImageElem? image;
 
@@ -6520,6 +6593,7 @@ final class _Message implements V2TimMessage {
                     )
                     .millisecondsSinceEpoch ~/
                 1000,
+        #elemType when groupTipsElem != null => groupTipsElem!.elemType,
         #elemType => isMerged
             ? 10
             : custom != null

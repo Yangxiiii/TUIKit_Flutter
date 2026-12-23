@@ -458,7 +458,6 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
   Widget? _buildReadReceipt(BuildContext context, SemanticColorScheme colors,
       AppLocalizedText locale) {
     final builder = config.groupReadReceiptBuilder;
-    if (config.previewOnly) return null;
     final store = messageListStore;
     if (isGroup && builder != null) {
       // 历史选择和合并转发没有可以打开的实时回执入口。
@@ -472,7 +471,11 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
           )) {
         return null;
       }
-      return builder(context, message, store);
+      // 封禁不改变已读人数和气泡对齐，只隔离回执详情入口。
+      return IgnorePointer(
+        ignoring: config.previewOnly,
+        child: builder(context, message, store),
+      );
     }
     return buildOutsideReadReceiptIndicator(
       message: message,
@@ -480,7 +483,7 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
       locale: locale,
       enableReadReceipt: config.enableReadReceipt,
       isInMergedDetailView: isInMergedDetailView,
-      onTap: () => _showReadReceiptDetail(context),
+      onTap: config.previewOnly ? null : () => _showReadReceiptDetail(context),
     );
   }
 
@@ -578,7 +581,13 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
       context,
       isSelf,
       (bar) => MessageBubble(
-        reactionBar: bar,
+        // 普通消息、卡片和原生旧回应共用此入口，浏览时保留胶囊但不弹详情。
+        reactionBar: bar == null
+            ? null
+            : IgnorePointer(
+                ignoring: config.previewOnly,
+                child: bar,
+              ),
         message: message,
         conversationID: conversationID,
         isSelf: isSelf,
@@ -1056,7 +1065,6 @@ class MessageItem extends StatelessWidget with MessageStatusMixin {
       AppBuilder.MESSAGE_ALIGNMENT_RIGHT => false,
       _ => !isSelf,
     };
-    if (config.previewOnly) return buildBubble(null);
     final reaction = config.reactionConfig;
     if (reaction != null) {
       return reaction.buildBar(

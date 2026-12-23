@@ -329,19 +329,20 @@ internal fun callCameraFacingCount(context: Context): Int {
   }.toSet().size
 }
 
-/** 复用腾讯媒体服务的通知，让系统通知栏和折叠屏外屏都能读取标准正文。 */
+/** 复用腾讯媒体服务的通知，为系统横幅和折叠屏外屏提供标准标题和正文。 */
 internal class CallForegroundNotification(private val context: Context) {
   /** 只调度当前场次的刷新，挂断、换场或引擎解绑时撤销。 */
   private val handler = Handler(Looper.getMainLooper())
 
   /** 服务类型由权限决定，通知按接通后的媒体类型展示，不携带联系人信息。 */
   fun start(cameraService: Boolean, connectedVideo: Boolean?) {
+    val title = if (connectedVideo == null) "" else context.getString(R.string.tuicallkit_ongoing_title)
     val text = content(connectedVideo)
     val icon = icon(connectedVideo ?: cameraService)
     if (cameraService) {
-      VideoForegroundService.start(context, "", text, icon)
+      VideoForegroundService.start(context, title, text, icon)
     } else {
-      AudioForegroundService.start(context, "", text, icon)
+      AudioForegroundService.start(context, title, text, icon)
     }
   }
 
@@ -359,6 +360,7 @@ internal class CallForegroundNotification(private val context: Context) {
     cancelUpdate()
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
     val manager = context.getSystemService(NotificationManager::class.java) ?: return
+    val title = context.getString(R.string.tuicallkit_ongoing_title)
     val text = content(video)
     fun refresh(remaining: Int) {
       try {
@@ -375,8 +377,12 @@ internal class CallForegroundNotification(private val context: Context) {
           return
         }
         val notification = active.notification
-        if (notification.extras.getCharSequence(Notification.EXTRA_TEXT) == text) return
+        // 部分系统横幅只读取标题，正文已正确时也要补齐缺失的标题。
+        if (notification.extras.getCharSequence(Notification.EXTRA_TITLE) == title &&
+          notification.extras.getCharSequence(Notification.EXTRA_TEXT) == text
+        ) return
         val updated = Notification.Builder.recoverBuilder(context, notification)
+          .setContentTitle(title)
           .setContentText(text)
           .setSmallIcon(icon(video))
           .setOnlyAlertOnce(true)

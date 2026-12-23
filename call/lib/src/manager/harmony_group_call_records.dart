@@ -58,6 +58,9 @@ final class HarmonyGroupCallRecords {
   /// 当前 OA 初始邀请的到期时间，只用于解释缺少细分原因的 SDK 结束回调。
   DateTime? _ringDeadline;
 
+  /// 横幅重入沿用原场次，未能重新入会时不能据此判定原邀请未接听。
+  bool _isRejoin = false;
+
   /// 本机收到本次邀请的超时回执，即使 SDK 随后只返回通用结束码也能正确结算。
   bool _selfTimedOut = false;
 
@@ -193,7 +196,8 @@ final class HarmonyGroupCallRecords {
       _deviceTracker.ended(previous.callId);
       _attendance.finish(previous.callId, observedAt: _eventTime);
     }
-    // 客户端初始 OA 呼叫统一等待 45 秒，旧版及横幅重入仅使用明确的 SDK 超时证据。
+    // 只有带请求标识的初始邀请可按本机收到邀请的时间估算等待期限。
+    _isRejoin = rejoin;
     _ringDeadline = !rejoin && GroupCallMetadata.attemptId(userData) != null
         ? _eventTime.add(const Duration(seconds: 45))
         : null;
@@ -303,13 +307,21 @@ final class HarmonyGroupCallRecords {
     );
     final expired =
         _ringDeadline != null && !_eventTime.isBefore(_ringDeadline!);
-    // 自动到期可能只带通用结束码。只在本人从未接通时补判，拒绝、取消和跨端接听仍沿用 SDK。
-    if (!isCaller &&
-        !localJoined &&
-        (details['missed'] == true || _selfTimedOut || expired) &&
-        (reason == CallEndReason.unknown ||
-            reason == CallEndReason.endByServer ||
-            reason == CallEndReason.hangup)) {
+    // 群视频结束时原生来电状态可能已清空，超时回执也可能晚到。只认本人入会记录，
+    // 其他人已接通或本人接通不足一秒时，整场状态和时长都无法判断本人是否接听。
+    final groupVideoInvitation = !_isRejoin &&
+        current.groupId.isNotEmpty &&
+        current.mediaType == CallMediaType.video;
+    // 仅对 SDK 已定义的通用结束码放宽超时证据要求，缺失或新增的原因仍沿用原处理。
+    final timedOut = details['missed'] == true || _selfTimedOut || expired;
+    final canInferMissed = switch (reason) {
+      CallEndReason.unknown =>
+        timedOut || (groupVideoInvitation && details['reason'] == 0),
+      CallEndReason.endByServer || CallEndReason.hangup =>
+        timedOut || groupVideoInvitation,
+      _ => false,
+    };
+    if (!isCaller && !localJoined && canInferMissed) {
       reason = CallEndReason.noResponse;
     }
     if (isCaller) {
@@ -332,13 +344,7 @@ final class HarmonyGroupCallRecords {
       }
     }
     _accepted.value = null;
-    _attendance.finish(
-      id,
-      observedAt: _eventTime,
-      departingId: reason == CallEndReason.hangup && actor is String
-          ? actor
-          : null,
-    );
+    _attendance.finish(id, reason: reason, observedAt: _eventTime);
     _session.end(id, reason, isCaller: isCaller);
     await results.onEnded(id, reason);
   }
@@ -350,6 +356,7 @@ final class HarmonyGroupCallRecords {
     results.clear();
     _attendance.clear();
     _initialInvitees = {};
+    _isRejoin = false;
     _ringDeadline = null;
     _selfTimedOut = false;
     _signalIds.clear();

@@ -457,7 +457,8 @@ class _MessageBubbleState extends State<MessageBubble> {
       final group = widget.message.conversationType == ConversationType.group;
       final onOperatorTap = widget.config.onGroupInfoOperatorTap;
       // 历史消息也能打开撤回人名片，重新编辑资格仍随宿主作用域提供。
-      if (scope != null || (group && onOperatorTap != null)) {
+      if (scope != null ||
+          (group && (onOperatorTap != null || widget.config.previewOnly))) {
         final recall = group
             ? chatGroupRecallPresentation(widget.message, context: context)
             : null;
@@ -465,7 +466,10 @@ class _MessageBubbleState extends State<MessageBubble> {
           messageId: widget.message.msgID,
           text: recall?.text ??
               chatMessageRecallText(widget.message, context: context),
-          operator: recall?.operator,
+          // 只读会话保留撤回人样式，未接入名片的其他窗口沿用纯文案。
+          operator: onOperatorTap != null || widget.config.previewOnly
+              ? recall?.operator
+              : null,
           onOperatorTap: group ? onOperatorTap : null,
           editableUntil: scope?.config.editableUntil(widget.message.msgID),
           onReedit:
@@ -616,6 +620,7 @@ class _MessageBubbleState extends State<MessageBubble> {
       case MessageType.tips:
         messageWidget = SystemMessageWidget(
           message: widget.message,
+          previewOnly: widget.config.previewOnly,
           onOperatorTap: widget.config.onGroupInfoOperatorTap,
         );
         break;
@@ -767,6 +772,9 @@ class _MessageBubbleState extends State<MessageBubble> {
             widget.message.messageType == MessageType.face ||
             (widget.message.messageType == MessageType.tips &&
                 widget.config.onGroupInfoOperatorTap == null) ||
+            isFile ||
+            type == MessageType.audio ||
+            type == MessageType.merged ||
             customContent != null ||
             notification != null ||
             announcement != null)) {
@@ -795,7 +803,9 @@ class _MessageBubbleState extends State<MessageBubble> {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          quotePreview,
+          // 撤回或删除的引用即使没有定位回调也会弹提示，只读时一起隔离。
+          IgnorePointer(
+              ignoring: widget.config.previewOnly, child: quotePreview),
           // 在引用外框的宽度限制内留白，避免窄屏缩略图将气泡撑宽。
           if (padQuotedMedia)
             Padding(

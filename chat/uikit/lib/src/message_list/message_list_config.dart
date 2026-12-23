@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import '../message_input/chat_media_sender.dart';
 import 'chat_link_preview.dart';
 import 'message_forward_config.dart';
+import 'message_reply_config.dart';
 import 'utils/calling_message_data_provider.dart' show CallMessageDeviceState;
 import 'utils/group_announcement_message.dart';
 import 'utils/conversation_notice.dart';
@@ -344,6 +345,10 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
   @override
   final Map<String, MessageQuoteInfo> Function(List<MessageInfo>)?
       mergedReplyQuotes;
+
+  /// 只读窗口按当前消息和撤回记录还原摘要与数量，不提供发送或打开详情的权限。
+  final ChatMessageReplyView Function(List<MessageInfo>, bool Function(String))?
+      readOnlyReplies;
   @override
   final ChatLocalDeleteHandler? localDeleteHandler;
 
@@ -601,6 +606,7 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
     this.forwardHandler,
     this.mergedSummaryBuilder,
     this.mergedReplyQuotes,
+    this.readOnlyReplies,
     this.localDeleteHandler,
     this.onMentionTap,
     this.onGroupSenderAvatarTap,

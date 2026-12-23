@@ -2378,15 +2378,20 @@ class _MessageListState extends State<MessageList>
             replyQuote: replyQuote,
             replyIndicator: replyIds.isEmpty || _isMultiSelectMode
                 ? null
-                : MessageReplyCount(
-                    count: replyIds.length,
-                    identifier:
-                        'tim.reply.count.${Uri.encodeComponent(message.msgID)}',
-                    onTap: () => widget.replyConfig?.openDetails(
-                      context,
-                      message,
-                      replyIds,
-                      _messageListStore,
+                : IgnorePointer(
+                    // 保留回复数的原始留白，离线或只读窗口不能打开详情。
+                    ignoring:
+                        widget.config.previewOnly || widget.replyConfig == null,
+                    child: MessageReplyCount(
+                      count: replyIds.length,
+                      identifier:
+                          'tim.reply.count.${Uri.encodeComponent(message.msgID)}',
+                      onTap: () => widget.replyConfig?.openDetails(
+                        context,
+                        message,
+                        replyIds,
+                        _messageListStore,
+                      ),
                     ),
                   ),
           );
@@ -2486,8 +2491,13 @@ class _MessageListState extends State<MessageList>
     }
     final colorsTheme = SemanticColorScheme.of(context);
     // 每个窗口只合并一次回复索引，滚动复用同一份派生数据。
-    final replies =
-        widget.replyConfig?.project(_messages, _localWindow.isRevoked);
+    // 封禁及离线时只传入展示所需的投影，避免因移除发送配置而退回原生引用样式。
+    final project = widget.replyConfig?.project ??
+        switch (widget.config) {
+          ChatMessageListConfig(:final readOnlyReplies) => readOnlyReplies,
+          _ => null,
+        };
+    final replies = project?.call(_messages, _localWindow.isRevoked);
     // 同一窗口只构造一次媒体快照，供离线、归档和本机首屏的气泡复用。
     final mediaWindow =
         widget.offlineMessages != null || _localWindow.hasPendingMessages
@@ -2745,7 +2755,11 @@ class _MessageListState extends State<MessageList>
                   top: 8,
                   left: 8,
                   right: 8,
-                  child: banner,
+                  // 只读时保留通话状态，禁止从横幅加入通话或点穿到下方消息。
+                  child: AbsorbPointer(
+                    absorbing: widget.config.previewOnly,
+                    child: banner,
+                  ),
                 ),
               // Top-right unread messages tongue
               //
@@ -2789,7 +2803,8 @@ class _MessageListState extends State<MessageList>
         crossAxisAlignment: CrossAxisAlignment.end,
         textDirection: TextDirection.ltr,
         children: [
-          if (action != null) action,
+          if (action != null)
+            IgnorePointer(ignoring: widget.config.previewOnly, child: action),
           if (action != null && showNavigation) const SizedBox(height: 12),
           if (showNavigation)
             MessageTongueWidget(

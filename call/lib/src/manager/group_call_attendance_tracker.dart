@@ -94,12 +94,18 @@ final class GroupCallAttendanceTracker {
     }
   }
 
-  /// 原主叫失去本场观察后结算成员，SDK 同时确认的主动离场仍按正常结束记录。
-  void finish(String callId, {String? departingId, DateTime? observedAt}) {
+  /// 原主叫离场时结算仍在场成员的可观察时长，换场且缺少结束原因时保留中断。
+  void finish(
+    String callId, {
+    CallEndReason reason = CallEndReason.unknown,
+    DateTime? observedAt,
+  }) {
     if (_call?.callId != callId) return;
     final now = observedAt ?? _now();
+    // 挂断人只表示谁触发了结束，其他已接通的中途成员也应正常结算。
+    final interrupted = reason != CallEndReason.hangup;
     for (final entry in _members.entries) {
-      _leave(entry.key, entry.value, now, interrupted: entry.key != departingId);
+      _leave(entry.key, entry.value, now, interrupted: interrupted);
     }
     clear();
   }

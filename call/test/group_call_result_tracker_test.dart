@@ -7,6 +7,39 @@ import 'package:tencent_calls_uikit/src/manager/group_call_result_tracker.dart';
 import 'package:tencent_calls_uikit/src/state/group_call_snapshot.dart';
 
 void main() {
+  test('群语音原成员正常挂断，仍在场的中途成员各自按加入时刻结算一次', () {
+    var now = DateTime.utc(2026);
+    final reports = <GroupCallAttendanceReport>[];
+    final tracker = GroupCallAttendanceTracker(
+      now: () => now,
+      onError: (error, stack) => Error.throwWithStackTrace(error, stack),
+    )..setHandler((report) async => reports.add(report));
+
+    /// 初始受邀人退出后，追加邀请名单不能覆盖首次接通时的受邀范围。
+    void observe(List<String> joined) => tracker.observe(
+      callId: 'call',
+      groupId: 'group',
+      callerId: 'caller',
+      mediaType: CallMediaType.audio,
+      inviteeIds: ['peer', ...joined],
+      joinedIds: joined,
+    );
+
+    observe(['peer']);
+    now = now.add(const Duration(seconds: 8));
+    observe(['peer', 'late']);
+    now = now.add(const Duration(seconds: 3));
+    observe(['late', 'last']);
+    now = now.add(const Duration(seconds: 9));
+    tracker.finish('call', reason: CallEndReason.hangup);
+    tracker.finish('call', reason: CallEndReason.offline);
+
+    final ended = reports.where((report) => report.endedAt != null);
+    expect(ended.map((report) => report.attendeeId), ['late', 'last']);
+    expect(ended.map((report) => report.elapsed.inSeconds), [12, 9]);
+    expect(ended.every((report) => !report.interrupted), isTrue);
+  });
+
   test('主叫只为中途成员计时，重复快照不重复写，同场重入累加', () async {
     var now = DateTime.utc(2026);
     final reports = <GroupCallAttendanceReport>[];

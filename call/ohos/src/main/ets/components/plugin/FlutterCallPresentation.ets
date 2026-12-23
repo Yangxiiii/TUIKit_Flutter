@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { avSession } from '@kit.AVSessionKit';
 import { audio } from '@kit.AudioKit';
+import deviceInfo from '@ohos.deviceInfo';
 import { MethodChannel } from '@ohos/flutter_ohos';
 import {
   AudioRoute, CallMediaType, CallParticipantInfo, CallParticipantStatus, CallState, CallStore,
@@ -347,7 +348,7 @@ export class FlutterCallPresentation {
     const outputs = routing.getAvailableDevices(audio.DeviceUsage.CALL_OUTPUT_DEVICES);
     const external = outputs.some((device: audio.AudioDeviceDescriptor): boolean =>
       device.deviceType !== audio.DeviceType.EARPIECE && device.deviceType !== audio.DeviceType.SPEAKER);
-    const current = this.preferredCallOutput(media);
+    const current = this.callOutput(media);
     const result = new Map<string, Object>([['external', external]]);
     if (current === audio.DeviceType.SPEAKER) result.set('current', 'speaker');
     else if (current === audio.DeviceType.EARPIECE) result.set('current', 'earpiece');
@@ -355,7 +356,23 @@ export class FlutterCallPresentation {
     return result;
   }
 
-  /** 查询与拨号音和当前通话匹配的系统输出设备。 */
+  /** 按钮和菜单共用正在播放的拨号音回执，接通后继续读取系统通话路由。 */
+  private callOutput(media: CallMediaType): audio.DeviceType | undefined {
+    if (media === CallMediaType.audio && this.waitingVoiceCaller()) {
+      const output = CallingBellFeature.shared().dialingOutput();
+      if (output !== null) return output;
+    }
+    return this.preferredCallOutput(media);
+  }
+
+  /** 被叫铃声、视频和已接通的腾讯音轨不参与语音拨号音补偿。 */
+  private waitingVoiceCaller(): boolean {
+    const state = CallStore.shared().state;
+    return state.selfInfo.status === CallParticipantStatus.waiting &&
+      state.activeCall.mediaType === CallMediaType.audio && state.activeCall.inviterId === state.selfInfo.id;
+  }
+
+  /** 查询当前媒体类型对应的系统首选设备。 */
   private preferredCallOutput(media: CallMediaType): audio.DeviceType | undefined {
     const renderer: audio.AudioRendererInfo = {
       usage: media === CallMediaType.video
@@ -369,8 +386,8 @@ export class FlutterCallPresentation {
   private isSpeakerActive(media: CallMediaType | undefined): boolean {
     if (this.audioOutputSelected && media !== undefined) {
       try {
-        const current = this.preferredCallOutput(media);
-        if (current !== undefined) return current === audio.DeviceType.SPEAKER;
+        const current = this.callOutput(media);
+        if (current !== undefined || this.waitingVoiceCaller()) return current === audio.DeviceType.SPEAKER;
       } catch (error) {
         // 音频服务暂不可用时仍需向 Flutter 提供通话快照。
       }
@@ -535,6 +552,15 @@ export class FlutterCallPresentation {
     this.audioOutputSelected = true;
     const selection = this.audioOutputTransition.then(async (): Promise<void> => {
       if (!this.isCurrent(presentationId)) return;
+      const speaker = route === AudioRoute.speakerphone;
+      const target = speaker ? audio.DeviceType.SPEAKER : audio.DeviceType.EARPIECE;
+      const waiting = (): boolean => this.isCurrent(presentationId) && this.waitingVoiceCaller();
+      // 应用级默认设备从系统接口版本 20 起提供，旧系统由腾讯设备选择及拨号音回执确认。
+      if (waiting() && deviceInfo.sdkApiVersion < 20) {
+        DeviceStore.shared().setAudioRoute(route);
+        await CallingBellFeature.shared().confirmDialingOutput(target, waiting);
+        return;
+      }
       const session = audio.getAudioManager().getSessionManager();
       // 鸿蒙要求音频会话先激活才接受应用级路由，媒体 AVSession 与此会话相互独立。
       if (!session.isAudioSessionActivated()) {
@@ -548,15 +574,15 @@ export class FlutterCallPresentation {
 
       // SDK 更新通话设备，系统应用级设置让同场的拨号音和通话流也使用该设备。
       DeviceStore.shared().setAudioRoute(route);
-      const speaker = route === AudioRoute.speakerphone;
-      const target = speaker ? audio.DeviceType.SPEAKER : audio.DeviceType.EARPIECE;
       await session.setDefaultOutputDevice(target);
       if (!this.isCurrent(presentationId)) return;
+      // 会话默认设备只代表系统接受了选择，已有拨号音可能仍从原设备播放。
       const current = this.audioOutputs(presentationId)?.get('current');
       Logger.info('Harmony call audio output requested/current:', target, current ?? 'unknown');
       // 外设的优先级由系统决定，保留真实设备勾选并让用户知道内置输出未接管。
       if (current === 'external') throw new Error('当前正在使用外接音频设备');
       if (session.getDefaultOutputDevice() !== target) throw new Error('系统未接受音频输出设置');
+      if (waiting()) await CallingBellFeature.shared().confirmDialingOutput(target, waiting);
     });
     this.audioOutputTransition = selection.catch((): void => {});
     return selection;

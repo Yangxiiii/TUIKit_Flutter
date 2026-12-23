@@ -273,8 +273,9 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
 
   /// 群聊只有宿主确认权限后才展示置顶，单聊沿用现有动作配置。
   bool get _canModifySticky =>
-      widget.messageStickyConfig?.canModify ??
-      (widget.conversation.type != ConversationType.group);
+      !widget.messageListConfig.previewOnly &&
+      (widget.messageStickyConfig?.canModify ??
+          (widget.conversation.type != ConversationType.group));
 
   @override
   void didUpdateWidget(covariant ChatPage oldWidget) {
@@ -1357,12 +1358,23 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
   Widget buildBody(BuildContext context, WidgetRef ref, Locale locale) {
     final selectBelow =
         _multiSelectState?.isActive == true ? _buildSelectBelow() : null;
-    final stickyBanner = widget.messageStickyConfig?.bannerBuilder(
+    final banner = widget.messageStickyConfig?.bannerBuilder(
       context,
       (target) {
-        if (mounted) setState(() => _locateMessage = target);
+        if (!mounted || widget.messageListConfig.previewOnly) return;
+        setState(() => _locateMessage = target);
       },
     );
+    // 封禁后仍展示已置顶的消息，整条横幅禁止定位和移除。
+    final stickyBanner = banner == null
+        ? null
+        : ExcludeFocus(
+            excluding: widget.messageListConfig.previewOnly,
+            child: AbsorbPointer(
+              absorbing: widget.messageListConfig.previewOnly,
+              child: banner,
+            ),
+          );
     final page = Stack(
       children: [
         _buildConversation(context),

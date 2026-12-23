@@ -93,7 +93,6 @@ class _MessageRecallNoticeState extends State<MessageRecallNotice> {
     final operator = widget.operator;
     if (operator != null &&
         operator.id.isNotEmpty &&
-        widget.onOperatorTap != null &&
         widget.text.startsWith(operator.name)) {
       // 群系统通知的姓名和正文共用段落，名片链接只覆盖姓名。
       return ConversationPeopleNotice(
