@@ -20,8 +20,9 @@ final class OaAnnouncementAvatar extends StatelessWidget {
             color: context.appColors.warning,
           ),
           child: Icon(
-            AppIcons.notice,
-            size: size / 2,
+            // 喇叭字形自带留白，字号取直径的六成时可见图形约占四成。
+            AppIcons.voice3,
+            size: size * 0.6,
             color: context.appColors.onPrimary,
           ),
         ),

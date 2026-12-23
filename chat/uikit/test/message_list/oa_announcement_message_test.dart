@@ -364,6 +364,18 @@ void main() {
       final avatar = find.byType(OaAnnouncementAvatar);
       final card = find.byType(OaAnnouncementMessageCard);
       expect(tester.getSize(avatar), const Size(40, 40));
+      // 只检查头像，避免卡片标题前的独立图标干扰断言。
+      final speaker = find.descendant(
+        of: avatar,
+        matching: find.byIcon(AppIcons.voice3),
+      );
+      expect(speaker, findsOneWidget);
+      expect(
+        find.descendant(of: avatar, matching: find.byIcon(AppIcons.notice)),
+        findsNothing,
+      );
+      expect(tester.widget<Icon>(speaker).size, 24);
+      expect(tester.getCenter(speaker), tester.getCenter(avatar));
       expect(tester.getSize(card).width, width - 48);
       expect(tester.getTopLeft(card).dx - tester.getTopLeft(avatar).dx, 48);
       expect(tester.widget<Text>(find.text(longSummary)).maxLines, isNull);
