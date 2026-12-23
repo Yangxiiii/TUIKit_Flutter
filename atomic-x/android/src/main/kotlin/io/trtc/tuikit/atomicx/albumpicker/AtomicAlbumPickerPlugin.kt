@@ -13,7 +13,7 @@ import io.flutter.plugin.common.PluginRegistry.ActivityResultListener
 import java.io.File
 
 /**
- * 处理 Flutter 相册选择和编辑调用，回传选中媒体或编辑副本。
+ * 从当前 Flutter Activity 打开相册或编辑器，回传选中媒体或编辑副本。
  */
 class AtomicAlbumPickerPlugin(
     private val pluginBinding: FlutterPlugin.FlutterPluginBinding
@@ -30,7 +30,7 @@ class AtomicAlbumPickerPlugin(
     private var methodChannel: MethodChannel? = null
     private var eventChannel: EventChannel? = null
     private var eventSink: EventChannel.EventSink? = null
-    // Activity 重建期间重新注册监听，保留正在等待的编辑结果。
+    // 跟随 Flutter Activity 的绑定变化，供相册启动和编辑结果监听共用。
     private var activityBinding: ActivityPluginBinding? = null
     // 同一时间只处理一个编辑请求，避免把结果交给错误的调用方。
     private var pendingEditResult: Result? = null
@@ -49,7 +49,12 @@ class AtomicAlbumPickerPlugin(
     override fun onMethodCall(call: MethodCall, result: Result) {
         when (call.method) {
             "pickMedia" -> {
-                albumPickerHandler.handlePickMedia(call, result)
+                val activity = activityBinding?.activity
+                if (activity == null || activity.isFinishing || activity.isDestroyed) {
+                    result.error("ALBUM_PICKER_ERROR", "当前无法打开相册", null)
+                    return
+                }
+                albumPickerHandler.handlePickMedia(activity, call, result)
             }
 
             "editImage" -> editImage(call, result)

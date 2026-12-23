@@ -1,5 +1,6 @@
 package io.trtc.tuikit.atomicx.albumpicker
 
+import android.app.Activity
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -51,7 +52,8 @@ class AlbumPickerHandler(
     private val executor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    fun handlePickMedia(call: MethodCall, result: MethodChannel.Result) {
+    /// 从调用方 Activity 打开本批相册，关闭后由系统恢复同一任务中的页面。
+    fun handlePickMedia(activity: Activity, call: MethodCall, result: MethodChannel.Result) {
         Log.d(TAG, "handlePickMedia called")
         completePreviousSessionIfNeeded()
 
@@ -65,6 +67,7 @@ class AlbumPickerHandler(
             Log.d(TAG, "Config - style: ${config.style}, mediaFilter: ${config.mediaFilter}, " +
                     "maxCount: ${config.maxSelectionCount}, gridCount: ${config.itemsPerRow}")
 
+            // 原生相册创建前准备配置和回调，使取消和确认仍归属本批选择。
             Companion.pendingConfig = config
             Companion.pendingTheme = theme
             Companion.pendingCameraPrompt = call.argument("cameraPermissionPrompt")
@@ -74,7 +77,8 @@ class AlbumPickerHandler(
                     call.argument<Number>("originalPreflightLimitBytes")?.toLong(),
                 )
 
-            launchHostActivity()
+            // 由当前 Activity 启动，相册与聊天共用同一任务，从最近任务恢复也能回到原页。
+            activity.startActivity(Intent(activity, AlbumPickerHostActivity::class.java))
         } catch (e: Exception) {
             Log.e(TAG, "Error in handlePickMedia", e)
             completeWithError("ALBUM_PICKER_ERROR", e.message)
@@ -160,13 +164,6 @@ class AlbumPickerHandler(
             pendingResult = null
             Companion.cleanup()
         }
-    }
-
-    private fun launchHostActivity() {
-        val context = ContextProvider.appContext
-        val intent = Intent(context, AlbumPickerHostActivity::class.java)
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
     }
 
     /// 确认事件先回传原件资料，再处理缩略图，导出进度与确认共用同一队列。
