@@ -658,7 +658,7 @@ class _MessageBubbleState extends State<MessageBubble> {
           cardContainsReactions = true;
           messageWidget = GroupAnnouncementMessageCard(
             key: _quoteInfo != null ? null : _messageKey,
-            summary: announcement.summary,
+            summary: announcement.cardText,
             maxWidth: widget.maxWidth,
             reactionFooter: cardReactionFooter,
             onOpen: onOpen == null ? null : () => onOpen(context, announcement),

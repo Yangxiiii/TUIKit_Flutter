@@ -59,6 +59,8 @@ export 'src/message_list/utils/calling_message_data_provider.dart'
         DirectCallDeviceResult,
         DirectCallHandoff;
 export 'src/message_list/utils/group_announcement_message.dart';
+export 'src/message_list/widgets/message_types/group_announcement_message_card.dart'
+    show GroupAnnouncementSummary;
 export 'src/message_list/utils/group_call_control_message.dart';
 export 'src/message_list/utils/group_call_record_message.dart'
     show GroupCallRecordMessage;

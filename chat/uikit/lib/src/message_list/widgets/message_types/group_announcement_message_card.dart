@@ -1,7 +1,50 @@
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
 
-/// 展示群聊公告的纯文本摘要，整卡沿用宿主的公告详情入口。
+import '../../../emoji_picker/emoji_manager.dart';
+
+/// 群聊、群设置和公告列表共用的公告预览，行数和文字样式由各入口决定。
+final class GroupAnnouncementSummary extends StatelessWidget {
+  const GroupAnnouncementSummary(
+    this.text, {
+    super.key,
+    required this.maxLines,
+    required this.style,
+  });
+
+  /// 已提取可见内容、尚未替换表情编码的摘要。
+  final String text;
+
+  /// 当前入口允许的最大行数，超出时显示省略号。
+  final int maxLines;
+
+  /// 表情边长跟随摘要字号，沿用公告正文的行内排版。
+  final TextStyle style;
+
+  @override
+  Widget build(BuildContext context) {
+    // 服务端可能在表情编码中间截断。只省略与已注册编码匹配的残片，不猜测原图。
+    var visible = text;
+    final start = text.lastIndexOf('[ZD');
+    if (start >= 0 && !text.endsWith(']')) {
+      final suffix = text.substring(start);
+      if (EmojiManager.emojis.any((emoji) => emoji.name.startsWith(suffix))) {
+        visible = '${text.substring(0, start)}…';
+      }
+    }
+    return Text.rich(
+      TextSpan(
+        children:
+            EmojiManager.buildInlineSpans(visible, size: style.fontSize ?? 14),
+      ),
+      maxLines: maxLines,
+      overflow: TextOverflow.ellipsis,
+      style: style,
+    );
+  }
+}
+
+/// 在群聊公告摘要中显示已注册的表情图片，整卡沿用宿主的公告详情入口。
 final class GroupAnnouncementMessageCard extends StatelessWidget {
   const GroupAnnouncementMessageCard({
     super.key,
@@ -12,7 +55,7 @@ final class GroupAnnouncementMessageCard extends StatelessWidget {
     this.reactionFooter,
   });
 
-  /// 卡片摘要以两行显示，正文由详情接口读取。
+  /// 保留原表情编码的两行摘要，完整正文由详情接口读取。
   final String summary;
 
   /// 外层消息行提供的可用宽度，单位为逻辑像素。
@@ -66,10 +109,9 @@ final class GroupAnnouncementMessageCard extends StatelessWidget {
             Padding(
               padding:
                   EdgeInsets.only(top: 12, bottom: footer == null ? 12 : 0),
-              child: Text(
+              child: GroupAnnouncementSummary(
                 summary,
                 maxLines: 2,
-                overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   color: colors.textPrimary,
                   fontSize: 14,

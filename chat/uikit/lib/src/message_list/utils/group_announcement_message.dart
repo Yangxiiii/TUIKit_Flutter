@@ -8,8 +8,8 @@ import 'rich_content_message.dart';
 
 /// 从当前群会话的自定义消息读取公告卡片，供消息行和会话摘要共用。
 final class GroupAnnouncementMessage {
-  const GroupAnnouncementMessage._(
-      this.announcementId, this.groupId, this.summary);
+  GroupAnnouncementMessage._(this.announcementId, this.groupId, this.cardText)
+      : summary = EmojiManager.previewText(cardText);
 
   /// 公告 ID 按协议保留为字符串，避免大整数在跨端转换时丢失精度。
   final String announcementId;
@@ -17,7 +17,10 @@ final class GroupAnnouncementMessage {
   /// 原始群 ID，用于校验卡片与会话的归属。
   final String groupId;
 
-  /// 卡片、置顶和会话列表共用的纯文本摘要，可由公告内容块提取。
+  /// 群聊卡片保留可见正文中的表情编码，避免将手输的表情名称误转为图片。
+  final String cardText;
+
+  /// 置顶、搜索和会话列表使用替换为表情名称的纯文本摘要。
   final String summary;
 
   /// 撤回、删除、违规、跨群或不符合 v1 格式的消息回退到既有消息处理。
@@ -66,7 +69,7 @@ final class GroupAnnouncementMessage {
         return null;
       }
       // 新卡片可携带完整内容，旧卡片只带摘要。正文不可用时仍保留详情入口。
-      final preview = formatSummary(
+      final preview = summaryText(
         content is String ? content : null,
         fallback: summary is String ? summary : null,
       );
@@ -77,11 +80,12 @@ final class GroupAnnouncementMessage {
   }
 
   /// 将公告图文块或 HTML 整理为带媒体标记的纯文本，首选内容不可用时解析备用字段。
-  static String formatSummary(String? value, {String? fallback}) {
-    final summary = _readSummary(value) ?? _readSummary(fallback);
-    // 提取可见文字后再替换已注册表情，避免改写图文协议、链接地址和详情原文。
-    return summary == null ? '公告内容暂无法显示' : EmojiManager.previewText(summary);
-  }
+  static String formatSummary(String? value, {String? fallback}) =>
+      EmojiManager.previewText(summaryText(value, fallback: fallback));
+
+  /// 提取保留原表情编码的公告摘要，首选内容无效时再读取备用字段。
+  static String summaryText(String? value, {String? fallback}) =>
+      _readSummary(value) ?? _readSummary(fallback) ?? '公告内容暂无法显示';
 
   /// 保留历史纯文本摘要；结构化内容和后台 HTML 提取可见文字。
   static String? _readSummary(String? value) {

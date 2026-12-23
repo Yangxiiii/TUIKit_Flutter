@@ -144,6 +144,73 @@ void main() {
         GroupAnnouncementMessage.formatSummary('A < B，B > C'), 'A < B，B > C');
   });
 
+  testWidgets('旧摘要、图文和 HTML 公告卡按顺序显示花花图片，保留未知编码和手输名称', (tester) async {
+    // 只在本用例补充报障表情，其他用例沿用公共测试目录。
+    const blossom = EmojiPickerModelItem(
+      name: '[ZDEmoji_Blossom]',
+      label: '花花',
+      path: 'assets/images/zd_emoji/zd_emoji_blossom.png',
+    );
+    EmojiManager.configure(
+      assetPackage: 'feature_tim',
+      emojis: [...EmojiManager.emojis, blossom],
+    );
+    const source = '❄️[ZDEmoji_Blossom][ZDEmoji_Blossom][花花][ZDEmoji_Unknown]';
+    for (final fields in [
+      {'summary': source},
+      {'content': '[{"type":"text","text":"$source","title":false}]'},
+      {'content': '<p>$source</p>'},
+      {'content': '[{"type":"image"}]', 'summary': source},
+    ]) {
+      final message = _message(_wireWithContent(fields));
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: MessageBubble(
+            key: UniqueKey(),
+            message: message,
+            conversationID: _group,
+            isSelf: false,
+            maxWidth: 350,
+            messageListStore: null,
+            config: const ChatMessageListConfig(),
+          ),
+        ),
+      ));
+      final images = find.image(const AssetImage(
+        'assets/images/zd_emoji/zd_emoji_blossom.png',
+        package: 'feature_tim',
+      ));
+      expect(images, findsNWidgets(2), reason: fields.toString());
+      expect(
+          find.text('❄️\uFFFC\uFFFC[花花][ZDEmoji_Unknown]', findRichText: true),
+          findsOneWidget);
+      expect(
+          GroupAnnouncementMessage.fromConversation(message, _group)?.summary,
+          '❄️[花花][花花][花花][ZDEmoji_Unknown]');
+    }
+  });
+
+  testWidgets('公告卡仅省略末尾被截断的表情编码，文字摘要保留原内容', (tester) async {
+    const source = '[通知][ZDEmoji_Unknown][ZDEmoji_Like][ZDEmoji_Smi';
+    final message = _message(_wireWithContent({'summary': source}));
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: MessageBubble(
+          message: message,
+          conversationID: _group,
+          isSelf: false,
+          maxWidth: 350,
+          messageListStore: null,
+          config: const ChatMessageListConfig(),
+        ),
+      ),
+    ));
+    expect(find.text('[通知][ZDEmoji_Unknown]\uFFFC…', findRichText: true),
+        findsOneWidget);
+    expect(GroupAnnouncementMessage.fromConversation(message, _group)?.summary,
+        '[通知][ZDEmoji_Unknown][点赞][ZDEmoji_Smi');
+  });
+
   testWidgets('富文本公告卡显示两行摘要，整卡把长 ID 交给宿主', (tester) async {
     GroupAnnouncementMessage? opened;
     await tester.pumpWidget(
@@ -165,10 +232,12 @@ void main() {
       ),
     );
     expect(find.text('群公告'), findsOneWidget);
-    final preview = find.text('会议通知[点赞] [图片]');
-    expect(tester.widget<Text>(preview).maxLines, 2);
-    expect(tester.widget<Text>(preview).overflow, TextOverflow.ellipsis);
-    await tester.tap(preview);
+    final preview = tester.widget<RichText>(
+      find.text('会议通知\uFFFC [图片]', findRichText: true),
+    );
+    expect(preview.maxLines, 2);
+    expect(preview.overflow, TextOverflow.ellipsis);
+    await tester.tap(find.byType(Image));
     expect(opened?.announcementId, _id);
   });
 
@@ -226,7 +295,7 @@ void main() {
         ),
       ),
     );
-    await tester.longPress(find.text('开会[点赞]'));
+    await tester.longPress(find.text('开会\uFFFC', findRichText: true));
     expect(actions, containsPair('delete', true));
     expect(actions, containsPair('copy', false));
     expect(actions, isNot(contains('recall')));
