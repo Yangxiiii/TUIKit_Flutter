@@ -665,6 +665,62 @@ void main() {
   }, variant: const TargetPlatformVariant({TargetPlatform.linux}));
 
   for (final compact in [false, true]) {
+    testWidgets('视频双指缩放仅改变画面，放大可拖动，复原可翻页（紧凑控件 $compact）', (tester) async {
+      await tester.pumpWidget(MaterialApp(
+        home: ImageViewerWidget(
+          reserveActionBar: compact,
+          imageElements: const [
+            ImageElement(type: 1, imagePath: '', videoPath: '/tmp/video.mp4'),
+            ImageElement(type: 0, imagePath: '', mediaId: 'next'),
+          ],
+          onEventTriggered: (_, complete) => complete(null),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      final picture = find.byType(InlineVideoPlayer);
+      final player = tester.state(picture);
+      final progress = find.bySemanticsIdentifier(compact
+          ? 'tim.history.preview.progress'
+          : 'tim.mediaViewer.progress');
+      final controls = tester.getRect(progress);
+      final viewport = tester.getRect(picture);
+      final focus = viewport.center - const Offset(50, 80);
+
+      // 双指在非中心位置开合，抬手后再检查实际画面，避免只验证手势回调。
+      Future<void> pinch(double from, double to) async {
+        final left = await tester.startGesture(focus - Offset(from, 0));
+        final right = await tester.startGesture(focus + Offset(from, 0));
+        await left.moveTo(focus - Offset(to, 0));
+        await right.moveTo(focus + Offset(to, 0));
+        await left.up();
+        await right.up();
+        await tester.pumpAndSettle();
+      }
+
+      await pinch(40, 120);
+      final zoomed = tester.getRect(picture);
+      expect(zoomed.width, greaterThan(viewport.width));
+      expect(tester.getRect(progress), controls);
+
+      // 放大后两个方向的拖动都只平移视频，不翻页、不下拉退出。
+      await tester.dragFrom(focus, const Offset(-120, 0));
+      await tester.pumpAndSettle();
+      await tester.dragFrom(focus, const Offset(0, 100));
+      await tester.pumpAndSettle();
+      final moved = tester.getRect(picture);
+      expect(moved.left, lessThan(zoomed.left));
+      expect(moved.top, greaterThan(zoomed.top));
+      expect(tester.state(picture), same(player));
+      expect(tester.getRect(progress), controls);
+
+      await pinch(160, 10);
+      expect(tester.getRect(picture), viewport);
+      await tester.dragFrom(focus, const Offset(-700, 0));
+      await tester.pumpAndSettle();
+      expect(find.bySemanticsIdentifier('tim.image_viewer.dismiss'),
+          findsOneWidget);
+    }, variant: const TargetPlatformVariant({TargetPlatform.linux}));
+
     testWidgets('视频封面和播放器共用随屏幕变化的画面区（紧凑控件 $compact）', (tester) async {
       final directory = Directory.systemTemp.createTempSync('video-viewport-');
       addTearDown(() => directory.deleteSync(recursive: true));

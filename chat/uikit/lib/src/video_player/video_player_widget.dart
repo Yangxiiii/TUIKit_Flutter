@@ -14,6 +14,9 @@ class VideoPlayerWidget extends StatefulWidget {
   /// 当前预览的视频数据和封面来源。
   final VideoData video;
 
+  /// 媒体预览只缩放画面与封面，播放控件和状态提示保留在视口内。
+  final Widget Function(Widget picture)? pictureBuilder;
+
   /// 会话媒体浏览器提供的关闭入口；独立预览默认弹出当前路由。
   final VoidCallback? onClose;
 
@@ -38,6 +41,7 @@ class VideoPlayerWidget extends StatefulWidget {
   const VideoPlayerWidget({
     super.key,
     required this.video,
+    this.pictureBuilder,
     this.onClose,
     this.showCloseButton = true,
     this.compactControls = false,
@@ -248,17 +252,17 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
   }
 
   /// 常规和搜索预览都让封面、首帧和实播填满同一视口。
-  Widget _buildPicture({bool showStartupStatus = false}) => Stack(
-        fit: StackFit.expand,
-        children: [
-          // 解码画面和封面采用相同的居中裁切，切换时不会重新留边。
-          InlineVideoPlayer(controller: _controller, fit: BoxFit.cover),
-          if (_buildFrameOverlay() case final frame?) frame,
-          // 搜索版没有中央播放按钮，加载状态由画面层显示。
-          if ((showStartupStatus ? _startupStatus() : null) case final status?)
-            Center(child: status),
-        ],
-      );
+  Widget _buildPicture() {
+    // 封面和实播共用一个变换，首帧到达时保持当前缩放比例。
+    final picture = Stack(
+      fit: StackFit.expand,
+      children: [
+        InlineVideoPlayer(controller: _controller, fit: BoxFit.cover),
+        if (_buildFrameOverlay() case final frame?) frame,
+      ],
+    );
+    return widget.pictureBuilder?.call(picture) ?? picture;
+  }
 
   /// 搜索版复用全屏画面，控制条和右下快捷操作分别命中手势。
   Widget _buildCompactPlayer(EdgeInsets safeArea, double controlsBottom) =>
@@ -268,7 +272,9 @@ class _VideoPlayerWidgetState extends State<VideoPlayerWidget> {
         body: Stack(
           fit: StackFit.expand,
           children: [
-            _buildPicture(showStartupStatus: true),
+            _buildPicture(),
+            // 搜索版没有中央播放按钮，提示独立于可缩放画面。
+            if (_startupStatus() case final status?) Center(child: status),
             // 关闭手势置于原生画面上层，实播暂停后也不会被 PlatformView 拦截。
             Positioned.fill(
               child: GestureDetector(
