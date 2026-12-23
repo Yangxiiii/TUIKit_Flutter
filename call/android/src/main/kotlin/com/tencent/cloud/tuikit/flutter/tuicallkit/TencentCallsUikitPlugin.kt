@@ -2,7 +2,10 @@ package com.tencent.cloud.tuikit.flutter.tuicallkit
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
@@ -63,6 +66,9 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
   /** 监听只服务已接通的语音场次；结束或换场时作废。 */
   private var phoneObservedCallId: String? = null
 
+  /** 只在应用内被叫振铃期间监听息屏，结束或引擎解绑时释放。 */
+  private var incomingScreenReceiver: BroadcastReceiver? = null
+
   /** 系统电话接通及其重定向模式都可触发；响铃和应用 VoIP 模式继续监听。 */
   private val phoneAudioCheck = object : Runnable {
     override fun run() {
@@ -95,6 +101,7 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
     updateCallScreen(false)
     NotificationView.getInstance(appContext).dismiss(this, null, false)
     observeSystemPhoneDuring(null)
+    observeIncomingScreenOff(null)
     foregroundNotification.cancelUpdate()
     dialingTone.stop()
     callAudioEvents.setStreamHandler(null)
@@ -161,6 +168,10 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
       "stopForegroundService" -> stopForegroundService(call, result)
       "observeSystemPhoneDuring" -> {
         observeSystemPhoneDuring(call.arguments as? String)
+        result.success(null)
+      }
+      "observeIncomingScreenOff" -> {
+        observeIncomingScreenOff(call.arguments as? Number)
         result.success(null)
       }
       "isScreenLocked" -> isScreenLocked(result)
@@ -293,6 +304,24 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
     phoneAudioHandler.removeCallbacks(phoneAudioCheck)
     phoneObservedCallId = callId
     if (callId != null) phoneAudioHandler.post(phoneAudioCheck)
+  }
+
+  /** 每次监听绑定 Flutter 的振铃序号，旧广播不能静音下一通来电。 */
+  private fun observeIncomingScreenOff(generation: Number?) {
+    incomingScreenReceiver?.let { appContext.unregisterReceiver(it) }
+    incomingScreenReceiver = null
+    if (generation == null) return
+
+    // 仅监听系统保护广播，切换应用或收到已锁屏的来电不会主动触发。
+    val receiver = object : BroadcastReceiver() {
+      override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == Intent.ACTION_SCREEN_OFF) {
+          channel.invokeMethod("androidIncomingScreenOff", generation)
+        }
+      }
+    }
+    appContext.registerReceiver(receiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+    incomingScreenReceiver = receiver
   }
 
   private fun isScreenLocked(result: MethodChannel.Result) {

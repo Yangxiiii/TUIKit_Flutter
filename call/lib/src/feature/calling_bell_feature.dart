@@ -16,8 +16,8 @@ import 'package:tencent_rtc_sdk/trtc_cloud.dart';
 import 'package:tencent_rtc_sdk/tx_audio_effect_manager.dart';
 import 'package:tencent_calls_uikit/src/common/platform/call_kit_platform_interface.dart';
 
-/// 区分持有铃声的播放端，取消准备中的铃声时没有播放器需要关闭。
-enum _RingPlayer { android, trtc }
+/// 区分铃声播放端，息屏静音后只保留本次来电的振动。
+enum _RingPlayer { android, trtc, silenced }
 
 /// 依据本机通话状态控制铃声和振动，停止时作废尚在准备的铃声。
 class CallingBellFeature {
@@ -37,7 +37,11 @@ class CallingBellFeature {
   static const _channel = MethodChannel('tencent_calls_uikit');
 
   FileSystem fileSystem = const LocalFileSystem();
+
+  /// 本轮提示从准备到结束均占用，防止息屏后等待状态刷新重播。
   bool isPlaying = false;
+
+  /// 振动独立于息屏静音，退出等待状态时才释放。
   bool isVibrating = false;
 
   VoidCallback? _selfInfoListener;
@@ -46,7 +50,7 @@ class CallingBellFeature {
   /// 用于区分异步准备中的铃声，防止上一通结束后开始响铃。
   int _ringGeneration = 0;
 
-  /// 通道已收到播放请求才登记播放端，准备音频路由期间保持为空。
+  /// 准备期间可先标记息屏静音，否则在提交播放时登记播放端。
   _RingPlayer? _ringPlayer;
 
   /// 由 iOS 系统提示的来电，回到前台或收到迟到的等待事件时也不重新播放。
@@ -107,6 +111,31 @@ class CallingBellFeature {
     if (_silencedIncomingCallId == callId) _silencedIncomingCallId = null;
   }
 
+  /// 只停下息屏时仍待接听的本轮铃声，振动和接听操作留给原通话流程。
+  void silenceAndroidRing(int generation) {
+    if (defaultTargetPlatform != TargetPlatform.android ||
+        generation != _ringGeneration ||
+        !isPlaying ||
+        !_isCalled() ||
+        CallStore.shared.state.selfInfo.value.status !=
+            CallParticipantStatus.waiting) {
+      return;
+    }
+    // 文件和音频实例都可能尚未就绪，先标记静音再停止已启动的播放器。
+    final player = _ringPlayer;
+    _ringPlayer = _RingPlayer.silenced;
+    if (player == _RingPlayer.trtc) unawaited(_stopByTRTC());
+  }
+
+  /// 空序号解除监听。旧版宿主没有该事件，保持原有振铃行为。
+  void _observeIncomingScreenOff(int? generation) {
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      _channel
+          .invokeMethod<void>('observeIncomingScreenOff', generation)
+          .ignore();
+    }
+  }
+
   /// Android 收到结束事件时先停止原场次的铃声和振动，无需等待 SDK 写回空闲。
   void stopEndedAndroidCall(String callId) {
     if (callId.isNotEmpty && CallStore.shared.state.activeCall.value.callId == callId) {
@@ -158,6 +187,12 @@ class CallingBellFeature {
 
     // 系统路由与铃声文件并行准备，主叫须按本场确认的设备播放拨号音。
     final incoming = _isCalled();
+    // 在异步准备前绑定前台来电，息屏广播可能晚于应用退后台回调。
+    if (incoming &&
+        defaultTargetPlatform == TargetPlatform.android &&
+        AppLifecycle.instance.isForeground) {
+      _observeIncomingScreenOff(generation);
+    }
     final manager = CallManager.instance;
     final outgoingRoute = incoming || kIsWeb
         ? null
@@ -169,7 +204,7 @@ class CallingBellFeature {
     final filePath = await _getRingFilePath();
     if (generation != _ringGeneration) return;
     if (filePath.isEmpty) {
-      isPlaying = false;
+      unawaited(_stopRing());
       return;
     }
 
@@ -180,7 +215,7 @@ class CallingBellFeature {
     }
     if (outgoingRoute != null && defaultTargetPlatform == TargetPlatform.android) {
       await _startAndroidDialing(filePath, generation);
-    } else {
+    } else if (_ringPlayer != _RingPlayer.silenced) {
       unawaited(_playByTRTC(filePath, generation));
     }
 
@@ -199,6 +234,7 @@ class CallingBellFeature {
     Logger.info('CallingBellFeature stopRing');
     isPlaying = false;
     _ringGeneration++;
+    _observeIncomingScreenOff(null);
 
     // 先关闭本场振动，等待原生停止期间可能已经开始另一通来电。
     if (isVibrating) {
@@ -310,7 +346,9 @@ class CallingBellFeature {
   /// SDK 音频实例异步就绪时再次校验，避免刚结束的来电重新响铃。
   Future<void> _playByTRTC(String filePath, int generation) async {
     final trtcCloud = await TRTCCloud.sharedInstance();
-    if (generation != _ringGeneration) return;
+    if (generation != _ringGeneration || _ringPlayer == _RingPlayer.silenced) {
+      return;
+    }
     _ringPlayer = _RingPlayer.trtc;
     final audioEffectManager = trtcCloud.getAudioEffectManager();
 

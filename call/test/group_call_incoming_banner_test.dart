@@ -11,12 +11,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rtc_room_engine/rtc_room_engine.dart' hide CallEndReason;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tencent_cloud_chat_sdk/manager/v2_tim_manager.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_callback.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_user_full_info.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_value_callback.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import 'package:tencent_calls_uikit/src/bridge/bootloader/bootloader.dart';
+import 'package:tencent_calls_uikit/src/common/platform/call_kit_platform_interface.dart';
 import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
 import 'package:tencent_calls_uikit/src/feature/calling_bell_feature.dart';
 import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
@@ -74,6 +76,72 @@ void main() {
     expect(engine.operations.where((operation) => operation == 'hangup'), [
       'hangup',
     ]);
+  }, variant: const TargetPlatformVariant({TargetPlatform.android}));
+
+  testWidgets('安卓前台来电准备期间息屏只停本次铃声，亮屏刷新仍可接听', (tester) async {
+    TUICallEngine.instance = _Engine();
+    SharedPreferences.setMockInitialValues({});
+    final state = CallStore.shared.state;
+    final active = state.activeCall as ValueNotifier<CallInfo>;
+    final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+    final originalCall = active.value;
+    final originalSelf = self.value;
+    final lifecycle = AppLifecycle.instance;
+    final previous = lifecycle.currentState.value;
+    final bell = CallingBellFeature.instance;
+    final files = bell.fileSystem;
+    const channel = MethodChannel('tencent_calls_uikit');
+    const paths = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final events = <MethodCall>[];
+    final directory = Completer<String>();
+    messenger.setMockMethodCallHandler(paths, (_) => directory.future);
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      events.add(call);
+      return null;
+    });
+    addTearDown(() {
+      bell.dispose();
+      bell.fileSystem = files;
+      active.value = originalCall;
+      self.value = originalSelf;
+      if (previous != null) lifecycle.didChangeAppLifecycleState(previous);
+      messenger.setMockMethodCallHandler(paths, null);
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+
+    // 先建立真实平台回调，在铃声文件仍未就绪时模拟后台通知先于息屏到达。
+    expect(TUICallKitPlatform.instance, isNotNull);
+    bell.fileSystem = MemoryFileSystem()
+      ..file('/fixture/packages/tencent_calls_uikit/assets/audios/oa_voice_incoming.mp3')
+          .createSync(recursive: true);
+    lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    active.value = _Call('', id: 'voice');
+    self.value = _Participant('self');
+    bell.init();
+    await tester.pump();
+    final watch = events.singleWhere((e) => e.method == 'observeIncomingScreenOff');
+    expect(watch.arguments, isA<int>());
+    lifecycle.didChangeAppLifecycleState(AppLifecycleState.paused);
+    await messenger.handlePlatformMessage(
+      channel.name,
+      channel.codec.encodeMethodCall(MethodCall('androidIncomingScreenOff', watch.arguments)),
+      (_) {},
+    );
+    directory.complete('/fixture');
+    await tester.pump();
+
+    // 恢复同一邀请只能保留原有振动，接听后必须同时撤销监听和振动。
+    lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    bell.refreshAndroidIncomingCall();
+    await tester.pump();
+    expect(self.value.status, CallParticipantStatus.waiting);
+    expect(events.where((e) => e.method == 'startVibration'), hasLength(1));
+    expect(bell.isVibrating, isTrue);
+    self.value = _Participant('self', status: CallParticipantStatus.accept);
+    await tester.pump();
+    expect(bell.isVibrating, isFalse);
+    expect(events.lastWhere((e) => e.method == 'observeIncomingScreenOff').arguments, isNull);
   }, variant: const TargetPlatformVariant({TargetPlatform.android}));
 
   testWidgets(

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
+import '../../feature/calling_bell_feature.dart';
 import '../../manager/call_manager.dart';
 import 'package:tencent_calls_uikit/tencent_calls_uikit.dart';
 import 'call_kit_platform_interface.dart';
@@ -251,6 +252,13 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
         break;
       case "voipAudioPlaybackDevice":
         _handleVoipChangeAudioPlaybackDevice(call);
+        break;
+      case "androidIncomingScreenOff":
+        // 仅接受原生监听回传的振铃序号，避免无效广播影响当前来电。
+        final generation = call.arguments;
+        if (generation is int) {
+          CallingBellFeature.instance.silenceAndroidRing(generation);
+        }
         break;
       case "systemPhoneConnected":
         final callId = call.arguments;
