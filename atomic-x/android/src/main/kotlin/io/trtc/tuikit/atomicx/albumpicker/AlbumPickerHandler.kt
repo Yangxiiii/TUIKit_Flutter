@@ -52,9 +52,14 @@ class AlbumPickerHandler(
     private val executor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    /// 从调用方 Activity 打开本批相册，关闭后由系统恢复同一任务中的页面。
-    fun handlePickMedia(activity: Activity, call: MethodCall, result: MethodChannel.Result) {
+    /// 仅在当前宿主有效时接管选图会话，选中结果仍通过原有事件通道回传。
+    fun handlePickMedia(call: MethodCall, result: MethodChannel.Result, activity: Activity?) {
         Log.d(TAG, "handlePickMedia called")
+        // 解绑或重建期间拒绝本次请求，避免清空仍在导出的上一批媒体。
+        if (activity == null || activity.isFinishing || activity.isDestroyed) {
+            result.error("ALBUM_PICKER_ERROR", "当前无法打开相册", null)
+            return
+        }
         completePreviousSessionIfNeeded()
 
         try {
@@ -67,7 +72,7 @@ class AlbumPickerHandler(
             Log.d(TAG, "Config - style: ${config.style}, mediaFilter: ${config.mediaFilter}, " +
                     "maxCount: ${config.maxSelectionCount}, gridCount: ${config.itemsPerRow}")
 
-            // 原生相册创建前准备配置和回调，使取消和确认仍归属本批选择。
+            // 原生相册创建时同步读取本次配置和监听，启动前必须完成交接。
             Companion.pendingConfig = config
             Companion.pendingTheme = theme
             Companion.pendingCameraPrompt = call.argument("cameraPermissionPrompt")
@@ -77,7 +82,7 @@ class AlbumPickerHandler(
                     call.argument<Number>("originalPreflightLimitBytes")?.toLong(),
                 )
 
-            // 由当前 Activity 启动，相册与聊天共用同一任务，从最近任务恢复也能回到原页。
+            // 从聊天所在的页面直接启动，让相册与聊天共用返回栈和最近任务卡片。
             activity.startActivity(Intent(activity, AlbumPickerHostActivity::class.java))
         } catch (e: Exception) {
             Log.e(TAG, "Error in handlePickMedia", e)
