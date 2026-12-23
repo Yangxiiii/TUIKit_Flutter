@@ -1,9 +1,12 @@
 import 'package:atomic_x_core/atomicxcore.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/float/call_float_widget.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/call_grid_widget.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/pip/call_pip_widget.dart';
+
+import 'public/multi/android_group_call_window.dart';
 
 /// 依据真实通话形态选择单聊、群聊或系统画中画。
 class CallView extends StatefulWidget {
@@ -52,24 +55,35 @@ class _CallViewState extends State<CallView> {
         child: ListenableBuilder(
           listenable: Listenable.merge([
             CallStore.shared.state.activeCall,
-            GlobalState.instance.groupCall
+            GlobalState.instance.groupCall,
           ]),
           builder: (context, child) {
             final activeCall = CallStore.shared.state.activeCall.value;
+            final groupCall = GlobalState.instance.groupCall.value;
             if (widget.isPipMode) {
               controller.setLayoutTemplate(CallLayoutTemplate.pip);
               return CallPipWidget(controller: controller);
             }
 
-            if (GlobalState.instance.groupCall.value != null ||
+            if (groupCall != null ||
                 activeCall.chatGroupId.isNotEmpty ||
                 activeCall.inviteeIds.length > 1) {
               controller.setLayoutTemplate(CallLayoutTemplate.grid);
-              return CallGridWidget(
+              final grid = CallGridWidget(
                 controller: controller,
                 enableAITranscriber: widget.enableAITranscriber,
                 isCurrentPresentation: widget.isCurrentPresentation,
               );
+              // 原路由继续持有视频纹理；结束页只释放窗口方向，保留通话结果。
+              if (defaultTargetPlatform == TargetPlatform.android) {
+                return AndroidGroupCallWindow(
+                  enabled:
+                      groupCall?.ended != true &&
+                      (widget.isCurrentPresentation?.call() ?? true),
+                  child: grid,
+                );
+              }
+              return grid;
             }
 
             controller.setLayoutTemplate(CallLayoutTemplate.float);

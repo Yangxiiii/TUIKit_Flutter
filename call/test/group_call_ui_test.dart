@@ -570,6 +570,16 @@ void main() {
       expect(rect('camera').center.dx, 321);
       final end = rect('end');
 
+      // 近方形内屏不足 600 dp 也展开宫格，控件保持可点且左右对称。
+      tester.view.physicalSize = const Size(571, 621);
+      await tester.pump();
+      final compactInner = rect('member.0');
+      expect(compactInner.left, inExclusiveRange(0, 24));
+      expect(571 - rect('member.1').right, closeTo(compactInner.left, 0.01));
+      expect(rect('member.3').bottom, lessThan(rect('microphone').top));
+      expect(rect('microphone').center.dx + rect('camera').center.dx, 571);
+      expect(item('end').hitTestable(), findsOneWidget);
+
       // 不重建通话页面，直接改变窗口，覆盖通话中展开和折回。
       tester.view.physicalSize = const Size(750, 827);
       await tester.pump();
@@ -620,11 +630,15 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     // 同一平板窗口内单独限制组件宽度，验证窄分屏不会套用宽屏布局。
-    for (final (size, width) in const [
-      (Size(1024, 640), 1024.0),
-      (Size(800, 1280), 800.0),
-      (Size(800, 1280), 390.0),
-      (Size(844, 390), 844.0),
+    for (final (size, width, wide) in const [
+      (Size(1024, 640), 1024.0, true),
+      (Size(800, 1280), 800.0, true),
+      (Size(571, 621), 571.0, true),
+      (Size(621, 571), 621.0, true),
+      (Size(523, 721), 523.0, true),
+      (Size(800, 1280), 390.0, false),
+      (Size(844, 390), 844.0, false),
+      (Size(540, 1100), 540.0, false),
     ]) {
       tester.view.physicalSize = size;
       for (final count in [2, 3, 4, 5, 6, 7, 8, 9]) {
@@ -649,7 +663,7 @@ void main() {
             find.bySemanticsIdentifier('call.group.member.$i'),
           ),
         );
-        if (size.shortestSide >= 600 && width >= 600) {
+        if (wide) {
           expect(cards.first.left, inExclusiveRange(0, 24));
           expect(cards.any((card) => card.right > media.right - 24), isTrue);
           for (final card in cards) {
