@@ -48,8 +48,8 @@ class _CallGridWidgetState extends State<CallGridWidget> {
   /// 真实原生能力未返回前隐藏翻转入口，不把移动设备默认为双摄像头。
   int? _cameraCount;
 
-  /// 防止重复确认框及重复邀请；实际调用仍由 manager 做场次复核。
-  bool _ending = false;
+  /// 仅合并同一轮的结束确认及请求，旧回执不能挡住下一轮邀请的按钮。
+  int? _endingEpoch;
 
   /// 同一成员的一次邀请完成前不重复点击；场次校验仍由 manager 执行。
   final Set<String> _inviting = {};
@@ -355,12 +355,13 @@ class _CallGridWidgetState extends State<CallGridWidget> {
 
   /// 弹框之后复核场次，不能把旧页面的结束动作应用到新来电。
   Future<void> _end({required bool incoming, required bool connected}) async {
-    if (_ending) return;
+    final epoch = CallManager.instance.sessionEpoch;
+    if (_endingEpoch == epoch) return;
     if (GlobalState.instance.groupCall.value?.ended == true) {
       CallManager.instance.dismissGroupCallResult();
       return;
     }
-    _ending = true;
+    _endingEpoch = epoch;
     final call = CallStore.shared.state.activeCall.value;
     try {
       if (connected) {
@@ -379,7 +380,7 @@ class _CallGridWidgetState extends State<CallGridWidget> {
               );
         if (await confirmation != true) return;
       }
-      if (!mounted ||
+      if (!mounted || epoch != CallManager.instance.sessionEpoch ||
           CallStore.shared.state.activeCall.value.callId != call.callId ||
           GlobalState.instance.groupCall.value?.ended == true) {
         return;
@@ -391,7 +392,7 @@ class _CallGridWidgetState extends State<CallGridWidget> {
         await CallManager.instance.hangup();
       }
     } finally {
-      _ending = false;
+      if (_endingEpoch == epoch) _endingEpoch = null;
     }
   }
 

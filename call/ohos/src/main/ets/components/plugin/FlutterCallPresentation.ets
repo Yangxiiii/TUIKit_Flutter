@@ -30,6 +30,12 @@ export class FlutterCallPresentation {
   /** 页面会话序号只随通话开始和结束变化，SDK 更新信令 ID 时沿用原序号。 */
   private presentationSequence: number = 0;
   private presentationId: string = '';
+  /** 权限、设备或信令未返回前，结束和再次接听都会使旧动作失效。 */
+  private answerRevision: number = 0;
+  /** 已拒接但 SDK 仍可能报告本机接通，仅在原展示及通话内补挂一次。 */
+  private declinedCallId: string = '';
+  /** 等待通话信令的上限，单位毫秒，不重发原请求。 */
+  private static readonly signalTimeoutMs: number = 10000;
   /** SDK 当前信令标识只用于记录确认阶段的更新，不参与按钮校验。 */
   private observedSdkCallId: string = '';
   /** 默认设备按展示和等待/接通阶段各准备一次。 */
@@ -135,6 +141,8 @@ export class FlutterCallPresentation {
   private clearPresentation(result: Map<string, Object> | null = null): void {
     this.cancelUnansweredTimer();
     this.presentationId = '';
+    this.answerRevision++;
+    this.declinedCallId = '';
     this.observedSdkCallId = '';
     this.initializedId = '';
     this.selectedWaitingDevices.clear();
@@ -189,6 +197,20 @@ export class FlutterCallPresentation {
     // SDK 状态可先于结束事件回到空闲，原生收起后立即停止投影旧场次。
     CallStatusObserver().notify(self.status);
     if (this.presentationId.length === 0 || ViewState().router === CallRoute.none) return null;
+    // 等待中的拒接可能与接通交叉，消费一次结束意图，不重开全屏和采集。
+    if (self.status === CallParticipantStatus.accept && this.declinedCallId.length > 0 &&
+      this.declinedCallId === call.callId) {
+      this.declinedCallId = '';
+      const id = this.presentationId;
+      void this.action(id, 'end').catch((error: Error): void => {
+        if (this.isCurrent(id)) {
+          Logger.warn('接通后补挂失败', error);
+          const message = new Map<string, Object>();
+          message.set('message', '挂断失败，请重试');
+          this.channel.invokeMethod('harmonyToast', message);
+        }
+      });
+    }
     // 原生回退模式下，SDK 补齐早期缺失的媒体类型后仍须交还窗口。
     if (this.usesNativeVideoWindow(ViewState().router, call.mediaType)) {
       RouterManager.showCallingView();
@@ -395,6 +417,28 @@ export class FlutterCallPresentation {
     return DeviceStore.shared().state.currentAudioRoute === AudioRoute.speakerphone;
   }
 
+  /** 权限返回后只等待原展示的设备，不在此处提交信令。 */
+  private async prepareAnswer(id: string, revision: number, mediaType: CallMediaType): Promise<boolean> {
+    if (!await Permission.hasPermission(this.context, mediaType) ||
+      !this.isCurrent(id) || revision !== this.answerRevision) return false;
+    await this.waitingMedia;
+    await Promise.allSettled(Array.from(this.waitingDeviceChanges.values()));
+    return true;
+  }
+
+  /** 超时仅结束本次等待，实际是否接通或结束由原生状态回读确认。 */
+  private async waitForSignal<T>(operation: Promise<T>): Promise<T> {
+    let timer: number = -1;
+    try {
+      const timeout = new Promise<T>((_resolve, reject): void => {
+        timer = setTimeout((): void => reject(new Error('通话操作超时')), FlutterCallPresentation.signalTimeoutMs);
+      });
+      return await Promise.race([operation, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /** 将 Flutter 按钮转为当前通话的 SDK 操作，权限返回后再次校验通话标识。 */
   async action(presentationId: string, action: string): Promise<void> {
     if (action === 'end' && this.unanswered?.get('id') === presentationId) {
@@ -418,17 +462,25 @@ export class FlutterCallPresentation {
         const callId = store.state.activeCall.callId;
         if (callId.length === 0 || store.state.selfInfo.status !== CallParticipantStatus.waiting ||
           store.state.activeCall.inviterId === store.state.selfInfo.id) return;
+        const revision = ++this.answerRevision;
+        this.declinedCallId = '';
         const mediaType = store.state.activeCall.mediaType ?? CallMediaType.audio;
-        if (!await Permission.hasPermission(this.context, mediaType) || !this.isCurrent(presentationId) ||
-          store.state.activeCall.callId !== callId || store.state.selfInfo.status !== CallParticipantStatus.waiting) {
-          return;
+        // 权限和媒体准备共用一段等待时间，超时后的授权结果不再触发接听。
+        const ready = await this.waitForSignal(this.prepareAnswer(presentationId, revision, mediaType));
+        if (!ready) return;
+        if (revision !== this.answerRevision || !this.isCurrent(presentationId) ||
+          store.state.activeCall.callId !== callId || store.state.selfInfo.status !== CallParticipantStatus.waiting) return;
+        try {
+          await this.waitForSignal(store.accept());
+        } catch (error) {
+          // 接听已被拒接取代时不再显示旧错误，真实接通优先于缺失的成功回执。
+          if (revision !== this.answerRevision || !this.isCurrent(presentationId)) return;
+          if (CallStore.shared().state.selfInfo.status !== CallParticipantStatus.accept) {
+            throw new Error((error as Error).message);
+          }
         }
-        await this.waitingMedia;
-        await Promise.allSettled(Array.from(this.waitingDeviceChanges.values()));
-        if (!this.isCurrent(presentationId) || store.state.activeCall.callId !== callId ||
-          store.state.selfInfo.status !== CallParticipantStatus.waiting) return;
-        await store.accept();
-        if (!this.isCurrent(presentationId)) return;
+        if (revision !== this.answerRevision || !this.isCurrent(presentationId) ||
+          store.state.activeCall.callId !== callId) return;
         CallingBellFeature.shared().stopAll();
         CallingVibratorFeature.shared().stop();
         RouterManager.showCallingView();
@@ -449,15 +501,25 @@ export class FlutterCallPresentation {
         }
         break;
       }
-      case 'end':
+      case 'end': {
+        const revision = ++this.answerRevision;
+        const reject = store.state.selfInfo.status === CallParticipantStatus.waiting &&
+          store.state.activeCall.inviterId !== store.state.selfInfo.id;
+        this.declinedCallId = reject ? store.state.activeCall.callId : '';
         CallEndedFlag().markSelfEnded();
-        if (store.state.selfInfo.status === CallParticipantStatus.waiting &&
-          store.state.activeCall.inviterId !== store.state.selfInfo.id) {
-          await store.reject();
-        } else {
-          await store.hangup();
+        if (reject) {
+          CallingBellFeature.shared().stopAll();
+          CallingVibratorFeature.shared().stop();
+        }
+        try {
+          await this.waitForSignal(reject ? store.reject() : store.hangup());
+        } catch (error) {
+          if (!this.isCurrent(presentationId) || revision !== this.answerRevision) return;
+          CallEndedFlag().clear();
+          throw new Error((error as Error).message);
         }
         break;
+      }
       case 'microphone':
       case 'camera':
         await this.toggleDevice(presentationId, action);

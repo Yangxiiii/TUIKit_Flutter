@@ -25,6 +25,7 @@
     <string name="tuicallkit_locked_flip">Switch camera</string>
     <string name="tuicallkit_incoming_decline">Decline</string>
     <string name="tuicallkit_incoming_accept">Accept</string>
+    <string name="tuicallkit_locked_call_ending">Ending call…</string>
     <string name="tuicallkit_locked_call_connecting">Connecting…</string>
     <string name="tuicallkit_locked_call_connected">In call</string>
     <string name="tuicallkit_locked_call_hangup">Hang up</string>

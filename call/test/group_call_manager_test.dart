@@ -219,6 +219,141 @@ void main() {
       );
     });
 
+    for (final answer in [true, false]) {
+      test('同场再次邀请不复用上一轮未回执的${answer ? '接听' : '拒接'}', () async {
+        final reply = Completer<CompletionHandler>();
+        store.operation = () => reply.future;
+        Future<bool> act() =>
+            answer ? manager.accept(fromSystem: true) : manager.reject();
+        manager.invalidateDevicePreparation(incomingCallId: 'system-incoming');
+        final first = act();
+        await Future<void>.delayed(Duration.zero);
+        // 同轮重复投递不能拆开正在执行的请求。
+        manager.invalidateDevicePreparation(incomingCallId: 'system-incoming');
+        final duplicate = act();
+        await Future<void>.delayed(Duration.zero);
+        expect(store.responses, hasLength(1));
+
+        // 本机已退出，另一成员又邀请本人，整场通话标识仍然相同。
+        manager.invalidateDevicePreparation();
+        manager.invalidateDevicePreparation(incomingCallId: 'system-incoming');
+        store.operation = null;
+        final next = act();
+        await Future<void>.delayed(Duration.zero);
+        final count = store.responses.length;
+        reply.complete(CompletionHandler());
+        await Future.wait([first, duplicate]);
+        expect(count, 2);
+        expect(await next, isTrue);
+      });
+    }
+
+    testWidgets('本轮重复点击只发一次，等待拒接时不能反向接听', (tester) async {
+      final reply = Completer<CompletionHandler>();
+      store.operation = () => reply.future;
+      final first = manager.reject();
+      await tester.pump(const Duration(seconds: 1));
+      final second = manager.reject();
+      expect(await manager.accept(fromSystem: true), isFalse);
+      reply.complete(CompletionHandler()..errorCode = -1);
+      await tester.pump();
+      expect(await first, isFalse);
+      expect(await second, isFalse);
+      store.operation = null;
+      expect(await manager.reject(), isTrue);
+      expect(store.responses, ['reject', 'reject']);
+    });
+
+    testWidgets('接听超时后同轮可重试，迟到结果不会关闭本次请求', (tester) async {
+      final reply = Completer<CompletionHandler>();
+      store.operation = () => reply.future;
+      final first = manager.accept(fromSystem: true);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 13));
+      expect(await first, isFalse);
+      store.operation = null;
+      final next = manager.accept(fromSystem: true);
+      reply.complete(CompletionHandler());
+      await tester.pump();
+      expect(await next, isTrue);
+      expect(store.responses, ['accept', 'accept']);
+    });
+
+    test('只有空闲状态先到也能释放本轮，再次来电不会补挂新接听', () async {
+      manager.invalidateDevicePreparation(incomingCallId: 'system-incoming');
+      expect(await manager.reject(), isTrue);
+      store.state.selfInfo.value =
+          FakeParticipant('self', status: CallParticipantStatus.none);
+      manager.observeIncomingIdle();
+      store.state.selfInfo.value = FakeParticipant('self');
+      manager.invalidateDevicePreparation(incomingCallId: 'system-incoming');
+      expect(await manager.accept(fromSystem: true), isTrue);
+      store.state.selfInfo.value =
+          FakeParticipant('self', status: CallParticipantStatus.accept);
+      await Future<void>.delayed(Duration.zero);
+      expect(store.hangups, 0);
+    });
+
+    testWidgets('回执未返回时已显示接听和拒接反馈', (tester) async {
+      await tester.pumpWidget(MaterialApp(
+        builder: (_, child) => AppToast.host(child!),
+        home: const Scaffold(),
+      ));
+      final delayed = Completer<CompletionHandler>();
+      store.operation = () => delayed.future;
+      final accepting = manager.accept();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('正在接听…'), findsOneWidget);
+      final rejecting = manager.reject();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('正在拒接…'), findsOneWidget);
+      delayed.complete(CompletionHandler());
+      await tester.pump();
+      expect(await accepting, isFalse);
+      expect(await rejecting, isTrue);
+      await tester.pumpAndSettle(const Duration(seconds: 3));
+    });
+
+    test('授权过程中拒接，授权返回也不能提交旧接听', () async {
+      statuses['microphone'] = 'notDetermined';
+      answers['microphone'] = 'granted';
+      final accepting = manager.accept(fromSystem: true);
+      await Future<void>.delayed(Duration.zero);
+      expect(await manager.reject(), isTrue);
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      expect(await accepting, isFalse);
+      expect(store.responses, ['reject']);
+    });
+
+    test('已提交接听时拒接，迟到接通只补挂本轮一次', () async {
+      final late = Completer<CompletionHandler>();
+      store.operation = () => late.future;
+      final accepting = manager.accept(fromSystem: true);
+      await Future<void>.delayed(Duration.zero);
+      store.operation = null;
+      expect(await manager.reject(), isTrue);
+      store.state.selfInfo.value =
+          FakeParticipant('self', status: CallParticipantStatus.accept);
+      late.complete(CompletionHandler());
+      expect(await accepting, isFalse);
+      await Future<void>.delayed(Duration.zero);
+      expect(store.hangups, 1);
+    });
+
+    testWidgets('拒接超时可重试，过期成功不会作为本次结果', (tester) async {
+      final late = Completer<CompletionHandler>();
+      store.operation = () => late.future;
+      final first = manager.reject();
+      await tester.pump(const Duration(seconds: 13));
+      store.operation = null;
+      final retry = manager.reject();
+      late.complete(CompletionHandler());
+      await tester.pump();
+      expect(await first, isFalse);
+      expect(await retry, isTrue);
+      expect(store.responses, ['reject', 'reject']);
+    });
+
     test('麦克风首次授权等待前台，允许后继续接听', () async {
       statuses['microphone'] = 'notDetermined';
       answers['microphone'] = 'granted';
@@ -1197,6 +1332,42 @@ void main() {
     expect(permissionChecks, [CallMediaType.audio, CallMediaType.video]);
     expect(suspensions, 1);
   });
+
+  for (final groupId in ['group', '']) {
+    testWidgets('${groupId.isEmpty ? '临时多人' : '群通话'}交接超时仍正常挂断且不提示主持交接',
+        (tester) async {
+      await tester.pumpWidget(MaterialApp(
+        builder: (_, child) => AppToast.host(child!),
+        home: const Scaffold(),
+      ));
+      store.state.activeCall.value = FakeCallInfo(
+          callId: 'old',
+          mediaType: CallMediaType.audio,
+          chatGroupId: groupId,
+          inviteeIds: ['peer', 'other']);
+      store.state.selfInfo.value =
+          FakeParticipant('self', status: CallParticipantStatus.accept);
+      final transfer = Completer<GroupControlResult>();
+      GlobalState.instance.groupControlController =
+          _LeaveControl(transfer.future);
+
+      // 保留交接等待和挂断进度，部分成员未确认时仍以本机 SDK 回包为准。
+      final leaving = manager.hangup();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('正在挂断…'), findsOneWidget);
+      expect(store.hangups, 0);
+      transfer.complete(GroupControlResult({
+        'peer': const GroupControlOutcome(GroupControlStatus.success),
+        'other': const GroupControlOutcome(GroupControlStatus.timeout),
+      }));
+      await tester.pump();
+      expect(await leaving, isTrue);
+      expect(store.hangups, 1);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.textContaining('主持'), findsNothing);
+      await tester.pumpAndSettle(const Duration(seconds: 3));
+    });
+  }
 
   test('等待主持交接期间进入新场次，旧挂断不能结束新通话', () async {
     final transfer = Completer<GroupControlResult>();

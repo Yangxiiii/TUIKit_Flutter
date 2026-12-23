@@ -297,6 +297,18 @@ void main() {
     expect(actions, ['locked accept call-1', 'video call-1 20']);
   });
 
+  test('锁屏等待接听时主动结束，迟到成功不能恢复锁屏通话', () async {
+    final answer = Completer<bool>();
+    acceptLocked = (_) => answer.future;
+    handler.sync(foreground: false);
+    final accepting = handler.handleLockedAction('accept', first, null);
+    expect(await handler.handleLockedAction('cancelAnswer', first, null), isTrue);
+    expect(actions, ['reject']);
+    answer.complete(true);
+    expect(await accepting, isFalse);
+    expect(handler.connectedLockedCall, isNull);
+  });
+
   test('锁屏拒绝重复接听和挂断，挂断后结束回调关闭窗口', () async {
     final answer = Completer<bool>();
     final detach = Completer<bool>();

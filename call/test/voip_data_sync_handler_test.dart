@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -13,6 +15,8 @@ void main() {
   late CallParticipantStatus status;
   late bool incoming;
   late bool acceptSucceeds;
+  // 暂停旧系统请求，模拟本机离场后仍收到失败回执。
+  Completer<bool>? delayed;
   late List<String> actions;
 
   setUp(() {
@@ -20,11 +24,13 @@ void main() {
     status = CallParticipantStatus.none;
     incoming = true;
     acceptSucceeds = true;
+    delayed = null;
     actions = [];
     handler = VoIPDataSyncHandler(
       readCall: () => (id: activeCallId, status: status, incoming: incoming),
       accept: () async {
         actions.add('accept:$activeCallId');
+        if (delayed != null) return delayed!.future;
         return acceptSucceeds;
       },
       reject: () async {
@@ -118,6 +124,20 @@ void main() {
     expect(actions, ['silence:incoming']);
     await Future<void>.delayed(Duration.zero);
     expect(actions, ['silence:incoming', 'accept:incoming']);
+  });
+
+  test('同场再次受邀后旧系统接听失败不能撤掉本轮接听状态', () async {
+    activeCallId = 'reused';
+    status = CallParticipantStatus.waiting;
+    final first = delayed = Completer<bool>();
+    handler.handleVoipAccept(activeCallId);
+    handler.handleCallEnded(activeCallId);
+    delayed = null;
+    handler.handleVoipAccept(activeCallId);
+    first.complete(false);
+    await Future<void>.delayed(Duration.zero);
+    expect(actions.where((value) => value == 'accept:reused'), hasLength(2));
+    expect(GlobalState.instance.systemConnectingCallId.value, activeCallId);
   });
 
   test('接听失败后清除正在接通状态，允许重试', () async {

@@ -25,6 +25,7 @@
     <string name="tuicallkit_locked_flip">切换摄像头</string>
     <string name="tuicallkit_incoming_decline">拒绝</string>
     <string name="tuicallkit_incoming_accept">接听</string>
+    <string name="tuicallkit_locked_call_ending">正在挂断…</string>
     <string name="tuicallkit_locked_call_connecting">正在接通…</string>
     <string name="tuicallkit_locked_call_connected">通话中</string>
     <string name="tuicallkit_locked_call_hangup">挂断</string>

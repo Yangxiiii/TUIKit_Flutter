@@ -492,6 +492,8 @@ function fixture({ acceptUpdatesStatus = true, onAccept, onJoin } = {}) {
   for (const key of ['CallingBellFeature', 'CallingVibratorFeature', 'IncomingNotificationFeature']) {
     modules[key] = { [key]: { shared: () => resource } };
   }
+  modules.IncomingNotificationFeature.NOTIFICATION_CALL_ACTION_ACCEPT = 'accept';
+  modules.IncomingNotificationFeature.NOTIFICATION_CALL_ACTION_REJECT = 'reject';
   modules.CallEndedFlag = load('state/CallEndedFlag.ets', modules);
   modules.GroupCallRecordEvents = load('feature/GroupCallRecordEvents.ets', modules);
   modules.TUICallKit = load('TUICallKit.ets', modules);
@@ -508,6 +510,7 @@ function fixture({ acceptUpdatesStatus = true, onAccept, onJoin } = {}) {
       store.calls = onCalls;
       return kit.calls(ids, 1, params);
     },
+    notify: (action, id) => kit.handleNotificationAction(action, id),
     listenToChatStatus: listener => kit.setChatCallStatusListener(listener),
     basicPhone: (state, slot = 0) => basicPhoneListeners.get(slot)?.({ state }),
     phone: (state, slot = 0) => phoneListeners.get(slot)?.(state),
@@ -564,6 +567,71 @@ test('鸿蒙单聊对方忙线先关闭真实通话页再显示原忙线文案',
   f.state.activeCall.inviterId = 'self';
   f.call.end(f.state.activeCall.callId, 1, 5, 'peer');
   assert.deepEqual(f.ops.slice(-2), ['close', 'TUICallKit.lineBusy']);
+});
+
+test('通知重复拒接只提交一次，上一轮失败不能影响下一轮', async () => {
+  const f = fixture();
+  f.state.selfInfo.status = 1;
+  f.call.receive('old', 1, '{}');
+  f.notify('reject', 'old');
+  f.notify('reject', 'old');
+  assert.deepEqual(f.ops, ['reject']);
+  f.call.end('old', 1, 2, 'self');
+  f.call.receive('old', 1, '{}');
+  f.fail();
+  await new Promise(resolve => setImmediate(resolve));
+  f.notify('accept', 'old');
+  assert.deepEqual(f.ops, ['reject', 'close', 'accept']);
+  f.call.end('old', 1, 1, 'self');
+});
+
+test('同场重复投递不重建来电，本机离场后可复用同一标识再次受邀', () => {
+  const f = fixture();
+  const events = [];
+  f.listenToChatStatus((_, id, status) => {
+    if (status === 'invited') events.push(id);
+  });
+  f.state.selfInfo.status = 1;
+  f.state.activeCall.chatGroupId = 'group';
+  f.call.receive('old', 1, '{}');
+  f.call.receive('old', 1, '{}');
+  assert.deepEqual(events, ['old']);
+  f.call.end('old', 1, 2, 'self');
+  f.call.receive('old', 1, '{}');
+  assert.deepEqual(events, ['old', 'old']);
+  f.call.end('old', 1, 2, 'self');
+});
+
+test('拒接打断尚未完成的授权，过期接听不展开新一轮来电', async () => {
+  const events = [];
+  let allow;
+  const permission = new Promise(resolve => { allow = resolve; });
+  const store = {
+    state: { selfInfo: { id: 'self', status: 1 }, activeCall: { callId: 'same', inviterId: 'peer' } },
+    async accept() { events.push('接听'); },
+    async reject() { events.push('拒接'); },
+  };
+  const { FlutterCallPresentation } = load('components/plugin/FlutterCallPresentation.ets', {
+    atomicxcore: { CallStore: { shared: () => store }, CallParticipantStatus: { waiting: 1, accept: 2 },
+      CallMediaType: { audio: 0 } },
+    Logger: { Logger: { info() {}, warn() {} } },
+    Permission: { Permission: { hasPermission: () => permission } },
+    ViewState: { ViewState: () => ({ router: 'banner' }), CallRoute: { none: 'none' } },
+    CallingBellFeature: { CallingBellFeature: { shared: () => ({ stopAll() { events.push('停铃'); } }) } },
+    CallingVibratorFeature: { CallingVibratorFeature: { shared: () => ({ stop() { events.push('停振'); } }) } },
+    RouterManager: { RouterManager: { showCallingView() { events.push('展开'); } } },
+    CallEndedFlag: { CallEndedFlag: () => ({ markSelfEnded() {}, clear() {} }) },
+  });
+  const presentation = new FlutterCallPresentation({}, {}, false);
+  presentation.presentationId = 'first';
+  const pending = presentation.action('first', 'accept');
+  await presentation.action('first', 'end');
+  allow(true);
+  await pending;
+  assert.deepEqual(events, ['停铃', '停振', '拒接']);
+  presentation.presentationId = 'second';
+  await presentation.action('second', 'accept');
+  assert.deepEqual(events.slice(3), ['接听', '停铃', '停振', '展开']);
 });
 
 test('鸿蒙将另一台设备接听及本机接通分别转发给聊天', () => {

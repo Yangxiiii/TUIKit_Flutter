@@ -190,6 +190,10 @@ class TUICallKitImpl extends TUICallKit {
    */
   private avSessionManager: AVSessionManager = new AVSessionManager();
   private pendingNotificationAction: PendingNotificationAction | null = null;
+  /** 系统通知操作使用本地对象区分同场重邀，旧回包只释放自己的等待。 */
+  private notificationRequest: PendingNotificationAction | null = null;
+  /** 通知信令的回执上限，单位毫秒。超时允许从来电页重试。 */
+  private static readonly notificationTimeoutMs: number = 10000;
   /** 界面所属场次，SDK 被踢后即使先清空状态仍能识别撤下的通话。 */
   private presentedCallId: string = '';
   /** 只有收到来电事件的场次才允许用本机空闲补收结束，主叫等待 SDK 的结束原因。 */
@@ -788,6 +792,8 @@ class TUICallKitImpl extends TUICallKit {
   /** 单聊和多人共用来电横幅，展示元数据不会授予入会或主持权限。 */
   private handleCallReceived(callId: string, mediaType: CallMediaType, userData: string): void {
     if (this.sessionCallEnd !== null) return;
+    // 只有本机仍在原邀请期间才合并重复投递，离场清空展示后允许同场再次受邀。
+    if (callId.length > 0 && this.presentedIncoming && this.presentedCallId === callId) return;
     Logger.info('onCallReceived', callId);
     this.emitChatCallStatus(callId, 'invited', userData);
     this.recordInvitation = { callId: callId, media: mediaType, userData: userData };
@@ -953,6 +959,7 @@ class TUICallKitImpl extends TUICallKit {
     // 先作废本场，路由变更或迟到事件就不会再次清理。
     this.clearGroupBanner(callId);
     this.emitChatCallStatus(callId, 'ended');
+    this.notificationRequest = null;
     this.presentedCallId = '';
     this.presentedIncoming = false;
     this.observedIncomingWaiting = false;
@@ -985,16 +992,42 @@ class TUICallKitImpl extends TUICallKit {
     }
   }
 
-  /** 校验已由统一入口完成；动作失败只记录日志，不阻塞 Ability 恢复。 */
+  /** 只操作本机待接的邀请，重复通知不能重发信令，结束可以取代在途接听。 */
   private executeNotificationAction(action: string, callId: string): void {
     this.pendingNotificationAction = null;
+    const state = CallStore.shared().state;
+    if (state.activeCall.callId !== callId || state.selfInfo.status !== CallParticipantStatus.waiting ||
+      state.activeCall.inviterId === state.selfInfo.id) return;
+    const pending = this.notificationRequest;
+    if (pending?.callId === callId && (pending.action === action || pending.action === NOTIFICATION_CALL_ACTION_REJECT)) return;
+    const request = new PendingNotificationAction(action, callId);
+    this.notificationRequest = request;
     void IncomingNotificationFeature.shared().cancel();
-    const operation = action === NOTIFICATION_CALL_ACTION_ACCEPT
-      ? CallStore.shared().accept()
-      : CallStore.shared().reject();
-    operation.catch((e: Object): void => {
-      Logger.warn('handleNotificationAction failed', callId, e);
-    });
+    CallingBellFeature.shared().stopAll();
+    CallingVibratorFeature.shared().stop();
+    void this.submitNotificationAction(request);
+  }
+
+  /** 通知按钮没有等待方，只有原邀请仍在等待时才提示失败。 */
+  private async submitNotificationAction(request: PendingNotificationAction): Promise<void> {
+    let timer: number = -1;
+    const answer = request.action === NOTIFICATION_CALL_ACTION_ACCEPT;
+    try {
+      const store = CallStore.shared();
+      const operation = answer ? store.accept() : store.reject();
+      await Promise.race([operation, new Promise<void>((_, reject): void => {
+        timer = setTimeout((): void => reject(new Error('通知操作超时')), TUICallKitImpl.notificationTimeoutMs);
+      })]);
+    } catch (error) {
+      const state = CallStore.shared().state;
+      if (this.notificationRequest !== request || state.activeCall.callId !== request.callId ||
+        state.selfInfo.status !== CallParticipantStatus.waiting) return;
+      Logger.warn('通知通话操作失败', error);
+      Toast.show(answer ? '接听失败，请重试' : '拒接失败，请重试');
+    } finally {
+      clearTimeout(timer);
+      if (this.notificationRequest === request) this.notificationRequest = null;
+    }
   }
 
   private static endReasonToastKey(reason: CallEndReason): string {

@@ -128,6 +128,9 @@ class FcmDataSyncHandler {
   /// Android 引擎后台运行时，整个接听过程由可见的原生窗口处理。
   bool get hasLockedCall => _lockedCall != null;
 
+  /// 权限或前台服务等待期间，用本次锁屏接听标记区分同场重试和主动取消。
+  Object? get lockedAttempt => _lockedCall?.attempt;
+
   /// 通话页首帧仅可接管已成功接听的原场次。
   AndroidCallIdentity? get connectedLockedCall =>
       _lockedConnected ? _lockedCall?.identity : null;
@@ -284,6 +287,16 @@ class FcmDataSyncHandler {
       } finally {
         // 结束和换场可在回包前到达，迟到的失败只允许清理自己的接听尝试。
         if (_lockedCall == attempt && !_lockedConnected) _clearLockedCall();
+      }
+    }
+    // 接听信令未确认时用户仍能主动结束。先作废接听尝试，迟到成功不得重新展示锁屏。
+    if (action == 'cancelAnswer' && locked?.identity == identity && video == null) {
+      _clearLockedCall();
+      try {
+        return await (call.waiting ? _reject() : _hangup());
+      } catch (_) {
+        Logger.error('Android 锁屏取消接听失败');
+        return false;
       }
     }
     if (locked?.identity != identity || !_lockedConnected) return false;

@@ -10,6 +10,7 @@ import 'package:app_ui/app_ui.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart'
     show queryHasActiveGroupCall;
 import '../bridge/bootloader/bootloader.dart';
+import '../feature/calling_bell_feature.dart';
 import '../common/utils/app_lifecycle.dart';
 import '../common/widget/global.dart';
 import '../common/utils/error_parser.dart';
@@ -178,6 +179,84 @@ class CallManager {
   /// 设备准备的异步代次；SDK 在主叫等待时尚未分配 callId，以代次阻止旧结果影响新通话。
   int _deviceEpoch = 0;
 
+  /// 同一参与期间的重复来电事件沿用本轮，结束或退出后允许复用同一个通话标识。
+  String? _incomingCallId;
+
+  /// 拒接或超时使旧授权、设备准备和接听回包失效，主动重试持有新序号。
+  int _answerRevision = 0;
+
+  /// 拒接待回执期间不再接听同一邀请。重试和新一轮使用各自的操作序号。
+  int? _rejectingRevision;
+
+  /// 拒接与接通交叉时，以本机真实接通状态触发一次挂断。
+  VoidCallback? _endAfterAnswer;
+
+  /// 比原生回执上限多留两秒给平台交接，也保护未提供原生超时的旧实现。
+  static const _responseLimit = Duration(seconds: 12);
+
+  /// 接通只完成当前邀请的请求，不接受其他账号、空标识和已结束的状态。
+  void confirmIncomingAnswer(String callId) {
+    final state = _store.state;
+    if (callId.isEmpty || state.activeCall.value.callId != callId ||
+        state.selfInfo.value.status != CallParticipantStatus.accept ||
+        state.selfInfo.value.id != _accountId ||
+        state.activeCall.value.inviterId == _accountId) {
+      return;
+    }
+    AppToast.clear('call.answering');
+    if (_storeOverride == null) CallEngineNative.confirmLocalAnswer();
+  }
+
+  /// 仅清理本轮的临时监听，主动重试接听表示用户已改变意图。
+  void _clearEndIntent() {
+    final listener = _endAfterAnswer;
+    if (listener != null) _store.state.selfInfo.removeListener(listener);
+    _endAfterAnswer = null;
+  }
+
+  /// 接听和拒接回包可能都未抵达，监听本机状态并沿用正常离场流程。
+  void _watchLateAnswer(String account, String callId, int epoch) {
+    _clearEndIntent();
+    void check() {
+      final state = _store.state;
+      if (epoch != _deviceEpoch || account != _accountId ||
+          state.activeCall.value.callId != callId ||
+          state.selfInfo.value.status == CallParticipantStatus.none) {
+        _clearEndIntent();
+        return;
+      }
+      if (state.selfInfo.value.status != CallParticipantStatus.accept) return;
+      // 拒接仍可能在途，先释放其回调，防止晚到成功清空已经接通的通话。
+      _clearEndIntent();
+      if (_storeOverride == null) {
+        CallEngineNative.discardCallActions(rejectionOnly: true);
+      }
+      unawaited(hangup());
+    }
+    _endAfterAnswer = check;
+    _store.state.selfInfo.addListener(check);
+  }
+
+  /// 当前邀请的信令超时或抛错时允许手动重试，旧操作不向新页面报错。
+  Future<bool> _waitForResponse(
+    Future<bool> Function() operation, {
+    required bool Function() current,
+    required String failure,
+    bool Function()? alreadyConnected,
+    VoidCallback? onFailure,
+  }) async {
+    try {
+      return await operation().timeout(_responseLimit);
+    } catch (error) {
+      if (!current()) return false;
+      if (alreadyConnected?.call() == true) return true;
+      onFailure?.call();
+      AppServiceLocator.maybeGet<AppLogger>()?.warning(failure, error: error);
+      AppToast.show(error is TimeoutException ? '网络响应超时，请重试' : failure);
+      return false;
+    }
+  }
+
   /// 同一展示中只准备一次，接听和会控可等待已提交的设备操作收尾。
   Future<void>? _ringingDevicePreparation;
 
@@ -279,10 +358,27 @@ class CallManager {
       defaultTargetPlatform == TargetPlatform.android ||
       defaultTargetPlatform == TargetPlatform.iOS;
 
+  /// 部分设备先回到空闲，结束回调可能缺失。只结束已登记的来电轮次，避免误伤主叫准备。
+  void observeIncomingIdle() {
+    if (_incomingCallId != null &&
+        _store.state.selfInfo.value.status == CallParticipantStatus.none) {
+      invalidateDevicePreparation();
+    }
+  }
+
   /// 新来电、结束及登出使先前尚未完成的设备准备失效。
   void invalidateDevicePreparation({String? incomingCallId}) {
-    // SDK 等待快照可能先于来电回调到达，同一邀请已经准备设备时沿用当前代次。
+    // 同轮重复投递和先到的等待页设备准备都沿用当前代次，离场后才可复用同一标识。
+    if (incomingCallId != null && _incomingCallId == incomingCallId) return;
+    _incomingCallId = incomingCallId;
     if (incomingCallId != null && _ringingDeviceCallId == incomingCallId) return;
+    _clearEndIntent();
+    _rejectingRevision = null;
+    _answerRevision++;
+    AppToast.clear('call.answering');
+    AppToast.clear('call.rejecting');
+    AppToast.clear('call.ending');
+    if (_storeOverride == null) CallEngineNative.discardCallActions();
     _deviceEpoch++;
     // 已提交的开启即使尚未回执也要清理，避免下一场继续处理本机画面。
     if (_blurNeedsReset) {
@@ -372,7 +468,7 @@ class CallManager {
     CallParams? params,
   ]) => _startCalls(userIdList, callMediaType, params, prepared: false);
 
-  /// 交付主叫准备页已确认的权限和群占用结果，仍在信令入口复核账号、名单和本机忙线。
+  /// 交付主叫准备阶段已确认的权限和群占用结果，仍在信令入口复核账号、名单和本机忙线。
   Future<CompletionHandler> callsPrepared(
     List<String> ids,
     CallMediaType mediaType,
@@ -892,15 +988,49 @@ class CallManager {
         (lockedCall.callId != callId || lockedCall.userId != _accountId)) {
       return Future.value(false);
     }
-    return AppServiceLocator.get<ActionGuard>().singleFlight(
-      ('tim.call.accept', callId),
-      () => _accept(fromSystem: fromSystem, lockedCall: lockedCall),
+    if (_rejectingRevision != null) {
+      AppToast.show('正在拒接…', semanticsIdentifier: 'call.rejecting');
+      return Future.value(false);
+    }
+    // 同一轮的在途操作共享结果。权限失败等明确结果会推进序号，允许立即重试。
+    return AppServiceLocator.get<ActionGuard>().throttleAsync(
+      ('tim.call.accept', _accountId, callId, _deviceEpoch, _answerRevision),
+      () {
+        final account = _accountId;
+        final epoch = _deviceEpoch;
+        final revision = _answerRevision;
+        bool current() => account == _accountId && epoch == _deviceEpoch &&
+            revision == _answerRevision && _activeCallMatching(callId) != null;
+        if (!fromSystem && lockedCall == null && current()) {
+          AppToast.show('正在接听…', semanticsIdentifier: 'call.answering');
+        }
+        _clearEndIntent();
+        return _waitForResponse(
+          () => _accept(fromSystem: fromSystem, lockedCall: lockedCall,
+              revision: revision, account: account),
+          current: current,
+          failure: '接听失败，请重试',
+          alreadyConnected: () =>
+              _store.state.selfInfo.value.status == CallParticipantStatus.accept,
+          onFailure: () {
+            if (_systemAudioCallId == callId) {
+              _systemAudioCallId = null;
+              TUICallKitPlatform.instance.failVoIPAnswer(callId);
+            }
+          },
+        ).whenComplete(() {
+          if (revision == _answerRevision) _answerRevision++;
+        });
+      },
+      window: _responseLimit,
     );
   }
 
   /// 校验对应邀请的接听权限，再按单聊或群通话的媒体顺序提交接听。
   Future<bool> _accept({
     required bool fromSystem,
+    required int revision,
+    required String account,
     required ({String callId, String userId})? lockedCall,
   }) async {
     final activeCall = _store.state.activeCall.value;
@@ -933,10 +1063,10 @@ class CallManager {
       mediaType: permissionMediaType,
       fromSystem: fromSystem,
       checkOnly: lockedCall != null,
+      answerRevision: revision,
     );
     bool isStillWaiting() =>
-        (lockedCall == null ||
-            (waitingEpoch == _deviceEpoch && lockedCall.userId == _accountId)) &&
+        waitingEpoch == _deviceEpoch && revision == _answerRevision && account == _accountId &&
         _activeCallMatching(callId) != null &&
         _store.state.selfInfo.value.status == CallParticipantStatus.waiting;
     if (!canProceed || !isStillWaiting()) return false;
@@ -958,6 +1088,11 @@ class CallManager {
     final joinedFromApp = !fromSystem && defaultTargetPlatform == TargetPlatform.iOS
         ? await platform.joinIncomingVoIP(callId)
         : null;
+    // 同一通话重新受邀时不能通过旧系统动作撤下新一轮的系统窗口。
+    if (waitingEpoch != _deviceEpoch || account != _accountId ||
+        revision != _answerRevision) {
+      return false;
+    }
     if (joinedFromApp == false) {
       _showVoIPAnswerFailure(callId);
       return false;
@@ -982,9 +1117,14 @@ class CallManager {
     // 系统会话先确认信令，再等系统音频激活，单聊才能启动采集。
     final epoch = _deviceEpoch;
     if (usesSystemAudio) _systemAudioCallId = callId;
-    final result = usesSystemAudio
-        ? await _sdkResult(_store.accept)
-        : await _store.accept();
+    final result = await _store.accept();
+    // 挂断意图优先于迟到的接听成功，不能恢复媒体或再次展开界面。
+    if (epoch != _deviceEpoch || account != _accountId ||
+        revision != _answerRevision) {
+      return false;
+    }
+    final activeId = _store.state.activeCall.value.callId;
+    if (activeId != callId) return activeId.isEmpty && result.errorCode == 0;
     final accepted = usesSystemAudio
         ? _checkSystemAnswer(result, callId: callId)
         : _checkResult(result);
@@ -1015,6 +1155,7 @@ class CallManager {
         return accepted;
       }
       final audioReady = await platform.waitForVoIPAudio(callId);
+      if (revision != _answerRevision || account != _accountId) return false;
       if (isCurrent() && audioReady) {
         await _openDevices(
           mediaType,
@@ -1075,16 +1216,51 @@ class CallManager {
     }
   }
 
-  /// 防重复只作用于当前账号的原场次。主叫尚无通话 ID 时使用本次设备代次。
+  /// 每次离场都结束本地轮次；群内重新受邀即使复用通话标识也不复用旧请求。
   Object _endActionKey(String action) {
     final callId = _store.state.activeCall.value.callId;
-    return (action, _accountId, callId, callId.isEmpty ? _deviceEpoch : null);
+    return (action, _accountId, callId, _deviceEpoch);
   }
 
-  /// 同场的拒绝与挂断共享结束守卫，旧场次的回执不能占住新来电。
-  Future<bool> reject() => AppServiceLocator.get<ActionGuard>().singleFlight(
-      _endActionKey('tim.call.end'),
-      () async => _checkResult(await _store.reject()));
+  /// 红色按钮按实时状态选择拒接或挂断，接听准备未结束时也立即受理。
+  Future<bool> reject() {
+    final state = _store.state;
+    if (state.selfInfo.value.status == CallParticipantStatus.accept) return hangup();
+    final callId = state.activeCall.value.callId;
+    if (callId.isEmpty || state.selfInfo.value.status != CallParticipantStatus.waiting ||
+        state.activeCall.value.inviterId == state.selfInfo.value.id) {
+      return Future.value(false);
+    }
+    // 先作废尚未完成的接听，后续同轮拒接共享这一次结果。
+    final revision = _rejectingRevision ??= ++_answerRevision;
+    return AppServiceLocator.get<ActionGuard>().throttleAsync(
+      (_endActionKey('tim.call.reject'), revision),
+      () {
+        final epoch = _deviceEpoch;
+        final account = _accountId;
+        bool current() => epoch == _deviceEpoch && account == _accountId &&
+            revision == _answerRevision && state.activeCall.value.callId == callId;
+        _watchLateAnswer(account, callId, epoch);
+        if (_storeOverride == null) {
+          CallingBellFeature.instance.silenceIncomingCall(callId);
+        }
+        AppToast.show('正在拒接…', semanticsIdentifier: 'call.rejecting');
+        return _waitForResponse(() async {
+          final result = await _store.reject();
+          // 引擎可能先结束并撤销回调，已回到空闲的本机无需重复拒接。
+          if (!current() || state.selfInfo.value.status == CallParticipantStatus.accept) {
+            return result.errorCode == 0 ||
+                (account == _accountId && state.selfInfo.value.status == CallParticipantStatus.none);
+          }
+          if (result.errorCode != 0) AppToast.show('拒接失败，请重试');
+          return result.errorCode == 0;
+        }, current: current, failure: '拒接失败，请重试').whenComplete(() {
+          if (_rejectingRevision == revision) _rejectingRevision = null;
+        });
+      },
+      window: _responseLimit,
+    );
+  }
 
   /// 接听系统电话后结束原生监听绑定的已接通场次，忽略旧场次的迟到事件。
   Future<void> endForSystemPhone(String callId) async {
@@ -1157,10 +1333,14 @@ class CallManager {
             account == _accountId &&
             epoch == _deviceEpoch &&
             callId == state.activeCall.value.callId;
+        _answerRevision++;
+        _clearEndIntent();
+        if (transferHost && state.selfInfo.value.status == CallParticipantStatus.accept) {
+          AppToast.show('正在挂断…', semanticsIdentifier: 'call.ending');
+        }
         final reservationKey =
             GlobalState.instance.groupCallSession.recordingReservationKey;
         final controller = groupControl;
-        GroupControlResult? transfer;
         if (!transferHost) {
           // 到期使用独立守卫，不能被正在等待 ACK 的普通离开流程阻塞。
           // 并行安全关闭只是补充，原生关闭失败仍必须继续请求 SDK hangup 释放资源。
@@ -1169,7 +1349,8 @@ class CallManager {
             appLogger.error('通话到期关闭本端设备失败', error: error, stackTrace: stack);
           }));
         } else if (controller?.value.canManage == true) {
-          transfer = await controller!.prepareLeave();
+          // 保留其余成员的会控同步，交接回执不决定本人是否成功离开。
+          await controller!.prepareLeave();
         }
         // 交接可能等待网络；期间结束、换账号或新来电时不得挂断新的场次。
         if (!isSameCall()) return false;
@@ -1192,15 +1373,18 @@ class CallManager {
         }
         // 主持交接未确认不能困住用户，SDK 挂断始终优先释放本端媒体。
         if (kDebugMode) debugPrint('OA 已提交 SDK 挂断');
-        final result = await _sdkResult(_store.hangup);
-        if (kDebugMode) debugPrint('OA 收到 SDK 挂断结果 ${result.errorCode}');
-        final success = _checkResult(result);
+        final success = await _waitForResponse(() async {
+          final result = await _store.hangup();
+          if (kDebugMode) debugPrint('OA 收到 SDK 挂断结果 ${result.errorCode}');
+          if (!isSameCall()) {
+            return result.errorCode == 0 ||
+                (account == _accountId && state.selfInfo.value.status == CallParticipantStatus.none);
+          }
+          return _checkResult(result);
+        }, current: isSameCall, failure: '挂断失败，请重试');
         // SDK 回包可能先清空通话快照，仍使用挂断前的场次标识收尾。
         if (success && account == _accountId && epoch == _deviceEpoch) {
           finishGroupRecording(callId, reservationKey: reservationKey);
-        }
-        if (success && transfer?.success == false) {
-          AppToast.show('已离开通话，主持交接尚未全部确认');
         }
         return success;
       });
@@ -2281,9 +2465,11 @@ class CallManager {
     required CallMediaType mediaType,
     bool fromSystem = false,
     bool checkOnly = false,
+    int? answerRevision,
   }) async {
     final epoch = _deviceEpoch;
     bool stillWaiting() =>
+        (answerRevision == null || answerRevision == _answerRevision) &&
         epoch == _deviceEpoch &&
         _activeCallMatching(callId) != null &&
         _store.state.selfInfo.value.status == CallParticipantStatus.waiting;
@@ -2297,6 +2483,7 @@ class CallManager {
           : null,
     );
     if (epoch != _deviceEpoch ||
+        (answerRevision != null && answerRevision != _answerRevision) ||
         _activeCallMatching(callId) == null ||
         ((fromSystem || checkOnly) && !stillWaiting())) {
       return false;
@@ -2330,7 +2517,8 @@ class CallManager {
     state.activeCall.addListener(check);
     state.selfInfo.addListener(check);
     try {
-      return await ready.future;
+      // 系统接听长时间未回前台时也要移除监听，避免稍后恢复时重复申请权限。
+      return await ready.future.timeout(_responseLimit, onTimeout: () => false);
     } finally {
       lifecycle.currentState.removeListener(check);
       state.activeCall.removeListener(check);

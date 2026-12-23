@@ -94,8 +94,10 @@ internal class NotificationView private constructor(private val context: Context
         var visible: Boolean = false
         /** 接听和拒接共用一次机会，以先到的终止操作为准。 */
         var actionConsumed: Boolean = false
-        /** 锁屏接听和普通通知按钮共用同一邀请，SDK 回包前不受理第二次操作。 */
+        /** 等待锁屏接听回执时只受理结束操作。 */
         var lockedAccepting: Boolean = false
+        /** 同一窗口失败重试后，旧接听回执不能覆盖新一次按钮操作。 */
+        var answerRevision: Int = 0
         /** 只有 Flutter 确认接听成功才进入通话，响铃到期后仍可挂断该场。 */
         var lockedConnectedAt: Long? = null
         /** Flutter 接听回执和设备快照可能先后到达，接通时恢复本场最后一个快照。 */
@@ -212,7 +214,8 @@ internal class NotificationView private constructor(private val context: Context
     }
 
     private fun decline(call: IncomingCall) {
-        if (call.actionConsumed || call.lockedAccepting) return
+        if (call.lockedAccepting) return cancelAnswer(call)
+        if (call.actionConsumed) return
         call.actionConsumed = true
         closeLockScreen()
         hide(call.callId)
@@ -237,6 +240,31 @@ internal class NotificationView private constructor(private val context: Context
             showLockedConnected(activity, call)
         }
         return true
+    }
+
+    /** 接听尚未返回时也受理红色按钮，交给原引擎按实时状态拒接或挂断。 */
+    private fun cancelAnswer(call: IncomingCall) {
+        val actions = call.lockedActions ?: return
+        if (call.actionConsumed) return
+        call.actionConsumed = true
+        call.answerRevision++
+        lockScreenActivity?.get()?.setHangupEnabled(false)
+        actions.submit("cancelAnswer", call.callId, call.userId, null) { success ->
+            if (current !== call) return@submit
+            call.lockedAccepting = false
+            if (success || remainingTime(call) <= 0) {
+                close()
+            } else {
+                // 仅恢复当前邀请，旧接听回执不能覆盖用户的结束操作。
+                call.actionConsumed = false
+                lockScreenActivity?.get()?.let {
+                    it.setHangupEnabled(true)
+                    it.cancelAccept(showError = true)
+                }
+                call.visible = true
+                post(call)
+            }
+        }
     }
 
     /** 锁屏页只操作自己持有的场次，缺少授权时才使用系统解锁和宿主授权流程。 */
@@ -295,11 +323,12 @@ internal class NotificationView private constructor(private val context: Context
                 return@stopPreview
             }
             call.lockedAccepting = true
+            val revision = ++call.answerRevision
             activity.waitForLockedAnswer()
             hide(call.callId)
             Log.i(TAG, "提交锁屏接听，视频=${call.display.isVideo}")
             actions.submit("accept", call.callId, call.userId, null) { success ->
-                if (current !== call) return@submit
+                if (current !== call || revision != call.answerRevision) return@submit
                 call.lockedAccepting = false
                 // 接通后保留锁屏窗口；失败且场次仍在时恢复原按钮供重试。
                 if (success) {

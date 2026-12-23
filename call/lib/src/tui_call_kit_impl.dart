@@ -1675,6 +1675,8 @@ class TUICallKitImpl implements TUICallKit {
     final call = _sessionCall;
     final callId = call?.callId ?? _systemIncomingCallId;
     final engine = TUICallEngine.instance;
+    // 先释放旧通话回调，不能撤销随后提交的登出结束信令。
+    CallManager.instance.invalidateDevicePreparation();
     final signal = _sessionCallEnd = call == null
         ? Future<void>.value()
         : _sendSessionEndSignal(engine, reject: call.reject);
@@ -1691,7 +1693,6 @@ class TUICallKitImpl implements TUICallKit {
     _androidIncomingCallReady = false;
     fcmDataSyncHandler.clear();
     _clearAndroidLockedVideo();
-    CallManager.instance.invalidateDevicePreparation();
     _durationLimit.reset();
     CallingBellFeature.instance.dispose();
     ForegroundService.stop();
@@ -2167,12 +2168,17 @@ class TUICallKitImpl implements TUICallKit {
   /// 在可见窗口启动系统媒体服务，随后沿用 Android 的通话权限和媒体准备顺序。
   Future<bool> _acceptAndroidLockedCall(AndroidIncomingCall call) async {
     final owner = Object();
+    // 复用通话标识再次受邀时，上一轮的权限或前台服务回执也不能接听新邀请。
+    final epoch = CallManager.instance.sessionEpoch;
+    final attempt = fcmDataSyncHandler.lockedAttempt;
+    bool currentAttempt() => epoch == CallManager.instance.sessionEpoch &&
+        attempt != null && attempt == fcmDataSyncHandler.lockedAttempt;
     // OA 群语音允许成员按会控开启镜头，已授权时先为本场准备相机服务。
     final cameraService = call.mediaType == CallMediaType.video ||
         (call.kind != AndroidCallKind.single &&
             (await Permission.check(PermissionType.camera)).isUsable);
     final waiting = _readAndroidIncomingCall();
-    if (waiting?.identity != call.identity || waiting?.waiting != true) {
+    if (!currentAttempt() || waiting?.identity != call.identity || waiting?.waiting != true) {
       return false;
     }
     if (!await ForegroundService.startForLockedCall(
@@ -2185,7 +2191,7 @@ class TUICallKitImpl implements TUICallKit {
     try {
       // 前台服务回执可能晚于换场，只有当前邀请仍在振铃才提交接听。
       final current = _readAndroidIncomingCall();
-      if (current?.identity != call.identity || current?.waiting != true) {
+      if (!currentAttempt() || current?.identity != call.identity || current?.waiting != true) {
         return false;
       }
       _androidLockedCameraCall = cameraService ? call.identity : null;
@@ -2193,7 +2199,9 @@ class TUICallKitImpl implements TUICallKit {
       return accepted;
     } finally {
       if (!accepted) {
-        if (_androidLockedCameraCall == call.identity) {
+        if (epoch == CallManager.instance.sessionEpoch &&
+            (currentAttempt() || !fcmDataSyncHandler.hasLockedCall) &&
+            _androidLockedCameraCall == call.identity) {
           _androidLockedCameraCall = null;
         }
         ForegroundService.stop(owner: owner);
@@ -2272,6 +2280,7 @@ class TUICallKitImpl implements TUICallKit {
       final callStatus = state.selfInfo.value.status;
       // SDK 可能先清空媒体类型再通知本人空闲；此时仍须撤下旧页面。
       if (callStatus == CallParticipantStatus.none) {
+        CallManager.instance.observeIncomingIdle();
         if (defaultTargetPlatform == TargetPlatform.android) {
           fcmDataSyncHandler.observeIdle();
         }
@@ -2281,6 +2290,7 @@ class TUICallKitImpl implements TUICallKit {
       } else if (callStatus == CallParticipantStatus.waiting) {
         _showPage();
       } else if (callStatus == CallParticipantStatus.accept) {
+        CallManager.instance.confirmIncomingAnswer(activeCall.callId);
         voIPDataSyncHandler.clearConnectingCall(activeCall.callId);
         // 引擎接通事件可能先于 Store，确认本人接通后再补登记设备交接。
         unawaited(CallManager.instance.prepareConnectedCallDevices(activeCall.callId));

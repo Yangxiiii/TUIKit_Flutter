@@ -111,6 +111,7 @@ class IncomingCallActivity : Activity() {
         if (previous == null) {
             preview.stop()
             accepting = false
+            setHangupEnabled(true)
         }
         shownCall = callToken
         shownDisplay = display
@@ -215,9 +216,12 @@ class IncomingCallActivity : Activity() {
         android.widget.Toast.makeText(this, R.string.tuicallkit_locked_call_action_failed, android.widget.Toast.LENGTH_SHORT).show()
     }
 
-    /** SDK 正在处理挂断时，忽略同一个按钮的重复点击。 */
+    /** 取消正在等待的接听时立即更新提示，失败时由原邀请恢复文案。 */
     internal fun setHangupEnabled(enabled: Boolean) {
         findViewById<View>(R.id.locked_call_decline).isEnabled = enabled
+        if (accepting && !enabled) {
+            findViewById<TextView>(R.id.locked_call_kind).setText(R.string.tuicallkit_locked_call_ending)
+        }
     }
 
     /** 主叫取消、页面关闭或进入 App 时释放镜头，必要时等待硬件回执再交付动作。 */

@@ -36,6 +36,9 @@ class VoIPDataSyncHandler {
   /// 系统界面可先于引擎展示。仅保留最近的动作，结束动作覆盖尚未执行的接听。
   ({String callId, bool accept})? _pendingAction;
 
+  /// 仅本轮系统接听有权在异步失败后恢复按钮，同场再次邀请重新分配标记。
+  Object? _answerAttempt;
+
   void handleVoipChangeMute(bool mute) {
     if (mute) {
       CallManager.instance.closeLocalMicrophone();
@@ -91,12 +94,16 @@ class VoIPDataSyncHandler {
   /// SDK 已接通或已结束时，清除原场次的接通过渡提示。
   void clearConnectingCall(String callId) {
     final connecting = GlobalState.instance.systemConnectingCallId;
-    if (connecting.value == callId) connecting.value = null;
+    if (connecting.value == callId) {
+      _answerAttempt = null;
+      connecting.value = null;
+    }
   }
 
   /// 登出时释放尚未处理的系统操作。
   void clear() {
     _pendingAction = null;
+    _answerAttempt = null;
     GlobalState.instance.systemConnectingCallId.value = null;
   }
 
@@ -118,12 +125,13 @@ class VoIPDataSyncHandler {
 
   /// 权限或接听失败后恢复当前邀请的接听入口，允许用户重试。
   Future<bool> _acceptCall(String callId) async {
+    final attempt = _answerAttempt = Object();
     var accepted = false;
     try {
       accepted = await _accept();
       return accepted;
     } finally {
-      if (!accepted) clearConnectingCall(callId);
+      if (!accepted && _answerAttempt == attempt) clearConnectingCall(callId);
     }
   }
 
