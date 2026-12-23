@@ -12,11 +12,9 @@ import 'package:tencent_calls_uikit/src/state/group_control_state.dart';
 import 'group_call_control_feedback.dart';
 import 'group_call_member.dart';
 import 'group_call_members_sheet.dart';
-import 'group_call_more_sheet.dart';
 import 'group_call_presentation.dart';
-import 'group_mute_all_dialog.dart';
 
-/// 群管理的导航与交互编排；所有策略、主持权和设备结果仍由会控控制器持有。
+/// 编排成员列表、逐人设备操作和重呼，策略与设备结果由会控控制器持有。
 class GroupCallManagementFlow {
   GroupCallManagementFlow(
       {required this.context,
@@ -95,7 +93,7 @@ class GroupCallManagementFlow {
   /// 本次交互绑定的场次防重键。
   final Object _sessionKey;
 
-  /// 打开管理面板时的本端账号，用于区分本人设备和主持操作。
+  /// 打开管理面板时的本端账号，用于区分本人和远端设备操作。
   final String _selfId;
 
   /// 平台复核原展示、信令与登录身份，杜绝旧表操作新场次。
@@ -140,10 +138,7 @@ class GroupCallManagementFlow {
                           _toggleSelf(GroupControlDevice.microphone),
                       onCamera: () => _toggleSelf(GroupControlDevice.camera),
                       onMemberDevice: setDevice,
-                      onRetry: _retry,
-                      onMuteAll: muteAll,
-                      onUnmuteAll: unmuteAll,
-                      onMore: _showMore))),
+                      onRetry: _retry))),
         );
       });
 
@@ -190,87 +185,7 @@ class GroupCallManagementFlow {
             state, () => controller.setMemberDevice(userId, device, enabled));
       });
 
-  /// 全员静音确认默认禁止自行开麦，确认后重新验证主持人和策略版本。
-  Future<void> muteAll() =>
-      _guard.singleFlight<void>(('call.group.muteAll', _sessionKey), () async {
-        final state = _state;
-        if (!_current || state?.canManage != true || state!.muteAll) return;
-        final allow = await showGroupMuteAllConfirmation(context);
-        if (allow == null) return;
-        final controller = _readController();
-        if (controller != null) {
-          await _execute(
-              state, () => controller.muteAll(allowSelfUnmute: allow));
-        }
-      });
-
-  /// 解除全员静音由控制器恢复策略，成员自行决定何时开麦。
-  Future<void> unmuteAll() => _guard
-          .singleFlight<void>(('call.group.unmuteAll', _sessionKey), () async {
-        final state = _state;
-        final controller = _readController();
-        if (state == null ||
-            !state.canManage ||
-            !state.muteAll ||
-            controller == null) {
-          return;
-        }
-        await _execute(state, controller.unmuteAll);
-      });
-
-  /// 更多管理持续读取当前权限，版本变更后旧草稿不能覆盖新的主持策略。
-  Future<void> _showMore() =>
-      _guard.singleFlight<void>(('call.group.more', _sessionKey), () async {
-        await showModalBottomSheet<void>(
-            context: context,
-            backgroundColor: context.appColors.groupedPageBackground,
-            barrierColor: context.appColors.scrim,
-            shape: const RoundedRectangleBorder(
-                borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
-            builder: (_) => ListenableBuilder(
-                listenable: updates,
-                builder: (_, _) {
-                  final state = _state;
-                  final known = _current && state?.policyKnown == true;
-                  return GroupCallMoreSheet(
-                      key: ValueKey((state?.sessionId, state?.hostId)),
-                      allowSelfUnmute: known ? state!.allowSelfUnmute : null,
-                      allowVideo: known ? state!.allowVideo : null,
-                      policyVersion: state?.version ?? 0,
-                      canManage: known && state!.canManage,
-                      pending: state?.pendingByUserId.isNotEmpty == true,
-                      status: _current
-                          ? groupControlStatusText(state, readMembers())
-                          : '当前通话已结束',
-                      onAllCameras: (enabled) => _guard.singleFlight<bool>(
-                              ('call.group.allCameras', _sessionKey), () async {
-                            final controller = _readController();
-                            if (state == null ||
-                                !state.canManage ||
-                                controller == null) {
-                              return false;
-                            }
-                            return _execute(
-                                state, () => controller.setAllCameras(enabled));
-                          }),
-                      onConfirm: (unmute, video) => _guard.singleFlight<bool>(
-                              ('call.group.policy', _sessionKey), () async {
-                            final controller = _readController();
-                            if (state == null ||
-                                !state.canManage ||
-                                controller == null) {
-                              return false;
-                            }
-                            return _execute(
-                                state,
-                                () => controller.updatePolicy(
-                                    allowSelfUnmute: unmute,
-                                    allowVideo: video));
-                          }));
-                }));
-      });
-
-  /// 异步确认只使用原主持人与版本；执行后不显示发送成功提示，仅暴露真实失败。
+  /// 设备指令绑定原场次和策略版本，回执迟到时不向新场次展示错误。
   Future<bool> _execute(GroupControlState expected,
       Future<GroupControlResult> Function() command) async {
     final state = _state;

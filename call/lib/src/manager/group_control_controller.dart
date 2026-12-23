@@ -470,7 +470,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
         },
       );
 
-  /// 正常离开先按可信管理员名单交接；失败结果交给宿主提示，不阻止资源释放。
+  /// 正常离开先按可信管理员名单交接，回执只反映会控同步结果，不阻止资源释放。
   Future<GroupControlResult> prepareLeave() => _hostAction('leave', () async {
         final remaining = _members.where((id) => id != selfId).toList();
         if (remaining.isEmpty) {
@@ -548,7 +548,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   GroupControlResult _denied() => GroupControlResult({
         selfId: const GroupControlOutcome(
           GroupControlStatus.denied,
-          error: '主持身份或通话策略已变更',
+          error: '会控权限或通话策略已变更',
         ),
       });
 

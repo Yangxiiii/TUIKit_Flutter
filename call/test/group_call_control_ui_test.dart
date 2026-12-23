@@ -94,7 +94,7 @@ void main() {
         allowSelfUnmute: false,
         allowVideo: false,
         canManage: true,
-        onConfirm: (_, __) async {
+        onConfirm: (_, _) async {
           policyCalls++;
           return true;
         },
@@ -199,7 +199,7 @@ void main() {
     final switches = tester.widgetList<Switch>(find.byType(Switch));
     expect(switches.map((value) => value.value), [false, true]);
     expect(switches.every((value) => value.onChanged == null), isTrue);
-    expect(find.text('仅主持人可以修改权限'), findsOneWidget);
+    expect(find.text('当前无权修改通话权限'), findsOneWidget);
   });
 
   testWidgets('可信主持人发出明确设备目标，等待ACK保留媒体状态，拒绝显示真实失败', (tester) async {
@@ -240,6 +240,9 @@ void main() {
     expect(find.text('对方：麦克风权限已拒绝'), findsOneWidget);
     expect(find.text('已设置静音'), findsNothing);
     await tester.pumpWidget(_app(sheet(_control(hostId: 'peer'))));
+    for (final id in ['muteAll', 'unmuteAll', 'more']) {
+      expect(find.bySemanticsIdentifier('call.group.$id'), findsNothing);
+    }
     expect(
         tester
             .getSemantics(target)

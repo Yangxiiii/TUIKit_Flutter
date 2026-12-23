@@ -5,7 +5,7 @@ import 'package:tencent_calls_uikit/src/state/group_control_state.dart';
 import 'group_call_member.dart';
 import 'group_call_control_feedback.dart';
 
-/// 管理列表的单个成员，设备图标来自实际状态，操作遵循本场主持权限与策略。
+/// 展示单个成员的实际设备状态，按本场策略和操作进度开放设备控制。
 class GroupCallMemberRow extends StatelessWidget {
   const GroupCallMemberRow(
       {super.key,
@@ -137,7 +137,7 @@ class GroupCallMemberRow extends StatelessWidget {
                           fontWeight: FontWeight.w400,
                           letterSpacing: 0))))));
 
-  /// 本人可关闭设备；开启受当前策略限制，远端操作只开放给可信主持人。
+  /// 本人可关闭设备，开启受当前策略限制；远端操作须等待会控策略同步。
   Widget _device(BuildContext context, GroupCallMember member,
       {required bool microphone}) {
     final on = microphone ? member.microphoneOn : member.cameraOn;
@@ -161,7 +161,7 @@ class GroupCallMemberRow extends StatelessWidget {
         : result != null && !result.success
             ? groupControlOutcomeText(result)
             : !permitted
-                ? '当前策略或主持权限不允许此操作'
+                ? '当前无法操作此设备'
                 : '$label${on ? '已开' : '已关'}';
     // 设备的可用性与点击动作一起暴露在同一原生语义节点。
     final action = !enabled

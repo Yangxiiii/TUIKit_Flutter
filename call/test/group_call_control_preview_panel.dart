@@ -3,15 +3,12 @@ import 'dart:async';
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
 import 'package:tencent_calls_uikit/src/state/group_control_state.dart';
-import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_control_feedback.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_member.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_members_sheet.dart';
-import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_more_sheet.dart';
-import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_mute_all_dialog.dart';
 
 import 'group_call_control_preview_session.dart';
 
-/// 仅为离线预览创建会控会话，生产成员表及更多管理的布局完全复用。
+/// 为离线预览创建会控会话，复用生产成员列表和逐人设备操作。
 Future<void> showGroupControlPreview(
         BuildContext context, List<GroupCallMember> members) =>
     showModalBottomSheet<void>(
@@ -54,7 +51,7 @@ class _ControlPreviewPanelState extends State<_ControlPreviewPanel> {
   @override
   Widget build(BuildContext context) => AnimatedBuilder(
       animation: _session,
-      builder: (_, __) => GroupCallMembersSheet(
+      builder: (_, _) => GroupCallMembersSheet(
           members: _session.members,
           selfId: 'self',
           ended: false,
@@ -64,58 +61,13 @@ class _ControlPreviewPanelState extends State<_ControlPreviewPanel> {
           onCamera: () => _device(
               'self', GroupControlDevice.camera, !_session.host.value.cameraOn),
           onMemberDevice: _device,
-          onRetry: (_) => _notice('离线预览不发送通话邀请'),
-          onMuteAll: _muteAll,
-          onUnmuteAll: () => _session.execute(
-              'unmute', _session.host.value, _session.host.unmuteAll),
-          onMore: _more));
+          onRetry: (_) => _notice('离线预览不发送通话邀请')));
 
   Future<void> _device(
       String id, GroupControlDevice device, bool enabled) async {
     await _session.execute('device/$id', _session.host.value,
         () => _session.host.setMemberDevice(id, device, enabled));
   }
-
-  /// 默认不勾选的确认内容与生产一致，确认期间策略改变会被同一边界拒绝。
-  Future<void> _muteAll() =>
-      _session.guard.singleFlight<void>('offline.muteDialog', () async {
-        final state = _session.host.value;
-        final allow = await showGroupMuteAllConfirmation(context);
-        if (!mounted || allow == null) return;
-        await _session.execute(
-            'mute', state, () => _session.host.muteAll(allowSelfUnmute: allow));
-      });
-
-  /// 两类设备动作与权限草稿分别提交给正式控制器，通过替身端点收到其生成的ACK。
-  Future<void> _more() =>
-      _session.guard.singleFlight<void>('offline.more', () async {
-        await showModalBottomSheet<void>(
-            context: context,
-            backgroundColor: context.appColors.groupedPageBackground,
-            barrierColor: context.appColors.scrim,
-            shape: const RoundedRectangleBorder(
-                borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
-            builder: (_) => AnimatedBuilder(
-                animation: _session,
-                builder: (_, __) {
-                  final state = _session.host.value;
-                  return GroupCallMoreSheet(
-                      allowSelfUnmute:
-                          state.policyKnown ? state.allowSelfUnmute : null,
-                      allowVideo: state.policyKnown ? state.allowVideo : null,
-                      policyVersion: state.version,
-                      canManage: state.canManage,
-                      pending: state.pendingByUserId.isNotEmpty,
-                      status: groupControlStatusText(state, _session.members),
-                      onConfirm: (unmute, video) => _session.execute(
-                          'policy',
-                          state,
-                          () => _session.host.updatePolicy(
-                              allowSelfUnmute: unmute, allowVideo: video)),
-                      onAllCameras: (enabled) => _session.execute('cameras',
-                          state, () => _session.host.setAllCameras(enabled)));
-                }));
-      });
 
   void _notice(String text) =>
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));

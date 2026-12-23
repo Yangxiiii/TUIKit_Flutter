@@ -8,10 +8,9 @@ import 'package:tencent_calls_uikit/src/state/group_control_state.dart';
 
 import 'group_call_member.dart';
 import 'group_call_member_row.dart';
-import 'group_call_more_sheet.dart';
 import 'group_call_control_feedback.dart';
 
-/// 成员管理按当前主持权限与真实设备状态呈现操作，等待回执时保留实际结果。
+/// 成员管理提供搜索、逐人设备控制和重新邀请，操作反馈依据真实回执。
 class GroupCallMembersSheet extends StatefulWidget {
   const GroupCallMembersSheet(
       {super.key,
@@ -22,10 +21,7 @@ class GroupCallMembersSheet extends StatefulWidget {
       required this.onCamera,
       required this.onRetry,
       this.controlState,
-      this.onMemberDevice,
-      this.onMuteAll,
-      this.onUnmuteAll,
-      this.onMore});
+      this.onMemberDevice});
 
   /// 每次 SDK 通知后刷新，包含已移出实时列表的真实邀请结果。
   final List<GroupCallMember> members;
@@ -48,12 +44,6 @@ class GroupCallMembersSheet extends StatefulWidget {
   /// 设备指令由编排层复核场次、策略与真实回执。
   final void Function(String userId, GroupControlDevice device, bool enabled)?
       onMemberDevice;
-
-  /// 全员静音先确认，解除时只恢复权限，成员自行决定是否开麦。
-  final VoidCallback? onMuteAll, onUnmuteAll;
-
-  /// 展示基于当前策略的更多管理；未配置时仅供只读预览。
-  final VoidCallback? onMore;
 
   @override
   State<GroupCallMembersSheet> createState() => _GroupCallMembersSheetState();
@@ -88,10 +78,13 @@ class _GroupCallMembersSheetState extends State<GroupCallMembersSheet> {
     });
     final waiting =
         visible.where((member) => !member.joined).toList().reversed.toList();
+    final status = widget.ended
+        ? '当前通话已结束'
+        : groupControlStatusText(widget.controlState, widget.members);
     return SafeArea(
         top: false,
         child: Column(children: [
-          // 标题与搜索固定在顶端；成员分组单独滚动，底部会控保持可见。
+          // 标题与搜索固定在顶端；成员列表占满剩余的安全区域。
           _header(),
           _searchInput(),
           Expanded(
@@ -130,7 +123,13 @@ class _GroupCallMembersSheetState extends State<GroupCallMembersSheet> {
                           style: TextStyle(
                               color: context.appColors.textSecondary)))),
           ])),
-          _footer(),
+          // 仅在需要反馈时占用底部空间，让设备确认进度和失败原因始终可见。
+          if (status != null)
+            Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
+                child: Text(status,
+                    style: TextStyle(
+                        fontSize: 11, color: context.appColors.textSecondary))),
         ]));
   }
 
@@ -240,84 +239,4 @@ class _GroupCallMembersSheetState extends State<GroupCallMembersSheet> {
                         angle: expanded ? 0 : math.pi,
                         child: const Icon(AppIcons.expand, size: 16))
                   ]))));
-
-  /// 主持身份、全局策略与在途命令共同决定按钮，不从设备图标推断全员策略。
-  Widget _footer() {
-    final state = widget.controlState;
-    final canManage = !widget.ended &&
-        state?.canManage == true &&
-        state!.pendingByUserId.isEmpty;
-    final status = widget.ended
-        ? '当前通话已结束'
-        : groupControlStatusText(state, widget.members);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
-        Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-          _footerButton('muteAll', '全员静音', 92,
-              canManage && !state.muteAll ? widget.onMuteAll : null),
-          const SizedBox(width: 12),
-          _footerButton('unmuteAll', '解除全员静音', 124,
-              canManage && state.muteAll ? widget.onUnmuteAll : null),
-          const SizedBox(width: 12),
-          _footerButton(
-              'more',
-              '更多管理',
-              92,
-              widget.onMore ??
-                  () => showModalBottomSheet<void>(
-                      context: context,
-                      backgroundColor: context.appColors.groupedPageBackground,
-                      barrierColor: context.appColors.scrim,
-                      shape: const RoundedRectangleBorder(
-                          borderRadius:
-                              BorderRadius.vertical(top: Radius.circular(16))),
-                      builder: (_) => GroupCallMoreSheet(
-                          allowSelfUnmute: state?.policyKnown == true
-                              ? state!.allowSelfUnmute
-                              : null,
-                          allowVideo: state?.policyKnown == true
-                              ? state!.allowVideo
-                              : null,
-                          policyVersion: state?.version ?? 0))),
-        ]),
-        if (status != null) ...[
-          const SizedBox(height: 6),
-          Text(status,
-              style: TextStyle(
-                  fontSize: 11, color: context.appColors.textSecondary)),
-        ],
-      ]),
-    );
-  }
-
-  /// 按设计保留描边按钮，原生标识与点击动作放在同一节点，未知会控只改变可用性。
-  Widget _footerButton(
-          String id, String label, double width, VoidCallback? onPressed) =>
-      Semantics(
-          identifier: 'call.group.$id',
-          container: true,
-          button: true,
-          label: label,
-          enabled: onPressed != null,
-          onTap: onPressed,
-          excludeSemantics: true,
-          child: SizedBox(
-              width: width,
-              height: 40,
-              child: OutlinedButton(
-                  style: OutlinedButton.styleFrom(
-                      padding: EdgeInsets.zero,
-                      foregroundColor: context.appColors.textPrimary,
-                      side: BorderSide(color: context.appColors.outline),
-                      shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(8))),
-                  onPressed: onPressed,
-                  child: Text(label,
-                      maxLines: 1,
-                      style: const TextStyle(
-                          fontSize: 14,
-                          height: 20 / 14,
-                          fontWeight: FontWeight.w400,
-                          letterSpacing: 0)))));
 }

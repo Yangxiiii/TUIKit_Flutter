@@ -83,7 +83,7 @@ class _GroupCallMoreSheetState extends State<GroupCallMoreSheet> {
         (widget.allowSelfUnmute == null || widget.allowVideo == null
             ? '会控权限尚未同步，暂不可修改'
             : !widget.canManage
-                ? '仅主持人可以修改权限'
+                ? '当前无权修改通话权限'
                 : null);
     return SafeArea(
         top: false,

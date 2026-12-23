@@ -962,10 +962,15 @@ void main() {
         find.byWidgetPredicate(
             (widget) => widget is Text && widget.data == '成员2'),
         findsOneWidget);
-    await tester.tap(find.bySemanticsIdentifier('call.group.more'));
-    await tester.pumpAndSettle();
-    expect(find.text('未同步'), findsNWidgets(2));
-    expect(find.byType(Switch), findsNothing);
+    expect(find.text('会控权限尚未同步'), findsOneWidget);
+    expect(find.byTooltip('当前无法操作此设备'), findsNothing);
+    await tester.enterText(find.byType(TextField), '');
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byTooltip('当前无法操作此设备'), findsWidgets);
+    expect(find.bySemanticsLabel(RegExp('主持')), findsNothing);
+    for (final id in ['muteAll', 'unmuteAll', 'more']) {
+      expect(find.bySemanticsIdentifier('call.group.$id'), findsNothing);
+    }
     expect(tester.takeException(), isNull);
     semantics.dispose();
   });
