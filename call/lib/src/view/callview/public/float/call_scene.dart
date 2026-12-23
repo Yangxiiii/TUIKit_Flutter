@@ -12,6 +12,9 @@ typedef CallSceneUser = ({
   bool cameraOn,
 });
 
+const _detailsInset = 24.0;
+const _voiceDetailsTopFraction = 250 / 844;
+
 /// 以已解析事实展示单聊画面；不订阅 SDK，使生产和本地预览共用同一布局。
 class CallScene extends StatelessWidget {
   const CallScene({
@@ -69,6 +72,7 @@ class CallScene extends StatelessWidget {
     final main = video && (!accepted || localInMainView) ? self : remote;
     final small = localInMainView ? remote : self;
     final padding = MediaQuery.paddingOf(context);
+    final controlsBottom = math.max(video ? 50.0 : 84.0, padding.bottom);
     // 画面位于底层；资料、状态、操作和小窗分别叠加，摄像头关闭不影响另一端。
     return Stack(
       fit: StackFit.expand,
@@ -101,8 +105,32 @@ class CallScene extends StatelessWidget {
               ),
             ),
           ),
-        // 语音始终显示资料，视频接通后让主画面保持完整。
-        if (!video || !accepted) _userInfo(context, remote),
+        // 语音等待和接通共用操作区节点，接通时保留扬声器菜单和路由监听。
+        if (!video)
+          ClipRect(
+            child: CustomMultiChildLayout(
+              delegate: _VoiceCallLayout(
+                accepted: accepted,
+                controlsBottom: controlsBottom,
+              ),
+              children: [
+                LayoutId(
+                  id: _VoiceCallSlot.details,
+                  child: _userInfo(context, remote),
+                ),
+                LayoutId(id: _VoiceCallSlot.hint, child: hint),
+                LayoutId(id: _VoiceCallSlot.controls, child: controls),
+              ],
+            ),
+          )
+        // 视频接通后让主画面保持完整。
+        else if (!accepted)
+          Positioned(
+            top: padding.top + 80,
+            left: _detailsInset,
+            right: _detailsInset,
+            child: _userInfo(context, remote),
+          ),
         if (video && accepted && combinedVideo == null)
           _CallSmallWindow(
             onSwap: onSwap,
@@ -114,33 +142,32 @@ class CallScene extends StatelessWidget {
               showAvatar: true,
             ),
           ),
-        if (!accepted)
+        if (video && !accepted)
           Positioned(
-            top: video
-                ? (MediaQuery.sizeOf(context).height - 20) / 2
-                : MediaQuery.sizeOf(context).height * .578,
+            top: (MediaQuery.sizeOf(context).height - 20) / 2,
             left: 24,
             right: 24,
             child: Center(child: hint),
           ),
         // 视频操作区距底部至少 50 逻辑像素，底部安全区更大时优先避开系统手势区。
-        Positioned(
-          left: 0,
-          right: 0,
-          bottom: math.max(video ? 50 : 84, padding.bottom),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // 用户确认网络不佳也保留操作区；提示随实际内容高度排在按钮上方，不互相覆盖。
-              if (accepted)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(24, 0, 24, 16),
-                  child: Center(child: hint),
-                ),
-              controls,
-            ],
+        if (video)
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: controlsBottom,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // 用户确认网络不佳也保留操作区；提示随实际内容高度排在按钮上方，不互相覆盖。
+                if (accepted)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(24, 0, 24, 16),
+                    child: Center(child: hint),
+                  ),
+                controls,
+              ],
+            ),
           ),
-        ),
         Positioned(
           top: padding.top + 16,
           left: 80,
@@ -176,56 +203,103 @@ class CallScene extends StatelessWidget {
   }
 
   /// 资料使用消息列表同源头像并独立展示子标题；缺少真实资料时保留布局空间。
-  Widget _userInfo(BuildContext context, CallSceneUser? remote) => Positioned(
-    top: video
-        ? MediaQuery.paddingOf(context).top + 80
-        : MediaQuery.sizeOf(context).height * 250 / 844,
-    left: 24,
-    right: 24,
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        AppUserAvatar(
-          userId: remote?.id,
-          name: _name(context, remote),
-          url: remote?.avatarUrl,
-          size: video ? 72 : 96,
+  Widget _userInfo(BuildContext context, CallSceneUser? remote) => Column(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      AppUserAvatar(
+        userId: remote?.id,
+        name: _name(context, remote),
+        url: remote?.avatarUrl,
+        size: video ? 72 : 96,
+      ),
+      const SizedBox(height: 20),
+      Text(
+        _name(context, remote),
+        textAlign: TextAlign.center,
+        style: TextStyle(
+          fontSize: 20,
+          height: 1.4,
+          fontWeight: FontWeight.w500,
+          color: context.appColors.onScrim,
         ),
-        const SizedBox(height: 20),
+      ),
+      // 子标题独立展示；生产资料缺失时留白，不能用姓名或虚构机构补齐。
+      if (remote?.subtitle.isNotEmpty == true) ...[
+        const SizedBox(height: 16),
         Text(
-          _name(context, remote),
+          remote!.subtitle,
           textAlign: TextAlign.center,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(
-            fontSize: 20,
-            height: 1.4,
+            fontSize: 16,
+            height: 22 / 16,
             fontWeight: FontWeight.w500,
-            color: context.appColors.onScrim,
+            color: context.appColors.callStatusText,
           ),
         ),
-        // 子标题独立展示；生产资料缺失时留白，不能用姓名或虚构机构补齐。
-        if (remote?.subtitle.isNotEmpty == true) ...[
-          const SizedBox(height: 16),
-          Text(
-            remote!.subtitle,
-            textAlign: TextAlign.center,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 16,
-              height: 22 / 16,
-              fontWeight: FontWeight.w500,
-              color: context.appColors.callStatusText,
-            ),
-          ),
-        ] else
-          const SizedBox(height: 38),
-      ],
-    ),
+      ] else
+        const SizedBox(height: 38),
+    ],
   );
 
   /// 全屏画面与缩略头像使用当前登录账号解析出的同一姓名。
   String _name(BuildContext context, CallSceneUser? info) =>
       AppUserAvatarScope.personName(context, info?.id, fallback: info?.name);
+}
+
+enum _VoiceCallSlot { details, hint, controls }
+
+/// 用实测文字高度排列语音等待页，并沿用接通后的资料和提示位置。
+class _VoiceCallLayout extends MultiChildLayoutDelegate {
+  _VoiceCallLayout({required this.accepted, required this.controlsBottom});
+
+  /// 接通后的状态提示紧贴操作区上方，等待提示则跟随对端资料。
+  final bool accepted;
+
+  /// 操作区距窗口底部的距离，已计入底部安全区。
+  final double controlsBottom;
+
+  @override
+  void performLayout(Size size) {
+    const gap = 8.0;
+    final contentWidth = math.max(0.0, size.width - 2 * _detailsInset);
+    final details = layoutChild(
+      _VoiceCallSlot.details,
+      BoxConstraints.tightFor(width: contentWidth),
+    );
+    final hint = layoutChild(
+      _VoiceCallSlot.hint,
+      BoxConstraints(maxWidth: contentWidth),
+    );
+    final controls = layoutChild(
+      _VoiceCallSlot.controls,
+      BoxConstraints.tightFor(width: size.width),
+    );
+
+    final controlsTop = size.height - controlsBottom - controls.height;
+    var detailsTop = size.height * _voiceDetailsTopFraction;
+    var hintTop = controlsTop - hint.height - 16;
+    // 保留原锚点。等待提示与资料相交时先下移提示，抵达操作区后再上移资料。
+    if (!accepted) {
+      hintTop = math.min(
+        controlsTop - hint.height - gap,
+        math.max(size.height * .578, detailsTop + details.height + gap),
+      );
+      detailsTop = math.min(detailsTop, hintTop - details.height - gap);
+    }
+    positionChild(_VoiceCallSlot.details, Offset(_detailsInset, detailsTop));
+    positionChild(
+      _VoiceCallSlot.hint,
+      Offset((size.width - hint.width) / 2, hintTop),
+    );
+    positionChild(_VoiceCallSlot.controls, Offset(0, controlsTop));
+  }
+
+  @override
+  bool shouldRelayout(_VoiceCallLayout oldDelegate) =>
+      accepted != oldDelegate.accepted ||
+      controlsBottom != oldDelegate.controlsBottom;
 }
 
 /// 接通后统一处理小画面的拖动和互换，避免手势落到原生视频纹理。

@@ -4,9 +4,110 @@ import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/controls/single_call_controls.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/float/call_scene.dart';
+import 'package:tencent_calls_uikit/src/view/callview/public/hint/call_hint_messages.dart';
 import 'support/repository_assets.dart';
 
 void main() {
+  testWidgets('语音呼叫等待提示避开组织名和操作区，正常窗口保留原位置', (tester) async {
+    const organization = '示例集团-技术研发中心-移动技术部 I 测试工程师';
+    const waiting = '正在呼叫...';
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    var cancelled = 0;
+    for (final (size, textScale) in [
+      (const Size(390, 844), 1.0),
+      (const Size(320, 560), 1.0),
+      (const Size(320, 480), 1.3),
+    ]) {
+      tester.view.physicalSize = size;
+      Future<void> show({bool accepted = false}) => tester.pumpWidget(
+        MaterialApp(
+          theme: AppThemeFactory.create(
+            const AppNormalColorScheme(),
+            Brightness.light,
+          ),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: TextScaler.linear(textScale)),
+            child: DefaultAssetBundle(
+              bundle: RepositoryAssets(),
+              child: child!,
+            ),
+          ),
+          home: CallScene(
+            self: (
+              id: 'self',
+              name: '本人',
+              avatarUrl: '',
+              subtitle: '',
+              cameraOn: false,
+            ),
+            remote: (
+              id: 'peer',
+              name: '对端',
+              avatarUrl: '',
+              subtitle: organization,
+              cameraOn: false,
+            ),
+            video: false,
+            accepted: accepted,
+            localInMainView: false,
+            onSwap: () {},
+            videoBuilder: (_) => const SizedBox.shrink(),
+            hint: CallHintMessages(
+              messages: accepted ? const ['已接通'] : const [waiting],
+              waiting: !accepted,
+            ),
+            timer: accepted ? const Text('02:09') : const SizedBox.shrink(),
+            controls: SingleCallControls(
+              video: false,
+              incoming: false,
+              accepted: accepted,
+              microphoneOn: true,
+              speakerOn: false,
+              cameraOn: false,
+              onEnd: () => cancelled++,
+              onAccept: null,
+              onMicrophone: () {},
+              onSpeaker: () {},
+              onCamera: () {},
+              onFlip: () {},
+            ),
+          ),
+        ),
+      );
+      await show();
+      await tester.pump();
+
+      final subtitle = tester.getRect(find.text(organization));
+      final hint = tester.getRect(find.text(waiting));
+      final controls = tester.getRect(find.byType(SingleCallControls));
+      expect(hint.top - subtitle.bottom, greaterThanOrEqualTo(7.99));
+      expect(controls.top - hint.bottom, greaterThanOrEqualTo(7.99));
+      expect(controls.bottom, size.height - 84);
+      if (size.height == 844) {
+        expect(subtitle.top, 410);
+        expect(hint.top, closeTo(844 * .578, .01));
+      }
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.bySemanticsIdentifier('call.end'));
+
+      // 接通保留同一操作区，避免重新初始化扬声器状态或关闭已打开的菜单。
+      final controlsElement = tester.element(find.byType(SingleCallControls));
+      await show(accepted: true);
+      await tester.pump();
+      expect(
+        tester.element(find.byType(SingleCallControls)),
+        same(controlsElement),
+      );
+      expect(find.text('02:09'), findsOneWidget);
+      expect(find.text(waiting), findsNothing);
+      expect(tester.takeException(), isNull);
+    }
+    expect(cancelled, 3);
+  });
+
   testWidgets('网络不佳仍保留全部设备操作且提示位于按钮上方', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
