@@ -86,6 +86,9 @@ class TUICallKitImpl implements TUICallKit {
   /// Android、iOS 和鸿蒙共用的主叫准备状态，SDK 场次不从这里创建。
   final _outgoing = OutgoingCallPreparation();
 
+  /// 鸿蒙复用主叫准备状态，由原生快照接管后恢复正常通话展示。
+  OutgoingCallPreparation get outgoingPreparation => _outgoing;
+
   /// 宿主机构岗位资料只缓存当前账号和当前群场次，登出时清理待返回查询。
   late final GroupMemberSubtitleCache _memberSubtitleCache;
 
@@ -664,7 +667,7 @@ class TUICallKitImpl implements TUICallKit {
               _syncAndroidIncomingCall();
             }
           }
-          // 来电事件可能先于可见状态，立即阻止旧准备页继续发邀请。
+          // 来电事件可能先于可见状态，立即阻止旧请求继续发邀请。
           _outgoing.invalidate();
           // 同场重新邀请表示新的接听机会，清除上一次邀请的跨端结果。
           if (_otherDeviceAcceptance?.callId == callId) {
@@ -924,6 +927,7 @@ class TUICallKitImpl implements TUICallKit {
       silenceIncomingRing: CallingBellFeature.instance.silenceIncomingCall,
     );
     pageRouter = CallPageRouter(
+      outgoing: _outgoing,
       navigatorGetter: () => Bootloader.instance.navigator,
       setHostCallHandlesBack: (handlesBack) =>
           Bootloader.instance.setCallHandlesBack(handlesBack),
@@ -1126,7 +1130,7 @@ class TUICallKitImpl implements TUICallKit {
     );
   }
 
-  /// 设备权限先于页面，群业务权限和占用状态在页面首帧之后验证。
+  /// 设备授权后先展示呼叫浮层，首帧之后验证群业务权限和占用状态。
   @override
   Future<void> startOutgoingCall(
     List<String> ids,
@@ -1143,8 +1147,14 @@ class TUICallKitImpl implements TUICallKit {
     final invitees = List<String>.of(ids);
     final text = AppLocalization.of(navigator.context);
     await _outgoing.start(
-      navigator: navigator,
+      target: (
+        selfId: account ?? '',
+        invitees: List.unmodifiable(invitees),
+        groupId: request.chatGroupId,
+        video: mediaType == CallMediaType.video,
+      ),
       isCurrent: () =>
+          navigator.mounted &&
           epoch == (harmony?.sessionEpoch ?? _callSessionEpoch) &&
           account == LoginStore.shared.loginState.loginUserInfo?.userID,
       authorize: () async {
@@ -1200,9 +1210,6 @@ class TUICallKitImpl implements TUICallKit {
       },
     );
   }
-
-  /// 鸿蒙真实主叫场次开始展示时移除准备态，后续由原生结束流程反馈。
-  void onHarmonyOutgoingCallPresented() => _outgoing.handOff();
 
   /// 原生确认无人接听后，使用原参数和保存的名单发起新的鸿蒙场次。
   Future<void> retryHarmonyGroupCall(
@@ -2299,15 +2306,14 @@ class TUICallKitImpl implements TUICallKit {
     final incoming =
         activeCall.inviterId != self.id &&
         self.status == CallParticipantStatus.waiting;
+    // 来电状态可能早于邀请事件，确认对端身份后立即作废尚在校验的主叫。
+    if (incoming && activeCall.inviterId.isNotEmpty) _outgoing.invalidate();
     if (Platform.isAndroid) {
       if (fcmDataSyncHandler.hasLockedCall) {
         restoreAndroidLockedCallPresentation();
         return;
       }
       if (incoming && !AppLifecycle.instance.isForeground) return;
-    }
-    if (currentRoute == CallPageType.none && activeCall.inviterId == self.id) {
-      _outgoing.handOff();
     }
     if (incoming &&
         activeCall.callId == _systemIncomingCallId &&
@@ -2341,6 +2347,8 @@ class TUICallKitImpl implements TUICallKit {
       }
     } else {
       pageRouter.showCallingPage();
+      // 先让真实呼叫接管同一个浮层，再清除准备状态，避免中间露出聊天界面。
+      if (activeCall.inviterId == self.id) _outgoing.handOff();
     }
   }
 

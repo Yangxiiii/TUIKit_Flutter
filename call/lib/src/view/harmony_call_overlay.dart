@@ -35,10 +35,15 @@ import 'callview/public/participant/call_participant_pane.dart';
 import 'component/incoming_banner/incoming_banner_widget.dart';
 import 'harmony_group_call_invitation.dart';
 import 'harmony_group_call_view.dart';
+import 'outgoing_call_preparation.dart';
+import 'outgoing_call_scene.dart';
 
 /// 在鸿蒙宿主上用共享 Flutter 组件呈现单聊和多人通话，原生插件持有通话状态。
 class HarmonyCallOverlay extends StatefulWidget {
-  const HarmonyCallOverlay({super.key, required this.child});
+  const HarmonyCallOverlay({super.key, required this.child, this.outgoing});
+
+  /// 允许独立挂载浮层时注入发起流程，默认使用鸿蒙通话实例。
+  final OutgoingCallPreparation? outgoing;
 
   /// OA 的导航和聊天页面保留在全屏、横幅及小窗下面。
   final Widget child;
@@ -102,6 +107,15 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
   /// 共享会控只在鸿蒙宿主注册，测试展示层无需初始化其他平台的通话引擎。
   GroupControlLifecycle? _groupControl;
 
+  /// 与原生快照共用同一全屏区域，收到真实场次后停止显示发起名单。
+  late final _outgoing = widget.outgoing ??
+      (TUICallKit.usesNativeHarmonyCallKit
+          ? TUICallKitImpl.instance.outgoingPreparation
+          : null);
+
+  /// 准备、取消和交接不改变原生快照，只刷新浮层内容。
+  void _syncOutgoing() => setState(() {});
+
   /// 当前展示代次和 SDK 信令标识共同绑定本机设备适配。
   HarmonyGroupControlMedia? _groupMedia;
 
@@ -115,6 +129,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
   @override
   void initState() {
     super.initState();
+    _outgoing?.addListener(_syncOutgoing);
     if (TUICallKit.usesNativeHarmonyCallKit) {
       _groupControl = TUICallKitImpl.instance.harmonyGroupControl;
     }
@@ -125,6 +140,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
 
   @override
   void dispose() {
+    _outgoing?.removeListener(_syncOutgoing);
     WidgetsBinding.instance.removeObserver(this);
     _channel.setMethodCallHandler(null);
     _poll?.cancel();
@@ -192,6 +208,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
   /// 通话已结束时立即撤掉页面并作废在途快照，避免残留不可操作的按钮。
   void _clearCall() {
     _generation++;
+    AppToast.clear('call.signal');
     _poll?.cancel();
     _poll = null;
     _clearGroupControl();
@@ -263,11 +280,13 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
         );
       }
       if (next != _call) {
-        if (TUICallKit.usesNativeHarmonyCallKit &&
-            !next.unanswered &&
-            !next.incoming &&
-            _call?.id != next.id) {
-          TUICallKitImpl.instance.onHarmonyOutgoingCallPresented();
+        if (!next.unanswered && _call?.id != next.id) {
+          // 原生快照可能先于来电消息到达，不能让旧校验继续发起邀请。
+          if (next.incoming) {
+            _outgoing?.invalidate();
+          } else {
+            _outgoing?.handOff();
+          }
         }
         setState(() {
           if (_call?.id != next.id) {
@@ -579,18 +598,42 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
     final call = _call;
     if (call == null) return;
     final id = call.id;
+    if (action == 'accept' && _pending.contains('$id:end')) return;
     if (!_pending.add('$id:$action')) return;
+    // 等待真实快照确认接通或结束，按钮先回应该次操作。
+    final signal = action == 'accept' || action == 'end';
+    if (signal && !call.unanswered) {
+      AppToast.show(
+        action == 'accept' ? '正在接听…' :
+            call.incoming && !call.accepted ? '正在拒接…' : '正在挂断…',
+        context: context,
+        semanticsIdentifier: 'call.signal',
+      );
+    }
     try {
       // 主叫提交挂断时用当前快照停录，原生挂断及场次回读无需等待停录结果。
       if (action == 'end' && call.accepted && _isRecordingInitiator(call)) {
         _finishRecording(call, callEnded: false);
       }
-      await _sendPresentationAction(id, action);
+      final request = _sendPresentationAction(id, action);
+      // 原生信令有独立上限，平台通道丢失回执时也要归还本轮按钮。
+      if (signal) {
+        await request.timeout(const Duration(seconds: 24));
+      } else {
+        await request;
+      }
+    } on TimeoutException {
+      if (mounted && _call?.id == id &&
+          (action != 'accept' || _call?.accepted == false)) {
+        AppToast.show('网络响应超时，请重试', context: context);
+      }
     } on PlatformException catch (error) {
       debugPrint('Harmony call action $action: ${error.code}');
       if (mounted && _call?.id == id) {
         // 只有仍在原通话时才报告设备操作失败，展示随后回读实际状态。
         final message = switch (action) {
+          'accept' when _call?.accepted == false => '接听失败，请重试',
+          'end' => call.incoming && !call.accepted ? '拒接失败，请重试' : '挂断失败，请重试',
           'speaker' => '暂时无法切换音频输出',
           'camera' => '摄像头切换失败，请重试',
           'microphone' => '麦克风切换失败，请重试',
@@ -602,6 +645,9 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
       debugPrint(
         'Harmony call action $action: presentation channel unavailable',
       );
+      if (signal && mounted && _call?.id == id) {
+        AppToast.show('当前通话操作不可用，请重试', context: context);
+      }
     } finally {
       _pending.remove('$id:$action');
     }
@@ -889,6 +935,12 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
   @override
   Future<bool> didPopRoute() async {
     final call = _call;
+    // 原生场次到达前返回只撤销本次校验，不退出底层聊天。
+    final preview = _outgoing?.preview;
+    if (call == null && preview != null && !AppDialog.hasInteractiveOverlay) {
+      preview.cancel?.call();
+      return true;
+    }
     if (call == null ||
         call.banner ||
         _compact ||
@@ -931,20 +983,23 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
   @override
   Widget build(BuildContext context) {
     final call = _call;
+    final preview = call == null ? _outgoing?.preview : null;
     // 浮层顺序与安卓一致，横幅和小窗保留底层聊天的交互区域。
     return Stack(
       fit: StackFit.expand,
       children: [
         // 全屏通话遮住底层，保留页面状态但停止绘制主页底栏，避免 Toast 误避让。
         Offstage(
-          offstage: call != null && !call.banner && !_compact,
+          offstage: preview != null || (call != null && !call.banner && !_compact),
           child: widget.child,
         ),
         // 通话层在导航器之外挂载，独立 Overlay 承载设备提示，底层聊天仍使用自己的导航。
-        if (call != null)
+        if (call != null || preview != null)
           Overlay.wrap(
             child: CallPresentationTheme(
-              builder: (context) => _buildPresentation(context, call),
+              builder: (context) => call != null
+                  ? _buildPresentation(context, call)
+                  : OutgoingCallScene(preview: preview!),
             ),
           ),
       ],

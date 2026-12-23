@@ -16,6 +16,8 @@ import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
 import '../common/metrics/key_metrics.dart';
 import '../view/call_main_widget.dart';
 import '../view/call_presentation_theme.dart';
+import '../view/outgoing_call_preparation.dart';
+import '../view/outgoing_call_scene.dart';
 import '../view/callview/public/float/call_compact_widget.dart';
 import '../view/callview/public/multi/group_device_open_dialog.dart';
 import '../view/component/incoming_banner/incoming_banner_widget.dart';
@@ -138,17 +140,62 @@ class CallPageRouter {
 
   NavigatorState? get callNavigator => _callNavigatorKey.currentState;
 
+  /// 准备时占用通话浮层，真实场次接管前不启动媒体、画中画或通话导航。
+  final OutgoingCallPreparation? _outgoing;
+
   CallPageRouter({
     required NavigatorState? Function() navigatorGetter,
+    OutgoingCallPreparation? outgoing,
     ValueChanged<bool>? setHostCallHandlesBack,
   }) : _navigatorGetter = navigatorGetter,
-       _setHostCallHandlesBack = setHostCallHandlesBack;
+       _outgoing = outgoing,
+       _setHostCallHandlesBack = setHostCallHandlesBack {
+    _outgoing?.addListener(_syncOutgoing);
+  }
+
+  /// 已有通话和来电优先，旧准备回调不能修改接管后的浮层。
+  OutgoingCallPreview? get _preview =>
+      _currentPageType == CallPageType.none ? _outgoing?.preview : null;
+
+  /// 取消或失败时只移除尚未交接的浮层。
+  void _syncOutgoing() {
+    if (_currentPageType != CallPageType.none) return;
+    if (_preview == null) {
+      if (_callOverlayEntry != null) _removeCallOverlay();
+      return;
+    }
+    final overlay = _navigatorGetter()?.overlay;
+    if (overlay == null || !overlay.mounted) {
+      _outgoing?.invalidate();
+      return;
+    }
+    if (_callOverlayEntry == null) {
+      SystemChannels.textInput.invokeMethod('TextInput.hide');
+      _insertOverlay(overlay);
+    } else {
+      _callOverlayEntry!.markNeedsBuild();
+    }
+  }
+
+  /// 首帧直接使用呼叫布局，收到真实场次后在当前浮层挂载通话导航栈。
+  void _insertOverlay(OverlayState overlay, {OverlayEntry? below}) {
+    _callOverlayEntry = OverlayEntry(
+      builder: (_) => CallPresentationTheme(builder: (context) {
+        final preview = _preview;
+        if (preview != null) return OutgoingCallScene(preview: preview);
+        return _buildCallNavigator(context);
+      }),
+    );
+    overlay.insert(_callOverlayEntry!, below: below);
+    _updateHostBackAvailability();
+  }
 
   /// 宿主 Navigator 的路由绘制在通话 OverlayEntry 下方，应用公共弹窗才覆盖通话层。
   bool get _hostDialogIsAboveCall => AppDialog.hasInteractiveOverlay;
 
   /// 全屏通话与选人页共用内层导航，其他展示形态沿用宿主返回。
   bool get _usesCallBack =>
+      _preview != null ||
       _currentPageType == CallPageType.calling ||
       _currentPageType == CallPageType.invite;
 
@@ -207,6 +254,8 @@ class CallPageRouter {
       };
     }
 
+    // 手势开始时固定本次取消动作，提交后原动作自动失效。
+    if (_preview case final preview?) return preview.cancel ?? () {};
     final type = _currentPageType;
     final top = _callRoutes.top;
     final presentation = _callOverlayEntry;
@@ -238,6 +287,11 @@ class CallPageRouter {
     final permissionAlert = _visiblePermissionAlert;
     if (permissionAlert != null) {
       permissionAlert();
+      return true;
+    }
+    // 提交过程中也要消费返回，不能误退底层聊天。
+    if (_preview case final preview?) {
+      preview.cancel?.call();
       return true;
     }
     final type = _currentPageType;
@@ -272,6 +326,7 @@ class CallPageRouter {
     final route = _callingRoute;
     _setHostCallHandlesBack?.call(
       _visiblePermissionAlert != null ||
+          _preview != null ||
           _currentPageType == CallPageType.invite ||
           (_currentPageType == CallPageType.calling &&
               (route?.prepareMinimize?.call() != null ||
@@ -540,6 +595,7 @@ class CallPageRouter {
   }
 
   void dispose() {
+    _outgoing?.removeListener(_syncOutgoing);
     _removeCallOverlay();
     _hasManuallyShownCalling = false;
   }
@@ -587,14 +643,16 @@ class CallPageRouter {
 
     if (_callOverlayEntry == null) {
       _currentPageType = pageType;
-      _callOverlayEntry = OverlayEntry(
-        builder: (_) => CallPresentationTheme(builder: _buildCallNavigator),
-      );
       // 先处理已有权限提示，关闭后原横幅即可响应展开、接听和拒绝。
-      overlay.insert(
-        _callOverlayEntry!,
-        below: pageType == CallPageType.banner ? firstAlert?.entry : null,
-      );
+      _insertOverlay(overlay,
+          below: pageType == CallPageType.banner ? firstAlert?.entry : null);
+      return;
+    }
+
+    // 准备阶段没有内层路由，直接用收到的首个真实场次创建导航栈。
+    if (_currentPageType == CallPageType.none) {
+      _currentPageType = pageType;
+      _callOverlayEntry!.markNeedsBuild();
       _updateHostBackAvailability();
       return;
     }

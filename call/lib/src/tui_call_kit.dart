@@ -129,8 +129,8 @@ abstract class TUICallKit {
     throw UnimplementedError();
   }
 
-  /// 用户主动拨号时先授权并打开准备页，宿主校验成功才发送邀请。
-  /// [validate] 可核对业务权限，失败信息由关闭准备页后的统一提示展示。
+  /// 用户主动拨号时先授权并在呼叫页展示准备状态，宿主校验成功才发送邀请。
+  /// [validate] 可核对业务权限，失败信息由收起呼叫浮层后的统一提示展示。
   Future<void> startOutgoingCall(
     List<String> ids,
     CallMediaType mediaType, {

@@ -1,5 +1,7 @@
 /// 群通话展示状态，由SDK事件和当前场次邀请快照投影，不自行驱动信令。
 enum GroupCallMemberStatus {
+  /// 仅显示发起名单，尚未向成员发送邀请。
+  preparing,
   waiting,
   joined,
   rejected,
@@ -73,6 +75,7 @@ class GroupCallMember {
 
   /// 根据场次快照显示成员状态，超时结果以 SDK 事件为准。
   String get statusLabel => switch (status) {
+        GroupCallMemberStatus.preparing => '',
         GroupCallMemberStatus.waiting => '呼叫中',
         GroupCallMemberStatus.joined => '已加入',
         GroupCallMemberStatus.rejected => '已拒绝',

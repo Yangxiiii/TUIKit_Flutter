@@ -45,7 +45,7 @@ final class HarmonyCallBridge implements TUIObserver {
   /// 原生成功发起多人通话后，由当前宿主会话发布通话起始消息。
   GroupCallStartedHandler? onGroupCallStarted;
 
-  /// 已接入宿主界面时，聊天和联系人事件沿用同一个本地主叫准备页。
+  /// 已接入宿主界面时，聊天和联系人事件沿用呼叫页的准备状态。
   Future<void> Function(List<String>, CallMediaType, CallParams)?
   onOutgoingCall;
 
@@ -231,7 +231,7 @@ final class HarmonyCallBridge implements TUIObserver {
       }) ==
       true;
 
-  /// 复用准备页的群占用结果，原生继续检查权限、登录代次和本机忙线。
+  /// 复用准备阶段的群占用结果，原生继续检查权限、登录代次和本机忙线。
   Future<void> callsPrepared(
     List<String> ids,
     CallMediaType mediaType,

@@ -75,6 +75,7 @@ class GroupCallScene extends StatelessWidget {
         ? members
         : members
             .where((member) =>
+                member.status == GroupCallMemberStatus.preparing ||
                 member.joined ||
                 member.status == GroupCallMemberStatus.waiting)
             .toList(growable: false);

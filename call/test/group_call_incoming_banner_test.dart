@@ -28,6 +28,7 @@ import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/state/group_call_metadata.dart';
 import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/controls/call_audio_route_button.dart';
+import 'package:tencent_calls_uikit/src/view/call_presentation_theme.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/float/call_compact_widget.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_dots.dart';
 import 'package:tencent_calls_uikit/src/view/component/incoming_banner/incoming_banner_widget.dart';
@@ -36,6 +37,79 @@ import 'package:tuikit_atomic_x/permission/permission.dart';
 import 'support/call_fakes.dart';
 
 void main() {
+  testWidgets('主叫准备与真实呼叫复用同一浮层且不改变聊天路由', (tester) async {
+    _mockOutgoingMetrics();
+    final (router, host, chat) = await _mountBackHost(tester);
+    final preparation = TUICallKitImpl.instance.outgoingPreparation;
+    final check = Completer<void>();
+    final submitted = Completer<void>();
+    final result = preparation.start(
+      target: (selfId: 'self', invitees: ['invitee'], groupId: '', video: false),
+      isCurrent: () => true,
+      authorize: () async => true,
+      validate: () => check.future,
+      submit: () => submitted.future,
+      onFailure: (_) => fail('已接管的呼叫不能被迟到的提交失败覆盖'),
+    );
+    await tester.pump();
+    await tester.pump();
+    final overlay = tester.element(find.byType(CallPresentationTheme));
+    expect(chat.isCurrent, isTrue);
+    expect(router.getCurrentPageRoute(), CallPageType.none);
+    expect(find.bySemanticsIdentifier('tim.call.preparing.cancel').hitTestable(),
+        findsOneWidget);
+
+    // 模拟本人等待回调先于提交回包到达，直接切换为正式挂断操作。
+    check.complete();
+    await tester.pump();
+    final state = CallStore.shared.state;
+    (state.activeCall as ValueNotifier<CallInfo>).value =
+        _Call('', outgoing: true, id: 'first-outgoing');
+    (state.selfInfo as ValueNotifier<CallParticipantInfo>).value =
+        _Participant('self');
+    await tester.pump();
+    submitted.completeError(StateError('迟到的失败'));
+    await result;
+    await tester.pump();
+    expect(router.getCurrentPageRoute(), CallPageType.calling);
+    expect(tester.element(find.byType(CallPresentationTheme)), same(overlay));
+    expect(find.bySemanticsIdentifier('call.end').hitTestable(), findsOneWidget);
+    expect(preparation.preview, isNull);
+    expect(chat.isCurrent && host.canPop(), isTrue);
+  }, variant: const TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}));
+
+  testWidgets('来电状态先于邀请事件时终止主叫校验并保留横幅', (tester) async {
+    _mockOutgoingMetrics();
+    final (router, _, _) = await _mountBackHost(tester);
+    final kit = TUICallKitImpl.instance;
+    final previous = GlobalState.instance.enableIncomingBanner;
+    kit.enableIncomingBanner(true);
+    addTearDown(() => kit.enableIncomingBanner(previous));
+    final check = Completer<void>();
+    final result = kit.outgoingPreparation.start(
+      target: (selfId: 'self', invitees: ['invitee'], groupId: '', video: false),
+      isCurrent: () => true,
+      authorize: () async => true,
+      validate: () => check.future,
+      submit: () async => fail('被来电打断后不能继续提交'),
+      onFailure: (_) => fail('已被打断的主叫不能再提示'),
+    );
+    await tester.pump();
+    await tester.pump();
+    // 只更新状态，不补发邀请事件，确认旧校验结束不会收起新来电。
+    final state = CallStore.shared.state;
+    (state.activeCall as ValueNotifier<CallInfo>).value =
+        _Call('', id: 'incoming-before-event');
+    (state.selfInfo as ValueNotifier<CallParticipantInfo>).value =
+        _Participant('self');
+    check.complete();
+    await tester.pumpAndSettle();
+    await result;
+    expect(router.getCurrentPageRoute(), CallPageType.banner);
+    expect(find.bySemanticsIdentifier('tim.call.preparing.cancel'), findsNothing);
+    expect(find.bySemanticsIdentifier('call.banner.open'), findsOneWidget);
+  });
+
   testWidgets('解锁交接在 OA 全屏路由的首帧确认', (tester) async {
     final (router, _, _) = await _mountBackHost(tester);
     final results = <bool>[];
@@ -1740,6 +1814,13 @@ void main() {
     await tester.tap(find.bySemanticsIdentifier('call.banner.open'));
     expect((accepts, rejects, expands), (1, 1, 1));
   });
+}
+
+/// 呼叫与横幅展示会触发统计，隔离桌面测试环境没有的原生聊天动态库。
+void _mockOutgoingMetrics() {
+  final original = TencentImSDKPlugin.v2TIMManager;
+  TencentImSDKPlugin.v2TIMManager = _IMMetrics();
+  addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
 }
 
 /// 搭建可返回的宿主聊天页，复用真实通话路由及测试 SDK。

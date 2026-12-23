@@ -1,16 +1,38 @@
 import 'dart:async';
 
-import 'package:app_ui/app_ui.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/widgets.dart';
 
-/// 管理主叫等待页，准备阶段不创建 SDK 场次，也不占用真正的通话浮层。
-final class OutgoingCallPreparation {
-  /// 当前页面及权限弹窗所属的尝试，取消后旧网络回包不能提交。
+/// 主叫首帧只使用发起参数，不向通话引擎写入虚构的场次或成员状态。
+typedef OutgoingCallTarget = ({
+  String selfId,
+  List<String> invitees,
+  String groupId,
+  bool video,
+});
+
+/// 提交信令后本地取消失效，等待真实场次接管挂断操作。
+typedef OutgoingCallPreview = ({
+  OutgoingCallTarget target,
+  VoidCallback? cancel,
+});
+
+/// 协调主叫授权、校验和提交，三端的呼叫浮层直接订阅准备状态。
+final class OutgoingCallPreparation extends ChangeNotifier {
+  /// 仅限制提交成功后等待展示快照的时间，不改变邀请超时或撤销已发送的邀请。
+  static const _presentationTimeout = Duration(seconds: 3);
+
+  /// 仅当前尝试可发邀请、关闭呼叫浮层或提示错误。
   _OutgoingAttempt? _attempt;
 
-  /// 先授权，再展示页面等待联网校验；失败仅在页面收起后交给原提示入口。
+  /// 未授权或已交给真实场次时不再展示准备状态。
+  OutgoingCallPreview? _preview;
+
+  /// 呼叫浮层使用同一份目标资料和当前可用的取消动作。
+  OutgoingCallPreview? get preview => _preview;
+
+  /// 先完成设备授权，首帧显示联系人后再校验群权限和占用状态。
   Future<void> start({
-    required NavigatorState navigator,
+    required OutgoingCallTarget target,
     required bool Function() isCurrent,
     required Future<bool> Function() authorize,
     required Future<void> Function() validate,
@@ -18,138 +40,76 @@ final class OutgoingCallPreparation {
     required void Function(Object) onFailure,
   }) async {
     if (_attempt != null) return;
-    final attempt = _OutgoingAttempt(navigator);
+    final attempt = _OutgoingAttempt();
     _attempt = attempt;
-    bool canContinue() =>
-        identical(_attempt, attempt) && navigator.mounted && isCurrent();
+    bool canContinue() => identical(_attempt, attempt) && isCurrent();
     try {
       if (!await authorize() || !canContinue()) return;
-      // 先让准备状态绘制一帧，避免快速失败时才在原页面看到反馈。
-      attempt.show(() => _abort(attempt));
+      // 旧按钮或预测性返回可能在提交后才触发，不能撤销已经提交的信令。
+      _preview = (
+        target: target,
+        cancel: () {
+          if (!attempt.submitting) _finish(attempt);
+        },
+      );
+      notifyListeners();
       await WidgetsBinding.instance.endOfFrame;
       if (!canContinue()) return;
-      // 返回立即释放入口，不能等无关的旧权限查询超时后才允许再拨。
-      await Future.any([validate(), attempt.cancelled.future]);
+
+      // 取消立即释放发起入口，旧校验迟到时不会影响重拨。
+      await Future.any([validate(), attempt.closed.future]);
       if (!canContinue()) return;
-      // 提交后由真实 SDK 呼叫界面接管取消，准备页不能假装撤回已发信令。
-      attempt.submitting.value = true;
+      attempt.submitting = true;
+      _preview = (target: target, cancel: null);
+      notifyListeners();
       await submit();
+      // 成功回包可能先于场次快照。短暂保留原画面，避免闪回聊天或丢失回调时一直遮挡。
+      if (canContinue()) {
+        await attempt.closed.future.timeout(
+          _presentationTimeout,
+          onTimeout: () {},
+        );
+      }
     } on Object catch (error) {
-      await attempt.close();
-      if (canContinue() && !attempt.handedOff) onFailure(error);
+      if (!canContinue()) return;
+      // 等浮层移除后再提示，保留尝试标识，以便同帧来电或切号作废旧错误。
+      if (_preview != null) {
+        _preview = null;
+        notifyListeners();
+        await WidgetsBinding.instance.endOfFrame;
+      }
+      if (canContinue()) onFailure(error);
     } finally {
-      await attempt.close();
-      if (identical(_attempt, attempt)) _attempt = null;
-      attempt.submitting.dispose();
+      _finish(attempt);
     }
   }
 
-  /// 来电或登录失效优先，撤走准备页并禁止未提交的旧请求继续发起。
+  /// 来电或登录失效优先，禁止未提交的旧请求继续发起。
   void invalidate() {
-    if (_attempt case final attempt?) _abort(attempt);
+    if (_attempt case final attempt?) _finish(attempt);
   }
 
-  /// 只撤掉本次准备页，不触碰接管后的 SDK 通话界面。
+  /// 只有已提交的主叫才由真实通话接管，迟到的提交结果不再控制浮层。
   void handOff() {
-    if (_attempt case final attempt? when attempt.submitting.value) {
-      attempt.handedOff = true;
-      unawaited(attempt.close());
-    }
+    if (_attempt case final attempt? when attempt.submitting) _finish(attempt);
   }
 
-  void _abort(_OutgoingAttempt attempt) {
+  /// 只释放本次尝试，旧请求的清理不能撤掉新拨号或来电。
+  void _finish(_OutgoingAttempt attempt) {
     if (!identical(_attempt, attempt)) return;
     _attempt = null;
-    attempt.cancelled.complete();
-    unawaited(attempt.close());
+    attempt.closed.complete();
+    if (_preview == null) return;
+    _preview = null;
+    notifyListeners();
   }
 }
 
-/// 只持有本次路由，关闭时不弹出可能已经出现的另一个页面。
+/// 将异步校验和取消动作绑定到同一次发起，重拨即使名单相同也互不干扰。
 final class _OutgoingAttempt {
-  _OutgoingAttempt(this.navigator);
+  /// 开始提交后只有引擎能确认邀请是否成立。
+  bool submitting = false;
 
-  final NavigatorState navigator;
-
-  /// 实际提交 SDK 后停止本地取消，由 SDK 通话页面负责撤回邀请。
-  final submitting = ValueNotifier(false);
-
-  /// 取消时让入口立即返回，旧业务查询不再控制页面或发送状态。
-  final cancelled = Completer<void>();
-
-  /// 真实场次已接管结束提示，SDK 迟到回包不得再覆盖它。
-  bool handedOff = false;
-
-  /// 等待失败或取消时只移除本次页面。
-  PageRoute<void>? _route;
-
-  /// 路由由外部导航替换时作废请求，内部有意移除则保留失败提示或接管状态。
-  bool _closing = false;
-
-  void show(VoidCallback cancel) {
-    final route = PageRouteBuilder<void>(
-      transitionDuration: Duration.zero,
-      reverseTransitionDuration: Duration.zero,
-      pageBuilder: (_, _, _) => ValueListenableBuilder<bool>(
-        valueListenable: submitting,
-        builder: (_, sending, _) => PopScope<void>(
-          // 返回与取消使用同一作废入口，已发送的请求留给 SDK 页面。
-          canPop: false,
-          onPopInvokedWithResult: (didPop, _) {
-            if (!didPop && !sending) cancel();
-          },
-          child: _OutgoingPreparationPage(sending: sending, cancel: cancel),
-        ),
-      ),
-    );
-    _route = route;
-    unawaited(navigator.push(route).then((_) {
-      if (!_closing && !submitting.value) cancel();
-    }));
-  }
-
-  Future<void> close() async {
-    final route = _route;
-    if (route == null) return;
-    _closing = true;
-    if (navigator.mounted && route.isActive) navigator.removeRoute(route);
-    await route.completed;
-  }
-}
-
-/// 呈现尚无真实场次的主叫准备阶段，只提供取消，不挂载媒体控件。
-final class _OutgoingPreparationPage extends AppBasePage {
-  const _OutgoingPreparationPage({required this.sending, required this.cancel});
-
-  /// SDK 开始提交后不再把退出当作取消准备。
-  final bool sending;
-
-  /// 撤销本次尚未发给 SDK 的发起请求。
-  final VoidCallback cancel;
-
-  @override
-  bool get showAppBar => false;
-
-  @override
-  Widget buildBody(BuildContext context, _, Locale locale) {
-    final text = AppLocalization.of(context);
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const CircularProgressIndicator(),
-          const SizedBox(height: 16),
-          Text(text.resolve(LocaleKeys.chat_uikit_callPreparing, '正在准备通话…')),
-          const SizedBox(height: 16),
-          Semantics(
-            identifier: 'tim.call.preparing.cancel',
-            child: TextButton(
-              onPressed: sending ? null : cancel,
-              child: Text(MaterialLocalizations.of(context).cancelButtonLabel),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+  /// 取消、失效或接管后结束当前阶段的等待。
+  final closed = Completer<void>();
 }
