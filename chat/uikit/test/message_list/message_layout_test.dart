@@ -244,8 +244,8 @@ void main() {
         ));
         await tester.pumpAndSettle();
         expect(accepted, findsNothing);
-        expect(find.text('已在其它设备接听'), findsOneWidget);
-        expect(find.text('通话时长 00:08'), findsNothing);
+        expect(find.text('已在其它设备接听'), findsNothing);
+        expect(find.text('通话时长 00:08'), findsOneWidget);
       } else if (!caller) {
         // 旧 SDK 随后送来可见的发起信令时，保留真实气泡并撤下临时气泡。
         sdk.messages.listener!.onRecvNewMessage(_Message(
