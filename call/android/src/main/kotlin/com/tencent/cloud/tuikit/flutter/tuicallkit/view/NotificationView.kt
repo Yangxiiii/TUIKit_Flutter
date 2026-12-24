@@ -532,12 +532,9 @@ internal class NotificationView private constructor(private val context: Context
         stopPushCheck(call)
         // 系统可装饰自定义内容；保留同场全屏 Intent，让 Android 决定是否降级为顶部横幅。
         try {
-            val content = notificationContent.render(display, callerName, call.avatar, open, decline, accept)
             val notification = builder()
                 .setStyle(NotificationCompat.DecoratedCustomViewStyle())
-                .setCustomContentView(content)
-                .setCustomBigContentView(content)
-                .setCustomHeadsUpContentView(content)
+            notificationContent.bind(notification, Build.BRAND, display, callerName, call.avatar, open, decline, accept)
             if (fullScreen != null) notification.setFullScreenIntent(fullScreen, true)
             manager?.notify(NOTIFICATION_ID, notification.build())
             traceIncoming("原生提交自定义通知")

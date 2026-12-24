@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.view.View
 import android.widget.RemoteViews
+import androidx.core.app.NotificationCompat
 import com.tencent.cloud.tuikit.flutter.tuicallkit.R
 import kotlin.math.roundToInt
 
@@ -14,8 +15,31 @@ internal class IncomingCallNotificationContent(private val context: Context) {
     private val acceptArtwork by lazy { loadButton(OaCallArtwork.ACCEPT) }
     private val endArtwork by lazy { loadButton(OaCallArtwork.END) }
 
-    /** 收起、展开和顶部横幅使用同一行；三个入口均复用已校验场次的系统动作。 */
-    fun render(
+    /** 为同一场来电绑定通知栏和顶部横幅，头像回填时沿用原来的打开、拒接和接听操作。 */
+    fun bind(
+        notification: NotificationCompat.Builder,
+        brand: String,
+        display: IncomingCallDisplay,
+        callerName: CharSequence,
+        avatar: Bitmap?,
+        open: PendingIntent,
+        decline: PendingIntent,
+        accept: PendingIntent,
+    ) {
+        val content = render(display, callerName, avatar, open, decline, accept)
+        // OPPO 顶部横幅不补绘主叫头像。单独渲染，避免同时隐藏通知栏收起和展开时的头像。
+        val headsUp = if (avatar != null && brand.equals("OPPO", ignoreCase = true)) {
+            render(display, callerName, null, open, decline, accept)
+        } else {
+            content
+        }
+        notification.setCustomContentView(content)
+        notification.setCustomBigContentView(content)
+        notification.setCustomHeadsUpContentView(headsUp)
+    }
+
+    /** 按当前展示位置绑定来电资料，无头像时释放姓名左侧的空间。 */
+    private fun render(
         display: IncomingCallDisplay,
         callerName: CharSequence,
         avatar: Bitmap?,
@@ -30,6 +54,9 @@ internal class IncomingCallNotificationContent(private val context: Context) {
             setImageViewBitmap(R.id.call_notification_avatar, avatar)
             setViewVisibility(R.id.call_notification_avatar, View.VISIBLE)
             setOnClickPendingIntent(R.id.call_notification_avatar, open)
+        } else {
+            // 系统可能复用已展示的布局，刷新时显式清除上次的可见状态。
+            setViewVisibility(R.id.call_notification_avatar, View.GONE)
         }
 
         // 视频用 OA 横幅的实心摄像头字形，电话接听和拒接保留各自的完整圆钮图片。
