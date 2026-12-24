@@ -407,6 +407,7 @@ function fixture({ acceptUpdatesStatus = true, onAccept, onJoin } = {}) {
   const ops = [];
   // 单独记录播放请求，避免接通后立即停止掩盖短暂的误响。
   const bells = [];
+  const sessions = [];
   let onLoginEvent, callListener, onCallStatus, acknowledge, fail;
   const phoneListeners = new Map();
   const unanswered = [];
@@ -477,7 +478,11 @@ function fixture({ acceptUpdatesStatus = true, onAccept, onJoin } = {}) {
     Permission: { Permission: { hasPermission: async () => true } },
     Localized: { setLocalizedContext() {}, TUICallKitLocalize: key => key }, Preferences: { Preferences: resource },
     Constants: { Constants: {}, FrameworkConstants: {} }, Logger: { Logger: { info() {}, warn() {} } },
-    AVSessionManager: { AVSessionManager: class { start() {} stop() {} } },
+    AVSessionManager: { AVSessionManager: class {
+      start(type, ringing) { sessions.push([type, ringing]); }
+      acceptIncoming() { sessions.push('接通'); }
+      stop() { sessions.push('停止'); }
+    } },
     NetworkQualityToastManager: { NetworkQualityToastManager: resource },
     Toast: { Toast: { bindHost() {}, unbindHost() {}, show: text => ops.push(text) } },
     SubWindowManager: { SubWindowManager: { shared: () => ({ attach() {}, detach() {} }) } },
@@ -503,7 +508,7 @@ function fixture({ acceptUpdatesStatus = true, onAccept, onJoin } = {}) {
   const plugin = new Plugin();
   plugin.onAttachedToAbility({ getAbility: () => ({ context: {} }) });
   const firstKick = onLoginEvent;
-  return { state, view, ops, bells, unanswered, status: onCallStatus, call: callListener, kick: () => firstKick(0),
+  return { state, view, ops, bells, sessions, unanswered, status: onCallStatus, call: callListener, kick: () => firstKick(0),
     ack: () => acknowledge(), fail: () => fail(new Error('失效账号')),
     attach: () => kit.attach({}), detach: () => kit.detach(),
     submit: (ids, params, onCalls) => {
@@ -632,6 +637,50 @@ test('拒接打断尚未完成的授权，过期接听不展开新一轮来电',
   presentation.presentationId = 'second';
   await presentation.action('second', 'accept');
   assert.deepEqual(events.slice(3), ['接听', '停铃', '停振', '展开']);
+});
+
+test('锁屏通知接听无需等待界面刷新，仅在本机确实接通时升级任务', async () => {
+  for (const acceptUpdatesStatus of [true, false]) {
+    const f = fixture({ acceptUpdatesStatus });
+    f.state.selfInfo.status = 1;
+    f.call.receive('old', 0, '{}');
+    f.notify('accept', 'old');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.sessions, acceptUpdatesStatus
+      ? [['voice_call', true], '接通'] : [['voice_call', true]]);
+    f.call.end('old', 0, 1, 'self');
+  }
+});
+
+test('鸿蒙被叫本机接通才升级振铃任务，旧场次和其他设备接听不会升级', () => {
+  for (const media of [0, 1]) {
+    const type = media ? 'video_call' : 'voice_call';
+    for (const reason of [1, 2, 3, 7]) {
+      const f = fixture();
+      f.state.selfInfo.status = 1;
+      f.call.receive('old', media, '{}');
+      f.call.receive('old', media, '{}');
+      f.call.end('old', media, reason, 'self');
+      f.state.selfInfo.status = 2;
+      f.status(2);
+      assert.deepEqual(f.sessions, [[type, true], '停止']);
+    }
+    const f = fixture();
+    f.state.activeCall.chatGroupId = 'group';
+    f.state.selfInfo.status = 1;
+    f.call.receive('old', media, '{}');
+    f.status(2);
+    assert.deepEqual(f.sessions, [[type, true]]);
+    f.state.selfInfo.status = 2;
+    f.status(2);
+    f.call.end('old', media, 1, 'self');
+    assert.deepEqual(f.sessions, [[type, true], '接通', '停止']);
+    // 系统来电已接通时，后到的邀请不能把任务降回振铃。
+    f.state.activeCall.callId = 'next';
+    f.call.receive('next', media, '{}');
+    assert.deepEqual(f.sessions.at(-1), [type, false]);
+    f.call.end('next', media, 1, 'self');
+  }
 });
 
 test('鸿蒙将另一台设备接听及本机接通分别转发给聊天', () => {

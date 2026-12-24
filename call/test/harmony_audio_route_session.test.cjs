@@ -50,25 +50,66 @@ test('群语音及临时多人语音接通使用听筒，同场快照保留后�
   }
 });
 
-test('视频路由会话只为同场创建一次，并在下一通前销毁', async () => {
+/** 运行真实的会话队列，记录新旧系统收到的任务参数及退后台回调。 */
+function sessionFixture(api, { failUpdate = false, failActivation = false, initial = '前台',
+  readProcess, beforeStart } = {}) {
   const source = fs.readFileSync(
     path.join(__dirname, '../ohos/src/main/ets/manager/AVSessionManager.ets'),
     'utf8',
   );
   const ops = [];
+  const tasks = [];
+  let listener;
+  let nextId = 40;
+  const modes = request => Array.isArray(request) ? [...request] :
+    [...request.backgroundTaskModes, ...request.backgroundTaskSubmodes];
   const context = {
     getApplicationContext: () => ({
-      on() {},
-      off() {},
-      getRunningProcessInformation: async () => [{ state: 0 }],
+      on(_, callback) { listener = callback; },
+      off() { listener = undefined; },
+      // 辅助进程保持相反状态，验证只有当前进程决定是否需要通话任务。
+      getRunningProcessInformation: readProcess ?? (async () => [
+        { pid: 24, state: initial === '后台' ? '前台' : '后台' }, { pid: 42, state: initial },
+      ]),
     }),
+    abilityInfo: { name: 'EntryAbility' },
   };
   const modules = {
+    '@ohos.process': { pid: 42 },
+    '@ohos.app.ability.appManager': { ProcessState: {
+      STATE_FOREGROUND: '前台', STATE_ACTIVE: '活跃', STATE_BACKGROUND: '后台',
+    } },
+    '@ohos.deviceInfo': { sdkApiVersion: api },
+    '@ohos.bundle.bundleManager': { BundleFlag: {}, getBundleInfoForSelfSync: () => ({ name: 'oa' }) },
+    '@ohos.app.ability.wantAgent': {
+      OperationType: {}, WantAgentFlags: {}, getWantAgent: async () => ({}),
+    },
+    '@ohos.resourceschedule.backgroundTaskManager': {
+      ...(api < 22 ? {} : {
+        ContinuousTaskRequest: class {},
+        BackgroundTaskMode: { MODE_AV_PLAYBACK_AND_RECORD: 12 },
+        BackgroundTaskSubmode: { SUBMODE_AUDIO_PLAYBACK_NORMAL_NOTIFICATION: 4,
+          SUBMODE_AVSESSION_AUDIO_PLAYBACK: 5, SUBMODE_VOICE_CHAT_NORMAL_NOTIFICATION: 8 },
+      }),
+      async startBackgroundRunning(_, request) {
+        tasks.push(['申请', ...modes(request)]);
+        if (beforeStart) await beforeStart();
+        return api >= 15 ? { continuousTaskId: ++nextId } : {};
+      },
+      async updateBackgroundRunning(_, request) {
+        tasks.push(['更新', request.continuousTaskId, ...modes(request)]);
+        if (failUpdate) throw new Error('模拟系统回收后台任务');
+      },
+      async stopBackgroundRunning(_, id) { tasks.push(['停止', id]); },
+    },
     '@ohos.multimedia.avsession': {
       async createAVSession(_, __, type) {
         ops.push(type);
         return {
-          activate: async () => ops.push('activate'),
+          async activate() {
+            ops.push('activate');
+            if (failActivation) throw new Error('模拟系统拒绝激活媒体会话');
+          },
           deactivate: async () => {
             ops.push('deactivate');
             throw new Error('模拟通话结束时系统已停用会话');
@@ -77,8 +118,6 @@ test('视频路由会话只为同场创建一次，并在下一通前销毁', as
         };
       },
     },
-    '@ohos.multimedia.audio': { getAudioManager: () => ({ getSessionManager() {} }) },
-    '@ohos.app.ability.appManager': { ProcessState: { STATE_BACKGROUND: 1 } },
   };
   const exports = {};
   const js = ts.transpile(source, {
@@ -90,9 +129,15 @@ test('视频路由会话只为同场创建一次，并在下一通前销毁', as
     exports,
     require: (name) => modules[name] ?? {},
     getContext: () => context,
-    console: { error() {} },
+    console: { error() {}, warn() {} },
   });
   const manager = new exports.AVSessionManager();
+  return { manager, ops, tasks, background: () => listener.onApplicationBackground(),
+    foreground: () => listener.onApplicationForeground(), currentListener: () => listener };
+}
+
+test('视频路由会话只为同场创建一次，并在下一通前销毁', async () => {
+  const { manager, ops, tasks } = sessionFixture(24, { initial: '后台' });
   // 两次开始与结束都在首个系统会话完成前排队，复现加入回调和页面清理乱序。
   await Promise.all([
     manager.start('video_call'),
@@ -101,6 +146,130 @@ test('视频路由会话只为同场创建一次，并在下一通前销毁', as
     manager.start('voice_call'),
   ]);
   assert.deepEqual(ops, ['video_call', 'activate', 'deactivate', 'destroy', 'voice_call', 'activate']);
+  assert.deepEqual(tasks, [['申请', 12, 8], ['停止', 41], ['申请', 12, 8]]);
+});
+
+test('媒体会话激活失败时仍只申请普通播放，结束后释放振铃任务', async () => {
+  const { manager, tasks, ops } = sessionFixture(22, { failActivation: true, initial: '后台' });
+  await manager.start('voice_call', true);
+  await manager.stop();
+  assert.deepEqual(ops, ['voice_call', 'activate', 'deactivate', 'destroy']);
+  assert.deepEqual(tasks, [['申请', 12, 4], ['停止', 41]]);
+});
+
+for (const api of [12, 21, 22, 24, 26]) {
+  test(`鸿蒙 API ${api} 前台主被叫及应用内小窗无任务，退后台申请并在返回时释放`, async () => {
+    for (const incoming of [true, false]) {
+      const { manager, tasks, ops, foreground, background } = sessionFixture(api, {
+        initial: incoming ? '前台' : '活跃',
+      });
+      const talking = api >= 22 ? [12, 8] : ['audioRecording', 'audioPlayback'];
+      await manager.start('voice_call', incoming);
+      if (incoming) await manager.acceptIncoming();
+      await manager.start('voice_call');
+      assert.deepEqual(tasks, []);
+      background();
+      await manager.transition;
+      assert.deepEqual(tasks, [['申请', ...talking]]);
+      foreground();
+      await manager.transition;
+      assert.deepEqual(tasks.at(-1), ['停止', api >= 22 ? 41 : undefined]);
+      assert.deepEqual(ops, ['voice_call', 'activate']);
+      background();
+      await manager.stop();
+      assert.deepEqual(tasks.slice(2), [['申请', ...talking], ['停止', api >= 22 ? 42 : undefined]]);
+    }
+  });
+
+  test(`鸿蒙 API ${api} 被叫待接退后台仍只播放，本机接通原地升级，挂断不重启`, async () => {
+    const { manager, tasks, ops, background } = sessionFixture(api);
+    const id = api >= 22 ? 41 : undefined;
+    const ringing = api >= 22 ? [12, 5] : ['audioPlayback'];
+    const talking = api >= 22 ? [12, 8] : ['audioRecording', 'audioPlayback'];
+    await manager.start('video_call', true);
+    background();
+    await Promise.all([manager.acceptIncoming(), manager.acceptIncoming()]);
+    background();
+    const end = manager.stop();
+    // 注销监听之前到达的退后台事件必须排在停止之后，不能复活旧通知。
+    background();
+    await end;
+    await manager.acceptIncoming();
+    assert.deepEqual(tasks, [
+      ['申请', ...ringing], ['更新', id, ...talking],
+      ['更新', id, ...talking], ['停止', id],
+    ]);
+    assert.deepEqual(ops, ['video_call', 'activate', 'deactivate', 'destroy']);
+  });
+
+  test(`鸿蒙 API ${api} 振铃任务已被回收时按接通阶段重建，挂断清理新任务`, async () => {
+    const { manager, tasks } = sessionFixture(api, { failUpdate: true, initial: '后台' });
+    await Promise.all([manager.start('voice_call', true), manager.acceptIncoming(), manager.stop()]);
+    const id = api >= 22 ? 41 : undefined;
+    const talking = api >= 22 ? [12, 8] : ['audioRecording', 'audioPlayback'];
+    assert.deepEqual(tasks, [
+      ['申请', ...(api >= 22 ? [12, 5] : ['audioPlayback'])],
+      ['更新', id, ...talking], ['停止', id], ['申请', ...talking], ['停止', api >= 22 ? 42 : undefined],
+    ]);
+  });
+}
+
+test('后台来电回前台后接听不再申请，重拨忽略上次监听和已撤销的切换', async () => {
+  const { manager, tasks, foreground, background, currentListener } = sessionFixture(26, { initial: '后台' });
+  await manager.start('video_call', true);
+  const first = currentListener();
+  foreground();
+  await manager.acceptIncoming();
+  background();
+  foreground();
+  await manager.stop();
+  assert.deepEqual(tasks, [['申请', 12, 5], ['停止', 41]]);
+  await manager.start('voice_call');
+  first.onApplicationForeground();
+  await manager.transition;
+  assert.deepEqual(tasks.slice(2), [['申请', 12, 8]]);
+  await manager.stop();
+});
+
+test('前后台回调早于初始进程快照时，以最新的界面状态为准', async () => {
+  let finish;
+  const { manager, tasks, background } = sessionFixture(26, {
+    readProcess: () => new Promise(resolve => { finish = resolve; }),
+  });
+  const starting = manager.start('voice_call');
+  await new Promise(resolve => setImmediate(resolve));
+  background();
+  finish([{ pid: 42, state: '前台' }]);
+  await starting;
+  assert.deepEqual(tasks, [['申请', 12, 8]]);
+  await manager.stop();
+});
+
+test('退后台申请尚未完成就回前台，迟到的任务立即撤下且不销毁通话会话', async () => {
+  let finish;
+  const { manager, tasks, ops, background, foreground } = sessionFixture(26, {
+    beforeStart: () => new Promise(resolve => { finish = resolve; }),
+  });
+  await manager.start('video_call');
+  background();
+  await new Promise(resolve => setImmediate(resolve));
+  foreground();
+  finish();
+  await manager.transition;
+  assert.deepEqual(tasks, [['申请', 12, 8], ['停止', 41]]);
+  assert.deepEqual(ops, ['video_call', 'activate']);
+  await manager.stop();
+});
+
+test('锁屏来电读取进程失败仍保障铃声，返回前台撤下任务', async () => {
+  const { manager, tasks, foreground } = sessionFixture(26, {
+    readProcess: async () => { throw new Error('进程查询不可用'); },
+  });
+  await manager.start('voice_call', true);
+  foreground();
+  await manager.transition;
+  assert.deepEqual(tasks, [['申请', 12, 5], ['停止', 41]]);
+  await manager.stop();
 });
 
 test('菜单切换系统输出，通话结束后恢复原有音频会话', async () => {
