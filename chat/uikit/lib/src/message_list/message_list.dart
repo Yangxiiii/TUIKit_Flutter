@@ -2098,13 +2098,24 @@ class _MessageListState extends State<MessageList>
     });
 
     final revision = _historyWindowRevision;
+    final previousOldest =
+        _messageListStore.state.messageList.value.firstOrNull?.msgID;
+    final visibleCount = _messages.length;
     try {
       final result = await _messageListStore.loadOlderMessages();
-      if (mounted &&
-          revision == _historyWindowRevision &&
-          result.isSuccess &&
-          (_messages.isEmpty ||
-              !_messageListStore.state.hasOlderMessages.value)) {
+      if (!mounted || revision != _historyWindowRevision || !result.isSuccess) {
+        return;
+      }
+      // 单聊和群聊的本机窗口都可能覆盖多页。SDK 接管相同气泡时布局索引不变，
+      // 只在旧端实际推进后复查滚动阈值，避免重复请求同一页。
+      final oldest =
+          _messageListStore.state.messageList.value.firstOrNull?.msgID;
+      final needsCheck = widget.localMessagesLoader != null
+          ? _messages.length <= visibleCount &&
+              oldest != null &&
+              oldest != previousOldest
+          : _messages.isEmpty;
+      if (needsCheck || !_messageListStore.state.hasOlderMessages.value) {
         _scheduleOlderMessageCheck();
       }
     } on Object catch (error) {

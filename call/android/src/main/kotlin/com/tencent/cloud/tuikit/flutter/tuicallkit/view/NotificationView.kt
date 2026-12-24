@@ -13,6 +13,8 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.drawable.Drawable
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
@@ -92,6 +94,8 @@ internal class NotificationView private constructor(private val context: Context
         val expiresAt: Long = SystemClock.elapsedRealtime() + TIMEOUT_MILLIS
         /** 通知撤下后，异步头像回调不得将其再次发布。 */
         var visible: Boolean = false
+        /** 同一次展示只启动一次小米通知核对，头像或资料刷新不重复排队。 */
+        var pushCheck: Runnable? = null
         /** 接听和拒接共用一次机会，以先到的终止操作为准。 */
         var actionConsumed: Boolean = false
         /** 等待锁屏接听回执时只受理结束操作。 */
@@ -108,6 +112,8 @@ internal class NotificationView private constructor(private val context: Context
 
     private val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
     private val notificationContent by lazy { IncomingCallNotificationContent(context) }
+    /** 通知的发布、撤下和同场校验统一在主线程串行处理。 */
+    private val notificationHandler = Handler(Looper.getMainLooper())
 
     /** 只保留当前邀请，供异步头像和通知按钮校验；换场立即使旧凭据失效。 */
     private var current: IncomingCall? = null
@@ -176,6 +182,7 @@ internal class NotificationView private constructor(private val context: Context
     private fun hide(callId: String) {
         val call = current?.takeIf { it.callId == callId } ?: return
         call.visible = false
+        stopPushCheck(call)
         clearAvatar(call)
         manager?.cancel(NOTIFICATION_ID)
     }
@@ -513,6 +520,7 @@ internal class NotificationView private constructor(private val context: Context
                     .setFullScreenIntent(fullScreen, true)
                 manager?.notify(NOTIFICATION_ID, notification.build())
                 traceIncoming("原生提交系统来电模板")
+                checkXiaomiCallPush(call, open)
                 return
             } catch (_: IllegalArgumentException) {
                 // 有些系统直接拒绝无可用全屏权限的 CallStyle，沿同一渠道改发带操作的通知。
@@ -520,6 +528,8 @@ internal class NotificationView private constructor(private val context: Context
                 // 宿主或系统若禁止提交全屏 Intent，仍尝试展示普通来电通知。
             }
         }
+        // 自定义通知可能被系统折叠，降级后须保留厂商的离线提醒。
+        stopPushCheck(call)
         // 系统可装饰自定义内容；保留同场全屏 Intent，让 Android 决定是否降级为顶部横幅。
         try {
             val content = notificationContent.render(display, callerName, call.avatar, open, decline, accept)
@@ -552,6 +562,58 @@ internal class NotificationView private constructor(private val context: Context
         }
     }
 
+    /** 小米厂商推送和实时邀请先后顺序不定，短时复查已发布的本应用通知。 */
+    private fun checkXiaomiCallPush(call: IncomingCall, open: PendingIntent) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+            !Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true) || call.pushCheck != null
+        ) return
+        val notifications = manager ?: return
+        var attempt = 0
+        val check = object : Runnable {
+            override fun run() {
+                // 同一通知编号可能已被下一通复用，撤下、接听和换场均终止旧任务。
+                if (current !== call || call.pushCheck !== this || !call.visible ||
+                    call.actionConsumed || call.lockedAccepting || remainingTime(call) <= 0
+                ) return
+                try {
+                    val active = notifications.activeNotifications
+                    // 只有本场带操作的来电通知仍在，才可撤销另一条厂商提醒。
+                    val ready = active.any {
+                        it.id == NOTIFICATION_ID && it.tag == null &&
+                            it.notification.channelId == CHANNEL_ID && it.notification.contentIntent == open
+                    }
+                    if (ready) {
+                        val duplicate = active.firstOrNull {
+                            it.id != NOTIFICATION_ID && it.tag == null && it.packageName == context.packageName &&
+                                XiaomiCallPush.isCandidate(context.packageName, it.opPkg, it.notification.channelId) &&
+                                XiaomiCallPush.matches(it.notification.extras.getByteArray("push_meta"), call.callId)
+                        }
+                        if (duplicate != null) {
+                            notifications.cancel(duplicate.id)
+                            traceIncoming("已请求撤销同场小米来电推送")
+                            return
+                        }
+                    }
+                } catch (_: RuntimeException) {
+                    // 系统拒绝查询或厂商字段不可读时保留提醒，不能影响接听操作。
+                    traceIncoming("小米来电推送核对失败")
+                    return
+                }
+                if (attempt < PUSH_CHECK_DELAYS.size) {
+                    notificationHandler.postDelayed(this, PUSH_CHECK_DELAYS[attempt++])
+                }
+            }
+        }
+        call.pushCheck = check
+        notificationHandler.post(check)
+    }
+
+    /** 回到前台、结束或降级时取消待执行的复查，后续重新展示可独立启动。 */
+    private fun stopPushCheck(call: IncomingCall) {
+        call.pushCheck?.let { notificationHandler.removeCallbacks(it) }
+        call.pushCheck = null
+    }
+
     /** 仅在调试包输出固定的发布阶段，避免把通知或系统操作内容写进日志。 */
     private fun traceIncoming(stage: String) {
         if (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
@@ -582,6 +644,8 @@ internal class NotificationView private constructor(private val context: Context
         private const val CHANNEL_ID = "CallChannelId"
         private const val NOTIFICATION_ID = 9909
         private const val TIMEOUT_MILLIS = 45_000L
+        /** 首次立即检查，之后优先覆盖横幅生成前的几百毫秒，逐步退避并限时结束。 */
+        private val PUSH_CHECK_DELAYS = longArrayOf(40, 80, 160, 320, 640, 1280, 2560)
         private const val ACTION_SHOW = "com.tencent.tuicallkit.SHOW_INCOMING_CALL"
         private const val ACTION_LOCK_SCREEN = "com.tencent.tuicallkit.SHOW_LOCKED_INCOMING_CALL"
         private const val ACTION_ACCEPT = "com.tencent.tuicallkit.ACCEPT_INCOMING_CALL"

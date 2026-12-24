@@ -1,7 +1,5 @@
 import 'package:tencent_calls_uikit/src/state/group_control_state.dart';
 
-import 'group_call_member.dart';
-
 /// 将真实执行结果转换为界面说明，不把消息发送成功当成设备成功。
 String groupControlOutcomeText(GroupControlOutcome outcome) =>
     switch (outcome.status) {
@@ -19,24 +17,7 @@ String? groupDeviceHint(
     GroupControlState? state, String userId, GroupControlDevice device) {
   if (state == null) return null;
   final result = state.resultsByDevice[(userId, device)];
-  return result != null && !result.success ? groupControlOutcomeText(result) : null;
-}
-
-/// 汇总当前操作进度与失败目标，空值表示没有需要额外提示的控制状态。
-String? groupControlStatusText(
-    GroupControlState? state, List<GroupCallMember> members) {
-  if (state == null || !state.policyKnown) return '会控权限尚未同步';
-  if (state.pendingByUserId.isNotEmpty) {
-    return '正在等待${state.pendingByUserId.length}位成员确认';
-  }
-  final failure = state.resultsByUserId.entries
-      .where((entry) => !entry.value.success)
-      .firstOrNull;
-  if (failure != null) {
-    final name =
-        members.where((member) => member.id == failure.key).firstOrNull?.name ??
-            failure.key;
-    return '$name：${groupControlOutcomeText(failure.value)}';
-  }
-  return null;
+  return result != null && !result.success
+      ? groupControlOutcomeText(result)
+      : null;
 }

@@ -8,7 +8,6 @@ import 'package:tencent_calls_uikit/src/state/group_control_state.dart';
 
 import 'group_call_member.dart';
 import 'group_call_member_row.dart';
-import 'group_call_control_feedback.dart';
 
 /// 成员管理提供搜索、逐人设备控制和重新邀请，操作反馈依据真实回执。
 class GroupCallMembersSheet extends StatefulWidget {
@@ -38,7 +37,7 @@ class GroupCallMembersSheet extends StatefulWidget {
   /// 已拒绝、超时、忙线或离开成员的重新邀请。
   final ValueChanged<String> onRetry;
 
-  /// 本场可信主持身份、策略和命令进度的唯一展示来源。
+  /// 成员行依据本场策略和命令进度展示设备状态。
   final GroupControlState? controlState;
 
   /// 设备指令由编排层复核场次、策略与真实回执。
@@ -78,9 +77,6 @@ class _GroupCallMembersSheetState extends State<GroupCallMembersSheet> {
     });
     final waiting =
         visible.where((member) => !member.joined).toList().reversed.toList();
-    final status = widget.ended
-        ? '当前通话已结束'
-        : groupControlStatusText(widget.controlState, widget.members);
     return SafeArea(
         top: false,
         child: Column(children: [
@@ -123,13 +119,6 @@ class _GroupCallMembersSheetState extends State<GroupCallMembersSheet> {
                           style: TextStyle(
                               color: context.appColors.textSecondary)))),
           ])),
-          // 仅在需要反馈时占用底部空间，让设备确认进度和失败原因始终可见。
-          if (status != null)
-            Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
-                child: Text(status,
-                    style: TextStyle(
-                        fontSize: 11, color: context.appColors.textSecondary))),
         ]));
   }
 

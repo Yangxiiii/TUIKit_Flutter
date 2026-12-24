@@ -6,6 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rtc_room_engine/rtc_room_engine.dart' hide CallEndReason;
 import 'package:tencent_calls_uikit/src/bridge/bootloader/bootloader.dart';
+import 'package:tencent_calls_uikit/src/manager/group_call_result_tracker.dart';
+import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
 import 'package:tencent_cloud_chat_sdk/enum/V2TimSDKListener.dart';
 import 'package:tencent_cloud_chat_sdk/enum/log_level_enum.dart';
@@ -127,6 +129,55 @@ void main() {
     await tester.pump();
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('追加邀请超时，来电结束回调只发布本人的未接记录', (tester) async {
+    TUICallEngine.instance = _Engine();
+    await AppServiceLocator.registerOrReplace(ActionGuard());
+    final originalIm = TencentImSDKPlugin.v2TIMManager;
+    TencentImSDKPlugin.v2TIMManager = _JoinTestIm();
+    final login = LoginStore.shared;
+    final kit = TUICallKitImpl.instance;
+    final session = GlobalState.instance.groupCallSession;
+    final reports = <GroupCallResultReport>[];
+    addTearDown(() async {
+      kit.setGroupCallResultHandler(null);
+      session.clear();
+      await login.logout();
+      TencentImSDKPlugin.v2TIMManager = originalIm;
+    });
+    await login.login(sdkAppID: 1, userID: 'late', userSig: 'test');
+    kit.setGroupCallResultHandler((report) async => reports.add(report));
+
+    // 先收到无请求标识的来电，再补齐同场名单。用成员事件回放等待阶段，不启动媒体。
+    for (final group in ['group', '']) {
+      final id = 'late-invite-$group';
+      kit.callEventListener.onCallReceived!(id, CallMediaType.audio, '');
+      session.begin(
+        callId: id,
+        groupId: group,
+        groupName: '',
+        inviterId: 'caller',
+        mediaType: CallMediaType.audio,
+        memberIds: ['caller', 'peer', 'late'],
+      );
+      session.updateMember('caller', GroupCallMemberStatus.joined);
+      session.updateMember('peer', GroupCallMemberStatus.joined);
+      kit.callEventListener.onCallEnded!(
+        id,
+        CallMediaType.audio,
+        CallEndReason.endByServer,
+        'late',
+      );
+      await tester.pump();
+      final report = reports.singleWhere((report) => report.callId == id);
+      expect(report.outcome, GroupCallResultOutcome.unanswered);
+      expect(report.durationSeconds, 0);
+      expect(report.groupId, group);
+    }
+  }, variant: const TargetPlatformVariant({
+    TargetPlatform.android,
+    TargetPlatform.iOS,
+  }));
 }
 
 /// 允许通话 Store 注册观察者和清理麦克风，测试不依赖原生媒体。
@@ -140,6 +191,12 @@ class _Engine extends Fake implements TUICallEngine {
 
 /// 提供真实登录 Store 需要的成功结果，避免测试依赖 IM 网络。
 class _JoinTestIm extends V2TIMManager {
+  @override
+  Future<V2TimValueCallback<Object>> callExperimentalAPI({
+    required String api,
+    Object? param,
+  }) async => V2TimValueCallback<Object>(code: 0, desc: '');
+
   @override
   Future<V2TimValueCallback<bool>> initSDK({
     required int sdkAppID,

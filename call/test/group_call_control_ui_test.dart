@@ -26,7 +26,7 @@ GroupControlState _control(
         bool allowUnmute = false,
         bool allowVideo = false,
         Map<String, Set<GroupControlDevice?>> pending = const {},
-        Map<String, GroupControlOutcome> results = const {}}) =>
+        GroupControlOutcome? peerMicrophone}) =>
     GroupControlState(
         callId: 'call',
         sessionId: sessionId,
@@ -41,7 +41,9 @@ GroupControlState _control(
         microphoneOn: true,
         cameraOn: false,
         pendingByUserId: pending,
-        resultsByUserId: results);
+        // 真实回执同时更新成员汇总与设备结果，面板只在对应设备上保留反馈。
+        resultsByUserId: {'peer': ?peerMicrophone},
+        resultsByDevice: {('peer', GroupControlDevice.microphone): ?peerMicrophone});
 
 const _members = [
   GroupCallMember(
@@ -202,26 +204,35 @@ void main() {
     expect(find.text('当前无权修改通话权限'), findsOneWidget);
   });
 
-  testWidgets('可信主持人发出明确设备目标，等待ACK保留媒体状态，拒绝显示真实失败', (tester) async {
+  testWidgets('成员设备等待和失败只在对应设备反馈，列表底部不显示汇总', (tester) async {
     final semantics = tester.ensureSemantics();
     (String, GroupControlDevice, bool)? command;
-    Widget sheet(GroupControlState state) => GroupCallMembersSheet(
+    Future<void> show(GroupControlState state, {bool ended = false}) async {
+      await tester.pumpWidget(_app(GroupCallMembersSheet(
         members: _members,
         selfId: 'self',
-        ended: false,
+        ended: ended,
         controlState: state,
         onMicrophone: () {},
         onCamera: () {},
         onRetry: (_) {},
-        onMemberDevice: (id, device, enabled) =>
-            command = (id, device, enabled));
-    await tester.pumpWidget(_app(sheet(_control())));
+        onMemberDevice: (id, device, enabled) => command = (id, device, enabled),
+      )));
+      // 每次状态变化都核对列表边界，防止只隐藏文案却仍为底栏留白。
+      expect(tester.getBottomLeft(find.byType(ListView)).dy,
+          tester.getBottomLeft(find.byType(GroupCallMembersSheet)).dy);
+    }
+
+    await show(_control(known: false));
+    expect(find.text('会控权限尚未同步'), findsNothing);
+    await show(_control());
     final target =
         find.bySemanticsIdentifier('call.group.members.microphone.peer');
     await tester.tap(target);
     expect(command, ('peer', GroupControlDevice.microphone, false));
-    await tester.pumpWidget(_app(
-        sheet(_control(pending: {'peer': {GroupControlDevice.microphone}}))));
+    await show(_control(pending: {
+      'peer': {GroupControlDevice.microphone}
+    }));
     expect(
         tester
             .getSemantics(target)
@@ -232,14 +243,29 @@ void main() {
         find.bySemanticsIdentifier('call.group.members.camera.peer');
     expect(tester.getSemantics(cameraTarget).getSemanticsData()
         .hasAction(SemanticsAction.tap), isTrue);
-    expect(find.text('正在等待1位成员确认'), findsOneWidget);
-    await tester.pumpWidget(_app(sheet(_control(results: {
-      'peer': const GroupControlOutcome(GroupControlStatus.denied,
-          error: '麦克风权限已拒绝')
-    }))));
-    expect(find.text('对方：麦克风权限已拒绝'), findsOneWidget);
+    expect(find.text('正在等待1位成员确认'), findsNothing);
+    expect(find.byTooltip('正在等待设备确认'), findsOneWidget);
+    for (final (result, reason) in const [
+      (GroupControlOutcome(GroupControlStatus.denied), '设备权限未允许'),
+      (
+        GroupControlOutcome(GroupControlStatus.denied, error: '麦克风权限已拒绝'),
+        '麦克风权限已拒绝'
+      ),
+      (GroupControlOutcome(GroupControlStatus.timeout), '等待设备确认超时'),
+      (GroupControlOutcome(GroupControlStatus.failed), '设备执行失败'),
+    ]) {
+      await show(_control(peerMicrophone: result));
+      expect(find.text('对方：$reason'), findsNothing);
+      expect(tester.getSemantics(target).getSemanticsData().label,
+          contains(reason));
+    }
     expect(find.text('已设置静音'), findsNothing);
-    await tester.pumpWidget(_app(sheet(_control(hostId: 'peer'))));
+    // 结束后隐藏底部提示，原场次的设备入口仍须禁用。
+    await show(_control(), ended: true);
+    expect(find.text('当前通话已结束'), findsNothing);
+    expect(tester.getSemantics(target).getSemanticsData()
+        .hasAction(SemanticsAction.tap), isFalse);
+    await show(_control(hostId: 'peer'));
     for (final id in ['muteAll', 'unmuteAll', 'more']) {
       expect(find.bySemanticsIdentifier('call.group.$id'), findsNothing);
     }

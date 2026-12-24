@@ -33,6 +33,8 @@ void main() {
       String viewer = 'callee',
       String peer = 'caller',
       String? declaredId,
+      Object? seconds = 9,
+      bool started = false,
     }) =>
         CallingMessageDataProvider(
           MessageInfo(
@@ -51,10 +53,11 @@ void main() {
               'data': {
                 'businessID': 'rtc_call',
                 'call_type': 1,
-                if (action == 1) 'call_end': 9,
+                if (action == 1 && !started && seconds != null)
+                  'call_end': seconds,
                 'data': {
                   'inviter': peer,
-                  'cmd': action == 1 ? 'hangup' : 'audioCall',
+                  'cmd': action == 1 && !started ? 'hangup' : 'audioCall',
                   if (declaredId != null) 'call_id': declaredId,
                 },
               },
@@ -65,7 +68,7 @@ void main() {
         );
 
     for (final (id, action, expected) in [
-      ('accepted', 1, '已在其它设备接听'),
+      ('accepted', 1, '通话时长 00:09'),
       ('accepted', 3, '已在其它设备接听'),
       ('rejected', 4, '已在其它设备拒绝'),
     ]) {
@@ -75,7 +78,23 @@ void main() {
           call.contentForAcceptedAttempt(null, deviceState: device), expected);
       expect(call.conversationPreview(null, device), '[语音通话] $expected');
     }
-    expect(signal('accepted', 1).conversationPreview(), '[语音通话] 通话时长 00:09');
+    // 同一动作也可表示发起。先到的发起消息保留接听提示，挂断后迟到的回调不能恢复提示。
+    final start = signal('accepted', 1, started: true);
+    expect(start.conversationPreview(null, device), '[语音通话] 已在其它设备接听');
+    final finished = signal('accepted', 1);
+    expect(finished.conversationPreview(), '[语音通话] 通话时长 00:09');
+    expect(finished.conversationPreview(null, device), '[语音通话] 通话时长 00:09');
+    // 挂断与接听回调乱序时仍以挂断记录为准，零秒和无有效时长的旧记录要区分。
+    final ended = AppLocalization.of(context).callEndedTheCall;
+    for (final seconds in [0, null, -1, 'invalid']) {
+      final call = signal('accepted', 1, seconds: seconds);
+      final expected = seconds == 0 ? '通话时长 00:00' : ended;
+      expect(call.replacesDirectAcceptance('accepted'), isTrue);
+      expect(call.replacesDirectAcceptance('other'), isFalse);
+      expect(
+          call.contentForAcceptedAttempt(null, deviceState: device), expected);
+      expect(call.conversationPreview(null, device), '[语音通话] $expected');
+    }
     expect(
         signal('rejected', 4, viewer: 'caller')
             .conversationPreview(null, device),

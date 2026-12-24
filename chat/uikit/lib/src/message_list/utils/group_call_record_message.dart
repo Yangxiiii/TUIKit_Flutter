@@ -185,8 +185,9 @@ abstract final class GroupCallRecordMessage {
       Iterable<MessageInfo> messages, String viewerId) {
     final visible = <MessageInfo>[];
     final removed = <int>{};
+    // 各报告人独立递增版本，先分别取最新版，再比较主叫汇总与个人记录。
     final selected = <String, ({int index, GroupCallRecordData record})>{};
-    // 主叫定向更新和本人上报各有版本号，先分别取最新版，防止旧的入场消息覆盖终态。
+    final summaries = <String, ({int index, GroupCallRecordData record})>{};
     final attendance = <String, ({int index, GroupCallRecordData record})>{};
     final pending = <String, int>{};
     final finished = <String>{};
@@ -223,19 +224,42 @@ abstract final class GroupCallRecordMessage {
       }
       if (record.attemptId != null) finished.add(_recordAttemptKey(record));
       final key = record.conversationRecordKey;
-      final records = record.isAttendance ? attendance : selected;
+      final records = record.isAttendance
+          ? attendance
+          : record.reporterId == record.callerId
+              ? summaries
+              : selected;
       final old = records[key];
       if (old == null) {
         records[key] = (index: visible.length, record: record);
         visible.add(message);
-      } else if (_prefer(record, old.record, viewerId)) {
+      } else if (_preferRevision(record, old.record)) {
         // 更新后的记录保留自己的真实时间位置，不能移动到旧报告所在的日期分组。
         removed.add(old.index);
         records[key] = (index: visible.length, record: record);
         visible.add(message);
       }
     }
-    // 两路结果均存在时只保留一条，缺少本人接通证据时沿用主叫的定向记录。
+    // 群主叫只看整场结果。其他情况优先被叫本人，主叫明确记录了后续未接时补齐。
+    for (final entry in summaries.entries) {
+      final summary = entry.value;
+      final personal = selected[entry.key];
+      if (personal == null) {
+        selected[entry.key] = summary;
+        continue;
+      }
+      final record = summary.record;
+      final target = record.groupId.isEmpty ? record.calleeId : viewerId;
+      final missed = _missed.contains(record.outcomesByUserId[target]);
+      if ((record.groupId.isNotEmpty && record.callerId == viewerId) ||
+          (missed && record.endedAtMs > personal.record.endedAtMs)) {
+        removed.add(personal.index);
+        selected[entry.key] = summary;
+      } else {
+        removed.add(summary.index);
+      }
+    }
+    // 主叫定向的中途记录与个人报告分开计时，最后再选择一条。
     for (final entry in attendance.entries) {
       final other = selected[entry.key];
       if (other == null) continue;
@@ -271,7 +295,7 @@ abstract final class GroupCallRecordMessage {
     ]);
   }
 
-  /// 为气泡和摘要选择同场中途成员的时长，非本人和定向记录的配对不参与比较。
+  /// 为气泡和摘要选择同场中途成员的结果，非本人和定向记录的配对不参与比较。
   static GroupCallRecordData? preferredAttendanceRecord(
       GroupCallRecordData first, GroupCallRecordData second, String viewerId) {
     if (first.isAttendance == second.isAttendance) return null;
@@ -282,14 +306,20 @@ abstract final class GroupCallRecordMessage {
         own.groupId != attendance.groupId ||
         own.callId != attendance.callId ||
         own.isLocalOnly ||
-        own.mediaType != attendance.mediaType ||
-        (own.outcome != GroupCallRecordOutcome.completed &&
-            !(own.outcome == GroupCallRecordOutcome.interrupted &&
-                own.durationSeconds > 0))) {
+        own.mediaType != attendance.mediaType) {
       return null;
     }
     // 重入期间保留当前接通状态。主叫先离场时本人仍可继续计时，旧客户端也可能误报中断。
     if (attendance.outcome == GroupCallRecordOutcome.joined) return attendance;
+    // 两端版本号无关。已离场后本人的新邀请结局可替代旧时长，旧未接不能覆盖后续接通。
+    if (_missed.contains(own.outcome)) {
+      return own.endedAtMs > attendance.endedAtMs ? own : attendance;
+    }
+    if (own.outcome != GroupCallRecordOutcome.completed &&
+        !(own.outcome == GroupCallRecordOutcome.interrupted &&
+            own.durationSeconds > 0)) {
+      return null;
+    }
     if (own.durationSeconds > attendance.durationSeconds ||
         (own.durationSeconds == attendance.durationSeconds &&
             own.outcome != attendance.outcome)) {
@@ -298,17 +328,9 @@ abstract final class GroupCallRecordMessage {
     return attendance;
   }
 
-  /// 同场先按会话选择报告者，再比较同一报告人的版本和时间。
-  static bool _prefer(
-      GroupCallRecordData next, GroupCallRecordData old, String viewerId) {
-    // 临时多人单聊在被叫离场后展示其实际时长，晚到的主叫整场结果不覆盖。
-    if (next.callerId == viewerId) {
-      final calleeResult = _isDirectCalleeResult(next);
-      if (calleeResult != _isDirectCalleeResult(old)) return calleeResult;
-    }
-    final own = next.reporterId == viewerId;
-    final previousOwn = old.reporterId == viewerId;
-    if (own != previousOwn) return own;
+  /// 同一报告人先比较版本，避免旧接通时长盖过后续拒绝或超时。
+  static bool _preferRevision(
+      GroupCallRecordData next, GroupCallRecordData old) {
     // 另一台设备的真实个人结果优先于本机的接听提示，即使 IM 送达顺序颠倒。
     final elsewhere =
         next.outcome == GroupCallRecordOutcome.otherDeviceAccepted;
@@ -320,6 +342,14 @@ abstract final class GroupCallRecordMessage {
     }
     return next.endedAtMs > old.endedAtMs;
   }
+
+  /// 最后一轮未能接通时只展示对应原因，保留载荷中的历史累计时长。
+  static const _missed = {
+    GroupCallRecordOutcome.unanswered,
+    GroupCallRecordOutcome.rejected,
+    GroupCallRecordOutcome.busy,
+    GroupCallRecordOutcome.cancelled,
+  };
 
   /// 临时多人单聊只在对应配对中使用被叫本人报告的接通结果。
   static bool _isDirectCalleeResult(GroupCallRecordData record) =>
@@ -367,14 +397,8 @@ abstract final class GroupCallRecordMessage {
         record.callerId == viewerId &&
         (record.outcome == GroupCallRecordOutcome.completed ||
             record.outcome == GroupCallRecordOutcome.interrupted)) {
-      const missed = {
-        GroupCallRecordOutcome.unanswered,
-        GroupCallRecordOutcome.rejected,
-        GroupCallRecordOutcome.busy,
-        GroupCallRecordOutcome.cancelled,
-      };
       final peer = record.outcomesByUserId[record.calleeId];
-      if (peer != null && missed.contains(peer)) return peer;
+      if (peer != null && _missed.contains(peer)) return peer;
     }
     return record.callerId == viewerId && record.participantIds.length > 2
         ? _callerFailureOutcome(record)

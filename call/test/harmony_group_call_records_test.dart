@@ -57,11 +57,12 @@ void main() {
   Future<void> progress(
     int second, {
     List<String> joined = const [],
+    List<String> waiting = const [],
     String id = 'room-call',
   }) => records.handle(account, id, 'groupProgress', '', {
     'atMs': second * 1000,
     'joined': joined,
-    'waiting': [],
+    'waiting': waiting,
     'connected': true,
     'room': 'sdk-room',
   });
@@ -159,6 +160,23 @@ void main() {
   });
 
   for (final group in ['group', '']) {
+    for (final video in [false, true]) {
+      test('鸿蒙追加邀请超时，群标识「$group」视频 $video 缺少请求标识和超时回执', () async {
+        await open(group, userData: '', video: video);
+        // 邀请进来时原成员已接通，结束回调先于本人的超时信令。
+        await records.handle(account, 'room-call', 'groupProgress', '', {
+          'atMs': 2000,
+          'joined': ['caller', 'other'],
+          'waiting': [account],
+          'connected': false,
+        });
+        await finish(31, 9);
+        expect(reports.single.outcome, GroupCallResultOutcome.unanswered);
+        expect(reports.single.durationSeconds, 0);
+        expect(reports.single.joinedUserIds, isNot(contains(account)));
+      });
+    }
+
     test('群标识「$group」本人等待到期与通用结束码合并为未接听', () async {
       await open(group);
       await finish(46, 9);
@@ -273,6 +291,45 @@ void main() {
       reports.single.invitationResults['other'],
       GroupCallMemberStatus.rejected,
     );
+  });
+
+  test('鸿蒙同场离开再邀后拒接，重复等待快照不重开', () async {
+    account = 'caller';
+    await open('group');
+    await progress(1, joined: ['peer', 'other']);
+    await progress(2, joined: ['other']);
+    await progress(3, joined: ['other'], waiting: ['peer']);
+    const raw = '{"businessID":"rtc_call","call_id":"room-call"}';
+    records.signals.onInviteeRejected('second', 'peer', raw);
+    await progress(4, joined: ['other'], waiting: ['peer']);
+    records.signals.onInvitationTimeout('second', ['peer']);
+    await finish(5, 1, user: account);
+    expect(reports.single.invitationResults['peer'], GroupCallMemberStatus.rejected);
+  });
+
+  test('鸿蒙再次邀请使用新信令，上一轮拒绝不能抢先覆盖本轮超时', () async {
+    account = 'caller';
+    await open('');
+    const raw = '{"businessID":"rtc_call","call_id":"room-call"}';
+    records.signals.onInviteeRejected('first', 'peer', raw);
+    records.signals.onReceiveNewInvitation('second', 'caller', '', ['peer'], raw);
+    records.signals.onInviteeRejected('first', 'peer', raw);
+    records.signals.onInvitationTimeout('second', ['peer']);
+    await finish(8, 1, user: account);
+    expect(reports.single.invitationResults['peer'], GroupCallMemberStatus.noResponse);
+  });
+
+  test('鸿蒙名单确认再次邀请后，上次接听信令的超时不覆盖新拒绝', () async {
+    account = 'caller';
+    await open('group');
+    const raw = '{"businessID":"rtc_call","call_id":"room-call"}';
+    records.signals.onInviteeAccepted('first', 'peer', raw);
+    await progress(2, joined: ['peer', 'other']);
+    await progress(3, joined: ['other'], waiting: ['peer']);
+    records.signals.onInvitationTimeout('first', ['peer']);
+    records.signals.onInviteeRejected('second', 'peer', raw);
+    await finish(6, 1, user: account);
+    expect(reports.single.invitationResults['peer'], GroupCallMemberStatus.rejected);
   });
 
   test('原主叫正常挂断，中途成员重入累计的时长正常结算', () async {

@@ -813,7 +813,9 @@ class TUICallKitImpl extends TUICallKit {
     if (this.observedIncomingWaiting) CallStatusObserver().notify(CallParticipantStatus.waiting);
     CallEndedFlag().clear();
     void ScreenStateManager().beginCall();
-    void this.avSessionManager.start(mediaType === CallMediaType.video ? 'video_call' : 'voice_call');
+    // 被叫只为铃声申请播放任务。系统快速接听可能早于邀请回调，此时直接使用通话任务。
+    const accepted = state.activeCall.callId === callId && state.selfInfo.status === CallParticipantStatus.accept;
+    void this.avSessionManager.start(mediaType === CallMediaType.video ? 'video_call' : 'voice_call', !accepted);
     CallingBellFeature.shared().startRinging();
     CallingVibratorFeature.shared().start();
     NetworkQualityToastManager.start();
@@ -857,6 +859,8 @@ class TUICallKitImpl extends TUICallKit {
       if (sdkCallId === callId && state.activeCall.inviterId !== state.selfInfo.id) this.observedIncomingWaiting = true;
     } else if (status === CallParticipantStatus.accept) {
       this.observedIncomingWaiting = false;
+      // 只认当前本机接通状态，群内他人接听或旧场次回调不能升级本机任务。
+      void this.avSessionManager.acceptIncoming();
     } else if (this.observedIncomingWaiting) {
       // 失效通知到达时仍需知道这通来电未接听，由同一退出入口发送拒接并清理。
       if (LoginStore.shared().state.loginStatus === LoginStatus.UNLOGIN) return;
@@ -1018,6 +1022,12 @@ class TUICallKitImpl extends TUICallKit {
       await Promise.race([operation, new Promise<void>((_, reject): void => {
         timer = setTimeout((): void => reject(new Error('通知操作超时')), TUICallKitImpl.notificationTimeoutMs);
       })]);
+      // 锁屏通知接听时界面快照可能尚未恢复，回执与本机状态均确认后即可保障后台通话。
+      if (answer && this.notificationRequest === request && this.presentedIncoming &&
+        this.presentedCallId === request.callId && store.state.activeCall.callId === request.callId &&
+        store.state.selfInfo.status === CallParticipantStatus.accept) {
+        void this.avSessionManager.acceptIncoming();
+      }
     } catch (error) {
       const state = CallStore.shared().state;
       if (this.notificationRequest !== request || state.activeCall.callId !== request.callId ||

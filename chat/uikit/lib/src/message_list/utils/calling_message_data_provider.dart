@@ -237,7 +237,7 @@ class CallingMessageDataProvider {
         _inviteId;
   }
 
-  /// 只有被叫查看的同场发起、接听、挂断和拒绝记录可覆盖为其它设备文案。
+  /// 仅被叫的普通单聊记录可匹配跨设备状态，挂断记录也要用于撤下临时预览。
   bool get _allowsDirectHandoff =>
       isCallingSignal &&
       participantType == CallParticipantType.c2c &&
@@ -256,7 +256,7 @@ class CallingMessageDataProvider {
       _directCallId == callId &&
       protocolType != CallProtocolType.reject;
 
-  /// 其它设备接听的临时预览和正式通话记录使用相同文案。
+  /// 其它设备接听后，临时预览和同场发起、接听消息共用此提示。
   static const directAcceptedLabel = '已在其它设备接听';
 
   /// 群聊和临时多人被叫均可能看到本人报告或主叫汇总中的跨设备接听结果。
@@ -285,8 +285,10 @@ class CallingMessageDataProvider {
             protocolType == CallProtocolType.reject) {
           return '已在其它设备拒绝';
         }
+        // 本机接听提示可能保留到挂断之后，不能覆盖正式记录的时长或结束文案。
         if (result.handoff == DirectCallHandoff.accepted &&
-            protocolType != CallProtocolType.reject) {
+            (protocolType == CallProtocolType.send ||
+                protocolType == CallProtocolType.accept)) {
           return directAcceptedLabel;
         }
       }

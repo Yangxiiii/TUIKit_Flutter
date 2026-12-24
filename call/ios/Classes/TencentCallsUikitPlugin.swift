@@ -29,6 +29,11 @@ public class TencentCallsUikitPlugin: NSObject, FlutterPlugin, VoIPDataSyncHandl
         super.init()
         // 锁屏冷启动时，系统动作可能先于 Flutter 插件注册。
         voIPDataSyncHandler.attachDelegate(self)
+        // 系统中断与 SDK 主动切麦使用不同的停用规则，不依赖通话页是否可见。
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(audioSessionInterrupted(_:)),
+            name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance()
+        )
     }
     
     public static func register(with registrar: FlutterPluginRegistrar) {
@@ -49,9 +54,18 @@ public class TencentCallsUikitPlugin: NSObject, FlutterPlugin, VoIPDataSyncHandl
         registrar.addMethodCallDelegate(instance, channel: channel)
     }
 
-    /// 通话未正常结束就解绑引擎时，归还应用的自动锁屏设置。
+    /// 通话未正常结束就解绑引擎时，释放音频代理和常亮设置。
     public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
+        NotificationCenter.default.removeObserver(self, name: AVAudioSession.interruptionNotification, object: nil)
+        connectedAudioSession.trackConnectedCall(nil)
         setCallScreenOn(false)
+    }
+
+    /// 仅转交系统明确报告的中断状态，未知通知不得触发恢复。
+    @objc private func audioSessionInterrupted(_ notification: Notification) {
+        guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        connectedAudioSession.setInterrupted(type == .began)
     }
 
     /// 在主线程随前台通话切换空闲计时器，不改变手动锁屏行为。

@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-import 'package:app_ui/app_ui.dart' show AppIcons;
+import 'package:app_ui/app_ui.dart' show AppColorBuildContext, AppIcons;
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -338,7 +338,7 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('公告消息行保持通知头像和类型名，窄屏不溢出', (tester) async {
+  testWidgets('公告标题与头像使用同款不同色的喇叭，窄屏不溢出', (tester) async {
     final longSummary = List.filled(6, _summary).join();
     for (final width in [358.0, 288.0]) {
       await tester.pumpWidget(MaterialApp(
@@ -364,18 +364,26 @@ void main() {
       final avatar = find.byType(OaAnnouncementAvatar);
       final card = find.byType(OaAnnouncementMessageCard);
       expect(tester.getSize(avatar), const Size(40, 40));
-      // 只检查头像，避免卡片标题前的独立图标干扰断言。
+      // 头像和标题共用字形，分别检查两处的颜色与尺寸。
+      final colors = tester.element(card).appColors;
       final speaker = find.descendant(
         of: avatar,
         matching: find.byIcon(AppIcons.voice3),
       );
       expect(speaker, findsOneWidget);
-      expect(
-        find.descendant(of: avatar, matching: find.byIcon(AppIcons.notice)),
-        findsNothing,
-      );
+      expect(tester.widget<Icon>(speaker).color, colors.onPrimary);
       expect(tester.widget<Icon>(speaker).size, 24);
       expect(tester.getCenter(speaker), tester.getCenter(avatar));
+      final titleIcon = find.descendant(
+        of: card,
+        matching: find.byIcon(AppIcons.voice3),
+      );
+      expect(titleIcon, findsOneWidget);
+      expect(find.byIcon(AppIcons.notice), findsNothing);
+      expect(tester.widget<Icon>(titleIcon).color, colors.warning);
+      expect(tester.getSize(titleIcon), const Size(20, 20));
+      final titleLeft = tester.getTopLeft(find.text(_title)).dx;
+      expect(titleLeft - tester.getTopRight(titleIcon).dx, 4);
       expect(tester.getSize(card).width, width - 48);
       expect(tester.getTopLeft(card).dx - tester.getTopLeft(avatar).dx, 48);
       expect(tester.widget<Text>(find.text(longSummary)).maxLines, isNull);

@@ -302,6 +302,9 @@ class CallManager {
   /// 安卓系统回调实测可延迟约 670 毫秒，主叫拨号和接通后切换共用确认时限。
   static const _androidRouteConfirmation = CallEngineNative.androidPlaybackTimeout;
 
+  /// 只跟踪本场最后一次手动选择，缩小通话窗口后仍能识别引擎迟到的反向切换。
+  StreamSubscription<CallAudioOutput>? _androidRouteWatch;
+
   /// 安卓主叫的拨号音和等待页共用同一次初始路由，随场次代次失效。
   ({bool speaker, Future<bool> ready})? _androidOutgoingAudio;
 
@@ -380,6 +383,7 @@ class CallManager {
     AppToast.clear('call.ending');
     if (_storeOverride == null) CallEngineNative.discardCallActions();
     _deviceEpoch++;
+    _stopAndroidRouteWatch();
     // 已提交的开启即使尚未回执也要清理，避免下一场继续处理本机画面。
     if (_blurNeedsReset) {
       _blurNeedsReset = false;
@@ -1621,6 +1625,8 @@ class CallManager {
     required bool connected,
     bool Function()? isRequested,
   }) async {
+    // 先撤销旧目标，包括正在等待系统回读的纠正，不能覆盖本次手动选择或外设。
+    _stopAndroidRouteWatch();
     final epoch = _deviceEpoch;
     bool isCurrent() => epoch == _deviceEpoch && (isRequested?.call() ?? true);
     final cleanup = _androidAudioCleanup;
@@ -1644,6 +1650,9 @@ class CallManager {
       final confirmed = submitted
           ? await _waitForAndroidAudioOutput((output) => output == id, isCurrent)
           : await _readCurrentAudioOutput() == id;
+      if (!isCurrent()) return;
+      // 系统兜底可能在方法返回前发出设备回执，先监听再提交。
+      _watchAndroidRoute(id, route, confirmed: confirmed);
       if (confirmed) return;
     }
     if (!isCurrent()) return;
@@ -1653,6 +1662,102 @@ class CallManager {
     await (defaultTargetPlatform == TargetPlatform.android
         ? selection.timeout(_androidRouteConfirmation)
         : selection);
+  }
+
+  /// 先解除本场所有权，尚未返回的系统查询和引擎提交即使晚到也不能继续切换。
+  void _stopAndroidRouteWatch() {
+    final watch = _androidRouteWatch;
+    _androidRouteWatch = null;
+    if (watch != null) unawaited(watch.cancel());
+  }
+
+  /// 安卓系统已确认手动选择后，通话引擎仍可能按旧目标重设内置设备。
+  /// 仅跟踪当前账号的已接通场次，不依赖按钮存活或短按请求是否已出队。
+  void _watchAndroidRoute(
+    String id,
+    AudioRoute route, {
+    required bool confirmed,
+  }) {
+    final account = _accountId;
+    // 没有登录身份时只保留系统切换，避免为监听路由额外初始化通话引擎。
+    if (account.isEmpty) return;
+    final callId = _store.state.activeCall.value.callId;
+    if (callId.isEmpty) return;
+    late final StreamSubscription<CallAudioOutput> watch;
+    bool current() =>
+        identical(watch, _androidRouteWatch) &&
+        _accountId == account &&
+        _store.state.activeCall.value.callId == callId &&
+        _store.state.selfInfo.value.id == account &&
+        _store.state.selfInfo.value.status == CallParticipantStatus.accept;
+
+    // 同一批反向通知只恢复一次。原目标已恢复、新的手动选择或外设接管均使旧任务失效。
+    var revision = 0;
+    Future<void> restore(String opposite) async {
+      confirmed = false;
+      final change = ++revision;
+      bool pending() => current() && change == revision;
+      final restored = await _restoreAndroidRoute(id, route, opposite, pending);
+      // 回读可能先于事件，旧系统也可能只回读成功。确认恢复后才能处理下一次真实回切。
+      if (restored && pending()) confirmed = true;
+    }
+
+    // 首次切换尚未生效时不补交，防止持续失败的设备反复争夺音频路由。
+    watch = CallAudioOutput.changes.listen((output) {
+      if (!current()) return;
+      final actual = output.current;
+      if (_isExternalAudioOutput(actual)) {
+        _stopAndroidRouteWatch();
+      } else if (actual == id) {
+        confirmed = true;
+        revision++;
+      } else if (actual != null && confirmed) {
+        unawaited(restore(actual));
+      }
+    }, onError: (Object error) {
+      // 旧宿主没有设备事件时保留手动切换和原有回读，不轮询抢占音频。
+      if (identical(watch, _androidRouteWatch)) _stopAndroidRouteWatch();
+    });
+    _androidRouteWatch = watch;
+  }
+
+  /// 短暂抖动消失或设备已被耳机接管时退出。仍在反向出音才补交引擎，必要时让系统接管。
+  Future<bool> _restoreAndroidRoute(
+    String id,
+    AudioRoute route,
+    String opposite,
+    bool Function() current,
+  ) async {
+    try {
+      // 已经恢复的抖动无需提交。查询期间换场、换号或手动反选也不得操作新场次。
+      await Future<void>.delayed(_audioRouteProbeWindow);
+      if (!current()) return false;
+      final actual = await _readCurrentAudioOutput();
+      if (!current() || actual != opposite) return actual == id;
+      if (kDebugMode) debugPrint('OA 安卓通话路由回切 $opposite，恢复手动选择 $id');
+      final submitted = await _submitAudioRoute(route, current);
+      if (!current()) return false;
+      // 补交期间仍以系统事件为准。再次回读可避免最后一次等待期间插入的外设被覆盖。
+      if (submitted &&
+          await _waitForAndroidAudioOutput((value) => value == id, current)) {
+        return true;
+      }
+      if (!current()) return false;
+      final latest = await _readCurrentAudioOutput();
+      if (!current() || latest != opposite) return latest == id;
+      await CallAudioOutput.select(id).timeout(_androidRouteConfirmation);
+      // 系统接受请求不代表音轨已经切换，继续等设备事件确认。
+      return false;
+    } catch (error) {
+      // 后台恢复失败不冒充已切换，按钮继续显示实际出音，允许用户重新操作。
+      if (current()) {
+        AppServiceLocator.maybeGet<AppLogger>()?.warning(
+          '恢复安卓通话音频输出失败',
+          error: error,
+        );
+      }
+      return false;
+    }
   }
 
   /// 事件和回读遵循同一规则。手动切换只认指定设备，主叫初始化还允许正在出音的耳机。
