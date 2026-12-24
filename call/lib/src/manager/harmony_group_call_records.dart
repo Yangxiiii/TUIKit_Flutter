@@ -346,7 +346,13 @@ final class HarmonyGroupCallRecords {
     _accepted.value = null;
     _attendance.finish(id, reason: reason, observedAt: _eventTime);
     _session.end(id, reason, isCaller: isCaller);
-    await results.onEnded(id, reason);
+    // 原生缺失或新增的原因也会映射到 unknown，不能仅凭其他人在场推断本人超时。
+    await results.onEnded(
+      id,
+      reason,
+      allowPendingInvite: !_isRejoin &&
+          (reason != CallEndReason.unknown || details['reason'] == 0),
+    );
   }
 
   /// 注销即作废累计时长及邀请关联，迟到的结束回调不能写入新账号。

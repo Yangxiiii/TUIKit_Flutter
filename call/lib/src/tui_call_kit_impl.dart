@@ -740,6 +740,13 @@ class TUICallKitImpl implements TUICallKit {
       if (handoff != null) {
         _callMessageDeviceTracker.handledElsewhere(callId, handoff);
       }
+      // Android 和 iOS 在结束通知后清空 Store。仅本账号收到的同场来电可补判未接，
+      // 本机已接通或主动从横幅加入时不能借用其他成员的接通状态。
+      final reporter = LoginStore.shared.loginState.loginUserInfo?.userID;
+      final device = _callMessageDeviceTracker.value;
+      final pendingInvite = reporter != null &&
+          device.invitedAccounts[callId] == reporter &&
+          device.connectedCallId != callId;
       _callMessageDeviceTracker.ended(callId);
       if (_systemIncomingCallId == callId) _systemIncomingCallId = null;
       voIPDataSyncHandler.handleCallEnded(callId);
@@ -780,11 +787,11 @@ class TUICallKitImpl implements TUICallKit {
             LoginStore.shared.loginState.loginUserInfo?.userID,
       );
       // 个人记录发送失败不能阻断 SDK 清理；迟到异常不显示到另一个登录账号。
-      final reporter = LoginStore.shared.loginState.loginUserInfo?.userID;
       unawaited(
         _groupCallResultTracker.onEnded(
           callId,
           reason,
+          allowPendingInvite: pendingInvite,
           groupEndConfirmation: groupEndConfirmation,
         ).catchError((
           Object error,

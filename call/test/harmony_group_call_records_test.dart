@@ -159,6 +159,23 @@ void main() {
   });
 
   for (final group in ['group', '']) {
+    for (final video in [false, true]) {
+      test('鸿蒙追加邀请超时，群标识「$group」视频 $video 缺少请求标识和超时回执', () async {
+        await open(group, userData: '', video: video);
+        // 邀请进来时原成员已接通，结束回调先于本人的超时信令。
+        await records.handle(account, 'room-call', 'groupProgress', '', {
+          'atMs': 2000,
+          'joined': ['caller', 'other'],
+          'waiting': [account],
+          'connected': false,
+        });
+        await finish(31, 9);
+        expect(reports.single.outcome, GroupCallResultOutcome.unanswered);
+        expect(reports.single.durationSeconds, 0);
+        expect(reports.single.joinedUserIds, isNot(contains(account)));
+      });
+    }
+
     test('群标识「$group」本人等待到期与通用结束码合并为未接听', () async {
       await open(group);
       await finish(46, 9);

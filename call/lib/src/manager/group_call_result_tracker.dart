@@ -190,11 +190,12 @@ class GroupCallResultTracker {
     }
   }
 
-  /// 多人场次冻结结束快照后，依据 SDK 原因和同场成员结果发布本人记录。
+  /// 多人场次冻结结束快照后发布本人记录。主动重入和无法识别的原生事件禁止推断来电未接。
   Future<void> onEnded(
     String callId,
     CallEndReason reason, {
     Future<bool>? groupEndConfirmation,
+    bool allowPendingInvite = false,
   }) async {
     _refresh();
     final snapshot = _session.value;
@@ -245,6 +246,15 @@ class GroupCallResultTracker {
             groupEndConfirmation != null &&
             await groupEndConfirmation);
     if (_accountId() != reporter || !identical(_handler, handler)) return;
+    // 追加邀请可能没有初始请求标识，通用结束事件也可能先于超时回执。
+    // 其他人已在通话时，本人仍可能在振铃。接通过的本人继续按实际结果结算，保留零秒中断。
+    final self = snapshot.members.where((m) => m.id == reporter).firstOrNull;
+    final missedInvite = reporter != callerId &&
+        (self?.status == GroupCallMemberStatus.noResponse ||
+            (allowPendingInvite &&
+                self?.status == GroupCallMemberStatus.waiting &&
+                otherMembers.any(
+                    (m) => m.status == GroupCallMemberStatus.joined)));
     final outcome = entry.joinedOnce
         ? (completed
             ? GroupCallResultOutcome.completed
@@ -258,6 +268,10 @@ class GroupCallResultTracker {
               GroupCallResultOutcome.unanswered,
             CallEndReason.lineBusy => GroupCallResultOutcome.busy,
             CallEndReason.canceled => GroupCallResultOutcome.cancelled,
+            CallEndReason.unknown ||
+            CallEndReason.hangup ||
+            CallEndReason.endByServer when missedInvite =>
+              GroupCallResultOutcome.unanswered,
             _ => GroupCallResultOutcome.interrupted,
           };
     // 每端只报告自己的时长，宿主按主被叫关系发布邀请结果。

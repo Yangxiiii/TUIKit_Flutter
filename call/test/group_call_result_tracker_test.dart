@@ -7,6 +7,87 @@ import 'package:tencent_calls_uikit/src/manager/group_call_result_tracker.dart';
 import 'package:tencent_calls_uikit/src/state/group_call_snapshot.dart';
 
 void main() {
+  for (final group in ['group', '']) {
+    for (final reason in [
+      CallEndReason.unknown,
+      CallEndReason.hangup,
+      CallEndReason.endByServer,
+    ]) {
+      test('追加邀请未接听，群标识「$group」收到通用结束原因 $reason', () async {
+        final session = GroupCallSession();
+        final reports = <GroupCallResultReport>[];
+        final tracker = GroupCallResultTracker(
+          session: session,
+          accountId: () => 'late',
+        )..setHandler((report) async => reports.add(report));
+        addTearDown(session.dispose);
+        addTearDown(tracker.dispose);
+
+        // 追加邀请没有初始请求标识，原成员已接通，本人始终在等待。
+        session.begin(
+          callId: 'call',
+          groupId: group,
+          groupName: '',
+          inviterId: 'caller',
+          mediaType: CallMediaType.audio,
+          memberIds: ['caller', 'peer', 'late'],
+        );
+        session.updateMember('caller', GroupCallMemberStatus.joined);
+        session.updateMember('peer', GroupCallMemberStatus.joined);
+        session.end('call', reason, isCaller: false);
+        await tracker.onEnded('call', reason, allowPendingInvite: true);
+
+        expect(reports.single.outcome, GroupCallResultOutcome.unanswered);
+        expect(reports.single.durationSeconds, 0);
+        expect(reports.single.joinedUserIds, isNot(contains('late')));
+        expect(reports.single.invitationResults['peer'],
+            GroupCallMemberStatus.joined);
+      });
+    }
+  }
+
+  test('同场再邀只认本人的超时，接通后迟到的超时不改写零秒中断', () async {
+    final session = GroupCallSession();
+    final reports = <GroupCallResultReport>[];
+    final tracker = GroupCallResultTracker(
+      session: session,
+      accountId: () => 'late',
+      now: () => DateTime.utc(2026),
+    )..setHandler((report) async => reports.add(report));
+    addTearDown(session.dispose);
+    addTearDown(tracker.dispose);
+
+    // 同一场次复用通话标识，第一轮是他人超时，第二轮本人超时，最后一轮本人已接通。
+    for (final (target, joined) in [
+      ('other', false),
+      ('late', false),
+      ('late', true),
+    ]) {
+      session.begin(
+        callId: 'call',
+        groupId: 'group',
+        groupName: '',
+        inviterId: 'caller',
+        mediaType: CallMediaType.video,
+        memberIds: ['caller', 'other', 'late'],
+      );
+      if (joined) {
+        session.updateMember('other', GroupCallMemberStatus.joined);
+        session.updateMember('late', GroupCallMemberStatus.joined);
+      }
+      session.updateMember(target, GroupCallMemberStatus.noResponse);
+      session.end('call', CallEndReason.unknown, isCaller: false);
+      await tracker.onEnded('call', CallEndReason.unknown,
+          allowPendingInvite: true);
+    }
+    expect(reports.map((report) => report.outcome), [
+      GroupCallResultOutcome.interrupted,
+      GroupCallResultOutcome.unanswered,
+      GroupCallResultOutcome.interrupted,
+    ]);
+    expect(reports.last.durationSeconds, 0);
+  });
+
   test('群语音原成员正常挂断，仍在场的中途成员各自按加入时刻结算一次', () {
     var now = DateTime.utc(2026);
     final reports = <GroupCallAttendanceReport>[];
