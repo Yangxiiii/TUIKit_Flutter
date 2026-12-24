@@ -972,6 +972,138 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     });
 
+    /// 让本机进入已接通场次，使用真实音频事件通道回放系统路由。
+    void connect(CallMediaType media, {String group = ''}) {
+      store.state.activeCall.value = FakeCallInfo(
+        callId: 'active',
+        mediaType: media,
+        inviterId: 'peer',
+        chatGroupId: group,
+        inviteeIds: group.isEmpty ? ['self'] : ['self', 'other'],
+      );
+      store.state.selfInfo.value =
+          FakeParticipant('self', status: CallParticipantStatus.accept);
+    }
+
+    /// 同步更新系统回读值，回调仅携带本机当前出音设备。
+    Future<void> outputChanged(String id) async {
+      readOutput = () => id;
+      await messenger.handlePlatformMessage(
+        events.name,
+        const StandardMethodCodec().encodeSuccessEnvelope({'current': id}),
+        (_) {},
+      );
+    }
+
+    for (final media in [CallMediaType.audio, CallMediaType.video]) {
+      testWidgets('安卓 $media 关闭扬声器后两次迟到回切，纠正后保持听筒三十秒', (tester) async {
+        connect(media);
+        try {
+          // 首次 SDK 未生效，系统接管后确认听筒，模拟小米两次回切的时间差。
+          final selecting = manager.selectMobileAudioOutput(
+            'earpiece',
+            connected: true,
+          );
+          await tester.pump();
+          await tester.pump(const Duration(seconds: 1));
+          await selecting;
+          expect(systemSelections, ['earpiece']);
+          await outputChanged('earpiece');
+          var submissions = 1;
+          for (final delay in [1261, 2883]) {
+            await tester.pump(Duration(milliseconds: delay));
+            await outputChanged('speaker');
+            await outputChanged('speaker');
+            await tester.pump(const Duration(milliseconds: 200));
+            submissions++;
+            expect(sdkSelections, List.filled(submissions, AudioRoute.earpiece));
+            await outputChanged('earpiece');
+            await tester.pump(const Duration(seconds: 1));
+          }
+          await tester.pump(const Duration(seconds: 30));
+          expect(sdkSelections, List.filled(3, AudioRoute.earpiece));
+          expect(systemSelections, ['earpiece']);
+        } finally {
+          manager.invalidateDevicePreparation();
+          await tester.pump();
+          debugDefaultTargetPlatformOverride = null;
+        }
+      });
+    }
+
+    testWidgets('安卓群通话自动纠正只响应当前账号的有效反向通知', (tester) async {
+      connect(CallMediaType.audio, group: 'team');
+      try {
+        readOutput = () => 'speaker';
+        await manager.selectMobileAudioOutput('speaker', connected: true);
+        // 已自行恢复的瞬时变化无需再次选路。再次真正回切时，仅凭回读也可确认恢复。
+        await outputChanged('earpiece');
+        readOutput = () => 'speaker';
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(sdkSelections, [AudioRoute.speakerphone]);
+        await outputChanged('earpiece');
+        await tester.pump(const Duration(milliseconds: 200));
+        await outputChanged('speaker');
+        await tester.pump(const Duration(seconds: 1));
+        expect(sdkSelections, List.filled(2, AudioRoute.speakerphone));
+
+        await outputChanged('earpiece');
+        account = 'another';
+        await tester.pump(const Duration(seconds: 1));
+        expect(sdkSelections, hasLength(2));
+        expect(systemSelections, isEmpty);
+      } finally {
+        manager.invalidateDevicePreparation();
+        await tester.pump();
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+
+    testWidgets('安卓手动反选、耳机接管与换场均撤销旧的自动纠正', (tester) async {
+      connect(CallMediaType.video);
+      readOutput = () => 'earpiece';
+      await manager.selectMobileAudioOutput('earpiece', connected: true);
+      await outputChanged('speaker');
+      await manager.selectMobileAudioOutput('speaker', connected: true);
+      await tester.pump(const Duration(seconds: 1));
+      expect(sdkSelections, [AudioRoute.earpiece, AudioRoute.speakerphone]);
+
+      // 外设接管后，即使系统又回到内置设备，也不能重新开启原来的外放。
+      await outputChanged('earpiece');
+      await outputChanged('device_1');
+      await outputChanged('earpiece');
+      await tester.pump(const Duration(seconds: 1));
+      expect(sdkSelections, hasLength(2));
+      await manager.selectMobileAudioOutput('earpiece', connected: true);
+      await outputChanged('speaker');
+      manager.invalidateDevicePreparation();
+      await tester.pump(const Duration(seconds: 1));
+      expect(sdkSelections, hasLength(3));
+      expect(systemSelections, isEmpty);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('安卓自动纠正时引擎未生效，系统兜底前重新核对外设', (tester) async {
+      connect(CallMediaType.audio);
+      try {
+        for (final headset in [true, false]) {
+          readOutput = () => 'earpiece';
+          await manager.selectMobileAudioOutput('earpiece', connected: true);
+          await outputChanged('speaker');
+          await tester.pump(const Duration(milliseconds: 200));
+          // 模拟引擎仍未生效，蓝牙设备在系统兜底前成为实际输出。
+          if (headset) await outputChanged('device_2');
+          await tester.pump(const Duration(seconds: 1));
+          expect(systemSelections, headset ? isEmpty : ['earpiece']);
+        }
+        expect(sdkSelections, List.filled(4, AudioRoute.earpiece));
+      } finally {
+        manager.invalidateDevicePreparation();
+        await tester.pump();
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+
     // 只替换底层原生调用，保留设备管理器与安卓共享队列之间的真实等待和清理。
     void usePlaybackQueue(Future<void> Function(int) submit) {
       final engine = CallEngineNative.forTesting(
