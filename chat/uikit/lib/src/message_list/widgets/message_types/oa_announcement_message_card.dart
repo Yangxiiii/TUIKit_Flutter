@@ -104,7 +104,7 @@ final class OaAnnouncementMessageCard extends StatelessWidget {
       ),
       child: Row(
         children: [
-          Icon(AppIcons.notice, size: 20, color: colors.warning),
+          Icon(AppIcons.voice3, size: 20, color: colors.warning),
           const SizedBox(width: 4),
           // 标题使用状态区域之外的剩余宽度，窄屏也保留完整阅读状态。
           Expanded(
