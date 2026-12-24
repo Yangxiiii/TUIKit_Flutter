@@ -12,18 +12,17 @@ import { Logger } from '../common/utils/Logger';
 import { UserManager } from '../manager/UserManager';
 import { AppStateObserver } from './AppStateObserver';
 
-// Constant id keeps cancel() stateless and lets a fresh `publish()` update in
-// place rather than stacking.
-//
-// 常量 id 保持 cancel() 无状态，并允许新的 `publish()` 就地更新而不是堆叠。
+/** 同一时刻只保留一条来电通知，更新与撤回均使用该标识。 */
 const NOTIFICATION_ID: number = 0xCA11_001;
+/** 鸿蒙通知大图标按解码后的像素字节数限制为 192 KB。 */
+const MAX_ICON_BYTES: number = 192 * 1024;
 
 export const NOTIFICATION_CALL_ACTION_KEY: string = 'callkitAction';
 export const NOTIFICATION_CALL_ID_KEY: string = 'callkitCallId';
 export const NOTIFICATION_CALL_ACTION_ACCEPT: string = 'accept';
 export const NOTIFICATION_CALL_ACTION_REJECT: string = 'reject';
 
-/** 在后台发布当前来电的系统通知，通话结束后撤回同一个通知。 */
+/// 在后台发布当前来电的系统通知，通话结束后撤回同一个通知。
 export class IncomingNotificationFeature {
   private static _instance: IncomingNotificationFeature | null = null;
 
@@ -49,9 +48,7 @@ export class IncomingNotificationFeature {
     this.context = context;
   }
 
-  /** No-op pre-init or when foreground. Avatar fetch is best-effort. */
-
-  /* 在预初始化或前台时无操作。头像获取是尽力而为的。 */
+  /** 只处理后台有效邀请，缺少主叫资料时仍提供接听和拒绝操作。 */
   async publish(): Promise<void> {
     if (!this.context) {
       Logger.warn('IncomingNotificationFeature.publish: not initialized');
@@ -92,10 +89,6 @@ export class IncomingNotificationFeature {
         id: NOTIFICATION_ID,
         notificationSlotType: notificationManager.SlotType.SOCIAL_COMMUNICATION,
         wantAgent: tapAgent,
-        // SOCIAL_COMMUNICATION already provides heads-up + sound by default;
-        // there is no public `fullScreenIntentWantAgent` field on the surface.
-        //
-        // 在界面上没有公共的 `fullScreenIntentWantAgent` 字段。
         content: {
           notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
           normal: {
@@ -103,12 +96,14 @@ export class IncomingNotificationFeature {
             text: TUICallKitLocalize(tipKey),
           },
         },
-        largeIcon,
         actionButtons: [
           { title: TUICallKitLocalize('TUICallKit.decline'), wantAgent: rejectAgent },
           { title: TUICallKitLocalize('TUICallKit.answer'), wantAgent: acceptAgent },
         ],
       };
+
+      // 鸿蒙会校验显式传入的 undefined 并拒绝整条通知，缺少有效头像时必须省略字段。
+      if (largeIcon) request.largeIcon = largeIcon;
 
       // 头像或系统动作准备期间可能已经取消来电，提交系统前复核场次与本机状态。
       this.notificationTask = this.notificationTask.then(async (): Promise<void> => {
@@ -117,11 +112,16 @@ export class IncomingNotificationFeature {
           current.selfInfo.status !== CallParticipantStatus.waiting || !AppStateObserver().isBackground()) return;
         await notificationManager.publish(request);
         this.hasPublished = true;
-        Logger.info('IncomingNotificationFeature.publish: posted', callId);
+        Logger.info('IncomingNotificationFeature.publish: posted');
       }).catch((error: Object): void => {
         Logger.warn('IncomingNotificationFeature.publish failed', error);
       });
-      await this.notificationTask;
+      // 发布完成或场次已失效后，系统不再需要本次解码的头像。
+      try {
+        await this.notificationTask;
+      } finally {
+        if (largeIcon) await largeIcon.release();
+      }
     } catch (e) {
       Logger.warn('IncomingNotificationFeature.publish failed', e);
     }
@@ -176,27 +176,28 @@ export class IncomingNotificationFeature {
     return wantAgent.getWantAgent(info);
   }
 
-  /** Returns undefined on any failure; the notification will fall back to the bundle's default icon. */
-
-  /* 任何失败都会返回 undefined；通知将回退到应用包的默认图标。 */
+  /** 只将符合通知限制的头像交给发布方，下载和解码异常均降级为无头像通知。 */
   private async tryLoadAvatarPixelMap(url: string | undefined): Promise<image.PixelMap | undefined> {
     if (!url || url.length === 0 || !url.startsWith('http')) {
       return undefined;
     }
     try {
       const req = http.createHttp();
-      const resp = await req.request(url, { method: http.RequestMethod.GET });
-      req.destroy();
+      const resp = await req.request(url, { method: http.RequestMethod.GET }).finally(() => req.destroy());
       if (resp.responseCode !== http.ResponseCode.OK) {
         return undefined;
       }
       const buffer: ArrayBuffer = resp.result as ArrayBuffer;
       const source = image.createImageSource(buffer);
-      const pixelMap = await source.createPixelMap();
-      source.release();
+      const pixelMap = await source.createPixelMap().finally(() => source.release());
+      const bytes = pixelMap.getPixelBytesNumber();
+      if (bytes <= 0 || bytes > MAX_ICON_BYTES) {
+        await pixelMap.release();
+        return undefined;
+      }
       return pixelMap;
-    } catch (e) {
-      Logger.warn('IncomingNotificationFeature: avatar fetch failed', e);
+    } catch (_) {
+      Logger.warn('IncomingNotificationFeature: avatar unavailable');
       return undefined;
     }
   }
