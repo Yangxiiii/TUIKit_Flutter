@@ -172,6 +172,33 @@ void main() {
     }
   });
 
+  test('仅安卓向任务移除服务同步接通和离场，旧插件缺少接口时不阻塞', () async {
+    const channel = MethodChannel('tencent_calls_uikit');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final requests = <(String, Object?)>[];
+    final previousPlatform = debugDefaultTargetPlatformOverride;
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = previousPlatform;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      requests.add((call.method, call.arguments));
+      throw MissingPluginException();
+    });
+    final platform = TUICallKitPlatform.instance;
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    platform.observeTaskRemovalDuring('video');
+    platform.observeTaskRemovalDuring(null);
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    platform.observeTaskRemovalDuring('ignored');
+    await Future<void>.delayed(Duration.zero);
+    expect(requests, [
+      ('observeTaskRemovalDuring', 'video'),
+      ('observeTaskRemovalDuring', null),
+    ]);
+  });
+
   test('iOS 通话状态可主动注册和撤销原生系统电话监听', () async {
     const channel = MethodChannel('tencent_calls_uikit');
     final messenger =

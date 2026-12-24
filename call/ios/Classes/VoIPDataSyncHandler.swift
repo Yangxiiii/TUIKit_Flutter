@@ -90,7 +90,7 @@ class VoIPDataSyncHandler: NSObject, TUIServiceProtocol, TUICallObserver, CXCall
     private var phoneObservedCallID: String?
     /// 排除开始监听时已经存在的系统会话，包括本应用通过 CallKit 上报的来电。
     private var existingPhoneCalls = Set<UUID>()
-    /// 每个应用场次只提交一次外部电话引起的挂断。
+    /// 外部电话接通和应用终止共享本场挂断标记，换场时清除。
     private var phoneHangupRequested = false
     /// 外部来电期间仅保留系统授予的短时后台执行，等待接听结果和挂断回执。
     private var phoneBackgroundTask = UIBackgroundTaskIdentifier.invalid
@@ -98,6 +98,10 @@ class VoIPDataSyncHandler: NSObject, TUIServiceProtocol, TUICallObserver, CXCall
     private override init() {
         super.init()
         TUICallEngine.createInstance().addObserver(self)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(hangupOnTermination(_:)),
+            name: UIApplication.willTerminateNotification, object: nil
+        )
         NotificationCenter.default.addObserver(
             self, selector: #selector(rescanSystemPhoneCalls(_:)),
             name: UIApplication.didBecomeActiveNotification, object: nil
@@ -277,6 +281,16 @@ class VoIPDataSyncHandler: NSObject, TUIServiceProtocol, TUICallObserver, CXCall
             self.confirmVoIPAnswer(callID: callId)
             if self.systemActionCallID == callId { self.releaseSystemActionTask() }
         }
+    }
+
+    /// 只有本机接通的音视频才绑定了场次。终止时直接提交，不排队或申请后台时间。
+    @objc private func hangupOnTermination(_: Notification) {
+        guard phoneObservedCallID != nil, !phoneHangupRequested else { return }
+        // 与系统电话接通共用一次挂断机会，避免重复通知再次提交。
+        phoneHangupRequested = true
+        TUICallEngine.createInstance().hangup(succ: {}, fail: { code, _ in
+            NSLog("退出挂断失败，错误码为 %d", code)
+        })
     }
 
     /// Flutter 确认接通时绑定系统来电监听，场次切换或传空时撤销旧观察。

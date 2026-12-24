@@ -229,6 +229,15 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
     }
   }
 
+  /// 只同步已接通场次，旧插件不支持任务移除监听时不影响正常通话。
+  @override
+  void observeTaskRemovalDuring(String? callId) {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    methodChannel
+        .invokeMethod<void>('observeTaskRemovalDuring', callId)
+        .ignore();
+  }
+
   /// Android 和 iOS 共用前台常亮开关，旧插件不支持时不阻断通话。
   @override
   void setCallScreenOn(bool enabled) {

@@ -140,6 +140,9 @@ class TUICallKitImpl implements TUICallKit {
   /// 已要求 iOS 或 Android 观察系统电话的场次，重复的 SDK 状态更新无需再注册。
   String? _phoneObservedCallId;
 
+  /// Android 主任务移除同时覆盖语音和视频，独立于仅监听语音的系统电话检测。
+  String? _taskRemovalCallId;
+
   /// 已发给宿主窗口的常亮请求，切换通话布局或刷新成员时无需重复设置。
   bool _callScreenOn = false;
 
@@ -1692,6 +1695,7 @@ class TUICallKitImpl implements TUICallKit {
     _callSessionEpoch++;
     _outgoing.invalidate();
     _sessionCall = null;
+    _updatePhoneObservation();
     _syncCallScreen();
     _callMessageDeviceTracker.clearDirectRinging();
     _callMessageDeviceTracker.setLocalGroupBanner(null);
@@ -1831,16 +1835,25 @@ class TUICallKitImpl implements TUICallKit {
     );
   }
 
-  /// 用实际接通状态绑定系统电话监听，不依赖页面或原生 SDK 的单次接通回调。
+  /// 按本机实际接通状态绑定退出和系统电话监听，注销开始就撤销旧场次。
   void _updatePhoneObservation() {
+    if (!Platform.isAndroid && !Platform.isIOS) return;
     final state = CallStore.shared.state;
     final active = state.activeCall.value;
-    final canObserve = active.mediaType == CallMediaType.audio ||
-        (Platform.isIOS && active.mediaType == CallMediaType.video);
-    final callId = active.callId.isNotEmpty &&
-            canObserve &&
+    final connected = _sessionCallEnd == null &&
+            active.callId.isNotEmpty &&
+            (active.mediaType == CallMediaType.audio ||
+                active.mediaType == CallMediaType.video) &&
             state.selfInfo.value.status == CallParticipantStatus.accept
         ? active.callId
+        : null;
+    // 锁屏和小窗都保留接通状态，不能按窗口的创建和销毁判断退出。
+    if (Platform.isAndroid && _taskRemovalCallId != connected) {
+      _taskRemovalCallId = connected;
+      TUICallKitPlatform.instance.observeTaskRemovalDuring(connected);
+    }
+    final callId = Platform.isIOS || active.mediaType == CallMediaType.audio
+        ? connected
         : null;
     if (callId == _phoneObservedCallId) return;
     _phoneObservedCallId = callId;

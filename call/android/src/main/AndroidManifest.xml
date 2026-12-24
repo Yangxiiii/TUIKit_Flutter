@@ -22,6 +22,11 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
 
     <application>
+        <!-- 仅接通期间运行，主任务移除时先请求本人离场，不随任务静默停止。 -->
+        <service
+            android:name=".CallTaskRemovalService"
+            android:exported="false"
+            android:stopWithTask="false" />
         <!-- 锁屏只允许显示专用来电页，主界面仍受系统锁屏保护。 -->
         <activity
             android:name="com.tencent.cloud.tuikit.flutter.tuicallkit.view.IncomingCallActivity"

@@ -66,6 +66,9 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
   /** 监听只服务已接通的语音场次；结束或换场时作废。 */
   private var phoneObservedCallId: String? = null
 
+  /** 区分预热引擎和主引擎，旧插件解绑不能撤销新引擎的通话监听。 */
+  private val taskRemovalOwner = Any()
+
   /** 只在应用内被叫振铃期间监听息屏，结束或引擎解绑时释放。 */
   private var incomingScreenReceiver: BroadcastReceiver? = null
 
@@ -101,6 +104,7 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
     updateCallScreen(false)
     NotificationView.getInstance(appContext).dismiss(this, null, false)
     observeSystemPhoneDuring(null)
+    CallTaskRemovalService.observe(appContext, taskRemovalOwner, null)
     observeIncomingScreenOff(null)
     foregroundNotification.cancelUpdate()
     dialingTone.stop()
@@ -166,6 +170,10 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
         result.success(null)
       }
       "stopForegroundService" -> stopForegroundService(call, result)
+      "observeTaskRemovalDuring" -> {
+        CallTaskRemovalService.observe(appContext, taskRemovalOwner, call.arguments as? String)
+        result.success(null)
+      }
       "observeSystemPhoneDuring" -> {
         observeSystemPhoneDuring(call.arguments as? String)
         result.success(null)
