@@ -1,3 +1,4 @@
+import { PathShape, RectShape } from '@ohos.arkui.shape';
 import { AlbumInfo, AlbumPickerComponent } from '@ohos.file.AlbumPickerComponent';
 import {
   BaseItemInfo,
@@ -32,16 +33,26 @@ const ALBUM_MENU_TRANSITION_MS = 300;
 /// 网格和预览共用固定的顶部工具栏高度，单位为 vp。
 const ALBUM_HEADER_HEIGHT = 52;
 
+/// 底栏占用的高度和收起时的位移保持一致，单位为 vp。
+const ALBUM_FOOTER_HEIGHT = 56;
+
+/// 图片工具栏的进出时长，单位为毫秒。
+const PREVIEW_BARS_MS = 200;
+
+/// 轻点允许的手指抖动范围，单位为 vp。超出后由系统图库处理拖动或翻页。
+const PREVIEW_TAP_DISTANCE = 8;
+
 /// 安卓预览和系统授权圆圈的共同直径，单位为 vp。
 const PREVIEW_CHECKBOX_SIZE = 20;
+
+/// 系统未选中圆圈的白色描边宽度，单位为 vp，独立于已选预览的应用按钮。
+const NATIVE_CHECKBOX_BORDER = 1;
 
 /// 系统授权圆圈的横向位置是容器百分比，圈心比配置位置向左偏 2 vp。
 const PREVIEW_CHECKBOX_X = 85;
 const PREVIEW_CHECKBOX_INSET = 2;
+/// 系统预览顶部留白与选择圈上沿齐平，收起工具栏时让图片使用这段空间。
 const PREVIEW_CHECKBOX_TOP = (ALBUM_HEADER_HEIGHT - PREVIEW_CHECKBOX_SIZE) / 2;
-
-/// 在圆的上、下半区按 1 vp 填充四角，最靠近圆心的一行没有需要补色的空间。
-const PREVIEW_CORNER_ROWS = [0, 1, 2, 3, 4, 5, 6, 7, 8];
 
 /// 协调系统授权图库、图片编辑和发送确认，并回收会话内的编辑副本。
 @Component
@@ -69,6 +80,12 @@ export struct AlbumPickerView {
   @State private showingAlbums: boolean = false;
   /// 由系统预览回调更新，决定顶部返回按钮和底部编辑入口。
   @State private showingPreview: boolean = false;
+  /// 仅图片预览允许收起两栏，退出预览、切到视频时恢复。
+  @State private previewBarsHidden: boolean = false;
+  /// 图库实际布局尺寸，单位为 vp，窗口变化时用于重新对齐系统选择圈。
+  @State private gallerySize: SizeOptions = {};
+  /// 记录按下时的图片，防止网格点击、切页或多指操作在抬手后切换工具栏。
+  private previewTapUri: string = '';
   /// 系统当前预览的媒体，用于同步勾选状态和控制图片编辑入口。
   @State private previewItem: BaseItemInfo = {};
   /// 底栏打开已选预览时的顺序，取消勾选后仍留在这次预览中以便恢复选择。
@@ -274,11 +291,40 @@ export struct AlbumPickerView {
     return this.previewSelection.includes(this.currentPreviewUri()) || this.isCurrentPreviewSelected();
   }
 
+  /// 当前媒体必须是可交互的预览图片，编辑和导出时忽略迟到的手势回调。
+  private canTogglePreviewBars(): boolean {
+    return this.active && this.showingPreview && this.canEditPreview() &&
+      this.allowGalleryAction() && this.editorSource.length === 0;
+  }
+
+  /// 只观察触摸起点，不拦截系统图库的滑动、缩放和授权手势。
+  private trackPreviewTouch(event: TouchEvent): HitTestMode {
+    this.previewTapUri = '';
+    if (event.type === TouchType.Down && event.touches.length === 1 && this.canTogglePreviewBars() &&
+      (this.previewBarsHidden || event.touches[0].y >= ALBUM_HEADER_HEIGHT)) {
+      this.previewTapUri = this.currentPreviewUri();
+    }
+    return HitTestMode.Default;
+  }
+
+  /// 双击优先交给图库缩放，单击回调到达时再次确认当前图片和弹层状态。
+  private togglePreviewBars(): void {
+    const uri = this.previewTapUri;
+    this.previewTapUri = '';
+    if (!this.canTogglePreviewBars() || uri.length === 0 || uri !== this.currentPreviewUri()) {
+      return;
+    }
+    this.getUIContext().animateTo({ duration: PREVIEW_BARS_MS, curve: Curve.EaseInOut }, () => {
+      this.previewBarsHidden = !this.previewBarsHidden;
+    });
+    this.updatePreviewCheckbox();
+  }
+
   /// 隐藏与应用按钮重叠的系统控件，首次勾选仍通过系统授权入口。
   private updatePreviewCheckbox(): void {
     if (this.showingPreview) {
       this.pickerController.setPhotoBrowserUIElementVisibility(
-        [PhotoBrowserUIElement.CHECKBOX], !this.usesPreviewSelectionButton());
+        [PhotoBrowserUIElement.CHECKBOX], !this.previewBarsHidden && !this.usesPreviewSelectionButton());
     }
   }
 
@@ -478,9 +524,10 @@ export struct AlbumPickerView {
     .backgroundColor(ALBUM_PICKER_BACKGROUND)
   }
 
+  /// 展开时显示实心导航栏，单击大图后整栏移除以查看被遮住的图片顶部。
   @Builder
   private previewHeader() {
-    // 固定颜色遮住左侧导航区，右侧给系统勾选保留独立的绘制和点击空间。
+    // 右侧为系统勾选圈单独留空，整行覆盖会阻止首次授权。
     Column()
       .width(this.usesPreviewSelectionButton() ? '80%' :
         `calc(${PREVIEW_CHECKBOX_X}% - ${PREVIEW_CHECKBOX_SIZE / 2 + PREVIEW_CHECKBOX_INSET}vp)`)
@@ -504,6 +551,7 @@ export struct AlbumPickerView {
       .backgroundColor(Color.Transparent)
       .enabled(!this.exporting)
       .onClick(() => this.handleLeadingButton())
+    // 已授权图片由应用维护勾选顺序，未授权时必须由用户直接点击系统圆圈。
     if (this.usesPreviewSelectionButton()) {
       this.previewSelectionButton()
     } else {
@@ -511,22 +559,9 @@ export struct AlbumPickerView {
     }
   }
 
+  /// 保留系统的单击授权入口，文字只占圆圈右侧的空间。
   @Builder
   private nativePreviewSelection() {
-    // 只给圆形控件的外围补底色，圆内留给系统呈现和授权。
-    Column()
-      .width(PREVIEW_CHECKBOX_SIZE)
-      .height(PREVIEW_CHECKBOX_TOP)
-      .position({ x: `${PREVIEW_CHECKBOX_X}%`, y: PREVIEW_CHECKBOX_TOP + PREVIEW_CHECKBOX_SIZE })
-      .translate({ x: -PREVIEW_CHECKBOX_SIZE / 2 - PREVIEW_CHECKBOX_INSET })
-      .backgroundColor(ALBUM_PICKER_BACKGROUND)
-      .hitTestBehavior(HitTestMode.None)
-    ForEach(PREVIEW_CORNER_ROWS, (row: number) => {
-      this.authorizationCorner(row, false, false)
-      this.authorizationCorner(row, true, false)
-      this.authorizationCorner(row, true, true)
-      this.authorizationCorner(row, false, true)
-    })
     Text(this.awaitingEditPermissionUri.length > 0 ? '授权' : '选择')
       .fontColor(Color.White)
       .fontSize(15)
@@ -538,31 +573,9 @@ export struct AlbumPickerView {
       .hitTestBehavior(HitTestMode.None)
   }
 
-  /// 按距圆心最近的行边界算宽度，每条补色都在圆外，避免透明图形的边界拦截点击。
-  private authorizationCornerWidth(row: number): number {
-    const radius = PREVIEW_CHECKBOX_SIZE / 2;
-    const distance = radius - row - 1;
-    return radius - Math.sqrt(radius * radius - distance * distance);
-  }
-
-  @Builder
-  private authorizationCorner(row: number, right: boolean, bottom: boolean) {
-    Column()
-      .width(this.authorizationCornerWidth(row))
-      .height(1)
-      .position({
-        x: `${PREVIEW_CHECKBOX_X}%`,
-        y: PREVIEW_CHECKBOX_TOP + (bottom ? PREVIEW_CHECKBOX_SIZE - row - 1 : row),
-      })
-      .translate({ x: -PREVIEW_CHECKBOX_INSET + (right ?
-        PREVIEW_CHECKBOX_SIZE / 2 - this.authorizationCornerWidth(row) : -PREVIEW_CHECKBOX_SIZE / 2) })
-      .backgroundColor(ALBUM_PICKER_BACKGROUND)
-      .hitTestBehavior(HitTestMode.None)
-  }
-
   @Builder
   private previewSelectionButton() {
-    // 沿用安卓的白色空心圆和实心对勾，状态切换时保持图标位置不变。
+    // 未选中时使用与顶栏一致的实心底色，选中后原位显示蓝底白色对勾。
     Button() {
       Row() {
         Row() {
@@ -578,7 +591,7 @@ export struct AlbumPickerView {
           .height(PREVIEW_CHECKBOX_SIZE)
           .borderRadius(PREVIEW_CHECKBOX_SIZE / 2)
           .border({ width: this.isCurrentPreviewSelected() ? 0 : 2, color: Color.White })
-          .backgroundColor(this.isCurrentPreviewSelected() ? this.primaryColor : Color.Transparent)
+          .backgroundColor(this.isCurrentPreviewSelected() ? this.primaryColor : ALBUM_PICKER_BACKGROUND)
         }.width('44%').justifyContent(FlexAlign.Center)
         Text('选择')
           .fontColor(Color.White)
@@ -639,11 +652,15 @@ export struct AlbumPickerView {
           this.pickerController.exitPhotoBrowser();
           return false;
         }
+        this.previewTapUri = '';
+        this.previewBarsHidden = false;
         this.showingPreview = true;
         this.updatePreviewCheckbox();
         return true;
       },
       onExitPhotoBrowser: () => {
+        this.previewTapUri = '';
+        this.previewBarsHidden = false;
         this.showingPreview = false;
         this.previewItem = {};
         if (this.previewSelection.length > 0) {
@@ -658,18 +675,23 @@ export struct AlbumPickerView {
       onPhotoBrowserChanged: (item: BaseItemInfo) => {
         // 离开待授权图片后，后续勾选不再打开先前图片的编辑器。
         if (item.uri !== this.previewItem.uri) {
+          this.previewTapUri = '';
           this.awaitingEditPermissionUri = '';
         }
         this.previewItem = item;
+        // 视频播放由系统接管，缺少媒体类型时也保留返回和发送入口。
+        if (!this.canEditPreview()) {
+          this.previewBarsHidden = false;
+        }
         this.updatePreviewCheckbox();
         return true;
       },
     })
-      .layoutWeight(1)
       .width('100%')
-    // 系统相册列表和图库都是独立的原生组件，列表展开时需隐藏底层图库以免手势冲突。
-    .visibility(this.showingAlbums ? Visibility.Hidden : Visibility.Visible)
-    .hitTestBehavior(this.exporting ? HitTestMode.None : HitTestMode.Default)
+      .height('100%')
+      // 相册列表展开时隐藏底层图库，避免两套手势同时响应。
+      .visibility(this.showingAlbums ? Visibility.Hidden : Visibility.Visible)
+      .hitTestBehavior(this.exporting ? HitTestMode.None : HitTestMode.Default)
   }
 
   /// 浮层显示或导出期间拦截系统图库回调，避免底层状态随手势变化。
@@ -800,9 +822,10 @@ export struct AlbumPickerView {
           })
       }.layoutWeight(1).justifyContent(FlexAlign.End)
     }
-    .height(56)
+    .height(ALBUM_FOOTER_HEIGHT)
     .width('100%')
     .padding({ left: 12, right: 12 })
+    .transition(TransitionEffect.translate({ y: ALBUM_FOOTER_HEIGHT }).combine(TransitionEffect.OPACITY))
   }
 
   @Builder
@@ -835,15 +858,59 @@ export struct AlbumPickerView {
         .animation({ duration: ALBUM_MENU_TRANSITION_MS, curve: Curve.EaseInOut }))
   }
 
+  /// 未选中时让圈内外都露出页面的深灰底色，保留系统描边和原生点击区域。
+  private previewBackgroundMask(): PathShape | RectShape {
+    const width = Number(this.gallerySize.width ?? 0);
+    const height = Number(this.gallerySize.height ?? 0);
+    if (!this.showingPreview || this.previewBarsHidden || this.usesPreviewSelectionButton() ||
+      width <= 0 || height <= 0) {
+      // 网格、全屏及应用接管勾选时恢复完整画面，避免切换状态后残留圆点。
+      return new RectShape({ width: '100%', height: '100%' }).fill(Color.White);
+    }
+
+    // 路径使用物理像素。顶栏下方保留完整图片，顶栏内仅露出系统圆圈的白色描边。
+    const ui = this.getUIContext();
+    const x = ui.vp2px(width * PREVIEW_CHECKBOX_X / 100 - PREVIEW_CHECKBOX_INSET);
+    const y = ui.vp2px(ALBUM_HEADER_HEIGHT / 2);
+    const outer = ui.vp2px(PREVIEW_CHECKBOX_SIZE / 2);
+    const inner = outer - ui.vp2px(NATIVE_CHECKBOX_BORDER);
+    const photo = `M0 ${ui.vp2px(ALBUM_HEADER_HEIGHT)} H${ui.vp2px(width)} V${ui.vp2px(height)} H0 Z`;
+    // 内外圆共用圆心、绕向相反，避免逐行补色造成边缘台阶和照片透色。
+    const ring = `M${x - outer} ${y} a${outer} ${outer} 0 1 1 ${2 * outer} 0 a${outer} ${outer} 0 1 1 ${-2 * outer} 0 Z`;
+    const center = `M${x - inner} ${y} a${inner} ${inner} 0 1 0 ${2 * inner} 0 a${inner} ${inner} 0 1 0 ${-2 * inner} 0 Z`;
+    return new PathShape({ commands: `${photo} ${ring} ${center}` }).fill(Color.White);
+  }
+
   build() {
     Stack({ alignContent: Alignment.Top }) {
       // 图库保留挂载和预览位置，编辑器只替换当前可见内容。
       Column() {
-        this.gallery()
-        this.footer()
+        // 图库外层只观察预览手势，底栏不参与。隐藏时向上抵消预留空间，保持图库挂载。
+        Stack() {
+          this.gallery()
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .margin({ top: this.previewBarsHidden ? -PREVIEW_CHECKBOX_TOP : 0 })
+        .onSizeChange((_previous: SizeOptions, size: SizeOptions) => {
+          this.gallerySize = size;
+        })
+        .maskShape(this.previewBackgroundMask())
+        .onTouchIntercept((event: TouchEvent) => this.trackPreviewTouch(event))
+        // 组内双击优先排除单击，组外与系统缩放和切图并行。
+        .parallelGesture(GestureGroup(GestureMode.Exclusive,
+          TapGesture({ count: 2, distanceThreshold: PREVIEW_TAP_DISTANCE })
+            .onAction(() => { this.previewTapUri = ''; }),
+          TapGesture({ distanceThreshold: PREVIEW_TAP_DISTANCE })
+            .onAction(() => this.togglePreviewBars())
+        ))
+        if (!this.previewBarsHidden) {
+          this.footer()
+        }
       }
       .width('100%')
       .height('100%')
+      .clip(true)
       .visibility(this.editorSource.length > 0 ? Visibility.Hidden : Visibility.Visible)
       if (this.editorSource.length > 0) {
         AlbumImageEditor({
@@ -865,7 +932,7 @@ export struct AlbumPickerView {
           }.layoutWeight(1).width('100%').clip(true)
         }.width('100%').height('100%')
       }
-      if (this.editorSource.length === 0) {
+      if (this.editorSource.length === 0 && !this.previewBarsHidden) {
         if (this.showingPreview) {
           this.previewHeader()
         } else {
