@@ -9,6 +9,7 @@ import 'package:tencent_chat_uikit/src/third_party/extended_text_field/extended_
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/message_edit_composer.dart';
+import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_action_sheet.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_actions_scope.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_overlay_avoider.dart';
@@ -285,6 +286,43 @@ void main() {
     expect((message.messagePayload as TextMessagePayload).text, '正文');
     expect(tester.takeException(), isNull);
   });
+
+  for (final source in ['> 11111111111', '1. 1231322312232']) {
+    testWidgets('群聊富文本按编辑记录显示一次标识，保留原文 $source', (tester) async {
+      final data = RichContentMessage([RichTextBlock(source)]).toCustomData();
+      final message = MessageInfo(
+        msgID: 'rich',
+        conversationType: ConversationType.group,
+        messageType: MessageType.custom,
+        messagePayload: CustomMessagePayload(customData: data),
+        status: MessageStatus.sendSuccess,
+      );
+      final bubble =
+          CustomMessageWidget(message: message, isSelf: false, maxWidth: 350);
+
+      // 复用同一气泡，模拟编辑记录晚于正文到达及切换到归档数据。
+      for (final state in ['未编辑', '实时', '归档', '未编辑']) {
+        await tester.pumpWidget(_host(MessageActionsScope(
+          config: ChatMessageEditConfig(
+            canEdit: (_) => false,
+            prepare: (_) async => (text: null, error: null),
+            save: (_, __) async => null,
+            onMessageWindowChanged: (_) {},
+            editedMessageIds: {if (state == '实时') message.msgID},
+            isArchivedMessageEdited: (_) => state == '归档',
+          ),
+          showActions: (message, key, row, items, reaction) {},
+          onMessagesChanged: (_) {},
+          child: bubble,
+        )));
+        expect(
+            find.text('(已编辑)'), state == '未编辑' ? findsNothing : findsOneWidget);
+        expect(
+            (message.messagePayload as CustomMessagePayload).customData, data);
+        expect(tester.takeException(), isNull);
+      }
+    });
+  }
 
   testWidgets('消息长按面板的转发按钮使用分享字形并打开转发', (tester) async {
     SharedPreferences.setMockInitialValues({});

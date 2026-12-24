@@ -37,6 +37,7 @@ import '../../message_history_config.dart';
 import '../chat_media_placeholder.dart';
 import '../image_viewer_manager.dart';
 import '../../chat_link_preview.dart';
+import '../message_actions_scope.dart';
 import 'chat_link_preview_list.dart';
 import 'system_message_widget.dart';
 
@@ -47,6 +48,8 @@ part 'announcement_html_body.dart';
 class CustomMessageWidget extends StatelessWidget {
   /// 待展示的消息，图文协议从其自定义数据字段中解析。
   final MessageInfo message;
+
+  /// 是否由当前账号发送，决定气泡和正文配色。
   final bool isSelf;
 
   /// 气泡可用的最大宽度，单位为逻辑像素。
@@ -64,6 +67,7 @@ class CustomMessageWidget extends StatelessWidget {
   /// 图文正文的拖选权限由气泡提供，长按时同步展示同一条消息的菜单。
   final MessageSelectionMenu? onTextSelectionMenu;
 
+  /// 当前会话的消息列表，选区预览等独立场景可为空。
   final MessageListStore? messageListStore;
 
   /// 普通聊天可浏览同一会话的媒体，静态窗口传入已展示的快照。
@@ -360,6 +364,32 @@ class CustomMessageWidget extends StatelessWidget {
             message.status == MessageStatus.sendSuccess
         ? config.loadLinkPreview
         : null;
+    // 与普通文本共用实时和归档编辑记录，引用或列表格式本身不代表发生过编辑。
+    final edit = wrapInBubble && hasText && !localPreview
+        ? MessageActionsScope.maybeOf(context)?.config
+        : null;
+    final edited = edit != null &&
+        (edit.editedMessageIds.contains(message.msgID) ||
+            (edit.isArchivedMessageEdited?.call(message) ?? false));
+    final body = RichContentBody._(
+      content: content,
+      textStyle: textStyle,
+      maxMediaWidth: onlyFile
+          ? maxWidth
+          : detail == null
+              ? bubbleMaxWidth(maxWidth) - 24
+              : (maxWidth < 208 ? maxWidth : 208),
+      message: message,
+      conversationMedia: conversationMedia,
+      config: config,
+      isSelf: isSelf,
+      receipt: receipt,
+      localPreview: localPreview,
+      onTextSelectionMenu: config.previewOnly ? null : onTextSelectionMenu,
+      selectionOnly: selectionOnly,
+      loadLinkPreview: loadLinkPreview,
+      mediaRadius: detail == null ? 8 : 0,
+    );
     return GestureDetector(
       // 离线附件不响应点击，但气泡仍需接住长按以打开整条消息的菜单。
       behavior: onLongPress == null
@@ -384,25 +414,22 @@ class CustomMessageWidget extends StatelessWidget {
                     BorderRadius.circular(config.textBubbleCornerRadius),
               )
             : null,
-        child: RichContentBody._(
-          content: content,
-          textStyle: textStyle,
-          maxMediaWidth: onlyFile
-              ? maxWidth
-              : detail == null
-                  ? bubbleMaxWidth(maxWidth) - 24
-                  : (maxWidth < 208 ? maxWidth : 208),
-          message: message,
-          conversationMedia: conversationMedia,
-          config: config,
-          isSelf: isSelf,
-          receipt: receipt,
-          localPreview: localPreview,
-          onTextSelectionMenu: config.previewOnly ? null : onTextSelectionMenu,
-          selectionOnly: selectionOnly,
-          loadLinkPreview: loadLinkPreview,
-          mediaRadius: detail == null ? 8 : 0,
-        ),
+        // 标识放在整条正文的选区之外，避免混入引用、列表或复制内容。
+        child: edited
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  body,
+                  Text('(已编辑)',
+                      style: TextStyle(
+                          fontSize: 12,
+                          color: app.AppColorBuildContext(context)
+                              .appColors
+                              .chatMessageSecondary)),
+                ],
+              )
+            : body,
       ),
     );
   }
