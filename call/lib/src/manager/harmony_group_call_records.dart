@@ -55,6 +55,15 @@ final class HarmonyGroupCallRecords {
   /// 已由当前通话载荷确认的 IM 邀请，超时回调可能只返回该标识。
   final _signalIds = <String>{};
 
+  /// 上一份原生等待名单，只有重新出现才可能是同一成员的下一轮邀请。
+  Set<String> _waiting = {};
+
+  /// 每位成员当前的信令标识，用于隔离同场不同轮次的回执。
+  final _invitationIds = <String, String>{};
+
+  /// 已被新邀请替代的成员与信令配对，不能影响同一信令下的其他成员。
+  final _expiredInvitations = <(String, String)>{};
+
   /// 当前 OA 初始邀请的到期时间，只用于解释缺少细分原因的 SDK 结束回调。
   DateTime? _ringDeadline;
 
@@ -68,18 +77,33 @@ final class HarmonyGroupCallRecords {
   late final signals = V2TimSignalingListener(
     onReceiveNewInvitation: (id, inviter, group, users, raw) {
       final current = _session.value;
-      if (current != null &&
-          current.inviterId == inviter &&
-          (inviter == _accountId() || users.contains(_accountId()))) {
-        _matchSignal(id, raw);
+      if (current == null ||
+          current.inviterId != inviter ||
+          (inviter != _accountId() && !users.contains(_accountId())) ||
+          _signalIds.contains(id) ||
+          _matchSignal(id, raw) == null) {
+        return;
+      }
+      // 新信令可能早于原生名单，重复推送不能把拒绝还原为等待。
+      if (inviter == _accountId()) {
+        for (final user in users) {
+          _beginInvitation(user, id: id);
+        }
       }
     },
-    onInviteeAccepted: (id, user, raw) => _matchSignal(id, raw),
+    onInviteeAccepted: (id, user, raw) {
+      // 只绑定信令，不据此推断已接通。名单确认接通后再邀时可排除旧超时。
+      if (_matchSignal(id, raw) != null &&
+          _session.value?.inviterId == _accountId() &&
+          !_expiredInvitations.contains((user, id))) {
+        _invitationIds[user] ??= id;
+      }
+    },
     onInviteeRejected: (id, user, raw) {
       final data = _matchSignal(id, raw);
       if (data == null ||
           _session.value?.inviterId != _accountId() ||
-          !_waitingFor(user)) {
+          !_acceptReply(user, id)) {
         return;
       }
       _session.updateMember(
@@ -101,12 +125,48 @@ final class HarmonyGroupCallRecords {
         return;
       }
       for (final user in users) {
-        if (_waitingFor(user)) {
+        if (_acceptReply(user, id)) {
           _session.updateMember(user, GroupCallMemberStatus.noResponse);
         }
       }
     },
   );
+
+  /// 已在场的人不重新振铃。同一轮先到的信令与后到的名单只登记一次。
+  void _beginInvitation(String user, {String? id}) {
+    final member = _session.value?.members.where((m) => m.id == user).firstOrNull;
+    if (user.isEmpty ||
+        user == _accountId() ||
+        member?.status == GroupCallMemberStatus.joined) {
+      return;
+    }
+    if (id == null && _waitingFor(user)) return;
+    final previous = _invitationIds.remove(user);
+    if (previous != null && previous != id) {
+      _expiredInvitations.add((user, previous));
+    }
+    if (id != null) {
+      _invitationIds[user] = id;
+      _waiting.add(user);
+    }
+    _session.updateMember(user, GroupCallMemberStatus.waiting);
+  }
+
+  /// 仅有名单时以首份匹配回执绑定本轮标识，已过期的回执不得重新绑定。
+  bool _acceptReply(String user, String id) {
+    if (!_waitingFor(user) || _expiredInvitations.contains((user, id))) {
+      return false;
+    }
+    return (_invitationIds[user] ??= id) == id;
+  }
+
+  /// 换场或退出后丢弃本场信令和名单，防止同一账号的新邀请被误过滤。
+  void _resetInvitations() {
+    _signalIds.clear();
+    _invitationIds.clear();
+    _expiredInvitations.clear();
+    _waiting = {};
+  }
 
   /// 将通话信令绑定到当前场次，旧邀请即便复用房间也不能覆盖本次呼叫。
   Map? _matchSignal(String id, String raw) {
@@ -203,7 +263,8 @@ final class HarmonyGroupCallRecords {
         : null;
     _selfTimedOut = false;
     _initialInvitees = ids;
-    _signalIds.clear();
+    _resetInvitations();
+    _waiting = {...ids};
     _room = '';
     _accepted.value = null;
     _session.begin(
@@ -232,13 +293,6 @@ final class HarmonyGroupCallRecords {
     if (details['room'] case final String room when room.isNotEmpty) {
       _room = room;
     }
-    // 等待快照可能晚于拒接回执，只补新受邀者；离场以先前确实在场为前提。
-    final known = current.members.map((m) => m.id).toSet();
-    for (final user in waiting.whereType<String>().where(
-      (u) => !known.contains(u),
-    )) {
-      _session.updateMember(user, GroupCallMemberStatus.waiting);
-    }
     final present = joined.whereType<String>().toSet()..remove(account);
     final connected = details['connected'] == true;
     if (connected) present.add(account);
@@ -251,6 +305,12 @@ final class HarmonyGroupCallRecords {
     for (final user in previous.difference(present)) {
       _session.updateMember(user, GroupCallMemberStatus.left);
     }
+    // 同一份快照可能同时包含离场和再邀，先结束旧区间，再开启新一轮等待。
+    final pending = waiting.whereType<String>().toSet()..removeAll(present);
+    for (final user in pending.difference(_waiting)) {
+      _beginInvitation(user);
+    }
+    _waiting = pending;
     if (connected) {
       // 原生可能先确认本机接通。临时多人气泡还要从该快照匹配每位实际在场的被叫。
       final attempt = _session.attemptId;
@@ -365,7 +425,7 @@ final class HarmonyGroupCallRecords {
     _isRejoin = false;
     _ringDeadline = null;
     _selfTimedOut = false;
-    _signalIds.clear();
+    _resetInvitations();
     _room = '';
   }
 }

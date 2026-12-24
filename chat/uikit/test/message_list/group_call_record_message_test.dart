@@ -57,6 +57,57 @@ MessageInfo _message(String id, String reporter,
 }
 
 void main() {
+  test('临时多人双方只看最后一轮，旧时长及整场结果乱序到达不覆盖新拒接', () {
+    final first = _message('first', 'peer', seconds: 30);
+    final refused = _message('second', 'peer', revision: 2,
+        seconds: 30, outcome: GroupCallRecordOutcome.rejected);
+    final end = _message('end', 'caller', seconds: 80, outcomes: {
+      'peer': GroupCallRecordOutcome.completed,
+    });
+    final last = _message('last', 'peer', revision: 3, seconds: 50);
+    for (final viewer in ['caller', 'peer']) {
+      for (final list in [
+        [first, refused, end],
+        [end, refused, first],
+        [refused, first, end],
+      ]) {
+        final result = GroupCallRecordMessage.visibleMessages(list, viewer);
+        expect(result, [refused]);
+        expect(GroupCallRecordMessage.content(
+            GroupCallRecordMessage.fromMessage(result.single, viewer)!, viewer),
+            viewer == 'caller' ? '对方已拒绝' : '已拒绝');
+        expect(GroupCallRecordMessage.visibleMessages([last, ...list], viewer), [last]);
+      }
+    }
+  });
+
+  test('本人最后一轮无回执时用主叫明确的邀请结果，群主叫仍看整场时长', () {
+    for (final group in ['group', '']) {
+      final first = _message('first', 'peer', group: group, seconds: 30);
+      final end = _message('end', 'caller', group: group,
+          revision: 2, seconds: 80,
+          outcomes: {'peer': GroupCallRecordOutcome.unanswered});
+      for (final list in [[first, end], [end, first]]) {
+        for (final viewer in ['peer', 'caller']) {
+          final visible = GroupCallRecordMessage.visibleMessages(list, viewer);
+          final record = GroupCallRecordMessage.fromMessage(visible.single, viewer)!;
+          expect(GroupCallRecordMessage.content(record, viewer),
+              viewer == 'peer' ? '未接听' : group.isEmpty ? '无人接听' : '通话时长 01:20');
+        }
+      }
+    }
+  });
+
+  test('中途成员离场后再次超时，旧定向时长不能盖过后续本人结果', () {
+    final ended = _message('ended', 'caller', group: 'group', attendee: 'peer',
+        participantIds: ['caller', 'peer'], revision: 2, seconds: 30);
+    final missed = _message('missed', 'peer', group: 'group', revision: 3,
+        seconds: 30, outcome: GroupCallRecordOutcome.unanswered);
+    for (final list in [[ended, missed], [missed, ended]]) {
+      expect(GroupCallRecordMessage.visibleMessages(list, 'peer'), [missed]);
+    }
+  });
+
   test('可信同场个人或定向参会历史可以恢复群通话重入资格', () {
     bool canRejoin(List<MessageInfo> messages,
             {String viewer = 'peer', String group = 'group', String call = 'call'}) =>

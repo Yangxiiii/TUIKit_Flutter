@@ -17,6 +17,22 @@ void main() {
   });
   tearDown(() => session.dispose());
 
+  test('再邀后拒绝不被旧离场覆盖，重新接通后也不接受迟到的超时', () {
+    GroupCallMemberStatus status() =>
+        session.value!.members.singleWhere((m) => m.id == 'a').status;
+    session.updateMember('a', GroupCallMemberStatus.joined);
+    session.updateMember('a', GroupCallMemberStatus.left);
+    session.updateMember('a', GroupCallMemberStatus.waiting);
+    session.updateMember('a', GroupCallMemberStatus.rejected);
+    session.updateMember('a', GroupCallMemberStatus.left);
+    expect(status(), GroupCallMemberStatus.rejected);
+    session.updateMember('a', GroupCallMemberStatus.waiting);
+    session.updateMember('a', GroupCallMemberStatus.joined);
+    session.updateMember('a', GroupCallMemberStatus.noResponse);
+    expect(status(), GroupCallMemberStatus.joined);
+    expect(session.joinedIdsFromSdkEvents('first'), ['a']);
+  });
+
   test('成员拒绝或离开后保留资料；重复邀请只恢复该成员的等待状态', () {
     session
         .sync(FakeCallInfo(callId: 'first', mediaType: CallMediaType.audio), [

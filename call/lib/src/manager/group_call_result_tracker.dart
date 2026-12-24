@@ -180,7 +180,8 @@ class GroupCallResultTracker {
             (self?.status == GroupCallMemberStatus.waiting &&
                 snapshot.inviterId == account &&
                 hasJoinedPeer));
-    if (joined) entry.joinedOnce = true;
+    // 只有本轮真正接通过才按挂断或中断结算。同场再邀保留累计时长及版本。
+    if (joined) entry.joinedGeneration = _session.generation;
     // 最后一名对端离场后可能仍有待接邀请，独自留房的时间不计入群聊气泡。
     final measureOverlap = _measureGroupOverlap && snapshot.groupId.isNotEmpty;
     if (joined && (!measureOverlap || hasJoinedPeer)) {
@@ -227,10 +228,11 @@ class GroupCallResultTracker {
     final durationSeconds = entry.elapsed.inSeconds;
     final attemptId = entry.attemptId;
     final revision = ++entry.revision;
+    final joined = entry.joinedGeneration == _session.generation;
     // SDK 的未应答来自最后一份待接邀请，不是已接通成员的通话中断。
     final otherMembers =
         snapshot.members.where((member) => member.id != reporter);
-    final endedAfterInviteTimeout = entry.joinedOnce &&
+    final endedAfterInviteTimeout = joined &&
         reason == CallEndReason.noResponse &&
         otherMembers.any(
             (member) => member.status == GroupCallMemberStatus.noResponse) &&
@@ -241,7 +243,7 @@ class GroupCallResultTracker {
             (member) => member.status == GroupCallMemberStatus.joined);
     final completed = reason == CallEndReason.hangup ||
         endedAfterInviteTimeout ||
-        (entry.joinedOnce &&
+        (joined &&
             reason == CallEndReason.endByServer &&
             groupEndConfirmation != null &&
             await groupEndConfirmation);
@@ -255,7 +257,15 @@ class GroupCallResultTracker {
                 self?.status == GroupCallMemberStatus.waiting &&
                 otherMembers.any(
                     (m) => m.status == GroupCallMemberStatus.joined)));
-    final outcome = entry.joinedOnce
+    // 通用结束码优先使用本人本轮回执。主动重入失败没有新邀请，保留上次结局。
+    final fallback = switch (self?.status) {
+      GroupCallMemberStatus.rejected => GroupCallResultOutcome.rejected,
+      GroupCallMemberStatus.busy => GroupCallResultOutcome.busy,
+      _ when missedInvite => GroupCallResultOutcome.unanswered,
+      _ when !allowPendingInvite => entry.lastOutcome,
+      _ => null,
+    };
+    final outcome = joined
         ? (completed
             ? GroupCallResultOutcome.completed
             : GroupCallResultOutcome.interrupted)
@@ -270,10 +280,12 @@ class GroupCallResultTracker {
             CallEndReason.canceled => GroupCallResultOutcome.cancelled,
             CallEndReason.unknown ||
             CallEndReason.hangup ||
-            CallEndReason.endByServer when missedInvite =>
-              GroupCallResultOutcome.unanswered,
+            CallEndReason.endByServer =>
+              fallback ?? GroupCallResultOutcome.interrupted,
             _ => GroupCallResultOutcome.interrupted,
           };
+    // 等待服务端确认时可能已开始下一轮，不允许旧回执回写最新结果。
+    if (entry.revision == revision) entry.lastOutcome = outcome;
     // 每端只报告自己的时长，宿主按主被叫关系发布邀请结果。
     final caller = snapshot.members.where((m) => m.id == callerId).firstOrNull;
     final report = GroupCallResultReport(
@@ -339,8 +351,11 @@ class _Participation {
   /// 已关闭区间的累计值，SDK重复通知不重复累计。
   Duration elapsed = Duration.zero;
 
-  /// 曾接通过即保留，零秒短通话也不能归为未接听。
-  bool joinedOnce = false;
+  /// 最近实际接通的展示代次，零秒通话也算接通，下一轮邀请不能借用。
+  int? joinedGeneration;
+
+  /// 本人最近一次结算结果，仅供同场主动重入未成功时恢复。
+  GroupCallResultOutcome? lastOutcome;
 
   /// 同场本人已发布结果的次数，重入后的报告递增。
   int revision = 0;

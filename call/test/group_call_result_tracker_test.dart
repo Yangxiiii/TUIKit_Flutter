@@ -8,6 +8,60 @@ import 'package:tencent_calls_uikit/src/state/group_call_snapshot.dart';
 
 void main() {
   for (final group in ['group', '']) {
+    test('同场反复邀请按最后一轮结算，只累加实际接通时间，群标识「$group」', () async {
+      final session = GroupCallSession();
+      var now = DateTime.utc(2026);
+      final reports = <GroupCallResultReport>[];
+      final tracker = GroupCallResultTracker(
+        session: session,
+        accountId: () => 'peer',
+        now: () => now,
+        measureGroupOverlap: true,
+      )..setHandler((report) async => reports.add(report));
+      addTearDown(session.dispose);
+      addTearDown(tracker.dispose);
+
+      // 同一场内其他人一直在通话，本人等待和离场的时间均不计入。
+      for (final (seconds, reason) in [
+        (30, CallEndReason.hangup),
+        (0, CallEndReason.reject),
+        (0, CallEndReason.noResponse),
+        (0, CallEndReason.lineBusy),
+        (0, CallEndReason.canceled),
+        (0, CallEndReason.unknown),
+        (20, CallEndReason.hangup),
+      ]) {
+        session.begin(
+          callId: 'call',
+          groupId: group,
+          groupName: '',
+          inviterId: 'caller',
+          mediaType: CallMediaType.audio,
+          memberIds: ['caller', 'peer', 'other'],
+        );
+        session.updateMember('other', GroupCallMemberStatus.joined);
+        now = now.add(const Duration(seconds: 5));
+        if (seconds > 0) {
+          session.updateMember('peer', GroupCallMemberStatus.joined);
+          now = now.add(Duration(seconds: seconds));
+        }
+        session.end('call', reason, isCaller: false);
+        await tracker.onEnded('call', reason, allowPendingInvite: true);
+        await tracker.onEnded('call', reason);
+      }
+      expect(reports.map((r) => r.outcome), [
+        GroupCallResultOutcome.completed,
+        GroupCallResultOutcome.rejected,
+        GroupCallResultOutcome.unanswered,
+        GroupCallResultOutcome.busy,
+        GroupCallResultOutcome.cancelled,
+        GroupCallResultOutcome.unanswered,
+        GroupCallResultOutcome.completed,
+      ]);
+      expect(reports.map((r) => r.durationSeconds), [30, 30, 30, 30, 30, 30, 50]);
+      expect(reports.map((r) => r.revision), [1, 2, 3, 4, 5, 6, 7]);
+    });
+
     for (final reason in [
       CallEndReason.unknown,
       CallEndReason.hangup,

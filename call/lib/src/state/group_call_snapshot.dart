@@ -324,6 +324,16 @@ class GroupCallSession extends ValueNotifier<GroupCallSnapshot?> {
         status != GroupCallMemberStatus.joined) {
       return;
     }
+    // 成员回调没有轮次标识。旧离场不能改写已经结算的邀请，迟到的失败也不能踢掉在场成员。
+    const failures = {
+      GroupCallMemberStatus.rejected,
+      GroupCallMemberStatus.noResponse,
+      GroupCallMemberStatus.busy,
+    };
+    if ((status == GroupCallMemberStatus.left && failures.contains(old?.status)) ||
+        (failures.contains(status) && old?.status == GroupCallMemberStatus.joined)) {
+      return;
+    }
     // 挂断后可能又收到同账号的媒体进房，等待同场名单确认，不能直接恢复在席。
     if (status == GroupCallMemberStatus.joined &&
         old?._awaitingRejoin == true &&
