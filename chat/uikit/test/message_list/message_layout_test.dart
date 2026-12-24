@@ -2009,6 +2009,61 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  for (final groupId in ['visual', null]) {
+    testWidgets('${groupId == null ? '单聊' : '群聊'}本机窗口覆盖两页时，在线接管后仍能自动补出更早的气泡',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final original = TencentImSDKPlugin.v2TIMManager;
+      final sdk = _Sdk('/single');
+      TencentImSDKPlugin.v2TIMManager = sdk;
+      addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+      MessageList.clearViewportSnapshots();
+      addTearDown(MessageList.clearViewportSnapshots);
+      final history = List.generate(
+        41,
+        (i) => _Message('entry-$i',
+            groupId: groupId, timestampOverride: 1700000000 + i),
+      );
+      sdk.messages
+        ..limitHistoryPages = true
+        ..chronologicalHistory = history;
+      // 前两页大部分记录不可见，第二页接管本机气泡时列表索引不变。
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Column(children: [
+            MessageList(
+              conversationID: groupId == null ? 'c2c_visual' : 'group_visual',
+              startAtLatest: true,
+              config: ChatMessageListConfig(hiddenMessageIDs: {
+                for (var i = 1; i < 40; i++)
+                  if (i != 20) 'entry-$i',
+              }),
+              localMessagesLoader: () async => history
+                  .skip(1)
+                  .toList()
+                  .reversed
+                  .map(ChatUtil.convertToUIMessage)
+                  .toList(),
+              historyConfig: ChatMessageHistoryConfig(
+                load: ({required beforeTimestamp, required cursor}) async =>
+                    (messages: <MessageInfo>[], nextCursor: null),
+                buildEntry: (context, {required status, required onLoad}) =>
+                    const SizedBox.shrink(),
+              ),
+            ),
+          ]),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(sdk.messages.historyCursors, [null, 'entry-21', 'entry-1']);
+      expect(
+          tester
+              .widgetList<MessageItem>(find.byType(MessageItem))
+              .map((w) => w.message.msgID),
+          unorderedEquals(['entry-40', 'entry-20', 'entry-0']));
+    });
+  }
+
   testWidgets('普通群聊转场先布局可见消息，结束后恢复屏外缓冲', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final original = TencentImSDKPlugin.v2TIMManager;
