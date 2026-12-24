@@ -132,26 +132,26 @@ void main() {
     native.uploadMediaProgress = 20;
     await show(.3, 26 * mib);
     await tester.pump(const Duration(seconds: 1));
-    expect(inCard(native, '· 8.39 Mb/s'), findsOneWidget);
-    expect(inCard(direct, '· 16.78 Mb/s'), findsOneWidget);
+    expect(inCard(native, '· 1.00 MB/s'), findsOneWidget);
+    expect(inCard(direct, '· 2.00 MB/s'), findsOneWidget);
     expect(inCard(direct, '120.0 MB'), findsOneWidget);
     expect(tester.takeException(), isNull);
 
     // 直传回退时从新任务取样，另一张卡片在三秒前仍保留最后速率。
     await show(0, 0);
-    expect(inCard(direct, '· 16.78 Mb/s'), findsNothing);
+    expect(inCard(direct, '· 2.00 MB/s'), findsNothing);
     await tester.pump(const Duration(seconds: 1));
-    expect(inCard(native, '· 8.39 Mb/s'), findsOneWidget);
+    expect(inCard(native, '· 1.00 MB/s'), findsOneWidget);
     await tester.pump(const Duration(seconds: 1));
-    expect(inCard(native, '· 8.39 Mb/s'), findsOneWidget);
+    expect(inCard(native, '· 1.00 MB/s'), findsOneWidget);
     await tester.pump(const Duration(seconds: 1));
-    expect(inCard(native, '· 8.39 Mb/s'), findsNothing);
-    expect(inCard(native, '· 0 Mb/s'), findsOneWidget);
-    expect(inCard(direct, '· 0 Mb/s'), findsNothing);
+    expect(inCard(native, '· 1.00 MB/s'), findsNothing);
+    expect(inCard(native, '· 0 MB/s'), findsOneWidget);
+    expect(inCard(direct, '· 0 MB/s'), findsNothing);
     native.uploadMediaProgress = 30;
     await show(.1, 3 * mib);
     await tester.pump(const Duration(seconds: 1));
-    expect(inCard(native, '· 2.10 Mb/s'), findsOneWidget);
+    expect(inCard(native, '· 0.25 MB/s'), findsOneWidget);
 
     native.status = MessageStatus.sendFail;
     await show(1, 120 * mib);
@@ -159,11 +159,12 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('窄卡大字号仍以 Mb/s 显示速率，并区分极慢传输与停滞', (tester) async {
+  testWidgets('窄卡大字号仍以 MB/s 显示速率，并区分极慢传输与停滞', (tester) async {
     const samples = [
-      (1_249, '<0.01 Mb/s'),
-      (1_250, '0.01 Mb/s'),
-      (1_000_000, '8.00 Mb/s'),
+      (10_485, '<0.01 MB/s'),
+      (10_486, '0.01 MB/s'),
+      (512 * 1024, '0.50 MB/s'),
+      (1_000_000, '0.95 MB/s'),
     ];
     for (final (rate, label) in samples) {
       await tester.pumpWidget(MaterialApp(
@@ -242,23 +243,23 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     expect(fraction(nativeCard), 3 / 8);
     expect(fraction(directCard), 24 / 120);
-    expect(inCard(nativeCard, '· 16.78 Mb/s'), findsOneWidget);
-    expect(inCard(directCard, '· 33.55 Mb/s'), findsOneWidget);
+    expect(inCard(nativeCard, '· 2.00 MB/s'), findsOneWidget);
+    expect(inCard(directCard, '· 4.00 MB/s'), findsOneWidget);
 
     await tester.pump(const Duration(seconds: 1));
-    expect(inCard(nativeCard, '· 16.78 Mb/s'), findsOneWidget);
-    expect(inCard(directCard, '· 33.55 Mb/s'), findsOneWidget);
+    expect(inCard(nativeCard, '· 2.00 MB/s'), findsOneWidget);
+    expect(inCard(directCard, '· 4.00 MB/s'), findsOneWidget);
     // 重复报告同一字节数不能把原生文件的停滞时间往后推。
     nativeProgress(3 * mib, 8 * mib);
     directProgress(26 * mib, 120 * mib);
     await tester.pump(const Duration(seconds: 1));
-    expect(inCard(directCard, '· 8.39 Mb/s'), findsOneWidget);
+    expect(inCard(directCard, '· 1.00 MB/s'), findsOneWidget);
     await tester.pump(const Duration(seconds: 1));
-    expect(inCard(nativeCard, '· 0 Mb/s'), findsOneWidget);
-    expect(inCard(directCard, '· 8.39 Mb/s'), findsOneWidget);
+    expect(inCard(nativeCard, '· 0 MB/s'), findsOneWidget);
+    expect(inCard(directCard, '· 1.00 MB/s'), findsOneWidget);
     nativeProgress(4 * mib, 8 * mib);
     await tester.pump(const Duration(seconds: 1));
-    expect(inCard(nativeCard, '· 2.10 Mb/s'), findsOneWidget);
+    expect(inCard(nativeCard, '· 0.25 MB/s'), findsOneWidget);
 
     directProgress(120 * mib, 120 * mib);
     completions[native.msgID]!.completeError(StateError('断网'));
@@ -324,7 +325,7 @@ void main() {
     await tester.pump();
     expect(fraction(), 0.5);
     await tester.pump(const Duration(seconds: 1));
-    expect(find.textContaining('8.00 Mb/s'), findsOneWidget);
+    expect(find.textContaining('0.95 MB/s'), findsOneWidget);
 
     // 列表复用卡片时不能把上一条的状态带给其他消息。
     await tester.pumpWidget(card('other'));
@@ -337,7 +338,7 @@ void main() {
     progress.value = null;
     await tester.pump();
     expect(find.byType(LinearProgressIndicator), findsNothing);
-    expect(find.textContaining('Mb/s'), findsNothing);
+    expect(find.textContaining('MB/s'), findsNothing);
     expect(downloads, 0);
   });
 

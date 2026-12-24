@@ -430,7 +430,7 @@ final class ChatFileCard extends StatelessWidget {
   /// 文件大小，单位为字节；导出阶段未知时不展示。
   final int? size;
 
-  /// 当前传输的字节每秒速率，渲染时换算为 Mb/s；缓存或空闲时为空。
+  /// 当前传输的每秒字节数，显示时换算为 MB/s。缓存命中或空闲时为空。
   final int? transferBytesPerSecond;
 
   /// 由消息行或输入正文提供的可用逻辑宽度。
@@ -597,13 +597,13 @@ final class ChatFileCard extends StatelessWidget {
       );
 }
 
-/// 只转换卡片速率的显示单位，文件大小和采样仍使用字节。
+/// 速率与卡片上的文件大小使用相同的换算方式，每 MB 按 1024 × 1024 字节计算。
 String _formatChatFileRate(int bytesPerSecond) {
-  if (bytesPerSecond == 0) return '0 Mb/s';
-  final megabitsPerSecond = bytesPerSecond * 8 / 1_000_000;
+  if (bytesPerSecond == 0) return '0 MB/s';
+  final megabytesPerSecond = bytesPerSecond / (1024 * 1024);
   // 保留停滞和仍有少量进度的区别，避免极低速率被显示成零。
-  if (megabitsPerSecond < 0.01) return '<0.01 Mb/s';
-  return '${megabitsPerSecond.toStringAsFixed(2)} Mb/s';
+  if (megabytesPerSecond < 0.01) return '<0.01 MB/s';
+  return '${megabytesPerSecond.toStringAsFixed(2)} MB/s';
 }
 
 /// 文件卡片保留一位小数；分流始终使用原始字节数。
