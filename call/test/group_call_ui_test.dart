@@ -962,7 +962,7 @@ void main() {
         find.byWidgetPredicate(
             (widget) => widget is Text && widget.data == '成员2'),
         findsOneWidget);
-    expect(find.text('会控权限尚未同步'), findsOneWidget);
+    expect(find.text('会控权限尚未同步'), findsNothing);
     expect(find.byTooltip('当前无法操作此设备'), findsNothing);
     await tester.enterText(find.byType(TextField), '');
     await tester.pump(const Duration(milliseconds: 300));
