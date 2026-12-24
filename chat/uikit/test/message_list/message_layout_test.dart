@@ -2824,8 +2824,8 @@ void main() {
         },
         messageEditConfig: ChatMessageEditConfig(
           canEdit: (_) => true,
-          prepare: (_) async => (text: 'original', error: null),
-          save: (_, __) async => null,
+          prepare: (_) async => (text: 'original', cloudCustomData: null, error: null),
+          save: (_, __, ___) async => null,
           onMessageWindowChanged: (_) {},
         ),
       ),
@@ -4965,8 +4965,8 @@ void main() {
             conversationID: 'c2c_visual', type: ConversationType.c2c),
         messageEditConfig: ChatMessageEditConfig(
           canEdit: (_) => true,
-          prepare: (_) async => (text: 'original', error: null),
-          save: (id, text) async => null,
+          prepare: (_) async => (text: 'original', cloudCustomData: null, error: null),
+          save: (id, text, mentions) async => null,
           onMessageWindowChanged: (_) {},
         ),
       )),

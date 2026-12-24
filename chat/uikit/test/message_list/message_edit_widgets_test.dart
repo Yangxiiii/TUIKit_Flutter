@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/message_edit_limit_dialog.dart';
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
@@ -22,6 +24,15 @@ Widget _host(Widget body) => MaterialApp(
           const AppNormalColorScheme(), Brightness.light),
       home: Scaffold(resizeToAvoidBottomInset: false, body: body),
     );
+
+/// 只提供气泡读取的云端扩展，避免在组件测试中初始化原生 IM。
+class _MentionMessage extends Fake implements V2TimMessage {
+  _MentionMessage(this.cloudCustomData);
+
+  /// 保留服务返回的原始提及位置。
+  @override
+  String? cloudCustomData;
+}
 
 void main() {
   testWidgets('更多回应展示常用表情，网格上滑展开面板', (tester) async {
@@ -194,6 +205,144 @@ void main() {
     controller.dispose();
   });
 
+  group('编辑工具栏', () {
+    late String? saved;
+    late List<Map<String, Object>> items;
+    const platforms =
+        TargetPlatformVariant({TargetPlatform.iOS, TargetPlatform.android});
+
+    // 与实际编辑框使用相同语义节点，覆盖点击以及保存回调之间的整个过程。
+    Future<void> tap(WidgetTester tester, String action) async {
+      await tester.tap(find.bySemanticsIdentifier('tim.message.edit$action'));
+      await tester.pumpAndSettle();
+    }
+
+    /// 用选人结果替代真实成员请求，保留编辑和保存逻辑。
+    Future<TextEditingController> open(WidgetTester tester,
+        {String text = '测试消息',
+        String? cloud,
+        ChatMentionPicker? picker}) async {
+      saved = null;
+      items = [];
+      await tester.pumpWidget(_host(Align(
+        alignment: Alignment.bottomCenter,
+        child: MessageEditComposer(
+          key: UniqueKey(),
+          text: text,
+          cloudCustomData: cloud,
+          mentionPicker: picker,
+          onCancel: () {},
+          onBounds: (_) {},
+          onSave: (value, mentions) async {
+            saved = value;
+            items = mentions;
+            return null;
+          },
+        ),
+      )));
+      await tester.pumpAndSettle();
+      return tester
+          .widget<ExtendedTextField>(find.byType(ExtendedTextField))
+          .controller!;
+    }
+
+    for (final format
+        in {'Bold': '**', 'Italic': '*', 'Strike': '~~'}.entries) {
+      testWidgets('选区套用和撤销 ${format.key} 不丢字，保存保留格式', (tester) async {
+        final input = await open(tester);
+        input.selection = const TextSelection(baseOffset: 0, extentOffset: 2);
+        await tester.pump();
+        await tap(tester, 'Format');
+        await tap(tester, format.key);
+        final expected = '${format.value}测试${format.value}消息';
+        expect(input.text, expected);
+        await tap(tester, 'Save');
+        expect(saved, expected);
+        expect(items, isEmpty);
+        await tap(tester, format.key);
+        expect(input.text, '测试消息');
+      }, variant: platforms);
+    }
+
+    testWidgets('全选后提及替换数字并保留组合格式，局部选择只替换选区', (tester) async {
+      Future<List<MentionInfo>> pick(BuildContext _) async =>
+          [MentionInfo(userID: '42', displayName: '小明', startIndex: 0)];
+      final input = await open(tester, text: '123123123', picker: pick);
+      input.selection = const TextSelection(baseOffset: 0, extentOffset: 9);
+      await tester.pump();
+      for (final action in ['Format', 'Bold', 'Italic', 'Strike']) {
+        await tap(tester, action);
+      }
+      const formatted = '***~~123123123~~***';
+      expect(input.text, formatted);
+      await tap(tester, 'Mention');
+      await tap(tester, 'Save');
+      expect(input.text, '***~~@小明 ~~***');
+      expect(saved, input.text);
+      expect(items.single['start'], '***~~'.length);
+      expect(items.single['length'], '@小明'.length);
+      expect(items.single['userID'], '42');
+
+      final partial = await open(tester, text: '123123123', picker: pick);
+      partial.selection = const TextSelection(baseOffset: 0, extentOffset: 3);
+      await tester.pump();
+      await tap(tester, 'Mention');
+      expect(partial.text, '@小明 123123');
+    }, variant: platforms);
+
+    testWidgets('光标开启粗体后输入，关闭后不影响新文字', (tester) async {
+      final input = await open(tester);
+      await tap(tester, 'Format');
+      await tap(tester, 'Bold');
+      tester.testTextInput.enterText('测试消息甲');
+      await tester.pump();
+      expect(input.text, '测试消息**甲**');
+      await tap(tester, 'Format');
+      tester.testTextInput.enterText('测试消息**甲**乙');
+      await tester.pump();
+      await tap(tester, 'Save');
+      expect(saved, '测试消息**甲**乙');
+    }, variant: platforms);
+
+    testWidgets('选人取消保留正文，混排提及在保存和再次编辑后仍绑定同一人', (tester) async {
+      var calls = 0;
+      final input = await open(tester,
+          picker: (_) async => ++calls == 1
+              ? null
+              : [MentionInfo(userID: '42', displayName: '小明', startIndex: 0)]);
+      await tap(tester, 'Mention');
+      expect(input.text, '测试消息');
+      await tap(tester, 'Mention');
+      expect(input.text, '测试消息@小明 ');
+      input.selection = const TextSelection(baseOffset: 0, extentOffset: 2);
+      await tester.pump();
+      await tap(tester, 'Format');
+      await tap(tester, 'Bold');
+      await tap(tester, 'Save');
+      expect(saved, '**测试**消息@小明 ');
+      expect(items.single, {
+        'kind': 'user',
+        'userID': '42',
+        'displayName': '小明',
+        'blockIndex': 0,
+        'start': 8,
+        'length': 3
+      });
+      final cloud = jsonEncode({
+        'messageMentions': {'version': 1, 'items': items}
+      });
+      final reopened = await open(tester, text: saved!, cloud: cloud);
+      await tap(tester, 'Save');
+      expect(items.single['userID'], '42');
+      reopened.value = const TextEditingValue(
+          text: '**测试**消息@小明', selection: TextSelection.collapsed(offset: 11));
+      await tester.pump();
+      await tap(tester, 'Save');
+      expect(saved, '**测试**消息');
+      expect(items, isEmpty);
+    }, variant: platforms);
+  });
+
   testWidgets('编辑失败保留输入，并发确认只提交一次，取消不保存', (tester) async {
     final gate = Completer<String?>();
     var calls = 0, cancelled = 0;
@@ -203,7 +352,7 @@ void main() {
           text: '原文',
           onCancel: () => cancelled++,
           onBounds: (_) {},
-          onSave: (text) {
+          onSave: (text, _) {
             calls++;
             return gate.future;
           }),
@@ -241,7 +390,7 @@ void main() {
           text: '原文',
           onCancel: () {},
           onBounds: (_) {},
-          onSave: (_) async {
+          onSave: (_, __) async {
             saves++;
             return null;
           }),
@@ -258,6 +407,59 @@ void main() {
     expect(find.text('发送'), findsNothing);
   });
 
+  testWidgets('普通文本气泡保留跨提及的组合样式，提及外的标记不可见', (tester) async {
+    const source = '***~~@小明 ~~***';
+    final message = MessageInfo(
+      msgID: 'edited',
+      conversationType: ConversationType.group,
+      messageType: MessageType.text,
+      messagePayload: TextMessagePayload(text: source),
+      rawMessage: _MentionMessage(jsonEncode({
+        'messageMentions': {
+          'version': 1,
+          'items': [
+            {
+              'kind': 'user',
+              'userID': '42',
+              'displayName': '小明',
+              'blockIndex': 0,
+              'start': 5,
+              'length': 3
+            }
+          ]
+        }
+      })),
+      status: MessageStatus.sendSuccess,
+    );
+    await tester.pumpWidget(_host(TextMessageWidget(
+      message: message,
+      isSelf: true,
+      maxWidth: 350,
+      config: const ChatMessageListConfig(),
+    )));
+    final root =
+        tester.widget<ExtendedText>(find.byType(ExtendedText)).textSpan!;
+    final visible = StringBuffer();
+    TextStyle? mentionStyle;
+    // 隐藏的格式符可能仍用于选区映射，按气泡实际继承的样式检查可见文字。
+    void inspect(InlineSpan span, TextStyle parent) {
+      if (span is! TextSpan) return;
+      final style = parent.merge(span.style);
+      if (style.color != Colors.transparent) visible.write(span.text ?? '');
+      if (span.text == '@小明') mentionStyle = style;
+      for (final child in span.children ?? const <InlineSpan>[]) {
+        inspect(child, style);
+      }
+    }
+
+    inspect(root, const TextStyle());
+    expect(visible.toString().trim(), '@小明');
+    expect(mentionStyle?.fontWeight, FontWeight.bold);
+    expect(mentionStyle?.fontStyle, FontStyle.italic);
+    expect(
+        mentionStyle?.decoration?.contains(TextDecoration.lineThrough), isTrue);
+  });
+
   testWidgets('已编辑标识仅附加展示，不写入原文本消息', (tester) async {
     final message = MessageInfo(
         msgID: 'edited',
@@ -267,8 +469,9 @@ void main() {
     await tester.pumpWidget(_host(MessageActionsScope(
       config: ChatMessageEditConfig(
           canEdit: (_) => true,
-          prepare: (_) async => (text: '正文', error: null),
-          save: (id, text) async => null,
+          prepare: (_) async =>
+              (text: '正文', cloudCustomData: null, error: null),
+          save: (id, text, mentions) async => null,
           onMessageWindowChanged: (_) {},
           editedMessageIds: {'edited'}),
       showActions: (message, key, row, items, reaction) {},
@@ -305,8 +508,9 @@ void main() {
         await tester.pumpWidget(_host(MessageActionsScope(
           config: ChatMessageEditConfig(
             canEdit: (_) => false,
-            prepare: (_) async => (text: null, error: null),
-            save: (_, __) async => null,
+            prepare: (_) async =>
+                (text: null, cloudCustomData: null, error: null),
+            save: (_, __, ___) async => null,
             onMessageWindowChanged: (_) {},
             editedMessageIds: {if (state == '实时') message.msgID},
             isArchivedMessageEdited: (_) => state == '归档',
@@ -742,7 +946,7 @@ void main() {
         child: MessageEditComposer(
             text: '单行',
             onCancel: () {},
-            onSave: (_) async => null,
+            onSave: (_, __) async => null,
             onBounds: (_) {}))));
     await tester.pump();
     expect(tester.getSize(find.byType(MessageEditComposer)).height, 104);

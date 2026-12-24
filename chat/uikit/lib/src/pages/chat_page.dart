@@ -232,8 +232,8 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
   /// 当前编辑目标与开始时原文；实际输入只保存在编辑组件内。
   MessageInfo? _editingMessage;
 
-  /// 本次开始时的原文快照，用于判断输入是否发生变化，不随SDK回调覆盖输入。
-  String _editingText = '';
+  /// 编辑开始时同一版本的正文与提及扩展，后续消息回调不能覆盖输入。
+  ({String text, String? cloudCustomData})? _editingDraft;
 
   /// 仅记录本窗口的搜索或置顶定位意图，不复制对应业务状态。
   MessageInfo? _locateMessage;
@@ -300,7 +300,7 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
       _multiSelectState = null;
       _editingMessage = null;
       _editingBubble = null;
-      _editingText = '';
+      _editingDraft = null;
       _locateMessage = null;
       _editRevision++;
       _overlay.clear();
@@ -552,7 +552,8 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
     }
     setState(() {
       _editingMessage = message;
-      _editingText = result.text!;
+      _editingDraft =
+          (text: result.text!, cloudCustomData: result.cloudCustomData);
       _editingBubble = bubble;
     });
   }
@@ -565,19 +566,20 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
     setState(() {
       _editingMessage = null;
       _editingBubble = null;
-      _editingText = '';
+      _editingDraft = null;
     });
   }
 
   /// 保存结果仅影响发起该请求的编辑会话，失败保留当前输入及普通草稿。
-  Future<String?> _saveEdit(String text) async {
+  Future<String?> _saveEdit(
+      String text, List<Map<String, Object>> mentions) async {
     final message = _editingMessage;
     final config = widget.messageEditConfig;
     if (message == null || config == null) {
       return '消息不存在';
     }
     final revision = _editRevision;
-    final error = await config.save(message.msgID, text);
+    final error = await config.save(message.msgID, text, mentions);
     if (!mounted || revision != _editRevision) {
       return error;
     }
@@ -1402,14 +1404,22 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
             Positioned(top: 8, left: 8, right: 8, child: stickyBanner),
         ],
         // 编辑区独立浮在键盘上方，列表原始布局尺寸不因打开编辑而变化。
-        if (_editingMessage != null)
+        if (_editingDraft case final draft?)
           Positioned(
               left: 0,
               right: 0,
               bottom: MediaQuery.viewInsetsOf(context).bottom,
               child: MessageEditComposer(
-                key: ValueKey(_editingMessage!.msgID),
-                text: _editingText,
+                key: ValueKey((_editingMessage!.msgID, _editRevision)),
+                text: draft.text,
+                cloudCustomData: draft.cloudCustomData,
+                mentionPicker:
+                    widget.conversation.type == ConversationType.group &&
+                            widget.messageInputConfig.enableMention &&
+                            !widget.sendMuted &&
+                            !widget.messageListConfig.previewOnly
+                        ? widget.messageInputConfig.mentionPicker
+                        : null,
                 onCancel: _cancelEditing,
                 onSave: _saveEdit,
                 onBounds: (bounds) {

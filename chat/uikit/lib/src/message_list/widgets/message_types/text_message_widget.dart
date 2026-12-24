@@ -12,6 +12,8 @@ import 'package:tencent_chat_uikit/src/common/utils/uikit_util.dart';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../../common/utils/chat_http_links.dart';
+import '../../utils/rich_content_markdown_format.dart';
+import '../../utils/rich_content_markdown_span.dart';
 import '../message_actions_scope.dart';
 import 'chat_link_preview_list.dart';
 import 'chat_mention_span.dart';
@@ -339,25 +341,19 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
     _clearTextTaps();
     if (mentions.isNotEmpty) {
       final children = <InlineSpan>[];
-      var offset = 0;
       final open = widget.config.onMentionTap;
-      // 仅有效定位改变正文样式，提及以外的链接及表情继续使用现有解析。
-      for (final mention in mentions) {
-        if (offset < mention.startIndex) {
-          children.add(builderAt(offset).build(
-              _getContentSpan(text.substring(offset, mention.startIndex)),
-              textStyle: style));
-        }
-        offset = mention.endIndex - 1;
+
+      // 成员外层继承正文格式，名称、点击和回执仍按原提及身份生成。
+      void addMention(MentionInfo mention, TextStyle mentionStyle) {
         final tap = !mention.isAtAll && open != null
             ? (TapGestureRecognizer()
               ..onTap = () => open(context, mention.userID))
             : null;
         if (tap != null) _mentionTaps.add(tap);
-        children.add(buildChatMentionSpan(
+        final label = buildChatMentionSpan(
           context,
           mention,
-          style: style,
+          style: mentionStyle,
           highlightedUserId: highlightedUserId,
           displayName: chatMentionDisplayName(
             context,
@@ -367,7 +363,10 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
                 : null,
           ),
           recognizer: tap,
-        ));
+        );
+        children.add(mentionStyle == style
+            ? label
+            : TextSpan(style: mentionStyle, children: [label]));
         // 回执紧跟个人提及，全体提及不占回执空间。
         final receipt = mention.isAtAll
             ? null
@@ -380,10 +379,54 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
           ));
         }
       }
-      if (offset < text.length) {
-        children.add(builderAt(offset)
-            .build(_getContentSpan(text.substring(offset)), textStyle: style));
+
+      // 普通片段仍走原有表情和链接解析，预览卡片的偏移始终相对消息原文。
+      void addText(int start, int end, TextStyle current) {
+        if (start >= end) return;
+        children.add(builderAt(start).build(
+            _getContentSpan(text.substring(start, end)),
+            textStyle: current));
       }
+
+      // 定位已按原文排序且不重叠，各层共用游标，避免重复生成成员和回执。
+      var index = 0;
+
+      // 先识别跨提及的成对格式，再拆分成员和正文，避免两端标记分别变成普通文字。
+      void addRange(int start, int end, TextStyle current) {
+        var offset = start;
+        nextMention:
+        while (index < mentions.length && mentions[index].startIndex < end) {
+          final mention = mentions[index];
+          var search = offset;
+          while (search < mention.startIndex) {
+            if (text[search] != '*' && text[search] != '~') {
+              search++;
+              continue;
+            }
+            final format = parseRichContentMarkdownFormatAt(text, search);
+            if (format == null || format.closeEnd > end) {
+              search++;
+              continue;
+            }
+            if (format.contentEnd < mention.endIndex - 1) {
+              search = format.closeEnd;
+              continue;
+            }
+            addText(offset, search, current);
+            addRange(format.contentStart, format.contentEnd,
+                richContentMarkdownStyle(current, format.markers));
+            offset = format.closeEnd;
+            continue nextMention;
+          }
+          addText(offset, mention.startIndex, current);
+          addMention(mention, current);
+          offset = mention.endIndex - 1;
+          index++;
+        }
+        addText(offset, end, current);
+      }
+
+      addRange(0, text.length, style);
       if (edited) {
         children.add(ChatDisplayOnlySpan(text: ' (已编辑)', style: editedStyle));
       }

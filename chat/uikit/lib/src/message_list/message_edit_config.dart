@@ -15,12 +15,13 @@ class ChatMessageEditConfig {
   /// 同步决定菜单资格；提交前宿主仍须从SDK复核所有权、时限与次数。
   final bool Function(MessageInfo message) canEdit;
 
-  /// 返回最新原文或失败文案，失败时不进入编辑状态。
-  final Future<({String? text, String? error})> Function(String messageId)
-      prepare;
+  /// 返回同一版本的原文和提及扩展，失败时不进入编辑状态。
+  final Future<({String? text, String? cloudCustomData, String? error})>
+      Function(String messageId) prepare;
 
-  /// null代表保存成功，否则返回需求约定的失败文案，失败时保留输入。
-  final Future<String?> Function(String messageId, String text) save;
+  /// 原消息正文与提及位置一并保存，不发送新消息。失败时返回文案并保留输入。
+  final Future<String?> Function(
+      String messageId, String text, List<Map<String, Object>> mentions) save;
 
   /// 当前窗口的稳定消息标识，用于宿主批量派生SDK附加数据。
   final ValueChanged<List<String>> onMessageWindowChanged;
