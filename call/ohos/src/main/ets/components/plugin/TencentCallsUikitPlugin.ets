@@ -353,9 +353,13 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
       .then((): void => result.success(null))
       .catch((error: BusinessError): void => {
         // 服务端账号占用码 101008 也要传给 Flutter，原生错误消息缺失时仍能提示。
-        const isBusy = error.code === -1203 || error.code === -1204 || error.code === 101008;
-        result.error(isBusy ? `${error.code}` : 'CALL_FAILED', error.message, null);
+        result.error(this.isAccountBusy(error.code) ? `${error.code}` : 'CALL_FAILED', error.message, null);
       });
+  }
+
+  /** 发起和加入共用 SDK 账号占用码，其他错误仍按各自的通道协议返回。 */
+  private isAccountBusy(code: number): boolean {
+    return code === -1203 || code === -1204 || code === 101008;
   }
 
   /** 转发真实场次及群属性参会账号；原生核对本端状态后展示跨端结果。 */
@@ -379,9 +383,12 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
     TUICallKit.createInstance(context).join(callId, mediaType, activeParticipantAccount ?? undefined,
       departureAccount ?? undefined, departureRevision ?? undefined)
       .then((): void => result.success(null))
-      .catch((error: Error): void => {
+      .catch((error: BusinessError): void => {
         Logger.warn('加入群通话失败', error);
-        result.error('JOIN_FAILED', '加入通话失败，请稍后重试', null);
+        // 本机校验没有 SDK 错误码，统一按忙线返回；旧 SDK 可能只在消息中标明占用。
+        const code = error.message === '当前正在通话中' ? '-1203' :
+          (this.isAccountBusy(error.code) ? `${error.code}` : 'JOIN_FAILED');
+        result.error(code, error.message, null);
       });
   }
 }

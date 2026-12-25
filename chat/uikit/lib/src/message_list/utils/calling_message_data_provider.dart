@@ -1,4 +1,5 @@
-import 'package:app_core/app_core.dart' show formatCallDuration;
+import 'package:app_core/app_core.dart'
+    show formatCallDuration, maxCallDurationSeconds;
 import 'package:app_ui/app_ui.dart';
 import 'dart:convert';
 
@@ -87,6 +88,7 @@ final class CallMessageDeviceState {
     this.pastGroupCalls = const {},
     this.groupAcceptedElsewhere = const {},
     this.remoteAcceptance,
+    this.remoteBusy,
     this.directRinging,
     this.directConnected,
     this.directResults = const {},
@@ -122,6 +124,35 @@ final class CallMessageDeviceState {
 
   /// 最近一次跨端接听的代次。相同场次再次受邀后，旧名单不能解除新一轮限制。
   final ({String account, String callId, int revision})? remoteAcceptance;
+
+  /// 本轮异端接听尚未收到结束信令。按接听后的单调时长判断名单同步窗口与最长通话时间。
+  final ({String? groupId, Duration Function() elapsed})? remoteBusy;
+
+  /// 群来电在本机从未接通过也能核对原群，旧宿主仍可用同账号的参会记录定位。
+  String? get remoteGroupId {
+    final remote = remoteAcceptance;
+    if (remote == null) return null;
+    final group = remoteBusy?.groupId;
+    if (group != null && group.isNotEmpty) return group;
+    final source = joinedGroupCalls[remote.callId];
+    return source != null &&
+            source.accountId == remote.account &&
+            source.groupId.isNotEmpty
+        ? source.groupId
+        : null;
+  }
+
+  /// 无群名单可查时，只有本次登录实际收到的异端接听能阻止加入另一场。
+  bool blocksOtherCall(String? account, String target) {
+    final remote = remoteAcceptance;
+    final busy = remoteBusy;
+    return remote != null &&
+        remote.account == account &&
+        remote.callId != target &&
+        busy != null &&
+        remoteGroupId == null &&
+        busy.elapsed().inSeconds < maxCallDurationSeconds;
+  }
 
   /// 旧宿主只有接听记录，仍需等待同场名单确认离场，但不向引擎透传旧代次。
   int? remoteRevision(String callId, String account) {

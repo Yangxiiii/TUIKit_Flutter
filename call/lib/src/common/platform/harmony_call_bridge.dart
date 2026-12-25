@@ -49,6 +49,9 @@ final class HarmonyCallBridge implements TUIObserver {
   Future<void> Function(List<String>, CallMediaType, CallParams)?
   onOutgoingCall;
 
+  /// 使用当前登录的异端接听状态，防止本机撤铃后直接提交另一场加入。
+  bool Function(String account, String target)? blocksOtherCall;
+
   /// 仅当前成功登录代次可接收聊天呼叫事件。
   bool _subscribed = false;
 
@@ -342,7 +345,7 @@ final class HarmonyCallBridge implements TUIObserver {
     } on PlatformException catch (error) {
       _checkSession(epoch);
       // 原生通道可能用 CALL_FAILED 包装 SDK 错误，仍可按明确的账号占用消息识别。
-      if (ErrorParser.isCallStartBusy(int.tryParse(error.code), error.message)) {
+      if (ErrorParser.isAccountBusy(int.tryParse(error.code), error.message)) {
         throw _callBusyError();
       }
       // 其余失败须复核到同群场次才归为占用，单聊保留原错误。
@@ -391,6 +394,9 @@ final class HarmonyCallBridge implements TUIObserver {
         confirmedDeparture.account != _accountId) {
       throw StateError('通话账号已切换');
     }
+    if (blocksOtherCall?.call(_accountId!, callId) == true) {
+      throw PlatformException(code: '-1203', message: ErrorParser.joinBusyMessage);
+    }
     // 媒体用于权限申请，离场账号及代次由原生与当前登录和接听记录再次核对。
     await _channel.invokeMethod<void>('harmonyJoin', {
       'callId': callId,
@@ -424,7 +430,10 @@ final class HarmonyCallBridge implements TUIObserver {
       _logger.error('HarmonyOS 加入通话失败', error: error, stackTrace: stackTrace);
       // 退出账号后旧场次结果只记录，不在新账号页面展示迟到提示。
       if (epoch == _sessionEpoch && _accountId != null) {
-        AppToast.show('加入通话失败，请稍后重试');
+        // 原生透传明确的账号占用码，兼容仅带错误消息的旧通道；一般失败仍可重试。
+        final busy = error is PlatformException &&
+            ErrorParser.isAccountBusy(int.tryParse(error.code), error.message);
+        AppToast.show(busy ? ErrorParser.joinBusyMessage : '加入通话失败，请稍后重试');
       }
     }
   });

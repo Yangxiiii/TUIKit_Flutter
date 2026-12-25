@@ -868,6 +868,9 @@ class TUICallKitImpl implements TUICallKit {
     if (harmony != null) {
       harmony.onOutgoingCall = (ids, media, params) =>
           startOutgoingCall(ids, media, params: params);
+      // 鸿蒙直接订阅聊天加入事件，提交原生通道前也要复核异端占用。
+      harmony.blocksOtherCall = (account, target) =>
+          _callMessageDeviceTracker.value.blocksOtherCall(account, target);
       final records = HarmonyGroupCallRecords(
         () => harmony.accountId ?? '',
         _acceptedCallAttempt,
@@ -1284,6 +1287,22 @@ class TUICallKitImpl implements TUICallKit {
           _showOtherDeviceAcceptance();
           return;
         }
+        // 横幅发布后仍可能刚收到异端接听，本机撤铃恢复空闲也不能提交加入或接听。
+        if (_callMessageDeviceTracker.value.blocksOtherCall(account, callId)) {
+          AppToast.show(ErrorParser.joinBusyMessage);
+          return;
+        }
+        // 权限和媒体准备期间发生新的跨端接听时，沿用接听回调的提示并撤销提交。
+        final initialRemote = _callMessageDeviceTracker.value.remoteAcceptance;
+        bool canJoin() {
+          final remote = _callMessageDeviceTracker.value.remoteAcceptance;
+          return epoch == _callSessionEpoch &&
+              account == LoginStore.shared.loginState.loginUserInfo?.userID &&
+              (remote == null ||
+                  remote.account != account ||
+                  remote == initialRemote);
+        }
+
         // 本机正在响铃时使用现有接听流程，SDK 的 join 接口只用于没有本机邀请的场次。
         if (confirmedDeparture == null &&
             callId.isNotEmpty &&
@@ -1295,7 +1314,7 @@ class TUICallKitImpl implements TUICallKit {
             self.status == CallParticipantStatus.waiting) {
           final manager = CallManager.instance;
           final incomingEpoch = manager.sessionEpoch;
-          if (!await manager.accept()) return;
+          if (!await manager.accept(canJoin: canJoin)) return;
           final current = state.selfInfo.value;
           // 成功回包可能先于 SDK 状态更新；原邀请仍有效时直接替换悬浮来电横幅。
           if (_callSessionEpoch == epoch &&
@@ -1308,21 +1327,26 @@ class TUICallKitImpl implements TUICallKit {
           }
           return;
         }
-        final handler = await CallManager.instance.join(callId);
+        final handler = await CallManager.instance.join(callId, canJoin: canJoin);
         if (handler.errorCode == 0 || handler.errorCode == -1101) return;
         // 加入拒绝可能先于跨端结束事件，后者已经确认时只保留它展示的提示。
         if (!blockedByRemote()) {
           await Future<void>.delayed(_joinResultGracePeriod);
         }
-        if (blockedByRemote() ||
-            LoginStore.shared.loginState.loginUserInfo?.userID != account ||
-            _callSessionEpoch != epoch) {
-          return;
-        }
+        if (!canJoin() || blockedByRemote()) return;
         AppServiceLocator.maybeGet<AppLogger>()?.warning(
           '加入群通话失败（${handler.errorCode}）',
         );
-        // 人数已满是可解释的确定结果，其他加入失败使用简短反馈。
+        // 旧离场凭据撞上同场新邀请时只提示重试，不能把原邀请误报为另一场通话。
+        final staleInvitation = confirmedDeparture != null &&
+            state.activeCall.value.callId == callId &&
+            state.selfInfo.value.status == CallParticipantStatus.waiting;
+        // 本机空闲时服务端仍可能拒绝同账号入会。人数已满、网络异常各走原提示。
+        if (!staleInvitation &&
+            ErrorParser.isAccountBusy(handler.errorCode, handler.errorMessage)) {
+          AppToast.show(ErrorParser.joinBusyMessage);
+          return;
+        }
         if (handler.errorCode == 101010) {
           _showAdmissionError(handler);
           return;
@@ -1493,6 +1517,8 @@ class TUICallKitImpl implements TUICallKit {
     // 不等待磁盘读取，避免推迟来电监听或首个接通事件。
     unawaited(_callMessageDeviceTracker.restoreGroupCalls(
       GroupCallParticipationStore(sdkAppId, userId),
+      signals: TencentImSDKPlugin.v2TIMManager.getSignalingManager(),
+      messages: TencentImSDKPlugin.v2TIMManager.getMessageManager(),
     ));
   }
 

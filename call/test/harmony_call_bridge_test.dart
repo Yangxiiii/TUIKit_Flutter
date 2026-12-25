@@ -504,6 +504,17 @@ void main() {
     );
     final state = kit.callMessageDeviceState.value;
     expect(state.remoteRevision('call', 'me'), 19);
+    kit.handleHarmonyCallMessageState(
+      account: 'me',
+      callId: 'call',
+      status: 'ended',
+      userData: '',
+    );
+    await expectLater(
+      bridge.join('other', CallMediaType.audio),
+      throwsA(isA<PlatformException>().having((error) => error.code, '忙线码', '-1203')),
+    );
+    expect(requests, isEmpty);
     TUIEventBus.shared.publish(
       'call.startJoin',
       null,
@@ -522,6 +533,55 @@ void main() {
       'departureAccount': 'me',
       'departureRevision': 19,
     });
+  });
+
+  testWidgets('鸿蒙横幅区分账号占用与普通加入失败，重复点击只提交一次', (tester) async {
+    const channel = MethodChannel('harmony_join_busy_test');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var attempts = 0;
+    PlatformException? failure;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'harmonyJoin') {
+        attempts++;
+        if (failure != null) throw failure;
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final bridge = HarmonyCallBridge(_TestLogger(), guard: ActionGuard(), channel: channel);
+    await tester.pumpWidget(MaterialApp(
+      builder: (_, child) => AppToast.host(child!),
+      home: const Scaffold(),
+    ));
+    await bridge.login(sdkAppId: 123, userId: 'self', userSig: 'sig', includeChat: false);
+    void join() => TUIEventBus.shared.publish(
+      'call.startJoin',
+      null,
+      PublishParams(data: {'callId': 'room', 'mediaType': CallMediaType.audio}),
+    );
+    try {
+      for (final (code, message, busy) in [
+        ('101008', null, true),
+        ('-1203', null, true),
+        ('-1204', null, true),
+        ('JOIN_FAILED', 'the call status from the IM server is not idle', true),
+        ('JOIN_FAILED', 'network connection lost', false),
+        (null, null, false),
+      ]) {
+        failure = code == null ? null : PlatformException(code: code, message: message);
+        join();
+        join();
+        await tester.pumpAndSettle();
+        expect(find.text('当前正在通话中，无法加入其他通话'), busy ? findsOneWidget : findsNothing);
+        expect(find.text('加入通话失败，请稍后重试'),
+            !busy && code != null ? findsOneWidget : findsNothing);
+        AppToast.dismiss();
+        await tester.pumpAndSettle();
+      }
+      expect(attempts, 6);
+    } finally {
+      await bridge.logout(includeChat: false);
+    }
   });
 
   test('加入事件转原生，登出清理订阅并拒绝迟到加入成功', () async {

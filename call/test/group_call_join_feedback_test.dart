@@ -22,7 +22,7 @@ import 'package:tuikit_atomic_x/base_component/utils/tui_event_bus.dart';
 import 'support/call_fakes.dart';
 
 void main() {
-  testWidgets('群属性或 SDK 回调可确认跨端接听，其他账号或场次仍按普通失败处理', (tester) async {
+  testWidgets('同场跨端接听优先提示，当前忙线不能加入其他场次', (tester) async {
     TUICallEngine.instance = _Engine();
     await AppServiceLocator.registerOrReplace(ActionGuard());
     final originalIm = TencentImSDKPlugin.v2TIMManager;
@@ -55,6 +55,7 @@ void main() {
     const callId = 'pc-answered-call';
     const confirmed = '已在其它设备接听';
     const failed = '加入通话失败，请稍后重试';
+    const busy = '当前正在通话中，无法加入其他通话';
 
     // PC 主动发起同一账号的通话时，手机只有群属性，没有其他设备接听回调。
     TUIEventBus.shared.publish(
@@ -93,7 +94,7 @@ void main() {
     expect(find.text(confirmed), findsOneWidget);
     expect(find.text(failed), findsNothing);
 
-    // 提示自然消失后，同场重按仍可识别，其他场次按真实失败处理。
+    // 提示自然消失后，同场重按仍可识别；本机尚在等待，不能加入另一场。
     await tester.pump(const Duration(seconds: 4));
     await tester.pumpAndSettle();
     expect(find.text(confirmed), findsNothing);
@@ -106,10 +107,11 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     await unrelatedJoin;
     await tester.pumpAndSettle();
-    expect(find.text(failed), findsOneWidget);
+    expect(find.text(busy), findsOneWidget);
+    expect(find.text(failed), findsNothing);
     expect(find.text(confirmed), findsNothing);
 
-    // 旧轮次不能绕过跨端提示。本机仍在等待，正确代次也只能走忙线分支，不能自动接听。
+    // 旧轮次不能绕过跨端提示。本机仍在等待，正确代次也不能自动接听新邀请。
     final remote = kit.callMessageDeviceState.value.remoteAcceptance!;
     await kit.join(
       callId,
@@ -141,6 +143,19 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text(failed), findsOneWidget);
     expect(find.text(confirmed), findsNothing);
+
+    // 真机已因 PC 接听而撤铃，手机本地完全空闲，不能等 SDK 提交后再判忙。
+    active.value = FakeCallInfo();
+    self.value = FakeParticipant(
+      'join-test-account',
+      status: CallParticipantStatus.none,
+    );
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(find.text(busy), findsNothing);
+    await kit.join('different-call');
+    await tester.pumpAndSettle();
+    expect(find.text(busy), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

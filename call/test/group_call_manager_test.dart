@@ -294,6 +294,22 @@ void main() {
       expect(store.hangups, 0);
     });
 
+    testWidgets('横幅接听收到账号占用时只提示忙线，保留当前邀请', (tester) async {
+      await tester.pumpWidget(MaterialApp(
+        builder: (_, child) => AppToast.host(child!),
+        home: const Scaffold(),
+      ));
+      store.operation = () async => CompletionHandler()..errorCode = 101008;
+      final accepting = manager.accept(canJoin: () => true);
+      await tester.pumpAndSettle();
+      expect(await accepting, isFalse);
+      expect(find.text('当前正在通话中，无法加入其他通话'), findsOneWidget);
+      expect(store.responses, ['accept']);
+      expect(store.hangups, 0);
+      AppToast.dismiss();
+      await tester.pumpAndSettle();
+    });
+
     testWidgets('回执未返回时已显示接听和拒接反馈', (tester) async {
       await tester.pumpWidget(MaterialApp(
         builder: (_, child) => AppToast.host(child!),
@@ -1822,6 +1838,36 @@ void main() {
       expect((await result).errorCode, isNot(0));
     }
     expect(store.starts, isEmpty);
+  });
+
+  test('横幅加入在权限前、授权返回和媒体暂停后复核跨端接听，空闲后可重试', () async {
+    var allowed = false;
+    var permissions = 0;
+    var suspensions = 0;
+    manager = CallManager.testing(
+      store: store,
+      accountId: () => account,
+      requestPermission: (_) async {
+        if (++permissions == 1) allowed = false;
+        return null;
+      },
+      suspendGroupDevices: () async {
+        if (++suspensions == 1) allowed = false;
+      },
+    );
+    Future<CompletionHandler> join() => manager.join('room', canJoin: () => allowed);
+    expect((await join()).errorCode, -1203);
+    expect(permissions, 0);
+    allowed = true;
+    expect((await join()).errorCode, -1203);
+    expect(suspensions, 0);
+    allowed = true;
+    expect((await join()).errorCode, -1203);
+    expect(store.joins, isEmpty);
+    expect(store.hangups, 0);
+    allowed = true;
+    expect((await join()).errorCode, 0);
+    expect(store.joins, ['room']);
   });
 
   test('发起和加入共享准入守卫，未登录、忙线及拒绝权限不会加入', () async {

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:app_core/app_core.dart' show ActionGuard;
 import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/foundation.dart';
@@ -10,6 +11,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/call_ui_extension.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/calling_message_data_provider.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/join_in_group_call_widget.dart';
+import 'package:tencent_chat_uikit/src/message_list/widgets/message_actions_scope.dart';
+import 'package:tencent_cloud_chat_sdk/manager/v2_tim_group_manager.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_value_callback.dart';
+import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import 'package:tuikit_atomic_x/base_component/utils/tui_event_bus.dart';
 
 Map<String, Object?> _call({String media = 'audio'}) => {
@@ -415,6 +420,192 @@ void main() {
     }
   });
 
+  testWidgets('已知异端接听群时核对实时名单，查询失败可重试，离场才放行', (tester) async {
+    final im = TencentImSDKPlugin.v2TIMManager;
+    final original = im.v2TIMGroupManager;
+    final groups = _RosterQueries();
+    im.v2TIMGroupManager = groups;
+    addTearDown(() => im.v2TIMGroupManager = original);
+    final login = _LoginStore('guest');
+    final store = _CallStore();
+    final device = ValueNotifier(const CallMessageDeviceState(
+      remoteAcceptance: (account: 'guest', callId: 'pc', revision: 5),
+      joinedGroupCalls: {'pc': (groupId: 'previous', accountId: 'guest')},
+    ));
+    final observer = _JoinObserver();
+    TUIEventBus.shared.subscribe('call.startJoin', null, observer);
+    var now = DateTime(2026);
+    try {
+      await tester.pumpWidget(_host(MessageActionsScope(
+        config: null,
+        showActions: (_, __, ___, ____, _____) {},
+        onMessagesChanged: (_) {},
+        actionGuard: ActionGuard(now: () => now),
+        child: JoinInGroupCallWidget(
+          userIDs: const ['a', 'b'],
+          mediaType: CallMediaType.video,
+          groupId: 'group',
+          callId: 'target',
+          previousParticipantId: 'guest',
+          callStore: store,
+          loginStore: login,
+          memberNameLoader: (_, __) async => '甲',
+          deviceState: device,
+        ),
+      )));
+      await tester.pumpAndSettle();
+      final button = find.text('立即加入');
+      final occupied = _attributes({
+        ..._call(),
+        'call_id': 'pc',
+        'user_list': [{'userid': 'guest'}, {'userid': 'b'}],
+      });
+      await tester.tap(button);
+      await tester.tap(button);
+      expect(groups.requests, hasLength(1));
+      groups.requests.single.complete(occupied);
+      await tester.pumpAndSettle();
+      expect(find.text('当前正在通话中，无法加入其他通话'), findsOneWidget);
+      expect(observer.calls, isEmpty);
+
+      // 新请求先报告异常，旧的空闲回包不能越过新一轮校验。
+      now = now.add(const Duration(milliseconds: 500));
+      await tester.tap(button);
+      now = now.add(const Duration(milliseconds: 500));
+      await tester.tap(button);
+      expect(groups.requests, hasLength(3));
+      groups.requests[2].complete({'inner_attr_kit_info': '{'});
+      groups.requests[1].complete({});
+      await tester.pumpAndSettle();
+      expect(find.text('无法确认通话状态，请稍后重试'), findsOneWidget);
+      expect(observer.calls, isEmpty);
+
+      // 手机没有参加过原群，只有本轮 PC 接听前的群来电资料。
+      var elapsed = Duration.zero;
+      device.value = CallMessageDeviceState(
+        remoteAcceptance: (account: 'guest', callId: 'pc', revision: 6),
+        remoteBusy: (groupId: 'previous', elapsed: () => elapsed),
+      );
+      await tester.tap(button);
+      groups.requests.last.complete({});
+      await tester.pumpAndSettle();
+      expect(observer.calls, isEmpty);
+      elapsed = const Duration(seconds: 5);
+      now = now.add(const Duration(milliseconds: 500));
+      await tester.tap(button);
+      groups.requests.last.complete(occupied);
+      await tester.pumpAndSettle();
+      expect(observer.calls, isEmpty);
+
+      // PC 挂断后原群仍有两人通话，允许手机加入目标群。
+      now = now.add(const Duration(milliseconds: 500));
+      await tester.tap(button);
+      groups.requests.last.complete(_attributes({..._call(), 'call_id': 'pc'}));
+      await tester.pumpAndSettle();
+      expect(observer.calls, ['target']);
+    } finally {
+      AppToast.dismiss();
+      TUIEventBus.shared.unsubscribe('call.startJoin', null, observer);
+      await tester.pumpWidget(const SizedBox.shrink());
+      device.dispose();
+      store.dispose();
+      login.dispose();
+    }
+  });
+
+  testWidgets('PC 接听单聊后手机空闲，点击另一群不发布加入事件，挂断后放行', (tester) async {
+    final store = _CallStore();
+    final login = _LoginStore('guest');
+    const remote = (account: 'guest', callId: 'A', revision: 1);
+    var elapsed = const Duration(seconds: 5);
+    final device = ValueNotifier(CallMessageDeviceState(
+      remoteAcceptance: remote,
+      remoteBusy: (groupId: null, elapsed: () => elapsed),
+    ));
+    final observer = _JoinObserver();
+    TUIEventBus.shared.subscribe('call.startJoin', null, observer);
+    try {
+      await tester.pumpWidget(_host(JoinInGroupCallWidget(
+        userIDs: const ['a', 'b'],
+        mediaType: CallMediaType.audio,
+        groupId: 'group',
+        callId: 'B',
+        previousParticipantId: 'guest',
+        callStore: store,
+        loginStore: login,
+        memberNameLoader: (_, __) async => '甲',
+        deviceState: device,
+      )));
+      await tester.pumpAndSettle();
+      final button = find.text('立即加入');
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(find.text('当前正在通话中，无法加入其他通话'), findsOneWidget);
+      elapsed = const Duration(minutes: 59);
+      await tester.tap(button);
+      expect(observer.calls, isEmpty);
+      elapsed = const Duration(hours: 1);
+      expect(device.value.blocksOtherCall('guest', 'B'), isFalse);
+      elapsed = const Duration(seconds: 11);
+      device.value = const CallMessageDeviceState(remoteAcceptance: remote);
+      await tester.tap(button);
+      expect(observer.calls, ['B']);
+    } finally {
+      AppToast.dismiss();
+      TUIEventBus.shared.unsubscribe('call.startJoin', null, observer);
+      await tester.pumpWidget(const SizedBox.shrink());
+      device.dispose();
+      store.dispose();
+      login.dispose();
+    }
+  });
+
+  testWidgets('点击时复查异场接通，结束后保留的历史接听记录不影响加入', (tester) async {
+    final store = _CallStore();
+    final login = _LoginStore('guest');
+    final device = ValueNotifier(const CallMessageDeviceState());
+    final observer = _JoinObserver();
+    TUIEventBus.shared.subscribe('call.startJoin', null, observer);
+    try {
+      await tester.pumpWidget(_host(JoinInGroupCallWidget(
+        userIDs: const ['a', 'b'],
+        mediaType: CallMediaType.audio,
+        groupId: 'group',
+        callId: 'target',
+        previousParticipantId: 'guest',
+        callStore: store,
+        loginStore: login,
+        memberNameLoader: (_, __) async => '甲',
+        deviceState: device,
+      )));
+      await tester.pumpAndSettle();
+      // 模拟按下与抬起之间另一场接通，尚未收到重建帧。
+      final tap = tester.widget<FilledButton>(find.byType(FilledButton)).onPressed!;
+      device.value = const CallMessageDeviceState(connectedCallId: 'other');
+      tap();
+      await tester.pumpAndSettle();
+      expect(find.text('当前正在通话中，无法加入其他通话'), findsOneWidget);
+      expect(observer.calls, isEmpty);
+      device.value = const CallMessageDeviceState(
+        remoteAcceptance: (account: 'guest', callId: 'past', revision: 1),
+      );
+      store.state.activeCall.value = _CallInfo('other');
+      store.state.selfInfo.value = _Participant(CallParticipantStatus.accept, id: 'guest');
+      tap();
+      expect(observer.calls, isEmpty);
+      store.state.selfInfo.value = _Participant(CallParticipantStatus.none, id: 'guest');
+      tap();
+      expect(observer.calls, ['target']);
+    } finally {
+      AppToast.dismiss();
+      TUIEventBus.shared.unsubscribe('call.startJoin', null, observer);
+      await tester.pumpWidget(const SizedBox.shrink());
+      device.dispose();
+      store.dispose();
+      login.dispose();
+    }
+  });
+
   testWidgets('未参会成员可加入，已接通后只读，退出登录后隐藏', (tester) async {
     final store = _CallStore();
     final login = _LoginStore('guest');
@@ -498,10 +689,29 @@ void main() {
 }
 
 Widget _host(Widget child) => MaterialApp(
+      builder: (_, child) => AppToast.host(child!),
       theme: AppThemeFactory.create(
           const AppNormalColorScheme(), Brightness.light),
       home: Scaffold(body: Center(child: SizedBox(width: 374, child: child))),
     );
+
+/// 控制原群名单返回顺序，确认只查询已知的异端接听群。
+final class _RosterQueries extends V2TIMGroupManager {
+  /// 每次请求独立完成，便于回放旧名单晚于重试到达。
+  final requests = <Completer<Map<String, String>>>[];
+
+  @override
+  Future<V2TimValueCallback<Map<String, String>>> getGroupAttributes({
+    required String groupID,
+    List<String>? keys,
+  }) async {
+    expect(groupID, 'previous');
+    expect(keys, ['inner_attr_kit_info']);
+    final pending = Completer<Map<String, String>>();
+    requests.add(pending);
+    return V2TimValueCallback(code: 0, desc: '', data: await pending.future);
+  }
+}
 
 final class _CallInfo extends Fake implements CallInfo {
   _CallInfo(this.callId, {this.inviterId = 'a'});

@@ -1,6 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:tencent_cloud_chat_sdk/enum/V2TimAdvancedMsgListener.dart';
+import 'package:tencent_cloud_chat_sdk/enum/V2TimSignalingListener.dart';
+import 'package:tencent_cloud_chat_sdk/manager/v2_tim_message_manager.dart';
+import 'package:tencent_cloud_chat_sdk/manager/v2_tim_signaling_manager.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart'
     show
         CallMessageDeviceState,
@@ -12,7 +18,7 @@ import 'package:tencent_chat_uikit/tencent_chat_uikit.dart'
 
 import 'group_call_participation_store.dart';
 
-/// 将 SDK 事件投影为本机气泡状态，仅持久化实际群参会事实，不改写 IM 正文。
+/// 按登录会话跟踪本机展示和异端通话占用，仅持久化本机实际群参会事实。
 final class CallMessageDeviceTracker
     extends ValueNotifier<CallMessageDeviceState> {
   CallMessageDeviceTracker() : super(const CallMessageDeviceState());
@@ -35,6 +41,18 @@ final class CallMessageDeviceTracker
 
   /// 新邀请和本机接通撤销当前限制，历史接听记录仍由邀请表单独维护。
   ({String account, String callId, int revision})? _remoteAcceptance;
+
+  /// 仅本轮异端接听占用账号，结束后保留接听代次供同场重入及历史展示。
+  ({String? groupId, Duration Function() elapsed})? _remoteBusy;
+
+  /// 本机可能先撤铃再收到异端接听，只保留最近一次群来电来源，不计为参会。
+  ({String account, String callId, String groupId})? _incomingGroup;
+
+  /// 当前登录独占的结束信令订阅，换号或销毁时只移除自己的监听。
+  ({V2TIMSignalingManager manager, V2TimSignalingListener listener})? _signals;
+
+  /// 仅监听在线新消息，挂断未分发到信令监听时也能解除本轮占用。
+  ({V2TIMMessageManager manager, V2TimAdvancedMsgListener listener})? _messages;
 
   /// 跨登录递增，避免旧页面的离场确认命中同账号同场的新邀请。
   int _acceptanceRevision = 0;
@@ -60,8 +78,12 @@ final class CallMessageDeviceTracker
   /// 串行处理本机读写，确保快速重入或登出时最后一次操作生效。
   Future<void> _pending = Future.value();
 
-  /// 通话登录成功后恢复原场次，异步读取期间的新接通优先于旧记录。
-  Future<void> restoreGroupCalls(GroupCallParticipationStore store) {
+  /// 通话登录成功后先绑定当前账号的挂断信令和实时消息，再恢复本机参会记录。
+  Future<void> restoreGroupCalls(
+    GroupCallParticipationStore store, {
+    V2TIMSignalingManager? signals,
+    V2TIMMessageManager? messages,
+  }) {
     final previous = _participation;
     if (previous != null &&
         (previous.accountId != store.accountId ||
@@ -69,6 +91,34 @@ final class CallMessageDeviceTracker
       clear(forgetParticipation: false);
     }
     _participation = store;
+    _unbindEndListeners();
+    if (signals != null) {
+      final listener = V2TimSignalingListener(
+        onReceiveNewInvitation: (id, inviter, group, users, raw) {
+          // 同账号重登也会更换存储实例，迟到的旧回调不能释放新会话。
+          if (_participation != store || _remoteBusy == null) return;
+          _handleRemoteEnd(store.accountId, id, inviter, group, users, raw);
+        },
+      );
+      _signals = (manager: signals, listener: listener);
+      unawaited(
+        _updateListener(() => signals.addSignalingListener(listener: listener)),
+      );
+    }
+    if (messages != null) {
+      final listener = V2TimAdvancedMsgListener(
+        onRecvNewMessage: (message) {
+          if (_participation != store || _remoteBusy == null) return;
+          _handleEndMessage(store.accountId, message);
+        },
+      );
+      _messages = (manager: messages, listener: listener);
+      unawaited(
+        _updateListener(
+          () => messages.addAdvancedMsgListener(listener: listener),
+        ),
+      );
+    }
     return _enqueue(() async {
       final saved = await store.readSnapshot();
       if (_participation != store) return;
@@ -97,6 +147,150 @@ final class CallMessageDeviceTracker
       _trimGroupCalls();
       _publish(value.connectedCallId);
     });
+  }
+
+  /// IM 监听注册失败时保留接听保护，不能中断通话登录或登出。
+  Future<void> _updateListener(Future<void> Function() update) async {
+    try {
+      await update();
+    } on Object catch (error) {
+      debugPrint('异端通话结束监听更新失败（${error.runtimeType}）');
+    }
+  }
+
+  /// 仅注销当前账号的两个监听，保留群结果记录等其他业务的订阅。
+  void _unbindEndListeners() {
+    final messages = _messages;
+    _messages = null;
+    if (messages != null) {
+      unawaited(
+        _updateListener(
+          () => messages.manager.removeAdvancedMsgListener(
+            listener: messages.listener,
+          ),
+        ),
+      );
+    }
+    final signals = _signals;
+    _signals = null;
+    if (signals == null) return;
+    unawaited(
+      _updateListener(
+        () =>
+            signals.manager.removeSignalingListener(listener: signals.listener),
+      ),
+    );
+  }
+
+  /// 只处理实时通话消息，以 SDK 发送者和会话核对身份，避免仅凭正文解除占用。
+  void _handleEndMessage(String account, V2TimMessage message) {
+    final raw = message.customElem?.data;
+    final sender = message.sender;
+    if (raw == null || raw.isEmpty || sender == null || sender.isEmpty) return;
+    final group = message.groupID ?? '';
+    final peer =
+        _invitations[_remoteAcceptance?.callId]?.directIncoming?.peerId;
+    final conversation = message.userID;
+    // 本人另一端同步的消息可由本人发送，对端发来的单聊必须属于该对端会话。
+    if (message.isSelf == true && sender != account) return;
+    final expectedPeer = sender == account ? peer : sender;
+    if (group.isEmpty &&
+        expectedPeer != null &&
+        conversation != null &&
+        conversation.isNotEmpty &&
+        conversation != expectedPeer) {
+      return;
+    }
+    if (group.isNotEmpty && group != value.remoteGroupId) return;
+    try {
+      final envelope = jsonDecode(raw);
+      if (envelope is! Map || envelope['actionType'] != 1) return;
+      final id = envelope['inviteID'];
+      final users = envelope['inviteeList'];
+      final inviter = envelope['inviter'];
+      // 本人从 PC 挂断时，兼容邀请人仍为原来电方的同步消息。
+      final selfHangup = sender == account && peer != null && inviter == peer;
+      if (id is! String ||
+          id.trim().isEmpty ||
+          (users != null && users is! List) ||
+          (envelope['groupID'] ?? '') != group ||
+          (inviter != sender && !selfHangup)) {
+        return;
+      }
+      _handleRemoteEnd(
+        account,
+        id,
+        sender,
+        group,
+        users ?? const [],
+        envelope['data'],
+      );
+    } on FormatException {
+      // 其他业务的自定义消息不一定是 JSON。
+      return;
+    }
+  }
+
+  /// 信令回调与实时消息共用同场校验，任一路先到都只释放一次，保留接听历史。
+  void _handleRemoteEnd(
+    String account,
+    String inviteId,
+    String inviter,
+    String group,
+    List<Object?> users,
+    Object? raw,
+  ) {
+    final remote = _remoteAcceptance;
+    if (remote == null || remote.account != account || inviter.isEmpty) return;
+    final peer = _invitations[remote.callId]?.directIncoming?.peerId;
+    // 安卓视频挂断会带仅含空格的受邀者列表。只忽略空占位，明确指向别人的记录不能解锁。
+    var hasRecipient = false;
+    for (final id in users) {
+      if (id is! String) return;
+      if (id.trim().isNotEmpty) hasRecipient = true;
+    }
+    // 群内其他成员挂断不能证明本人离场，仍由原群名单判断。
+    if (inviter != account &&
+        (group.isNotEmpty ||
+            (peer != null && inviter != peer) ||
+            (hasRecipient && !users.contains(account)))) {
+      return;
+    }
+    try {
+      // 信令回调给内层文本，实时消息的 data 兼容 JSON 字符串和对象。
+      final signal = raw is String ? jsonDecode(raw) : raw;
+      if (signal is! Map ||
+          (signal['businessID'] != 'rtc_call' &&
+              signal['businessID'] != 'av_call')) {
+        return;
+      }
+      final data = signal['data'];
+      if (data != null && data is! Map) return;
+      final command = data?['cmd'];
+      final seconds = signal['call_end'];
+      // 旧端可以只给时长，零秒也有效。切换媒体、普通邀请和畸形回执不能解锁。
+      if (command != 'hangup' &&
+          (command != null || seconds is! int || seconds < 0)) {
+        return;
+      }
+      // 与聊天气泡沿用相同的场次优先级，旧端缺少业务场次时使用腾讯原始邀请标识。
+      final callId =
+          [
+                signal['call_id'],
+                signal['callId'],
+                data?['call_id'],
+                data?['callId'],
+              ]
+              .whereType<String>()
+              .where((id) => id.trim().isNotEmpty)
+              .firstOrNull ??
+          inviteId;
+      if (callId != remote.callId) return;
+    } on FormatException {
+      return;
+    }
+    _remoteBusy = null;
+    _publish(value.connectedCallId);
   }
 
   /// 存储异常只影响冷启动恢复，不能阻止登录、接通或下一次写入。
@@ -130,6 +324,17 @@ final class CallMessageDeviceTracker
       return;
     }
     _localGroupBanner = banner;
+    if (banner != null &&
+        !banner.joined &&
+        banner.callerId != banner.accountId &&
+        banner.callId.isNotEmpty &&
+        banner.groupId.isNotEmpty) {
+      _incomingGroup = (
+        account: banner.accountId,
+        callId: banner.callId,
+        groupId: banner.groupId,
+      );
+    }
     if (banner != null &&
         banner.joined &&
         banner.accountId.isNotEmpty &&
@@ -231,7 +436,11 @@ final class CallMessageDeviceTracker
   /// 同场重新邀请时清除上一次接听投影，等待本次 SDK 回调。
   void invited(String callId, String? attemptId, {required String account}) {
     if (callId.isEmpty || account.isEmpty) return;
-    if (_remoteAcceptance?.callId == callId) _remoteAcceptance = null;
+    if (_remoteAcceptance?.callId == callId &&
+        _remoteAcceptance?.account == account) {
+      _remoteAcceptance = null;
+      _remoteBusy = null;
+    }
     final old = _invitations.remove(callId);
     _invitations[callId] = (
       account: account,
@@ -286,7 +495,10 @@ final class CallMessageDeviceTracker
   /// 本机入会可更新参会消息；临时多人主叫可以同时补齐对应被叫的接听事实。
   void connected(String callId, {OutgoingMultiCallAcceptance? outgoingMulti}) {
     if (callId.isEmpty) return;
-    if (_remoteAcceptance?.callId == callId) _remoteAcceptance = null;
+    if (_remoteAcceptance?.callId == callId) {
+      _remoteAcceptance = null;
+      _remoteBusy = null;
+    }
     _connectDirect(callId);
     if (_invitations[callId] case final invitation?) {
       _invitations[callId] = (
@@ -317,7 +529,10 @@ final class CallMessageDeviceTracker
     }
     // 鸿蒙代次由原生生成，加入时交回同一引擎核对，避免桥接期间换场。
     final owner = account ?? invitation?.account;
-    if (invitation != null && owner != invitation.account) return;
+    if ((invitation != null && owner != invitation.account) ||
+        (_participation != null && owner != _participation?.accountId)) {
+      return;
+    }
     if (handoff == DirectCallHandoff.accepted &&
         owner != null &&
         owner.isNotEmpty) {
@@ -332,6 +547,14 @@ final class CallMessageDeviceTracker
         account: owner,
         callId: callId,
         revision: nativeRevision ?? ++_acceptanceRevision,
+      );
+      final group = _incomingGroup;
+      final clock = Stopwatch()..start();
+      _remoteBusy = (
+        groupId: group?.account == owner && group?.callId == callId
+            ? group?.groupId
+            : null,
+        elapsed: () => clock.elapsed,
       );
     }
     if (invitation == null) {
@@ -350,7 +573,7 @@ final class CallMessageDeviceTracker
     _publish(value.connectedCallId);
   }
 
-  /// 清理对应的本机接通状态，旧场次的结束回调不会影响新场次。
+  /// 本机因异端接听撤铃也会触发结束，不能在此释放异端占用。
   void ended(String callId) {
     if (_localGroupBanner?.callId == callId) setLocalGroupBanner(null);
     clearDirectRinging(callId: callId);
@@ -365,9 +588,12 @@ final class CallMessageDeviceTracker
   void clear({bool forgetParticipation = true}) {
     final store = _participation;
     _participation = null;
+    _unbindEndListeners();
     if (forgetParticipation && store != null) unawaited(_enqueue(store.remove));
     _invitations.clear();
     _remoteAcceptance = null;
+    _remoteBusy = null;
+    _incomingGroup = null;
     _joinedGroupCalls.clear();
     _pastGroupCalls.clear();
     _directRinging = null;
@@ -380,6 +606,7 @@ final class CallMessageDeviceTracker
   void dispose() {
     // 释放监听不等于主动退出账号，允许已提交的保存完成。
     _participation = null;
+    _unbindEndListeners();
     super.dispose();
   }
 
@@ -449,6 +676,7 @@ final class CallMessageDeviceTracker
     final accepted = _mergeOutgoingMulti(connectedCallId, outgoingMulti);
     if (value.connectedCallId == connectedCallId &&
         value.remoteAcceptance == _remoteAcceptance &&
+        value.remoteBusy == _remoteBusy &&
         value.directRinging == _directRinging &&
         value.directConnected == _directConnected &&
         value.directAccepted == directAccepted &&
@@ -465,6 +693,7 @@ final class CallMessageDeviceTracker
     }
     value = CallMessageDeviceState(
       remoteAcceptance: _remoteAcceptance,
+      remoteBusy: _remoteBusy,
       connectedCallId: connectedCallId,
       directRinging: _directRinging,
       directConnected: _directConnected,

@@ -1,3 +1,4 @@
+import 'package:app_core/app_core.dart' show ActionGuard;
 import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/foundation.dart';
@@ -5,8 +6,10 @@ import 'package:flutter/material.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import 'package:tuikit_atomic_x/base_component/utils/tui_event_bus.dart';
 
+import '../utils/call_ui_extension.dart' show CallUIExtension;
 import '../utils/calling_message_data_provider.dart'
     show CallMessageDeviceState, LocalGroupCallBanner;
+import 'message_actions_scope.dart';
 
 /// 向同场参会者与被叫展示群通话，尚未入会或已离场的成员可操作。
 class JoinInGroupCallWidget extends StatefulWidget {
@@ -152,6 +155,15 @@ class JoinInGroupCallWidget extends StatefulWidget {
 
 /// 订阅本端场次与成员状态；异步姓名只应用于仍匹配的群、场次和成员。
 class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
+  /// 本机状态或异端名单明确占用时展示相同提示。
+  static const _busyText = '当前正在通话中，无法加入其他通话';
+
+  /// 独立使用横幅时复用组件内的操作守卫，宿主聊天页优先使用已有守卫。
+  late final _fallbackGuard = ActionGuard();
+
+  /// 只采用最近一次点击发出的名单查询，避免慢回包在重试后再次提交。
+  int _joinRevision = 0;
+
   /// 姓名加载失败时仍使用真实用户 ID，不编造发起人身份。
   String? _memberName;
 
@@ -302,17 +314,106 @@ class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
     );
   }
 
-  /// 接听同场来电或重新加入仍在进行的场次，变为已加入后禁止再次提交。
-  void _join(String account, String callId, int? revision) {
-    // 拒绝账号切换、场次切换或组件卸载后残留的点击回调。
+  /// 点击和回查返回时都核对发起操作的账号、场次和原邀请。
+  bool _mayJoin(String account, String callId, int? revision) {
     if (!mounted ||
         callId.isEmpty ||
         widget.visibleAccount != account ||
         widget.callId != callId ||
         widget.deviceState?.value.remoteRevision(callId, account) != revision ||
         widget._hasJoined(account)) {
+      return false;
+    }
+    // 点击时重读实时状态，鸿蒙通过设备回调同步接通。历史异端接听记录不能证明仍在通话。
+    final device = widget.deviceState?.value;
+    final connected = device?.connectedCallId;
+    final state = widget._store?.state;
+    final self = state?.selfInfo.value;
+    if (device?.blocksOtherCall(account, callId) == true ||
+        (connected != null && connected.isNotEmpty && connected != callId) ||
+        (self != null &&
+            self.id == account &&
+            self.status != CallParticipantStatus.none &&
+            state?.activeCall.value.callId != callId)) {
+      AppToast.show(_busyText);
+      return false;
+    }
+    return true;
+  }
+
+  /// 只回查已知的异端接听场次。原群继续通话但本人已离场时应放行。
+  Future<bool?> _stillInOtherCall(
+      String groupId, String callId, String account) async {
+    try {
+      // 沿用群横幅的五秒上限，只读取通话属性，避免普通群成员被判定为参会者。
+      final result = await TencentImSDKPlugin.v2TIMManager
+          .getGroupManager()
+          .getGroupAttributes(
+            groupID: groupId,
+            keys: const [CallUIExtension.groupCallAttributeKey],
+          )
+          .timeout(const Duration(seconds: 5));
+      // 查询失败或名单损坏不能认定已离场，允许用户重新点击。
+      if (result.code != 0 || result.data == null) return null;
+      final roster = CallUIExtension.readBanner(result.data, groupId: groupId);
+      if (!roster.valid) return null;
+      final call = roster.data;
+      return call != null && call.callId == callId && call.userIds.contains(account);
+    } on Object {
+      return null;
+    }
+  }
+
+  /// 仅在有同账号、同场次的群来源时查询，不遍历群列表或把单聊历史当成占用。
+  void _join(String account, String callId, int? revision) {
+    if (!_mayJoin(account, callId, revision)) return;
+    final device = widget.deviceState?.value;
+    final remote = device?.remoteAcceptance;
+    // 未在手机接通过的群来电也可通过原邀请确定群标识。
+    final source = device?.remoteGroupId;
+    if (remote == null ||
+        remote.account != account ||
+        remote.callId == callId ||
+        source == null) {
+      _joinRevision++;
+      _publishJoin(account, callId, revision);
       return;
     }
+    final guard =
+        MessageActionsScope.maybeOf(context)?.actionGuard ?? _fallbackGuard;
+    final key = ('tim.groupCall.checkRemote', account, callId, remote.revision);
+    guard.throttleAsync(key, () async {
+      final groupId = widget.groupId;
+      final request = ++_joinRevision;
+      // 以发出查询的时刻为准，慢回包不能让接听初期的旧名单越过同步窗口。
+      final elapsed = device?.remoteBusy?.elapsed();
+      final busy = await _stillInOtherCall(source, remote.callId, account);
+      // 新邀请、切号或新的接听回调优先于旧名单。
+      if (!mounted ||
+          request != _joinRevision ||
+          widget.groupId != groupId ||
+          widget.deviceState?.value.remoteAcceptance != remote ||
+          widget.deviceState?.value.remoteGroupId != source ||
+          !_mayJoin(account, callId, revision)) {
+        return;
+      }
+      // 接听回调可能先于原群名单更新，沿用同场横幅的两秒同步窗口。
+      if (busy == false &&
+          elapsed != null &&
+          elapsed < const Duration(seconds: 2)) {
+        AppToast.show(_busyText);
+        return;
+      }
+      if (busy != false) {
+        AppToast.show(busy == true ? _busyText : '无法确认通话状态，请稍后重试');
+        return;
+      }
+      _publishJoin(account, callId, revision);
+    });
+  }
+
+  /// 接听同场来电或重新加入仍在进行的场次，继续使用原有事件协议。
+  void _publishJoin(String account, String callId, int? revision) {
     final params = PublishParams()..isSticky = false;
     // 同一轮接听的离场证明仅随本次本地事件传递，不修改腾讯邀请载荷。
     final departure = widget.confirmedDeparture;

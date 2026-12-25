@@ -3,8 +3,11 @@ import 'package:tuikit_atomic_x/base_component/base_component.dart'
 
 /// 将通话 SDK 的状态与错误转换为呼叫入口使用的失败分类和提示。
 class ErrorParser {
-  /// SDK 发起回包的 101008 表示账号已有通话，旧桥接也可能只转发错误消息。
-  static bool isCallStartBusy(int? code, String? message) =>
+  /// 主动加入和横幅接听共用的本人忙线提示，区别于发起新通话和被叫忙线。
+  static const joinBusyMessage = '当前正在通话中，无法加入其他通话';
+
+  /// 仅识别明确的账号占用码及旧桥接转发的完整错误消息，不能用其他成员忙线推断本人状态。
+  static bool isAccountBusy(int? code, String? message) =>
       code == -1203 ||
       code == -1204 ||
       code == 101008 ||

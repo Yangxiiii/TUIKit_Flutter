@@ -614,7 +614,7 @@ class CallManager {
       }
       if (result.errorCode == -1203) return result;
       // 本端空闲时也要识别 SDK 确认的账号占用，单聊没有可用于复核的群属性。
-      if (ErrorParser.isCallStartBusy(result.errorCode, result.errorMessage)) {
+      if (ErrorParser.isAccountBusy(result.errorCode, result.errorMessage)) {
         return _failure(-1203, 'Call already in progress');
       }
       if (groupId.isNotEmpty) {
@@ -762,8 +762,8 @@ class CallManager {
     return isCurrent() ? result : _failure(-1203, 'Call changed');
   }
 
-  /// 加入已有有效 callId，身份、忙线和权限等待沿用发起入口的边界。
-  Future<CompletionHandler> join(String callId) =>
+  /// 加入已有场次。横幅提供跨端复核，权限和媒体等待期间出现新接听时不再提交。
+  Future<CompletionHandler> join(String callId, {bool Function()? canJoin}) =>
       AppServiceLocator.get<ActionGuard>().singleFlight(
           ('tim.call.admission.join', _accountId),
           () => _withAdmission(() async {
@@ -772,14 +772,16 @@ class CallManager {
                 if (callId.trim().isEmpty || callId != callId.trim()) {
                   return _failure(101002, 'Invalid callId');
                 }
-                if (_isBusy) return _failure(-1203, 'Already in a call');
+                // 已确认的占用在申请权限前拦截，保留当前通话的设备和会控。
+                bool busy() => _isBusy || canJoin?.call() == false;
+                if (busy()) return _failure(-1203, 'Already in a call');
                 // 先申请音频权限；join 的真实媒体类型由后续 SDK 接通事件补齐。
                 final epoch = _deviceEpoch;
                 final denied = await _deniedMediaPermission(CallMediaType.audio);
                 if (accountId != _accountId) {
                   return _failure(-1201, 'Login changed');
                 }
-                if (epoch != _deviceEpoch || _isBusy) {
+                if (epoch != _deviceEpoch || busy()) {
                   return _failure(-1203, 'Call changed');
                 }
                 if (denied != null) {
@@ -799,7 +801,8 @@ class CallManager {
                   // 关闭本端设备也跨越原生异步边界，不能让旧加入随后进入新场次。
                   if (accountId != _accountId ||
                       requestEpoch != _deviceEpoch ||
-                      _joiningCallId != callId) {
+                      _joiningCallId != callId ||
+                      busy()) {
                     return _failure(-1203, 'Call changed');
                   }
                   return _store.join(callId);
@@ -982,9 +985,10 @@ class CallManager {
     ..errorCode = code
     ..errorMessage = message;
 
-  /// 按邀请合并接听。系统接听可能先于 App 回到前台，首次授权需等页面可交互。
+  /// 按邀请合并接听。只有从群横幅接听才传入跨端复核，系统来电沿用原接听流程。
   Future<bool> accept({
     bool fromSystem = false,
+    bool Function()? canJoin,
     ({String callId, String userId})? lockedCall,
   }) {
     final callId = _store.state.activeCall.value.callId;
@@ -1010,8 +1014,13 @@ class CallManager {
         }
         _clearEndIntent();
         return _waitForResponse(
-          () => _accept(fromSystem: fromSystem, lockedCall: lockedCall,
-              revision: revision, account: account),
+          () => _accept(
+            fromSystem: fromSystem,
+            lockedCall: lockedCall,
+            canJoin: canJoin,
+            revision: revision,
+            account: account,
+          ),
           current: current,
           failure: '接听失败，请重试',
           alreadyConnected: () =>
@@ -1033,6 +1042,7 @@ class CallManager {
   /// 校验对应邀请的接听权限，再按单聊或群通话的媒体顺序提交接听。
   Future<bool> _accept({
     required bool fromSystem,
+    required bool Function()? canJoin,
     required int revision,
     required String account,
     required ({String callId, String userId})? lockedCall,
@@ -1072,7 +1082,8 @@ class CallManager {
     bool isStillWaiting() =>
         waitingEpoch == _deviceEpoch && revision == _answerRevision && account == _accountId &&
         _activeCallMatching(callId) != null &&
-        _store.state.selfInfo.value.status == CallParticipantStatus.waiting;
+        _store.state.selfInfo.value.status == CallParticipantStatus.waiting &&
+        canJoin?.call() != false;
     if (!canProceed || !isStillWaiting()) return false;
 
     // 已提交的本地预览必须先收尾，再进入接听的媒体准备阶段。
@@ -1129,9 +1140,15 @@ class CallManager {
     }
     final activeId = _store.state.activeCall.value.callId;
     if (activeId != callId) return activeId.isEmpty && result.errorCode == 0;
-    final accepted = usesSystemAudio
-        ? _checkSystemAnswer(result, callId: callId)
-        : _checkResult(result);
+    // 横幅复用接听时也可能收到账号占用，失败后仍需走下方系统音频清理。
+    final busy = canJoin != null &&
+        result.errorCode != 0 &&
+        ErrorParser.isAccountBusy(result.errorCode, result.errorMessage);
+    if (busy && canJoin()) AppToast.show(ErrorParser.joinBusyMessage);
+    final accepted = !busy &&
+        (usesSystemAudio
+            ? _checkSystemAnswer(result, callId: callId)
+            : _checkResult(result));
     if (!accepted && epoch == _deviceEpoch && _systemAudioCallId == callId) {
       _systemAudioCallId = null;
     }

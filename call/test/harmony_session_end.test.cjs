@@ -402,7 +402,7 @@ test('群通话追加邀请复核实际账号、场次和等待成员占位', as
 });
 
 /** 从原生 SDK 回调及 Flutter 方法通道驱动同一通话，以操作序列核对关页与注销顺序。 */
-function fixture({ acceptUpdatesStatus = true, onAccept, onJoin } = {}) {
+function fixture({ acceptUpdatesStatus = true, onAccept, onJoin, authorize = async () => true } = {}) {
   const basicPhoneListeners = new Map();
   const ops = [];
   // 单独记录播放请求，避免接通后立即停止掩盖短暂的误响。
@@ -475,7 +475,7 @@ function fixture({ acceptUpdatesStatus = true, onAccept, onJoin } = {}) {
         view.router = 'none';
       },
     } },
-    Permission: { Permission: { hasPermission: async () => true } },
+    Permission: { Permission: { hasPermission: authorize } },
     Localized: { setLocalizedContext() {}, TUICallKitLocalize: key => key }, Preferences: { Preferences: resource },
     Constants: { Constants: {}, FrameworkConstants: {} }, Logger: { Logger: { info() {}, warn() {} } },
     AVSessionManager: { AVSessionManager: class {
@@ -965,6 +965,51 @@ test('鸿蒙主动加入只静默本次登录的同场回调', async t => {
   f.newLogin();
   f.call.start('old', 1);
   assert.deepEqual(f.bells, ['拨号', '拨号']);
+});
+
+test('鸿蒙横幅在本机忙线时不申请权限，空闲后透传 SDK 账号占用并允许重试', async t => {
+  let permissions = 0;
+  let joins = 0;
+  const f = fixture({
+    authorize: async () => { permissions++; return true; },
+    onJoin: async id => {
+      if (++joins === 1) throw Object.assign(new Error(''), { code: 101008 });
+      f.state.activeCall.callId = id;
+      f.state.selfInfo.status = 2;
+    },
+  });
+  t.after(() => f.newLogin());
+  const args = { callId: 'target', mediaType: 'audio' };
+  await assert.rejects(f.join(args), code => code === '-1203');
+  assert.equal(permissions, 0);
+  assert.equal(joins, 0);
+  assert.equal(f.state.activeCall.callId, 'old');
+  assert.deepEqual(f.ops, []);
+  f.state.selfInfo.status = 0;
+  await assert.rejects(f.join(args), code => code === '101008');
+  assert.equal(f.view.router, 'none');
+  await f.join(args);
+  assert.equal(joins, 2);
+  assert.equal(f.view.router, 'full');
+});
+
+test('鸿蒙横幅授权期间收到其他场次的异端接听，停止加入和接听', async () => {
+  for (const status of [0, 1]) {
+    const f = fixture({
+      authorize: async () => {
+        f.call.end('pc', 1, 7, 'self');
+        return true;
+      },
+      onJoin: async () => assert.fail('不应加入'),
+      onAccept: async () => assert.fail('不应接听'),
+    });
+    f.state.selfInfo.status = status;
+    f.state.activeCall.chatGroupId = 'group';
+    await f.join({ callId: 'old', mediaType: 'video' });
+    assert.equal(f.view.router, 'none');
+    assert.equal(f.ops.filter(op => op === '已在其它设备接听').length, 1);
+    assert.equal(f.ops.includes('accept'), false);
+  }
 });
 
 test('鸿蒙仅有群名单时提示账号已参会，已在本机接通则恢复窗口', async () => {

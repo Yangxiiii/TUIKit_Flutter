@@ -426,6 +426,8 @@ class TUICallKitImpl extends TUICallKit {
       return;
     }
     const epoch = this.joinSessionEpoch;
+    // 异场历史接听不代表仍占线。权限弹窗期间若又发生跨端接听，由接听事件负责提示。
+    const initialRevision = this.acceptanceRevision;
     const joining: ActiveGroupJoin = { account: selfId, callId };
     try {
       // 本机仍在同一群的邀请中时复用接听，避免 join 被等待状态的忙线检查拒绝。
@@ -438,6 +440,7 @@ class TUICallKitImpl extends TUICallKit {
         const current = CallStore.shared().state;
         // 权限返回后只接听仍有效的原邀请，避免把之后到达的另一场接通。
         if (epoch !== this.joinSessionEpoch || LoginStore.shared().state.loginUserInfo?.userID !== selfId ||
+          initialRevision !== this.acceptanceRevision ||
           current.selfInfo.id !== selfId || current.activeCall.callId !== callId ||
           current.selfInfo.status !== CallParticipantStatus.waiting || this.wasAcceptedOnAnotherDevice(selfId, callId) ||
           (hasIncomingPresentation && this.presentedCallId !== callId)) {
@@ -463,9 +466,12 @@ class TUICallKitImpl extends TUICallKit {
       // 群属性的媒体类型只用于申请本端权限，SDK 仍负责真实入会校验。
       const allowed = await Permission.hasPermission(this.context, mediaType);
       if (!allowed) throw new Error('未获得通话所需权限');
-      if (epoch !== this.joinSessionEpoch || LoginStore.shared().state.loginUserInfo?.userID !== selfId ||
-        CallStore.shared().state.selfInfo.status !== CallParticipantStatus.none) {
+      if (epoch !== this.joinSessionEpoch || LoginStore.shared().state.loginUserInfo?.userID !== selfId) {
         throw new Error('通话状态已变更，请重试');
+      }
+      if (initialRevision !== this.acceptanceRevision) return;
+      if (CallStore.shared().state.selfInfo.status !== CallParticipantStatus.none) {
+        throw new Error('当前正在通话中');
       }
       // 权限弹窗期间可能换场或再次被接听，提交前重新核对本轮离场确认。
       if (this.wasAcceptedOnAnotherDevice(selfId, callId)) {
@@ -485,7 +491,7 @@ class TUICallKitImpl extends TUICallKit {
           setTimeout((): void => resolve(), TUICallKitImpl.JOIN_RESULT_GRACE_MS);
         });
       }
-      if (epoch === this.joinSessionEpoch && this.wasAcceptedOnAnotherDevice(selfId, callId, departureRevision)) return;
+      if (epoch === this.joinSessionEpoch && initialRevision !== this.acceptanceRevision) return;
       throw error as Error;
     }
     // 只为 SDK 确认的同场恢复窗口，迟到成功不能覆盖随后到达的新场次。
