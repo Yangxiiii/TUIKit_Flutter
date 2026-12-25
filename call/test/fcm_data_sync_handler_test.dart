@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_calls_uikit/src/bridge/voip/fcm_data_sync_handler.dart';
 import 'package:tencent_calls_uikit/src/common/platform/call_kit_platform_interface.dart';
+import 'package:tencent_calls_uikit/src/state/group_call_metadata.dart';
 import 'package:tuikit_atomic_x/atomicx.dart';
 
 void main() {
@@ -113,6 +115,83 @@ void main() {
     handler.endCall(first);
     expect(handler.hasLockedCall, isFalse);
     expect(handler.hasEnded(first), isTrue);
+  });
+
+  test('PC 临时多人连续再邀只恢复新一轮通知，拒接和超时后旧轮次保持静默', () async {
+    const attempt = '0123456789abcdef0123456789abcdef';
+    bool invite(String id) =>
+        handler.recordInvitation(first, attempt, inviteAttempt: id);
+    handler.recordInvitation(first, attempt);
+    handler.endCall(first);
+    expect(invite('round-1'), isFalse);
+    handler.observeIdle();
+
+    // 重放现场三次再邀，前两次未接。每次都要重新发布，重复信令不能恢复旧通知。
+    for (var n = 1; n <= 3; n++) {
+      expect(invite('round-$n'), isTrue);
+      handler.sync(foreground: false);
+      expect(invite('round-$n'), isFalse);
+      expect(platform.events.last, 'show call-1 ');
+      if (n == 3) break;
+      handler.endCall(first);
+      handler.observeIdle();
+      expect(invite('round-1'), isFalse);
+      expect(handler.recordInvitation(first, attempt), isFalse);
+      handler.sync(foreground: false);
+      expect(platform.events.last, 'close call-1');
+    }
+    expect(platform.events.where((event) => event == 'show call-1 '), hasLength(3));
+    expect(await handler.handleLockedAction('accept', first, null), isTrue);
+    expect(actions, ['locked accept call-1']);
+  });
+
+  test('PC 邀请轮次按账号和通话隔离，登出清空', () {
+    bool invite(AndroidCallIdentity identity) =>
+        handler.recordInvitation(identity, 'same', inviteAttempt: 'round');
+    expect(invite(first), isTrue);
+    expect(invite(first), isFalse);
+    expect(invite(second), isTrue);
+    expect(invite((callId: first.callId, userId: 'other')), isTrue);
+    handler.clear();
+    expect(invite(first), isTrue);
+  });
+
+  test('邀请轮次兼容桌面端字符和长度，整场标识仍用于通话记录', () {
+    const id = 'ABCDEF00-0000-4000-8000-000000000001';
+    const attempt = '0123456789abcdef0123456789abcdef';
+    const data = '{"oaCallAttemptId":"$attempt","oaGroupInviteAttempt":"$id"}';
+    expect(GroupCallMetadata.attemptId(data), attempt);
+    expect(GroupCallMetadata.groupInviteAttempt(data), id);
+    for (final tag in ['A', 'x' * 64, 'Ab_c-19', attempt, 'invalid']) {
+      final raw = jsonEncode({'oaGroupInviteAttempt': tag});
+      expect(GroupCallMetadata.groupInviteAttempt(raw), tag);
+    }
+    for (final invalid in [
+      'invalid',
+      '{}',
+      '{"oaGroupInviteAttempt":null}',
+      '{"oaGroupInviteAttempt":1}',
+      for (final tag in ['', 'x' * 65, '$id ', ' x', 'a.b', 'a\n', '中文'])
+        jsonEncode({'oaGroupInviteAttempt': tag}),
+    ]) {
+      expect(GroupCallMetadata.groupInviteAttempt(invalid), isNull);
+    }
+  });
+
+  test('同场轮次区分大小写，完全相同的轮次只放行一次', () {
+    bool invite(String tag) => handler.recordInvitation(
+      first,
+      'same',
+      inviteAttempt: GroupCallMetadata.groupInviteAttempt(
+        jsonEncode({'oaGroupInviteAttempt': tag}),
+      ),
+    );
+    expect(invite('Call_A'), isTrue);
+    handler.endCall(first);
+    handler.observeIdle();
+    expect(invite('Call_A'), isFalse);
+    expect(invite('call_A'), isTrue);
+    expect(invite('call_A'), isFalse);
   });
 
   test('群通话重入要求先离场且账号和场次一致，单聊重复邀请仍被拦截', () {

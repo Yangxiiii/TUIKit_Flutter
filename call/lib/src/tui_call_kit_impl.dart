@@ -654,13 +654,20 @@ class TUICallKitImpl implements TUICallKit {
             final wasEnded = fcmDataSyncHandler.hasEnded(identity);
             // SDK 先写入本次邀请的群资料，再通知来电。不同场次的快照不能用于放行。
             final self = CallStore.shared.state.selfInfo.value;
+            final waitingHere = call.callId == callId &&
+                self.id == identity.userId &&
+                self.status == CallParticipantStatus.waiting;
+            // 群聊与临时多人都可携带轮次，仅在本人是本场被叫时登记，避免旧事件抢占新轮次。
+            final canReadInviteAttempt = waitingHere &&
+                call.inviterId.isNotEmpty &&
+                call.inviterId != self.id;
             final accepted = fcmDataSyncHandler.recordInvitation(
               identity,
               attemptId,
-              isGroupInvitation: call.callId == callId &&
-                  call.chatGroupId.isNotEmpty &&
-                  self.id == identity.userId &&
-                  self.status == CallParticipantStatus.waiting,
+              isGroupInvitation: waitingHere && call.chatGroupId.isNotEmpty,
+              inviteAttempt: canReadInviteAttempt
+                  ? GroupCallMetadata.groupInviteAttempt(userData)
+                  : null,
             );
             if (!accepted) return;
             if (wasEnded) {
@@ -1216,6 +1223,22 @@ class TUICallKitImpl implements TUICallKit {
         );
       },
     );
+  }
+
+  /// 鸿蒙追加邀请复用本账号的整场标识。正式场次已确定后不能回退到其他呼叫的发起参数。
+  String? harmonyInviteAttempt({
+    required String account,
+    required String callId,
+    required String groupId,
+    required CallMediaType media,
+    required bool pendingCaller,
+  }) {
+    final bridge = _harmonyBridge;
+    if (bridge == null || account.isEmpty || account != bridge.accountId) {
+      return null;
+    }
+    final attempt = _groupCallResultTracker.attemptForCall(callId);
+    return attempt ?? (pendingCaller ? bridge.waitingAttempt(groupId, media) : null);
   }
 
   /// 原生确认无人接听后，使用原参数和保存的名单发起新的鸿蒙场次。

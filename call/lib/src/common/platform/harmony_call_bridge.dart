@@ -67,8 +67,24 @@ final class HarmonyCallBridge implements TUIObserver {
   /// 登录和登出共同递增，迟到的原生登录不能恢复旧账号或订阅。
   int _sessionEpoch = 0;
 
-  /// 只保留当前登录代次最后一次成功发起的多人通话，重呼重新生成消息标识。
-  ({List<String> ids, CallMediaType mediaType, CallParams params})? _lastGroupCall;
+  /// 仅当前登录代次可使用的主叫资料，提交失败恢复上一份，重呼重新生成整场标识。
+  ({
+    List<String> ids,
+    CallMediaType mediaType,
+    CallParams params,
+    String? attemptId,
+  })? _lastGroupCall;
+
+  /// 仅供主叫等待正式场次号时使用，重呼参数保留原文，避免把旧轮次带入新通话。
+  String? waitingAttempt(String groupId, CallMediaType media) {
+    final last = _lastGroupCall;
+    if (last == null ||
+        last.params.chatGroupId != groupId ||
+        last.mediaType != media) {
+      return null;
+    }
+    return last.attemptId;
+  }
 
   /// 更换宿主查询器时，旧数据来源不再交付已发起的请求。
   GroupMemberSubtitleLoader? _organizationLoader;
@@ -340,8 +356,20 @@ final class HarmonyCallBridge implements TUIObserver {
       'offlinePushTitle': outgoingParams.offlinePushTitle,
       'offlinePushDescription': outgoingParams.offlinePushDescription,
     };
+    // 原生等待界面可能早于发起回包，此时追加邀请也必须使用本次呼叫的标识。
+    final previous = _lastGroupCall;
+    _lastGroupCall = retryParams == null
+        ? null
+        : (
+            ids: ids,
+            mediaType: mediaType,
+            params: retryParams,
+            attemptId: GroupCallMetadata.attemptId(outgoingUserData),
+          );
+    var submitted = false;
     try {
       await _channel.invokeMethod<void>('harmonyCalls', arguments);
+      submitted = true;
     } on PlatformException catch (error) {
       _checkSession(epoch);
       // 原生通道可能用 CALL_FAILED 包装 SDK 错误，仍可按明确的账号占用消息识别。
@@ -355,11 +383,11 @@ final class HarmonyCallBridge implements TUIObserver {
         if (active == true) throw _callBusyError();
       }
       rethrow;
+    } finally {
+      // 切号已经清空发起资料，迟到的失败不能恢复原账号的重呼参数。
+      if (!submitted && epoch == _sessionEpoch) _lastGroupCall = previous;
     }
     _checkSession(epoch);
-    _lastGroupCall = retryParams == null
-        ? null
-        : (ids: ids, mediaType: mediaType, params: retryParams);
     if (attemptId != null && onStarted != null) {
       // SDK 接受呼叫后才发群消息，消息发送失败不改变本次通话结果。
       unawaited(

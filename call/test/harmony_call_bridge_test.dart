@@ -267,6 +267,8 @@ void main() {
     final chat = _ChatLoginStore(events);
     final requests = <MethodCall>[];
     var rejectFirstCall = true;
+    final submitted = Completer<void>();
+    final reply = Completer<void>();
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(channel, (call) async {
@@ -276,6 +278,10 @@ void main() {
         rejectFirstCall = false;
         groupAttributes.attributes = FakeCallGroupAttributes.occupied;
         throw PlatformException(code: 'CALL_FAILED', message: '发起通话失败');
+      }
+      if (call.method == 'harmonyCalls') {
+        submitted.complete();
+        await reply.future;
       }
       return null;
     });
@@ -308,17 +314,28 @@ void main() {
     expect(failed.errorMessage, '当前正在通话中，无法发起新通话');
     expect(starts, isEmpty);
 
+    final nativeKit = kit as TUICallKitImpl;
+    String? inviteAttempt(String callId, {String account = 'self'}) =>
+        nativeKit.harmonyInviteAttempt(
+          account: account,
+          callId: callId,
+          groupId: 'group',
+          media: CallMediaType.video,
+          pendingCaller: callId.isEmpty,
+        );
+    expect(inviteAttempt(''), isNull);
     groupAttributes.attributes = const {};
-    expect(
-      (await kit.calls(['peer'], CallMediaType.video, params)).isSuccess,
-      isTrue,
-    );
+    final pending = kit.calls(['peer'], CallMediaType.video, params);
+    await submitted.future;
     final outgoing = requests.last.arguments as Map<Object?, Object?>;
     expect(outgoing['chatGroupId'], 'group');
     expect(outgoing['mediaType'], 'video');
     expect(outgoing['isEphemeralCall'], isTrue);
     final attempt = GroupCallMetadata.attemptId(outgoing['userData'] as String);
     expect(attempt, isNotNull);
+    expect(inviteAttempt(''), attempt);
+    reply.complete();
+    expect((await pending).isSuccess, isTrue);
     final (group, caller, media, ids, id) = starts.single;
     expect(
       (group, caller, media, id),
@@ -330,7 +347,9 @@ void main() {
     // 经过公开宿主绑定验证普通发起气泡、横幅和个人结果共用同次邀请。
     final result = Completer<GroupCallResultReport>();
     kit.setGroupCallResultHandler((report) async => result.complete(report));
-    final nativeKit = kit as TUICallKitImpl;
+    expect(inviteAttempt(''), attempt);
+    expect(inviteAttempt('', account: 'other'), isNull);
+    expect(inviteAttempt('other-call'), isNull);
     void receive(String status, Map<String, Object> details) {
       nativeKit.handleHarmonyCallMessageState(
         account: 'self',
@@ -354,6 +373,8 @@ void main() {
       'waiting': [],
     });
     expect(kit.acceptedCallAttempt.value, attempt);
+    expect(inviteAttempt('room'), attempt);
+    expect(inviteAttempt('room', account: 'other'), isNull);
     expect(kit.callMessageDeviceState.value.connectedCallId, 'room');
     receive('groupResult', {'atMs': 4000, 'reason': 1, 'user': 'self'});
     expect((await result.future).durationSeconds, 3);

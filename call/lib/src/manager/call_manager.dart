@@ -757,8 +757,14 @@ class CallManager {
     if (occupied.length + ids.length > maxParticipants) {
       return _failure(101010, 'Too many participants');
     }
-    // SDK 按当前会话发送邀请，只接收账号列表和参数。
-    final result = await _sdkResult(() => _store.invite(ids, CallParams()));
+    // 排队后真正提交时才生成轮次，同批成员共用一次透传。旧场次的标识不能带入新通话。
+    final session = GlobalState.instance.groupCallSession;
+    final call = _store.state.activeCall.value;
+    final attempt =
+        session.value?.callId == call.callId ? session.attemptId : null;
+    final params = CallParams()
+      ..userData = GroupCallMetadata.newGroupInvite(attempt);
+    final result = await _sdkResult(() => _store.invite(ids, params));
     return isCurrent() ? result : _failure(-1203, 'Call changed');
   }
 

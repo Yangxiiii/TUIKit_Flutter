@@ -84,12 +84,15 @@ class FcmDataSyncHandler {
   final void Function(AndroidIncomingCall, AndroidLockedVideo) _bindVideo;
   final void Function(String) _silenceIncomingRing;
 
-  /// 来电结束缓存上限，避免随登录时间持续增长。
+  /// 结束场次与再邀轮次各自最多保留的条数，避免随登录时间持续增长。
   static const _retainedEndCount = 16;
 
   /// 当前登录期间保留最近的结束场次，防止迟到的 Store 快照恢复来电。
   final _endedCalls =
       <AndroidCallIdentity, ({String? attemptId, int idleGeneration})>{};
+
+  /// 保留当前登录最近的再邀轮次，避免恢复来电后清除结束记录时丢失去重依据。
+  final _recentInvites = <(AndroidCallIdentity, String)>{};
 
   /// 同场群邀请可复用请求标识，旧端也可能没有标识。以 SDK 回到空闲区分前后两次参与。
   int _idleGeneration = 0;
@@ -150,20 +153,32 @@ class FcmDataSyncHandler {
     return true;
   }
 
-  /// 只接受 SDK 的邀请事件，迟到的状态快照不能撤销结束记录。
+  /// 仅由 SDK 邀请事件登记。整场请求标识用于兼容旧端，再邀轮次只用于本机去重。
   bool recordInvitation(
     AndroidCallIdentity identity,
     String? attemptId, {
     bool isGroupInvitation = false,
+    String? inviteAttempt,
   }) {
+    // 同一轮可能重复送达，等待接听时也不能重置已经提交的按钮操作。
+    final round = inviteAttempt == null ? null : (identity, inviteAttempt);
+    if (round != null && _recentInvites.contains(round)) return false;
+
     final ended = _endedCalls[identity];
     if (ended != null) {
-      // 群内再次邀请可能沿用整场的请求标识，单聊仍按原规则拒绝重复邀请。
+      // 新请求可直接放行。群聊和临时多人复用整场标识时，必须先观察到本机空闲。
       final newAttempt = attemptId != null && attemptId != ended.attemptId;
       final reinvited = _idleGeneration != ended.idleGeneration &&
-          (isGroupInvitation || attemptId == null);
+          (isGroupInvitation || round != null || attemptId == null);
       if (!newAttempt && !reinvited) return false;
       _endedCalls.remove(identity);
+    }
+    // 仅登记已放行的轮次，避免早于空闲回调的事件吞掉随后有效的邀请。
+    if (round != null) {
+      _recentInvites.add(round);
+      if (_recentInvites.length > _retainedEndCount) {
+        _recentInvites.remove(_recentInvites.first);
+      }
     }
     _latestInvitation = (identity: identity, attemptId: attemptId);
     return true;
@@ -432,6 +447,7 @@ class FcmDataSyncHandler {
     final presented = _presentation;
     if (presented != null) _closePresentation(presented);
     _endedCalls.clear();
+    _recentInvites.clear();
     _latestInvitation = null;
     _idleGeneration = 0;
   }

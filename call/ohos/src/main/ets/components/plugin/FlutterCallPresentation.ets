@@ -4,7 +4,7 @@ import { audio } from '@kit.AudioKit';
 import deviceInfo from '@ohos.deviceInfo';
 import { MethodChannel } from '@ohos/flutter_ohos';
 import {
-  AudioRoute, CallMediaType, CallParticipantInfo, CallParticipantStatus, CallState, CallStore,
+  AudioRoute, CallMediaType, CallParams, CallParticipantInfo, CallParticipantStatus, CallState, CallStore,
   DeviceStatus, DeviceStore, LoginStore, NetworkQuality,
 } from '@tencentcloud/atomicxcore';
 import { Permission } from '../../common/utils/Permission';
@@ -338,7 +338,8 @@ export class FlutterCallPresentation {
   }
 
   /** 向原多人场次发邀请，等待中的主叫也可提交；人数以原生最新状态复核。 */
-  async invite(presentationId: string, callId: string, accountId: string, userIds: string[]): Promise<number> {
+  async invite(presentationId: string, callId: string, accountId: string, userIds: string[],
+    userData: string = ''): Promise<number> {
     const store = CallStore.shared();
     const state = store.state;
     const self = state.selfInfo;
@@ -356,7 +357,10 @@ export class FlutterCallPresentation {
     const targets = Array.from(new Set<string>(userIds)).filter((id: string): boolean => !occupied.has(id));
     if (targets.length === 0) return 101002;
     if (occupied.size + targets.length > FlutterCallPresentation.maxParticipants) return 101010;
-    await store.invite(targets, undefined);
+    // 仅设置本批邀请的透传，群归属和通话场次仍取原生当前会话。
+    const params = userData ? new CallParams() : undefined;
+    if (params !== undefined) params.userData = userData;
+    await store.invite(targets, params);
     return 0;
   }
 

@@ -374,9 +374,14 @@ test('群通话追加邀请复核实际账号、场次和等待成员占位', as
     ],
   };
   const requests = [];
-  const store = { state, invite: async ids => requests.push(Array.from(ids)) };
+  const payloads = [];
+  const store = { state, invite: async (ids, params) => {
+    requests.push(Array.from(ids));
+    payloads.push(params?.userData);
+  } };
   const { FlutterCallPresentation } = load('components/plugin/FlutterCallPresentation.ets', {
     atomicxcore: {
+      CallParams: class {},
       CallStore: { shared: () => store },
       LoginStore: { shared: () => ({ state: { loginUserInfo: { userID: 'self' } } }) },
       CallParticipantStatus: { none: 0, waiting: 1, accept: 2 },
@@ -399,6 +404,24 @@ test('群通话追加邀请复核实际账号、场次和等待成员占位', as
   assert.equal(await invite(['other']), 101002);
   state.selfInfo.status = 2;
   assert.equal(await invite(['other']), 0);
+  assert.deepEqual(payloads, [undefined, undefined]);
+
+  // 从 Flutter 通道到实际调用的 SDK 参数保持原始大小写，非法通道类型不提交。
+  const { default: Plugin } = load('components/plugin/TencentCallsUikitPlugin.ets', {});
+  const plugin = new Plugin();
+  plugin.context = {};
+  plugin.presentation = presentation;
+  const send = userData => new Promise((success, error) => {
+    const args = { id: 'full-view', callId: 'call', accountId: 'self', userIds: ['a', 'b'], userData };
+    plugin.onMethodCall({ method: 'harmonyPresentationInvite', argument: key => args[key] }, { success, error });
+  });
+  const data = JSON.stringify({
+    oaCallAttemptId: '0123456789abcdef0123456789abcdef', oaGroupInviteAttempt: 'Test_A-2',
+  });
+  assert.equal(await send(123), 101002);
+  assert.equal(await send(data), 0);
+  assert.deepEqual(payloads, [undefined, undefined, data]);
+  assert.deepEqual(requests.at(-1), ['a', 'b']);
 });
 
 /** 从原生 SDK 回调及 Flutter 方法通道驱动同一通话，以操作序列核对关页与注销顺序。 */

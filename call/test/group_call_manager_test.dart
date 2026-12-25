@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:app_core/app_core.dart';
 import 'package:app_service/app_service.dart';
 import 'package:app_ui/app_ui.dart';
@@ -1928,6 +1929,36 @@ void main() {
     expect(store.invitations.single, ['a']);
   });
 
+  test('多人追加邀请同批共用新轮次，换场无整场标识时不沿用旧值', () async {
+    const attempt = '0123456789abcdef0123456789abcdef';
+    GlobalState.instance.groupCallSession.begin(
+      callId: 'active',
+      groupId: 'group',
+      groupName: '',
+      inviterId: 'peer',
+      mediaType: CallMediaType.audio,
+      memberIds: ['self', 'peer'],
+      attemptId: attempt,
+    );
+    store.state.selfInfo.value =
+        FakeParticipant('self', status: CallParticipantStatus.accept);
+    for (final id in ['active', 'active', 'other']) {
+      store.state.activeCall.value = FakeCallInfo(
+        callId: id, mediaType: CallMediaType.audio, chatGroupId: 'group',
+      );
+      expect((await manager.invite(['a', 'b'], expectedCallId: id)).errorCode, 0);
+    }
+    expect(store.invitations, List.filled(3, ['a', 'b']));
+    final data = store.inviteUserData;
+    expect(data.map(GroupCallMetadata.attemptId), [attempt, attempt, null]);
+    expect((jsonDecode(data.last) as Map).keys, ['oaGroupInviteAttempt']);
+    final tags = data.map(GroupCallMetadata.groupInviteAttempt).toSet();
+    expect(tags, hasLength(3));
+    expect(tags, everyElement(matches(
+      r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+    )));
+  });
+
   test('追加邀请等待 SDK 返回时切换场次，旧结果不能报告成功', () async {
     store.state.activeCall.value =
         FakeCallInfo(callId: 'active', mediaType: CallMediaType.audio);
@@ -1975,6 +2006,7 @@ void main() {
       inviterId: 'self',
       mediaType: CallMediaType.audio,
       memberIds: ['self', ...invitees],
+      attemptId: '0123456789abcdef0123456789abcdef',
     );
     store.state.allParticipants.value = [
       for (final id in invitees) FakeParticipant(id),
@@ -1992,6 +2024,10 @@ void main() {
     session.end('ended', CallEndReason.noResponse, isCaller: true);
     expect((await manager.invite(['other'], expectedCallId: '')).errorCode, 101002);
     expect(store.invitations, [['new'], ['new']]);
+    expect(store.inviteUserData.map(GroupCallMetadata.attemptId),
+        List.filled(2, '0123456789abcdef0123456789abcdef'));
+    expect(store.inviteUserData.map(GroupCallMetadata.groupInviteAttempt).toSet(),
+        hasLength(2));
   });
 
   test('群名仅在原账号和场次补齐，迟到查询结果不污染新通话', () async {

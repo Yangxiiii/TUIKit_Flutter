@@ -171,15 +171,18 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
         const callId = call.argument('callId') as string;
         const accountId = call.argument('accountId') as string;
         const userIds = call.argument('userIds') as string[];
+        // 旧版 Flutter 可缺少透传，新版按批次原样交给 SDK，保留轮次大小写。
+        const userData = call.argument('userData') as string | null;
         // 通道参数可能来自过期页面，原生提交前逐项校验类型、内容与当前场次。
         if (presentation === null || typeof id !== 'string' || typeof callId !== 'string' ||
-          typeof accountId !== 'string' || !Array.isArray(userIds) ||
+          typeof accountId !== 'string' || (userData != null && typeof userData !== 'string') ||
+          !Array.isArray(userIds) ||
           userIds.some((userId: string): boolean =>
             typeof userId !== 'string' || userId.trim().length === 0 || userId !== userId.trim())) {
           result.success(101002);
           return;
         }
-        void presentation.invite(id, callId, accountId, userIds)
+        void presentation.invite(id, callId, accountId, userIds, userData ?? '')
           .then((code: number): void => result.success(code))
           .catch((error: BusinessError): void => {
             Logger.warn('Flutter group call invite failed', error.code);

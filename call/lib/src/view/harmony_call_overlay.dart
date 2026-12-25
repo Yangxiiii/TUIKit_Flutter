@@ -13,6 +13,7 @@ import '../manager/call_duration_limit.dart';
 import '../manager/call_manager.dart';
 import '../manager/group_control_lifecycle.dart';
 import '../state/global_state.dart';
+import '../state/group_call_metadata.dart';
 import '../state/group_control_state.dart';
 import '../tui_call_kit.dart';
 import '../tui_call_kit_impl.dart';
@@ -859,8 +860,9 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
     // 旧回包只能清理自己的请求，后续批次继续按顺序发送。
     unawaited(
       done.then((_) {
-        if (identical(_pendingGroupInvite?.done, done))
+        if (identical(_pendingGroupInvite?.done, done)) {
           _pendingGroupInvite = null;
+        }
       }),
     );
     return done;
@@ -880,6 +882,18 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
       return;
     }
     try {
+      // 原生可能暂用媒体房间号占位，只有仍在等待的主叫可用本次发起参数补齐整场标识。
+      final attempt = TUICallKit.usesNativeHarmonyCallKit
+          ? TUICallKitImpl.instance.harmonyInviteAttempt(
+              account: current.self.id,
+              callId: current.sdkCallId,
+              groupId: current.groupId,
+              media: current.video ? CallMediaType.video : CallMediaType.audio,
+              pendingCaller: !current.accepted &&
+                  current.group?.inviterId == current.self.id &&
+                  (current.sdkCallId.isEmpty || current.sdkCallId == current.roomId),
+            )
+          : null;
       // 选人期间原生可能补齐信令 ID，展示 ID 一直关联同一场次。
       final code = await _channel
           .invokeMethod<int>('harmonyPresentationInvite', {
@@ -887,6 +901,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
             'callId': current.sdkCallId,
             'accountId': shown.self.id,
             'userIds': selected,
+            'userData': GroupCallMetadata.newGroupInvite(attempt),
           })
           .timeout(_inviteReplyTimeout);
       if (code == 0 || !context.mounted || !_isCurrentGroupCall(shown)) return;

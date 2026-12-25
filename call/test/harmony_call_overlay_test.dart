@@ -12,6 +12,7 @@ import 'package:tencent_cloud_chat_sdk/models/v2_tim_callback.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_user_full_info.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
+import 'package:tencent_calls_uikit/src/state/group_call_metadata.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/float/call_scene.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/float/call_compact_widget.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_controls.dart';
@@ -262,6 +263,7 @@ void main() {
         'callId': '',
         'accountId': 'self',
         'userIds': ['new-peer'],
+        'userData': isA<String>(),
       },
     ]);
     expect(pickerOpens, 2);
@@ -283,7 +285,15 @@ void main() {
       'callId': '',
       'accountId': 'self',
       'userIds': ['new-peer-2'],
+      'userData': isA<String>(),
     });
+    final rounds = invites.map((request) {
+      final data = (request as Map)['userData'] as String;
+      expect(GroupCallMetadata.attemptId(data), isNull);
+      return GroupCallMetadata.groupInviteAttempt(data);
+    }).toSet();
+    expect(rounds, hasLength(2));
+    expect(rounds, isNot(contains(null)));
     // 第一批迟到的错误回包不能覆盖超时状态或阻塞第二批。
     firstInvite.complete(101010);
     await tester.pump();

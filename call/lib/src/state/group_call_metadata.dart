@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:atomic_x_core/atomicxcore.dart' show CallMediaType;
+import 'package:uuid/uuid.dart';
 
 /// 请宿主结束指定群的原场次，只有服务端确认结束才返回 true。
 typedef EndGroupCallIfLastConnected = Future<bool> Function(
@@ -18,7 +19,7 @@ typedef GroupCallStartedHandler = Future<void> Function(
   String attemptId,
 );
 
-/// 兼容只有一名受邀者的临时多人展示标识，不作为身份、群关系或会控权限依据。
+/// 读取多人通话展示和邀请去重标识，身份、群关系和会控权限仍以 SDK 为准。
 class GroupCallMetadata {
   const GroupCallMetadata._();
 
@@ -42,6 +43,20 @@ class GroupCallMetadata {
   static String? attemptId(String userData) {
     final id = _decode(userData)?['oaCallAttemptId'];
     return id is String && RegExp(r'^[0-9a-f]{32}$').hasMatch(id) ? id : null;
+  }
+
+  /// 每次提交生成一个批次标识，旧端缺少整场标识时仅发送本轮标识。
+  static String newGroupInvite(String? attemptId) => jsonEncode({
+        'oaCallAttemptId': ?attemptId,
+        'oaGroupInviteAttempt': const Uuid().v4(),
+      });
+
+  /// 与桌面端按原值区分邀请轮次，缺失或非法时沿用旧端来电判断。
+  static String? groupInviteAttempt(String userData) {
+    final id = _decode(userData)?['oaGroupInviteAttempt'];
+    return id is String && RegExp(r'^[a-zA-Z0-9_-]{1,64}$').hasMatch(id)
+        ? id
+        : null;
   }
 
   /// 识别当前场景格式及其他端仍在发送的旧布尔标记。

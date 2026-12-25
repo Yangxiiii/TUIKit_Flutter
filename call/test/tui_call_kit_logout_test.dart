@@ -450,14 +450,17 @@ void main() {
     TargetPlatform.iOS,
   }));
 
-  for (final status in [
-    CallParticipantStatus.accept,
-    CallParticipantStatus.waiting,
+  for (final (status, media, group) in [
+    (CallParticipantStatus.accept, CallMediaType.video, 'group'),
+    (CallParticipantStatus.waiting, CallMediaType.video, 'group'),
+    (CallParticipantStatus.waiting, CallMediaType.audio, ''),
+    (CallParticipantStatus.waiting, CallMediaType.video, ''),
   ]) {
+    final scene = group.isEmpty ? 'PC 临时多人' : '群聊';
     testWidgets(
-      '安卓群视频二次邀请恢复来电横幅和铃声，旧等待快照保持静默（离场前 $status）',
+      '安卓 $scene 二次邀请恢复横幅和铃声，旧等待快照保持静默（$media 离场前 $status）',
       (tester) async {
-        final (kit, _, _) = await _startCallee(CallMediaType.video, status: status);
+        final (kit, _, _) = await _startCallee(media, status: status);
         const identity = (callId: 'incoming-call', userId: 'callee');
         const attempt = '0123456789abcdef0123456789abcdef';
         final state = CallStore.shared.state;
@@ -466,8 +469,8 @@ void main() {
         final previous = GlobalState.instance.enableIncomingBanner;
         kit.enableIncomingBanner(true);
         addTearDown(() => kit.enableIncomingBanner(previous));
-        kit.setGroupCallTitle('group', '测试群');
-        active.value = _IncomingCall(CallMediaType.video, group: 'group');
+        if (group.isNotEmpty) kit.setGroupCallTitle(group, '测试群');
+        active.value = _IncomingCall(media, group: group);
         kit.fcmDataSyncHandler.recordInvitation(identity, attempt);
         // 挂断、拒接和超时的结束回调都先登记离场，再由 SDK 清空本机状态。
         kit.fcmDataSyncHandler.endCall(identity);
@@ -480,18 +483,44 @@ void main() {
           ),
         );
 
-        // AtomicX 先推送等待状态，收到同一请求标识的真实群邀请后才可再次响铃。
-        active.value = _IncomingCall(CallMediaType.video, group: 'group');
+        // PC 临时多人再邀只有一名被叫，群标识为空。单独回放等待状态不能恢复来电。
+        active.value = _IncomingCall(media, group: group);
         self.value = _Callee(CallParticipantStatus.waiting);
+        if (group.isEmpty) {
+          // 重复的单聊邀请仍须保持静默，异常轮次也不能解除本次结束记录。
+          for (final data in [
+            '{"oaCallAttemptId":"$attempt"}',
+            '{"oaCallAttemptId":"$attempt","oaGroupInviteAttempt":"bad tag"}',
+          ]) {
+            kit.callEventListener.onCallReceived!(identity.callId, media, data);
+            expect(kit.fcmDataSyncHandler.hasEnded(identity), isTrue);
+          }
+        }
         expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.none);
         expect(CallingBellFeature.instance.isPlaying, isFalse);
         kit.callEventListener.onCallReceived!(
           identity.callId,
-          CallMediaType.video,
-          '{"oaCallAttemptId":"$attempt"}',
+          media,
+          jsonEncode({
+            'oaCallAttemptId': attempt,
+            if (group.isEmpty || status == CallParticipantStatus.accept)
+              'oaGroupInviteAttempt': 'Reinvite_01-A',
+          }),
         );
         final route = kit.pageRouter.getCurrentPageRoute();
         final ringing = CallingBellFeature.instance.isPlaying;
+        if (group.isNotEmpty && status == CallParticipantStatus.accept) {
+          // 真实群场次同样需要登记轮次，否则离场后迟到的相同邀请会再次响铃。
+          expect(
+            kit.fcmDataSyncHandler.recordInvitation(
+              identity,
+              attempt,
+              isGroupInvitation: true,
+              inviteAttempt: 'Reinvite_01-A',
+            ),
+            isFalse,
+          );
+        }
         await kit.logoutCallOnly();
         await tester.pumpWidget(const SizedBox.shrink());
         expect(route, CallPageType.banner);

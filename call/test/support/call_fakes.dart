@@ -135,6 +135,9 @@ class FakeCallStore extends Fake implements CallStore {
   /// 所有实际发出的追加邀请。
   final List<List<String>> invitations = [];
 
+  /// 按实际提交批次记录透传，失败的请求也消耗本轮标识。
+  final List<String> inviteUserData = [];
+
   /// 所有实际发出的加入请求。
   final List<String> joins = [];
 
@@ -161,6 +164,7 @@ class FakeCallStore extends Fake implements CallStore {
   @override
   Future<CompletionHandler> invite(List<String> ids, CallParams? params) {
     invitations.add(ids);
+    inviteUserData.add(params?.userData ?? '');
     return operation?.call() ?? Future.value(CompletionHandler());
   }
 
