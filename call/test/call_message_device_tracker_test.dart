@@ -9,6 +9,28 @@ import 'package:tencent_chat_uikit/tencent_chat_uikit.dart'
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
+  test('群通话同场再邀和切号撤销离场依据，重复结束不更新接听代次', () {
+    final tracker = CallMessageDeviceTracker();
+    addTearDown(tracker.dispose);
+    tracker.invited('call', 'first', account: 'me');
+    tracker.handledElsewhere('call', DirectCallHandoff.accepted);
+    final first = tracker.value.remoteRevision('call', 'me');
+    expect(first, isPositive);
+    tracker.ended('call');
+    tracker.handledElsewhere('call', DirectCallHandoff.accepted);
+    expect(tracker.value.remoteRevision('call', 'me'), first);
+    expect(tracker.value.groupAcceptedElsewhere, {'call': 'me'});
+    expect(tracker.value.remoteRevision('call', 'other'), isNull);
+    tracker.invited('call', 'second', account: 'me');
+    expect(tracker.value.remoteRevision('call', 'me'), isNull);
+    tracker.handledElsewhere('call', DirectCallHandoff.accepted);
+    expect(tracker.value.remoteRevision('call', 'me'), greaterThan(first!));
+    tracker.connected('call');
+    expect(tracker.value.remoteAcceptance, isNull);
+    tracker.clear();
+    expect(tracker.value.groupAcceptedElsewhere, isEmpty);
+  });
+
   test('群参会恢复隔离应用和账号，迟到的旧读取与接通不能串号', () async {
     final tracker = CallMessageDeviceTracker();
     addTearDown(tracker.dispose);
@@ -245,6 +267,72 @@ void main() {
     tracker.ended('current');
     expect(tracker.value.directRinging, isNull);
   });
+
+  test('主叫接听状态早于正式场次时，补齐标识不恢复振铃或修改参会状态', () {
+    final tracker = CallMessageDeviceTracker();
+    addTearDown(tracker.dispose);
+    void ring(String id) => tracker.ringDirect(
+      callId: id,
+      accountId: 'me',
+      peerId: 'peer',
+      isCaller: true,
+      isVideo: false,
+    );
+
+    ring('');
+    tracker.acceptDirect('');
+    ring('actual');
+    expect(tracker.value.directConnected?.callId, 'actual');
+    expect(tracker.value.directRinging, isNull);
+    expect(tracker.value.connectedCallId, isNull);
+    tracker.ended('actual');
+    expect(tracker.value.directPreviewFor(), isNull);
+  });
+
+  for (final caller in [true, false]) {
+    test('单聊接通原位更新，迟到的等待与结束不能覆盖当前场次（主叫=$caller）', () {
+      final tracker = CallMessageDeviceTracker();
+      addTearDown(tracker.dispose);
+      void ring(String id) => tracker.ringDirect(
+        callId: id,
+        accountId: 'me',
+        peerId: 'peer',
+        isCaller: caller,
+        isVideo: true,
+      );
+
+      ring(caller ? '' : 'current');
+      final startedAt = tracker.value.directRinging!.startedAtSeconds;
+      final seen = <String?>[];
+      tracker.addListener(
+        () => seen.add(tracker.value.directPreviewFor()?.call.callId),
+      );
+      tracker.connected('current');
+      expect(seen, ['current']);
+      expect(tracker.value.directRinging, isNull);
+      final preview = tracker.value.directPreviewFor('peer')!;
+      expect(preview.call.startedAtSeconds, startedAt);
+      expect(preview.call.isCaller, caller);
+      expect(preview.acceptedElsewhere, isFalse);
+      expect(preview.connectedHere, isTrue);
+      expect(tracker.value.directPreviewFor('other'), isNull);
+
+      // 接通后迟到的等待、重复接通及旧场次结束不能让同一气泡回退或消失。
+      ring('current');
+      tracker.connected('current');
+      tracker.ended('old');
+      expect(tracker.value.directRinging, isNull);
+      expect(tracker.value.directPreviewFor(), preview);
+      tracker.ended('current');
+      expect(tracker.value.directPreviewFor(), isNull);
+      // 先接通后补齐单聊资料时，不要闪回等待。
+      tracker.connected('next');
+      ring('next');
+      expect(tracker.value.directPreviewFor()?.connectedHere, isTrue);
+      tracker.clear();
+      expect(tracker.value.directPreviewFor(), isNull);
+    });
+  }
 
   test('同场接通和邀请乱序时仍能匹配正在响铃的气泡，旧版邀请仍可判定横幅', () {
     final tracker = CallMessageDeviceTracker();

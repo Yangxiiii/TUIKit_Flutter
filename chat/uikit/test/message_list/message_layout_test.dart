@@ -192,10 +192,77 @@ void main() {
       await tester.tap(bubble);
       expect(redials, [('history_visual', video)]);
       redials.clear();
-      if (!caller && video) {
+
+      // 本机双方尚未收到正式记录时，接听只改文案，不改变位置或写入消息窗口。
+      final waiting = device.value;
+      final connected = CallMessageDeviceState(
+        connectedCallId: 'sdk-call',
+        directConnected: (
+          accountId: 'me',
+          peerId: 'history_visual',
+          callId: 'sdk-call',
+          isCaller: caller,
+          isVideo: video,
+          startedAtSeconds: startedAt,
+        ),
+      );
+      device.value = connected;
+      await tester.pumpAndSettle();
+      final local = find.bySemanticsIdentifier('tim.message.call.accepted');
+      expect(local, findsOneWidget);
+      expect(bubble, findsNothing);
+      expect(find.text('已接听'), findsOneWidget);
+      expect(tester.getRect(local).top, ringing.top);
+      expectAligned(local, 'history-31');
+      expect(windowMessages.map((message) => message.msgID).toSet(),
+          {'history-31', 'history-32'});
+      await tester.tap(local);
+      expect(redials, [('history_visual', video)]);
+      redials.clear();
+      if (caller) {
+        // 正式发起与接听记录陆续到达，均只能看到同一条接听状态。
+        for (final action in [1, 3]) {
+          sdk.messages.listener!.onRecvNewMessage(_Message(
+            'history-${action == 1 ? 33 : 34}',
+            timestampOverride: startedAt + action,
+            custom: V2TimCustomElem(
+                data: jsonEncode({
+              'actionType': action,
+              'inviteID': 'sdk-call',
+              'inviter': 'me',
+              'data': {'businessID': 'rtc_call', 'call_type': video ? 2 : 1},
+            })),
+          ));
+          await tester.pumpAndSettle();
+          expect(local, findsNothing);
+          expect(find.text('已接听'), findsOneWidget);
+          expect(find.text('发起通话'), findsNothing);
+        }
+        // 正式时长可能早于本机结束回调，不能同时保留临时气泡。
+        sdk.messages.listener!.onRecvNewMessage(_Message(
+          'history-35',
+          timestampOverride: startedAt + 8,
+          custom: V2TimCustomElem(
+              data: jsonEncode({
+            'actionType': 1,
+            'inviteID': 'sdk-call',
+            'inviter': 'me',
+            'data': {
+              'businessID': 'rtc_call',
+              'call_type': video ? 2 : 1,
+              'call_end': 8,
+              'data': {'cmd': 'hangup'},
+            },
+          })),
+        ));
+        await tester.pumpAndSettle();
+        expect(local, findsNothing);
+        expect(find.text('已接听'), findsNothing);
+        expect(find.text('通话时长 00:08'), findsOneWidget);
+      } else if (video) {
         // 通话仍在另一设备继续，本机只有接听回调，没有接通或挂断消息。
         device.value = CallMessageDeviceState(
-          directAccepted: device.value.directRinging,
+          directAccepted: waiting.directRinging,
           directResults: const {
             'sdk-call': (
               accountId: 'me',
@@ -248,6 +315,8 @@ void main() {
         expect(find.text('通话时长 00:08'), findsOneWidget);
       } else if (!caller) {
         // 旧 SDK 随后送来可见的发起信令时，保留真实气泡并撤下临时气泡。
+        device.value = waiting;
+        await tester.pumpAndSettle();
         sdk.messages.listener!.onRecvNewMessage(_Message(
           'history-35',
           timestampOverride: startedAt,
@@ -266,6 +335,11 @@ void main() {
         await tester.pumpAndSettle();
         expect(bubble, findsNothing);
         expect(find.text('发起通话'), findsOneWidget);
+        device.value = connected;
+        await tester.pumpAndSettle();
+        expect(local, findsNothing);
+        expect(find.text('发起通话'), findsNothing);
+        expect(find.text('已接听'), findsOneWidget);
         expect(row('history-35').left, ringing.left);
         expect(windowMessages.map((message) => message.msgID),
             contains('history-35'));
@@ -4259,6 +4333,143 @@ void main() {
       });
     }
   }
+
+  testWidgets('PC 接听后离场恢复加入，后台停止轮询，跨端历史保留', (tester) async {
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _BannerSdk();
+    TUICallEngine.instance = _BannerEngine();
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    await LoginStore.shared
+        .login(sdkAppID: 1, userID: 'guest', userSig: 'test');
+    addTearDown(LoginStore.shared.logout);
+    final device = ValueNotifier(const CallMessageDeviceState(
+      invitedAccounts: {'active': 'guest'},
+      groupAcceptedElsewhere: {'active': 'guest'},
+      remoteAcceptance: (account: 'guest', callId: 'active', revision: 1),
+    ));
+    addTearDown(device.dispose);
+    void roster(bool present) {
+      sdk.groups.attributes = {
+        'inner_attr_kit_info': jsonEncode({
+          'business_type': 'callkit',
+          'group_id': 'project',
+          'call_id': 'active',
+          'call_media_type': 'audio',
+          'user_list': [
+            for (final id in ['host', 'peer', if (present) 'guest'])
+              {'userid': id},
+          ],
+        }),
+      };
+    }
+
+    void notify() {
+      for (final listener in sdk.groupListeners.toList()) {
+        listener.onGroupAttributeChanged('project', const {});
+      }
+    }
+
+    // 接听回调早于名单，第一次缺席不能马上放行。
+    roster(false);
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: Column(children: [
+      MessageList(
+          conversationID: 'group_project',
+          config: ChatMessageListConfig(callMessageDeviceState: device)),
+    ]))));
+    await tester.pumpAndSettle();
+    expect(find.text('已加入'), findsOneWidget);
+    roster(true);
+    notify();
+    await tester.pumpAndSettle();
+    expect(find.text('已加入'), findsOneWidget);
+
+    // 已确认在场后模拟 PC 挂断且丢失推送，由可见页轮询发现离场。
+    roster(false);
+    await tester.pump(const Duration(seconds: 15));
+    await tester.pumpAndSettle();
+    expect(find.text('立即加入'), findsOneWidget);
+    expect(device.value.groupAcceptedElsewhere['active'], 'guest');
+
+    // 同场再邀后不能复用旧离场证据。两次紧邻推送也不能跳过延迟复查。
+    device.value = const CallMessageDeviceState(
+      invitedAccounts: {'active': 'guest'},
+      groupAcceptedElsewhere: {'active': 'guest'},
+      remoteAcceptance: (account: 'guest', callId: 'active', revision: 2),
+    );
+    await tester.pump();
+    notify();
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('已加入'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+    expect(find.text('立即加入'), findsOneWidget);
+    expect(
+        tester
+            .widget<JoinInGroupCallWidget>(find.byType(JoinInGroupCallWidget))
+            .confirmedDeparture,
+        (account: 'guest', revision: 2));
+
+    // 恢复前台重查，SDK 查询异常不能解锁；随后收到有效离场名单立即恢复。
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    final count = sdk.groups.attributeQueries.length;
+    roster(true);
+    await tester.pump(const Duration(seconds: 31));
+    expect(sdk.groups.attributeQueries.length, count);
+    sdk.groups.nextAttributes = Future.value(
+      V2TimValueCallback(code: 1, desc: '首次恢复失败'),
+    );
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(sdk.groups.attributeQueries.length, count + 1);
+    await tester.pump(const Duration(seconds: 15));
+    await tester.pumpAndSettle();
+    expect(find.text('已加入'), findsOneWidget);
+    sdk.groups.nextAttributes = Future.value(
+      V2TimValueCallback(code: 0, desc: ''),
+    );
+    notify();
+    await tester.pumpAndSettle();
+    expect(find.text('已加入'), findsOneWidget);
+    sdk.groups.attributes = const {'inner_attr_kit_info': '{'};
+    notify();
+    await tester.pumpAndSettle();
+    expect(find.text('已加入'), findsOneWidget);
+    roster(false);
+    notify();
+    await tester.pumpAndSettle();
+    expect(find.text('立即加入'), findsOneWidget);
+
+    // 有效清空表示整场结束，不允许轮询继续恢复旧横幅。
+    sdk.groups.attributes = const {};
+    notify();
+    await tester.pumpAndSettle();
+    final ended = sdk.groups.attributeQueries.length;
+    await tester.pump(const Duration(seconds: 31));
+    expect(sdk.groups.attributeQueries.length, ended);
+    expect(find.byType(JoinInGroupCallWidget), findsNothing);
+    // 首查失败且没有已知活跃场次时，只补查一次，避免空闲群持续请求。
+    sdk.groups.attributes = const {'inner_attr_kit_info': '{'};
+    notify();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump(const Duration(seconds: 31));
+    expect(sdk.groups.attributeQueries.length, ended + 2);
+    expect(find.byType(JoinInGroupCallWidget), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 500));
+  },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+        TargetPlatform.ohos,
+      }));
 
   testWidgets('进入群聊读取已有通话，结束推送后不会被迟到的查询恢复', (tester) async {
     final original = TencentImSDKPlugin.v2TIMManager;

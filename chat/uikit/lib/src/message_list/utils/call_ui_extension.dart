@@ -28,7 +28,13 @@ Future<bool?> queryHasActiveGroupCall(String groupId) async {
 /// 腾讯群属性中的有效通话快照，供占用判断及加入横幅使用。
 final class GroupCallBannerData {
   const GroupCallBannerData(
-      {required this.callId, required this.mediaType, required this.userIds});
+      {required this.callId,
+      required this.mediaType,
+      required this.userIds,
+      this.confirmedDeparture});
+
+  /// 同场名单确认的离场只对该账号本轮跨端接听有效，不写入聊天记录。
+  final ({String account, int revision})? confirmedDeparture;
 
   /// 腾讯维护的场次标识，不允许用 roomId 或群 ID 代替。
   final String callId;
@@ -48,6 +54,7 @@ final class GroupCallBannerData {
           mediaType: mediaType,
           groupId: groupId,
           callId: callId,
+          confirmedDeparture: confirmedDeparture,
           deviceState: deviceState,
           previousParticipantId: previousParticipantId);
 }
@@ -112,27 +119,45 @@ abstract final class CallUIExtension {
         };
   }
 
-  /// 加入横幅要求真实 callId 和已知媒体类型，沿用原有展示及跳转条件。
+  /// 旧入口不保留前次快照，不可解析时直接隐藏。
   static GroupCallBannerData? parseGroupCallData(
-      Map<String, String>? attributes) {
-    final call = _readCallAttributes(attributes);
-    if (call == null) return null;
+          Map<String, String>? attributes) =>
+      readBanner(attributes).data;
+
+  /// 区分明确结束与异常回包，跨群或畸形数据不能证明成员离场。
+  static ({bool valid, GroupCallBannerData? data}) readBanner(
+      Map<String, String>? attributes,
+      {String? groupId}) {
+    const ended = (valid: true, data: null);
+    const invalid = (valid: false, data: null);
+    if (attributes?[groupCallAttributeKey]?.isNotEmpty != true) return ended;
+    final call = _readCallAttributes(attributes, allowSmallRoster: true);
+    if (call == null) return invalid;
+    final group = call.fields['group_id'];
+    if (groupId != null && group != null && group != '' && group != groupId) {
+      return invalid;
+    }
+    if (call.userIds.length < 2) return ended;
     final callId = _readId(call.fields['call_id']);
     final mediaType = switch (call.fields['call_media_type']) {
       'audio' => CallMediaType.audio,
       'video' => CallMediaType.video,
       _ => null,
     };
-    if (callId == null || mediaType == null) return null;
-    return GroupCallBannerData(
-        callId: callId, mediaType: mediaType, userIds: call.userIds);
+    if (callId == null || mediaType == null) return invalid;
+    return (
+      valid: true,
+      data: GroupCallBannerData(
+          callId: callId, mediaType: mediaType, userIds: call.userIds)
+    );
   }
 
   /// 解析第三方动态群属性，校验业务类型及去重后的有效成员。
   ///
   /// 该载荷由腾讯维护且不属于项目 DTO，必须手工校验动态 JSON 边界。
   static ({Map<String, dynamic> fields, List<String> userIds})?
-      _readCallAttributes(Map<String, String>? attributes) {
+      _readCallAttributes(Map<String, String>? attributes,
+          {bool allowSmallRoster = false}) {
     final raw = attributes?[groupCallAttributeKey];
     if (raw == null || raw.isEmpty) return null;
     try {
@@ -151,7 +176,7 @@ abstract final class CallUIExtension {
         if (id == null) return null;
         ids.add(id);
       }
-      if (ids.length < 2) return null;
+      if (!allowSmallRoster && ids.length < 2) return null;
       return (fields: decoded, userIds: List.unmodifiable(ids));
     } on FormatException {
       return null;

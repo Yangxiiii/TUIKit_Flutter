@@ -118,6 +118,18 @@ void main() {
     );
     expect(kit.callMessageDeviceState.value.directRinging, isNull);
 
+    // 鸿蒙主叫振铃时场次可空，接通后由原生回调补全。
+    expect(
+      kit.callMessageDeviceState.value.directPreviewFor('peer')?.call.callId,
+      'outgoing-call',
+    );
+    kit.handleHarmonyCallMessageState(
+      account: 'me',
+      callId: 'outgoing-call',
+      status: 'ended',
+      userData: '',
+    );
+    expect(kit.callMessageDeviceState.value.directPreviewFor(), isNull);
     ring('me', 'incoming-call', false);
     expect(kit.callMessageDeviceState.value.directRinging?.isVideo, isTrue);
     kit.handleHarmonyCallMessageState(
@@ -456,6 +468,60 @@ void main() {
       'harmonyLogout',
       'chatLogout',
     ]);
+  });
+
+  test('群横幅同场离场确认只转交本账号的鸿蒙原生加入入口', () async {
+    const channel = MethodChannel('harmony_rejoin_test');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final requests = <Object?>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'harmonyJoin') requests.add(call.arguments);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final bridge = HarmonyCallBridge(
+      _TestLogger(),
+      guard: ActionGuard(),
+      channel: channel,
+    );
+    final kit = TUICallKitImpl(harmonyBridge: bridge);
+    await kit.loginCallOnly(123, 'me', 'fixture');
+    addTearDown(kit.logoutCallOnly);
+    // 经过真实的事件映射和方法通道，确认代次没有被替换为本机计数。
+    kit.handleHarmonyCallMessageState(
+      account: 'me',
+      callId: 'call',
+      status: 'invited',
+      userData: '',
+    );
+    kit.handleHarmonyCallMessageState(
+      account: 'me',
+      callId: 'call',
+      status: 'acceptedElsewhere',
+      userData: '',
+      details: {'acceptanceRevision': 19},
+    );
+    final state = kit.callMessageDeviceState.value;
+    expect(state.remoteRevision('call', 'me'), 19);
+    TUIEventBus.shared.publish(
+      'call.startJoin',
+      null,
+      PublishParams(
+        data: {
+          'callId': 'call',
+          'mediaType': CallMediaType.video,
+          'confirmedDeparture': (account: 'me', revision: 19),
+        },
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(requests.single, {
+      'callId': 'call',
+      'mediaType': 'video',
+      'departureAccount': 'me',
+      'departureRevision': 19,
+    });
   });
 
   test('加入事件转原生，登出清理订阅并拒绝迟到加入成功', () async {

@@ -108,6 +108,39 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text(failed), findsOneWidget);
     expect(find.text(confirmed), findsNothing);
+
+    // 旧轮次不能绕过跨端提示。本机仍在等待，正确代次也只能走忙线分支，不能自动接听。
+    final remote = kit.callMessageDeviceState.value.remoteAcceptance!;
+    await kit.join(
+      callId,
+      confirmedDeparture: (
+        account: remote.account,
+        revision: remote.revision + 1,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text(confirmed), findsOneWidget);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    TUIEventBus.shared.publish(
+      'call.startJoin',
+      null,
+      PublishParams(
+        data: {
+          'callId': callId,
+          'mediaType': CallMediaType.audio,
+          'confirmedDeparture': (
+            account: remote.account,
+            revision: remote.revision,
+          ),
+        },
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(find.text(failed), findsOneWidget);
+    expect(find.text(confirmed), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

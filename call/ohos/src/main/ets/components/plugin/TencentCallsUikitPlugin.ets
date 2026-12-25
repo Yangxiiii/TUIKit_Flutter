@@ -363,14 +363,21 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
     const callId = call.argument('callId') as string;
     const media = call.argument('mediaType') as string;
     const activeParticipantAccount = call.argument('activeParticipantAccount') as string | null;
+    const departureAccount = call.argument('departureAccount') as string | null;
+    const departureRevision = call.argument('departureRevision') as number | null;
+    // 旧调用不带离场信息，新增两个字段必须成对且代次为正整数。
     if (typeof callId !== 'string' || (media != null && media !== 'audio' && media !== 'video') ||
+      ((departureAccount != null || departureRevision != null) &&
+        (typeof departureAccount !== 'string' || departureAccount.length === 0 ||
+          typeof departureRevision !== 'number' || !Number.isSafeInteger(departureRevision) || departureRevision <= 0)) ||
       (activeParticipantAccount != null && typeof activeParticipantAccount !== 'string')) {
       result.error('INVALID_ARGUMENT', '通话场次或媒体类型无效', null);
       return;
     }
     // 兼容只传 callId 的调用。未知媒体时先申请麦克风，摄像头按原生页面读到的实际类型申请。
     const mediaType = media === 'video' ? CallMediaType.video : CallMediaType.audio;
-    TUICallKit.createInstance(context).join(callId, mediaType, activeParticipantAccount ?? undefined)
+    TUICallKit.createInstance(context).join(callId, mediaType, activeParticipantAccount ?? undefined,
+      departureAccount ?? undefined, departureRevision ?? undefined)
       .then((): void => result.success(null))
       .catch((error: Error): void => {
         Logger.warn('加入群通话失败', error);

@@ -51,14 +51,19 @@ class EventBusHandler extends TUIObserver {
     );
   }
 
-  /// 把聊天横幅确认的同场参会账号交给通话层，与本机接通状态一起判断。
+  /// 兼容旧调用的参会账号，新增离场确认只允许按本地账号和接听代次成对传递。
   void handleStartJoin(String? key, NotifyParams? params) {
     final callId = params?.data?['callId'];
     final account = params?.data?['activeParticipantAccount'];
+    final departure = params?.data?['confirmedDeparture'];
     if (callId is! String || (account != null && account is! String)) return;
+    if (departure != null && departure is! ({String account, int revision})) {
+      return;
+    }
     TUICallKitImpl.instance.join(
       callId,
       activeParticipantAccount: account as String?,
+      confirmedDeparture: departure as ({String account, int revision})?,
     );
   }
 }

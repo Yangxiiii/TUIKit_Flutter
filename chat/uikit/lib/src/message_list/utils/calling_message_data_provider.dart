@@ -40,7 +40,12 @@ typedef DirectCallRinging = ({
 });
 
 /// 正式 IM 结果未到达时，气泡和摘要共用同一份单聊状态预览。
-typedef DirectCallPreview = ({DirectCallRinging call, bool acceptedElsewhere});
+/// 本机接通与其它设备接听互斥，两者均为否时表示正在振铃。
+typedef DirectCallPreview = ({
+  DirectCallRinging call,
+  bool connectedHere,
+  bool acceptedElsewhere,
+});
 
 /// 同一被叫账号在另一设备完成的单聊操作。
 enum DirectCallHandoff { accepted, rejected }
@@ -69,7 +74,7 @@ typedef LocalGroupCallBanner = ({
   bool joined,
 });
 
-/// SDK 在当前设备确认的通话状态，仅用于聊天气泡和会话摘要。
+/// SDK 在当前设备确认的通话状态，供群横幅、聊天气泡和会话摘要使用。
 final class CallMessageDeviceState {
   const CallMessageDeviceState({
     this.connectedCallId,
@@ -81,7 +86,9 @@ final class CallMessageDeviceState {
     this.joinedGroupCalls = const {},
     this.pastGroupCalls = const {},
     this.groupAcceptedElsewhere = const {},
+    this.remoteAcceptance,
     this.directRinging,
+    this.directConnected,
     this.directResults = const {},
     this.directAccepted,
   });
@@ -110,11 +117,28 @@ final class CallMessageDeviceState {
   /// 超过重入时限的本机参会记录，仅修正历史文案，不代表当前仍在通话。
   final Map<String, ({String groupId, String accountId})> pastGroupCalls;
 
-  /// SDK 确认由其它设备接听的场次及被叫账号，供群横幅和参会气泡核对同场身份。
+  /// 历史接听事实，远端离场后仍用于参会气泡和会话摘要。
   final Map<String, String> groupAcceptedElsewhere;
+
+  /// 最近一次跨端接听的代次。相同场次再次受邀后，旧名单不能解除新一轮限制。
+  final ({String account, String callId, int revision})? remoteAcceptance;
+
+  /// 旧宿主只有接听记录，仍需等待同场名单确认离场，但不向引擎透传旧代次。
+  int? remoteRevision(String callId, String account) {
+    final current = remoteAcceptance;
+    if (current != null &&
+        current.callId == callId &&
+        current.account == account) {
+      return current.revision;
+    }
+    return groupAcceptedElsewhere[callId] == account ? 0 : null;
+  }
 
   /// 当前账号确认正在振铃的单聊，仅在同一会话显示临时气泡。
   final DirectCallRinging? directRinging;
+
+  /// 本机接通的普通单聊，沿用振铃时的发起人、媒体和发起时间，结束即释放。
+  final DirectCallRinging? directConnected;
 
   /// 按 SDK 场次 ID 保存当前账号近期的其它设备操作，仅本机可见。
   final Map<String, DirectCallDeviceResult> directResults;
@@ -125,14 +149,18 @@ final class CallMessageDeviceState {
   /// 优先显示当前来电；同场已接听时保留同一条预览并更新状态。
   DirectCallPreview? directPreviewFor([String? peerId]) {
     final ringing = directRinging;
+    final connected = directConnected;
+    if (connected != null && (peerId == null || connected.peerId == peerId)) {
+      return (call: connected, connectedHere: true, acceptedElsewhere: false);
+    }
     final accepted = directAccepted;
     if (ringing != null &&
         (peerId == null || ringing.peerId == peerId) &&
         ringing.callId != accepted?.callId) {
-      return (call: ringing, acceptedElsewhere: false);
+      return (call: ringing, connectedHere: false, acceptedElsewhere: false);
     }
     if (accepted != null && (peerId == null || accepted.peerId == peerId)) {
-      return (call: accepted, acceptedElsewhere: true);
+      return (call: accepted, connectedHere: false, acceptedElsewhere: true);
     }
     return null;
   }
@@ -256,6 +284,47 @@ class CallingMessageDataProvider {
       _directCallId == callId &&
       protocolType != CallProtocolType.reject;
 
+  /// 只有当前账号的普通单聊可接管本机预览。缺标识的旧发起记录沿用振铃匹配条件。
+  bool replacesLocalPreview(DirectCallRinging call) {
+    if (excludeFromHistory ||
+        !isCallingSignal ||
+        participantType != CallParticipantType.c2c ||
+        isTemporaryMultiParty ||
+        call.accountId != _viewerId ||
+        (messageInfo.to.isNotEmpty && messageInfo.to != call.peerId)) {
+      return false;
+    }
+    // 有明确场次时禁止按时间猜测，防止重拨后旧场次挂断抢占新气泡。
+    final id = _directCallId;
+    if (id != null) {
+      return id == call.callId &&
+          (protocolType == CallProtocolType.send ||
+              protocolType == CallProtocolType.accept ||
+              protocolType == CallProtocolType.hangup);
+    }
+    return protocolType == CallProtocolType.send &&
+        (messageInfo.timestamp ?? 0) >= call.startedAtSeconds &&
+        callerId == (call.isCaller ? call.accountId : call.peerId) &&
+        streamMediaType ==
+            (call.isVideo
+                ? CallStreamMediaType.video
+                : CallStreamMediaType.audio);
+  }
+
+  /// 气泡和摘要对接听来源使用相同的接管条件，振铃时仍沿用各自的时间边界。
+  bool replacesAcceptedPreview(DirectCallPreview preview) =>
+      preview.connectedHere
+          ? replacesLocalPreview(preview.call)
+          : preview.acceptedElsewhere &&
+              replacesDirectAcceptance(preview.call.callId);
+
+  /// 单聊预览与会话摘要共用接听来源，跨设备提示只用于实际处理来电的其它设备。
+  static String directPreviewLabel(
+      AppLocalizedText locale, DirectCallPreview preview) {
+    if (preview.connectedHere) return locale.acceptCall;
+    return preview.acceptedElsewhere ? directAcceptedLabel : locale.startCall;
+  }
+
   /// 其它设备接听后，临时预览和同场发起、接听消息共用此提示。
   static const directAcceptedLabel = '已在其它设备接听';
 
@@ -271,6 +340,9 @@ class CallingMessageDataProvider {
   /// 接通回调可能晚于跨设备记录，气泡和摘要都需要监听本机状态。
   bool get usesDeviceState =>
       _allowsDirectHandoff ||
+      (protocolType == CallProtocolType.send &&
+          participantType == CallParticipantType.c2c &&
+          !isTemporaryMultiParty) ||
       attemptId != null ||
       _personalRecord?.outcome == GroupCallRecordOutcome.joined ||
       _isMultiPartyHandoff;
@@ -278,6 +350,13 @@ class CallingMessageDataProvider {
   /// 气泡和摘要共用本机同场的设备证据，账号、对端和动作匹配后才覆盖正文。
   String contentForAcceptedAttempt(String? acceptedAttempt,
       {CallMessageDeviceState? deviceState}) {
+    // 部分旧版有可见发起消息，本机接通后就地更新它，挂断时始终使用正式时长。
+    final connected = deviceState?.directConnected;
+    if (connected != null &&
+        protocolType == CallProtocolType.send &&
+        replacesLocalPreview(connected)) {
+      return atomicLocale.acceptCall;
+    }
     if (deviceState?.directResults[_directCallId] case final result?
         when _allowsDirectHandoff) {
       if (result.accountId == _viewerId && result.peerId == callerId) {
@@ -464,6 +543,51 @@ class CallingMessageDataProvider {
     return hidden.isEmpty
         ? messages
         : messages.where((m) => !hidden.contains(m)).toList();
+  }
+
+  /// 在线单聊窗口只展示同场进度最高的可见记录，保留原始消息供回拨、多选和定位。
+  static List<MessageInfo> directCallRows(List<MessageInfo> visible) {
+    final selected = <(String, String), ({int stage, MessageInfo message})>{};
+    final hidden = <MessageInfo>{};
+    for (final message in visible) {
+      // 仅处理已按会话过滤的正式单聊记录，缺少场次标识的旧消息不能按时间合并。
+      if (message.messagePayload is! CustomMessagePayload ||
+          message.conversationType != ConversationType.c2c ||
+          message.to.isEmpty ||
+          (message.status != MessageStatus.sendSuccess &&
+              message.status != MessageStatus.localImported)) {
+        continue;
+      }
+      final signal = CallingMessageDataProvider._(message);
+      if (!signal._readSignalEnvelope() ||
+          !signal.isCallingSignal ||
+          signal.isTemporaryMultiParty ||
+          signal._groupID.isNotEmpty) {
+        continue;
+      }
+      final id = signal._directCallId;
+      if (id == null) continue;
+
+      // 记录可能乱序到达。拒接、取消、转语音等独立动作不参与接通进度替换。
+      final stage = switch (signal.protocolType) {
+        CallProtocolType.send => 1,
+        CallProtocolType.accept => 2,
+        CallProtocolType.hangup => 3,
+        _ => 0,
+      };
+      if (stage == 0) continue;
+      final key = (message.to, id);
+      final previous = selected[key];
+      if (previous == null || previous.stage < stage) {
+        if (previous != null) hidden.add(previous.message);
+        selected[key] = (stage: stage, message: message);
+      } else {
+        hidden.add(message);
+      }
+    }
+    return hidden.isEmpty
+        ? visible
+        : visible.where((m) => !hidden.contains(m)).toList();
   }
 
   /// 判断成功送达的单聊通话气泡是否显示在本人一侧，不依赖界面或本地化。

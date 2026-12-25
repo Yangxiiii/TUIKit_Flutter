@@ -380,49 +380,54 @@ final class HarmonyCallBridge implements TUIObserver {
     String callId,
     CallMediaType? mediaType, {
     String? activeParticipantAccount,
-  }) =>
-      _guard.singleFlight('tim.call.admission', () async {
-        if (_accountId == null) throw StateError('通话未登录');
-        if (callId.isEmpty || callId != callId.trim()) {
-          throw ArgumentError('通话场次无效');
-        }
-        final epoch = _sessionEpoch;
-        // 媒体用于权限申请；参会账号由原生再次与当前登录账号核对。
-        await _channel.invokeMethod<void>('harmonyJoin', {
-          'callId': callId,
-          if (mediaType != null)
-            'mediaType': mediaType == CallMediaType.video ? 'video' : 'audio',
-          'activeParticipantAccount': ?activeParticipantAccount,
-        });
-        _checkSession(epoch);
-      });
+    ({String account, int revision})? confirmedDeparture,
+  }) => _guard.singleFlight('tim.call.admission', () async {
+    if (_accountId == null) throw StateError('通话未登录');
+    if (callId.isEmpty || callId != callId.trim()) {
+      throw ArgumentError('通话场次无效');
+    }
+    final epoch = _sessionEpoch;
+    if (confirmedDeparture != null &&
+        confirmedDeparture.account != _accountId) {
+      throw StateError('通话账号已切换');
+    }
+    // 媒体用于权限申请，离场账号及代次由原生与当前登录和接听记录再次核对。
+    await _channel.invokeMethod<void>('harmonyJoin', {
+      'callId': callId,
+      if (mediaType != null)
+        'mediaType': mediaType == CallMediaType.video ? 'video' : 'audio',
+      'activeParticipantAccount': ?activeParticipantAccount,
+      if (confirmedDeparture != null) ...{
+        'departureAccount': confirmedDeparture.account,
+        'departureRevision': confirmedDeparture.revision,
+      },
+    });
+    _checkSession(epoch);
+  });
 
   /// 事件没有 Future 返回通道，因此在受保护过程内提示一次平台失败。
   Future<void> _joinFromEvent(
     String callId,
     CallMediaType mediaType,
     String? activeParticipantAccount,
-  ) =>
-      _guard.singleFlight(('tim.call.join.event', callId), () async {
-        final epoch = _sessionEpoch;
-        try {
-          await join(
-            callId,
-            mediaType,
-            activeParticipantAccount: activeParticipantAccount,
-          );
-        } catch (error, stackTrace) {
-          _logger.error(
-            'HarmonyOS 加入通话失败',
-            error: error,
-            stackTrace: stackTrace,
-          );
-          // 退出账号后旧场次结果只记录，不在新账号页面展示迟到提示。
-          if (epoch == _sessionEpoch && _accountId != null) {
-            AppToast.show('加入通话失败，请稍后重试');
-          }
-        }
-      });
+    ({String account, int revision})? confirmedDeparture,
+  ) => _guard.singleFlight(('tim.call.join.event', callId), () async {
+    final epoch = _sessionEpoch;
+    try {
+      await join(
+        callId,
+        mediaType,
+        activeParticipantAccount: activeParticipantAccount,
+        confirmedDeparture: confirmedDeparture,
+      );
+    } catch (error, stackTrace) {
+      _logger.error('HarmonyOS 加入通话失败', error: error, stackTrace: stackTrace);
+      // 退出账号后旧场次结果只记录，不在新账号页面展示迟到提示。
+      if (epoch == _sessionEpoch && _accountId != null) {
+        AppToast.show('加入通话失败，请稍后重试');
+      }
+    }
+  });
 
   @override
   void onNotify(String event, String? key, NotifyParams? params) {
@@ -431,13 +436,23 @@ final class HarmonyCallBridge implements TUIObserver {
       final callId = data?['callId'];
       final mediaType = data?['mediaType'];
       final account = data?['activeParticipantAccount'];
+      final departure = data?['confirmedDeparture'];
       if (callId is! String ||
           mediaType is! CallMediaType ||
+          (departure != null &&
+              departure is! ({String account, int revision})) ||
           (account != null && account is! String)) {
         _logger.error('HarmonyOS 加入通话参数不完整');
         return;
       }
-      unawaited(_joinFromEvent(callId, mediaType, account as String?));
+      unawaited(
+        _joinFromEvent(
+          callId,
+          mediaType,
+          account as String?,
+          departure as ({String account, int revision})?,
+        ),
+      );
       return;
     }
     if (event != 'call.startCall') return;

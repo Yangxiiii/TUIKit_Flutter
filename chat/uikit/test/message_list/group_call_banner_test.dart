@@ -376,6 +376,30 @@ void main() {
       await tester.pump();
       expect(find.text('已加入'), findsOneWidget);
       expect(find.text('立即加入'), findsNothing);
+      // 仅当前账号、当前代次且不在名单时，允许把同场离场信息交给加入入口。
+      device.value = const CallMessageDeviceState(
+        groupAcceptedElsewhere: {'call-1': 'guest'},
+        remoteAcceptance: (account: 'guest', callId: 'call-1', revision: 3),
+      );
+      await tester.pumpWidget(_host(JoinInGroupCallWidget(
+        userIDs: const ['a', 'b'],
+        mediaType: CallMediaType.audio,
+        groupId: 'group',
+        callId: 'call-1',
+        loginStore: login,
+        deviceState: device,
+        confirmedDeparture: (account: 'guest', revision: 3),
+        memberNameLoader: (_, __) async => '甲',
+      )));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('立即加入'));
+      expect(observer.departure, (account: 'guest', revision: 3));
+      device.value = const CallMessageDeviceState(
+        groupAcceptedElsewhere: {'call-1': 'guest'},
+        remoteAcceptance: (account: 'guest', callId: 'call-1', revision: 4),
+      );
+      await tester.pump();
+      expect(find.text('已加入'), findsOneWidget);
       login.account = 'a';
       await tester.pumpAndSettle();
       expect(find.text('已加入'), findsOneWidget);
@@ -540,12 +564,15 @@ final class _CallStore extends Fake implements CallStore {
 }
 
 final class _JoinObserver implements TUIObserver {
+  /// 最近一次本地加入事件携带的离场确认。
+  Object? departure;
   final calls = <String>[];
   final mediaTypes = <CallMediaType>[];
   final activeParticipantAccounts = <String?>[];
   @override
   void onNotify(String event, String? key, NotifyParams? params) {
     calls.add(params!.data!['callId'] as String);
+    departure = params.data!['confirmedDeparture'];
     mediaTypes.add(params.data!['mediaType'] as CallMediaType);
     activeParticipantAccounts.add(
         params.data!['activeParticipantAccount'] as String?);

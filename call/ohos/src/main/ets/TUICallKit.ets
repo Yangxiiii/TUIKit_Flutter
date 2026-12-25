@@ -94,8 +94,9 @@ export abstract class TUICallKit {
     params?: CallParams,
   ): Promise<void>;
 
-  /** 加入腾讯已有场次；参会账号由聊天群属性提供，限于当前场次。 */
-  abstract join(callId: string, mediaType?: CallMediaType, activeParticipantAccount?: string): Promise<void>;
+  /** 加入已有场次。横幅确认本人离场时，须成对传回账号及该场次的原生接听代次。 */
+  abstract join(callId: string, mediaType?: CallMediaType, activeParticipantAccount?: string,
+    departureAccount?: string, departureRevision?: number): Promise<void>;
 
   /** 原生登录会话变化时，清空上一会话的跨设备接听结果。 */
   abstract resetJoinFeedback(): void;
@@ -180,6 +181,8 @@ class TUICallKitImpl extends TUICallKit {
   private otherDeviceAcceptedAccount: string = '';
   /** 已确认由该账号其他设备接听的 SDK 场次。 */
   private otherDeviceAcceptedCallId: string = '';
+  /** 每次跨端接听递增，同账号重新登录或同场再邀也不复用旧代次。 */
+  private acceptanceRevision: number = 0;
   private context: common.UIAbilityContext;
   private listener: CallEventListener | null = null;
   /**
@@ -394,7 +397,7 @@ class TUICallKitImpl extends TUICallKit {
 
   /** 接听同场待处理邀请或加入群通话；群属性用于阻止同账号重复加入。 */
   async join(callId: string, mediaType: CallMediaType = CallMediaType.video,
-    activeParticipantAccount?: string): Promise<void> {
+    activeParticipantAccount?: string, departureAccount?: string, departureRevision?: number): Promise<void> {
     const selfId = LoginStore.shared().state.loginUserInfo?.userID ?? '';
     if (this.sessionCallEnd !== null || selfId.length === 0 || callId.length === 0 || callId !== callId.trim()) {
       throw new Error('通话场次或登录状态无效');
@@ -406,9 +409,16 @@ class TUICallKitImpl extends TUICallKit {
       RouterManager.showCallingView();
       return;
     }
-    // 只有 SDK 结束原因可以确认接听设备；群名单只证明账号正在通话。
+    // 旧横幅不能跨账号或跨邀请解除限制，原生未收到离场确认时仍拒绝重复入会。
+    if (departureAccount !== undefined && departureAccount !== selfId) throw new Error('通话账号已切换');
     if (this.wasAcceptedOnAnotherDevice(selfId, callId)) {
-      Toast.show('已在其它设备接听', 3000);
+      if (departureAccount !== selfId || departureRevision !== this.acceptanceRevision ||
+        state.selfInfo.status !== CallParticipantStatus.none || activeParticipantAccount === selfId) {
+        Toast.show('已在其它设备接听', 3000);
+        return;
+      }
+    } else if (departureAccount !== undefined) {
+      // 原生已收到新邀请，不能用前一轮重入操作代替本轮接听。
       return;
     }
     if (activeParticipantAccount === selfId) {
@@ -457,7 +467,12 @@ class TUICallKitImpl extends TUICallKit {
         CallStore.shared().state.selfInfo.status !== CallParticipantStatus.none) {
         throw new Error('通话状态已变更，请重试');
       }
-      if (this.wasAcceptedOnAnotherDevice(selfId, callId)) return;
+      // 权限弹窗期间可能换场或再次被接听，提交前重新核对本轮离场确认。
+      if (this.wasAcceptedOnAnotherDevice(selfId, callId)) {
+        if (departureAccount !== selfId || departureRevision !== this.acceptanceRevision) return;
+      } else if (departureAccount !== undefined) {
+        return;
+      }
       // SDK 可能先回调发起再返回加入结果，只有主动加入才提前标记静默。
       this.activeGroupJoin = joining;
       await CallStore.shared().join(callId);
@@ -465,12 +480,12 @@ class TUICallKitImpl extends TUICallKit {
       // 跨设备确认等待期间可能收到新邀请，旧请求只能清除自己的标记。
       if (this.activeGroupJoin === joining) this.activeGroupJoin = null;
       // 加入失败和结束信令可能乱序；窗口内收到同场确认时，结束回调负责展示提示。
-      if (epoch === this.joinSessionEpoch && !this.wasAcceptedOnAnotherDevice(selfId, callId)) {
+      if (epoch === this.joinSessionEpoch && !this.wasAcceptedOnAnotherDevice(selfId, callId, departureRevision)) {
         await new Promise<void>((resolve): void => {
           setTimeout((): void => resolve(), TUICallKitImpl.JOIN_RESULT_GRACE_MS);
         });
       }
-      if (epoch === this.joinSessionEpoch && this.wasAcceptedOnAnotherDevice(selfId, callId)) return;
+      if (epoch === this.joinSessionEpoch && this.wasAcceptedOnAnotherDevice(selfId, callId, departureRevision)) return;
       throw error as Error;
     }
     // 只为 SDK 确认的同场恢复窗口，迟到成功不能覆盖随后到达的新场次。
@@ -478,10 +493,15 @@ class TUICallKitImpl extends TUICallKit {
       if (this.activeGroupJoin === joining) this.activeGroupJoin = null;
       throw new Error('通话状态已变更，请重试');
     }
-    if (this.wasAcceptedOnAnotherDevice(selfId, callId)) return;
+    if (this.wasAcceptedOnAnotherDevice(selfId, callId, departureRevision)) return;
     if (CallStore.shared().state.activeCall.callId !== callId) {
       if (this.activeGroupJoin === joining) this.activeGroupJoin = null;
       throw new Error('通话状态已变更，请重试');
+    }
+    // 加入失败可凭原离场确认重试，成功后才清除对应限制，不能清掉其他场次。
+    if (this.wasAcceptedOnAnotherDevice(selfId, callId)) {
+      this.otherDeviceAcceptedAccount = '';
+      this.otherDeviceAcceptedCallId = '';
     }
     this.presentedCallId = callId;
     this.presentedIncoming = false;
@@ -635,9 +655,10 @@ class TUICallKitImpl extends TUICallKit {
     }
   }
 
-  /** 只用同账号、同场次的 SDK 确认结果识别跨设备接听。 */
-  private wasAcceptedOnAnotherDevice(account: string, callId: string): boolean {
-    return this.otherDeviceAcceptedAccount === account && this.otherDeviceAcceptedCallId === callId;
+  /** 同账号同场次的跨端接听只允许本轮确认离场的请求通过，较新接听仍会拦截。 */
+  private wasAcceptedOnAnotherDevice(account: string, callId: string, departureRevision?: number): boolean {
+    return this.otherDeviceAcceptedAccount === account && this.otherDeviceAcceptedCallId === callId &&
+      this.acceptanceRevision !== departureRevision;
   }
 
   setCallingBell(filePath: string): void {
@@ -936,7 +957,10 @@ class TUICallKitImpl extends TUICallKit {
       if (account.length > 0 && callId.length > 0 && !this.wasAcceptedOnAnotherDevice(account, callId)) {
         this.otherDeviceAcceptedAccount = account;
         this.otherDeviceAcceptedCallId = callId;
-        this.emitChatCallStatus(callId, 'acceptedElsewhere');
+        // 将本轮原生代次交给聊天页，名单确认离场后随加入请求原样带回。
+        this.acceptanceRevision++;
+        this.emitChatCallStatus(callId, 'acceptedElsewhere', '',
+          new Map<string, Object>([['acceptanceRevision', this.acceptanceRevision]]));
         Toast.show('已在其它设备接听', 3000);
       }
     }

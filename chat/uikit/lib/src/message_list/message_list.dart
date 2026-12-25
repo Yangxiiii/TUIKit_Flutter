@@ -26,7 +26,7 @@ import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/foundation.dart'
-    show ValueListenable, mergeSort, setEquals;
+    show ValueListenable, listEquals, mergeSort, setEquals;
 import 'widgets/message_actions_scope.dart';
 import 'widgets/join_in_group_call_widget.dart';
 import 'widgets/message_overlay_avoider.dart';
@@ -437,6 +437,7 @@ class _MessageListState extends State<MessageList>
   @override
   void didUpdateWidget(covariant MessageList oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _groupCallAttributes?.bindDevice(widget.config.callMessageDeviceState);
     _repeatFilter.reset();
     // 宿主可按精确序号同步已读，打开的群聊同时跟随 SDK 会话快照。
     final mentionReads = widget.config.groupMentionReadSequences;
@@ -1007,10 +1008,10 @@ class _MessageListState extends State<MessageList>
       final groupId =
           widget.conversationID.substring(groupConversationIDPrefix.length);
       if (groupId.isNotEmpty) {
-        final observer = GroupCallAttributesObserver(groupId,
-            (attributes) => _updateCallStatusWidget(groupId, attributes));
+        final observer = GroupCallAttributesObserver(
+            groupId, (data) => _updateCallStatusWidget(groupId, data));
         _groupCallAttributes = observer;
-        unawaited(observer.refresh());
+        observer.bindDevice(widget.config.callMessageDeviceState);
       }
     }
 
@@ -2595,7 +2596,7 @@ class _MessageListState extends State<MessageList>
     if (_messageListStore.state.hasNewerMessages.value) return null;
 
     // 已接听时只让同场正式记录接管，不能被另一场的发起信令挡住。
-    final accepted = preview!.acceptedElsewhere;
+    final accepted = preview!.acceptedElsewhere || preview.connectedHere;
     final caller = ringing.isCaller ? ringing.accountId : ringing.peerId;
     final media =
         ringing.isVideo ? CallStreamMediaType.video : CallStreamMediaType.audio;
@@ -2607,7 +2608,7 @@ class _MessageListState extends State<MessageList>
       final signal =
           CallingMessageDataProvider(message, context, viewerId: account);
       if (accepted) {
-        if (signal.replacesDirectAcceptance(ringing.callId)) return null;
+        if (signal.replacesAcceptedPreview(preview)) return null;
       } else if (!signal.excludeFromHistory &&
           signal.isCallingSignal &&
           !signal.isTemporaryMultiParty &&
@@ -2646,9 +2647,11 @@ class _MessageListState extends State<MessageList>
       config: widget.config,
       isMultiSelectMode: _isMultiSelectMode,
       readOnlyBubble: Semantics(
-        identifier: accepted
-            ? 'tim.message.call.other_device_accepted'
-            : 'tim.message.call.ringing',
+        identifier: preview.connectedHere
+            ? 'tim.message.call.accepted'
+            : preview.acceptedElsewhere
+                ? 'tim.message.call.other_device_accepted'
+                : 'tim.message.call.ringing',
         child: TextMessageWidget(
           message: message,
           isSelf: ringing.isCaller,
@@ -2668,9 +2671,8 @@ class _MessageListState extends State<MessageList>
               const SizedBox(width: 8),
               Flexible(
                 child: Text(
-                  accepted
-                      ? CallingMessageDataProvider.directAcceptedLabel
-                      : _atomicLocale.startCall,
+                  CallingMessageDataProvider.directPreviewLabel(
+                      _atomicLocale, preview),
                   style: style,
                 ),
               ),
@@ -3440,6 +3442,9 @@ class _MessageListState extends State<MessageList>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    // 群页面被其他路由覆盖或处于隐藏页签时暂停定时回查。
+    _groupCallAttributes?.setVisible(ModalRoute.isCurrentOf(context) != false &&
+        TickerMode.valuesOf(context).enabled);
     _atomicLocale = AppLocalization.of(context);
     _scheduleOrdinaryEntryRead();
     if (widget.groupMentionConversations != null &&
@@ -4423,13 +4428,19 @@ class _MessageListState extends State<MessageList>
   }
 
   /// 群属性清空时撤下入口，历史参会记录不能单独恢复已经结束的场次。
-  void _updateCallStatusWidget(
-      String groupId, Map<String, String>? groupAttributes) {
+  void _updateCallStatusWidget(String groupId, GroupCallBannerData? data) {
     if (!mounted ||
         widget.conversationID != '$groupConversationIDPrefix$groupId') {
       return;
     }
-    final data = CallUIExtension.parseGroupCallData(groupAttributes);
+    // 兜底查询不应反复重建未发生变化的聊天列表。
+    final previous = _callStatus?.data;
+    if (previous?.callId == data?.callId &&
+        previous?.mediaType == data?.mediaType &&
+        previous?.confirmedDeparture == data?.confirmedDeparture &&
+        listEquals(previous?.userIds, data?.userIds)) {
+      return;
+    }
     setState(() =>
         _callStatus = data == null ? null : (groupId: groupId, data: data));
   }

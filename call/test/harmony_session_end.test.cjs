@@ -686,7 +686,18 @@ test('鸿蒙被叫本机接通才升级振铃任务，旧场次和其他设备�
 test('鸿蒙将另一台设备接听及本机接通分别转发给聊天', () => {
   const f = fixture();
   const events = [];
-  f.listenToChatStatus((account, callId, status) => events.push([account, callId, status]));
+  f.listenToChatStatus((account, callId, status, raw, details) => {
+    // 单聊在补齐来电资料时可重复同步振铃，但同场接听和结束各只能发布一次。
+    if (status === 'directRinging') {
+      assert.equal(details.get('peerId'), 'peer');
+      assert.equal(details.get('caller'), false);
+      if (events.at(-1)?.[2] === status) {
+        assert.deepEqual(events.at(-1), [account, callId, status]);
+        return;
+      }
+    }
+    events.push([account, callId, status]);
+  });
   f.state.selfInfo.status = 1;
   f.call.receive('old', 1, '{"oaCallAttemptId":"0123456789abcdef0123456789abcdef"}');
   f.call.end('old', 1, 7, 'self');
@@ -695,6 +706,7 @@ test('鸿蒙将另一台设备接听及本机接通分别转发给聊天', () =>
   f.status(2);
   assert.deepEqual(events, [
     ['self', 'old', 'invited'],
+    ['self', 'old', 'directRinging'],
     ['self', 'old', 'acceptedElsewhere'],
     ['self', 'old', 'ended'],
     ['self', 'next', 'connected'],
@@ -1000,6 +1012,42 @@ test('鸿蒙群来电只在本机未接通时用 SDK 原因 7 提示跨设备接
       assert.deepEqual(events, [['old', 'acceptedElsewhere'], ['old', 'ended']]);
     }
   }
+});
+
+test('鸿蒙仅在本轮跨端接听的离场确认后允许重新加入', async t => {
+  const joins = [];
+  const f = fixture({ onJoin: async id => {
+    joins.push(id);
+    if (joins.length === 1) throw new Error('第一次重入失败');
+    f.state.selfInfo.status = 2;
+  } });
+  t.after(() => f.newLogin());
+  f.state.activeCall.chatGroupId = 'group';
+  let revision;
+  f.listenToChatStatus((account, id, status, raw, details) => {
+    if (status === 'acceptedElsewhere') revision = details.get('acceptanceRevision');
+  });
+  // PC 同场接听两次，第一轮的离场确认不能放行第二轮。
+  function answerOnPc() {
+    f.state.selfInfo.status = 1;
+    f.call.receive('old', 1, '{}');
+    f.call.end('old', 1, 7, 'self');
+    f.state.selfInfo.status = 0;
+  }
+  answerOnPc();
+  const args = { callId: 'old', mediaType: 'video' };
+  await f.join(args);
+  const stale = { ...args, departureAccount: 'self', departureRevision: revision };
+  answerOnPc();
+  assert.notEqual(revision, stale.departureRevision);
+  await f.join(stale);
+  await assert.rejects(f.join({ ...args, departureRevision: revision }), code => code === 'INVALID_ARGUMENT');
+  assert.deepEqual(joins, []);
+  await assert.rejects(f.join({ ...stale, departureRevision: revision }), code => code === 'JOIN_FAILED');
+  await f.join(args);
+  assert.deepEqual(joins, ['old']);
+  await f.join({ ...stale, departureRevision: revision });
+  assert.deepEqual(joins, ['old', 'old']);
 });
 
 test('鸿蒙群横幅在属性出现前提供本机邀请，并由加入入口接听原邀请', async () => {

@@ -260,7 +260,7 @@ void main() {
     }));
   }
 
-  testWidgets('单聊主叫和被叫从 SDK 等待状态发布振铃，接通和切号后清除', (tester) async {
+  testWidgets('单聊主叫和被叫从 SDK 等待状态发布振铃，接通保留气泡，切号清除', (tester) async {
     final (kit, _, _) = await _startCallee(
       CallMediaType.video,
       status: CallParticipantStatus.waiting,
@@ -277,14 +277,25 @@ void main() {
     final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
     self.value = _Callee(CallParticipantStatus.accept);
     expect(kit.callMessageDeviceState.value.directRinging, isNull);
+    expect(
+      kit.callMessageDeviceState.value.directPreviewFor('caller')?.call,
+      ringing,
+    );
     active.value = _IncomingCall(CallMediaType.audio, outgoing: true);
     self.value = _Callee(CallParticipantStatus.waiting);
     await tester.pump();
     expect(kit.callMessageDeviceState.value.directRinging?.isCaller, isTrue);
     expect(kit.callMessageDeviceState.value.directRinging?.callId, isEmpty);
+    // 主叫本人状态先于场次标识，接听后仍需保留原来的媒体和方向。
+    self.value = _Callee(CallParticipantStatus.accept);
+    final outgoing = kit.callMessageDeviceState.value.directPreviewFor('caller');
+    expect(outgoing?.connectedHere, isTrue);
+    expect(outgoing?.call.isCaller, isTrue);
+    expect(outgoing?.call.isVideo, isFalse);
 
     await kit.logoutCallOnly();
     expect(kit.callMessageDeviceState.value.directRinging, isNull);
+    expect(kit.callMessageDeviceState.value.directPreviewFor(), isNull);
     // 等本次主叫的音频路由探测超时，确认退出后迟到的回读不会恢复振铃。
     await tester.pump(const Duration(milliseconds: 100));
     expect(CallingBellFeature.instance.isPlaying, isFalse);

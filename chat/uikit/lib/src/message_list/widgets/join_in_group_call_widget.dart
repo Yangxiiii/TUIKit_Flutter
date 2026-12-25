@@ -20,6 +20,7 @@ class JoinInGroupCallWidget extends StatefulWidget {
     this.memberNameLoader,
     this.deviceState,
     this.previousParticipantId,
+    this.confirmedDeparture,
     super.key,
   });
 
@@ -51,6 +52,9 @@ class JoinInGroupCallWidget extends StatefulWidget {
   /// 从当前群、当前场次的可信历史记录恢复的参会账号。
   final String? previousParticipantId;
 
+  /// 该横幅最近一次确认离场的账号及接听代次，换场和再邀后失效。
+  final ({String account, int revision})? confirmedDeparture;
+
   /// 鸿蒙由原生通话引擎维护本端状态，横幅通过群属性取得可加入的场次。
   CallStore? get _store =>
       callStore ??
@@ -81,8 +85,13 @@ class JoinInGroupCallWidget extends StatefulWidget {
   /// 同场主叫、已在本机或其它设备参会的被叫均显示只读状态。
   bool _hasJoined(String account) {
     final device = deviceState?.value;
-    // SDK 已确认跨设备接听时，迟到的本机振铃快照不能再打开接听入口。
-    if (device?.groupAcceptedElsewhere[callId] == account) return true;
+    // 历史跨端接听只在尚未确认离场时阻止加入，旧名单不能解锁新邀请。
+    final revision = device?.remoteRevision(callId, account);
+    if (revision != null &&
+        (userIDs.contains(account) ||
+            confirmedDeparture != (account: account, revision: revision))) {
+      return true;
+    }
 
     // 本机同场状态优先于群名单。待接听者可能已出现在名单中。
     final local = _localCall(account);
@@ -111,6 +120,7 @@ class JoinInGroupCallWidget extends StatefulWidget {
     final device = deviceState?.value;
     final previous = device?.joinedGroupCalls[callId];
     return userIDs.contains(account) ||
+        device?.remoteRevision(callId, account) != null ||
         device?.invitedAccounts[callId] == account ||
         previousParticipantId == account ||
         (previous?.groupId == groupId && previous?.accountId == account) ||
@@ -209,10 +219,12 @@ class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
         if (account == null) return const SizedBox.shrink();
         final callId = widget.callId;
         final joined = widget._hasJoined(account);
+        // 捕获绘制按钮时的代次，避免旧按钮在同场再邀后变成接听操作。
+        final revision = widget.deviceState?.value.remoteRevision(callId, account);
         return _banner(
           context,
           joined: joined,
-          onJoin: () => _join(account, callId),
+          onJoin: () => _join(account, callId, revision),
         );
       },
     );
@@ -291,20 +303,27 @@ class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
   }
 
   /// 接听同场来电或重新加入仍在进行的场次，变为已加入后禁止再次提交。
-  void _join(String account, String callId) {
+  void _join(String account, String callId, int? revision) {
     // 拒绝账号切换、场次切换或组件卸载后残留的点击回调。
     if (!mounted ||
         callId.isEmpty ||
         widget.visibleAccount != account ||
         widget.callId != callId ||
+        widget.deviceState?.value.remoteRevision(callId, account) != revision ||
         widget._hasJoined(account)) {
       return;
     }
     final params = PublishParams()..isSticky = false;
-    // 只发送 SDK 场次和媒体，通话端决定接听本机邀请还是加入已进行的通话。
+    // 同一轮接听的离场证明仅随本次本地事件传递，不修改腾讯邀请载荷。
+    final departure = widget.confirmedDeparture;
     params.data = {
       'callId': callId,
       'mediaType': widget.mediaType,
+      if (departure != null &&
+          departure.account == account &&
+          departure.revision > 0 &&
+          revision == departure.revision)
+        'confirmedDeparture': departure,
     };
     TUIEventBus.shared.publish('call.startJoin', null, params);
   }
