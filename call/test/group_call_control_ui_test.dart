@@ -223,8 +223,13 @@ void main() {
           tester.getBottomLeft(find.byType(GroupCallMembersSheet)).dy);
     }
 
-    await show(_control(known: false));
+    await show(_control(known: false, hostId: 'offline'));
     expect(find.text('会控权限尚未同步'), findsNothing);
+    await tester.tap(find.bySemanticsIdentifier('call.group.members.camera.peer'));
+    expect(command, ('peer', GroupControlDevice.camera, true));
+    await tester.tap(find.bySemanticsIdentifier('call.group.members.microphone.peer'));
+    expect(command, ('peer', GroupControlDevice.microphone, false));
+    command = null;
     await show(_control());
     final target =
         find.bySemanticsIdentifier('call.group.members.microphone.peer');

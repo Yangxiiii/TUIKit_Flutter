@@ -170,12 +170,12 @@ class GroupCallManagementFlow {
           return;
         }
         if (state == null || controller == null) return;
-        final permitted = userId == _selfId
-            ? !enabled ||
-                (device == GroupControlDevice.microphone
-                    ? state.canOpenMicrophone
-                    : state.canOpenCamera)
-            : state.policyKnown;
+        // 远端指令由设备所属成员核对权限，发起端只限制本人的开启操作。
+        final permitted = userId != _selfId ||
+            !enabled ||
+            (device == GroupControlDevice.microphone
+                ? state.canOpenMicrophone
+                : state.canOpenCamera);
         if (!permitted ||
             !readMembers()
                 .any((member) => member.id == userId && member.joined)) {
@@ -185,20 +185,21 @@ class GroupCallManagementFlow {
             state, () => controller.setMemberDevice(userId, device, enabled));
       });
 
-  /// 设备指令绑定原场次和策略版本，回执迟到时不向新场次展示错误。
+  /// 设备指令仅绑定本次入会，主持交接或策略更新不影响同场设备回执。
   Future<bool> _execute(GroupControlState expected,
       Future<GroupControlResult> Function() command) async {
     final state = _state;
-    if (!isCurrentGroupControlOperation(
-        expected: expected, current: state, presentationIsCurrent: _current)) {
+    if (!_current ||
+        state == null ||
+        state.selfId != expected.selfId ||
+        state.callId != expected.callId ||
+        state.sessionId != expected.sessionId) {
       if (context.mounted) AppToast.show('会控状态已变化，请重新操作');
       return false;
     }
     try {
       final result = await command();
-      if (!_current ||
-          _state?.sessionId != expected.sessionId ||
-          _state?.hostId != expected.hostId) {
+      if (!_current || _state?.sessionId != expected.sessionId) {
         return false;
       }
       if (!result.success) {

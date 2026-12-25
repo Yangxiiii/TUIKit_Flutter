@@ -160,10 +160,8 @@ class GroupControlLifecycle {
     required Future<bool> Function(GroupControlDevice, Duration) confirm,
     Map<GroupControlDevice, bool> ringingDeviceChoices = const {},
   }) {
-    if (_transport == null ||
-        callId.isEmpty ||
-        selfId.isEmpty ||
-        inviterId.isEmpty) {
+    // 重入时原发起人资料可能缺失，当前已接通成员仍可直接互控。
+    if (_transport == null || callId.isEmpty || selfId.isEmpty) {
       if (_controller != null) clear();
       return;
     }
@@ -233,6 +231,8 @@ class GroupControlLifecycle {
       unawaited(
         _start(controller, waitForRingingDevices, readRingingDeviceChoices),
       );
+    } else if (controller.value.hostId.isEmpty && inviterId.isNotEmpty) {
+      controller.resolveInviter(inviterId, connectedAtMs);
     } else if (retrySync && !controller.value.policyKnown) {
       unawaited(controller.requestSync());
     }
@@ -253,7 +253,7 @@ class GroupControlLifecycle {
   /// 保存本端亲自验证的主持链，之后重入不能重新把 SDK 初始主叫当现任主持。
   void _publish() {
     final current = _controller;
-    if (current != null) {
+    if (current != null && current.value.hostId.isNotEmpty) {
       if (!_authority.containsKey(current.callId) &&
           _authority.length >= _maxAuthorityEntries) {
         _authority.remove(_authority.keys.first);

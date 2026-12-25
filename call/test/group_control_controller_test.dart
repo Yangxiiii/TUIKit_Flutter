@@ -25,6 +25,7 @@ void main() {
   GroupControlController create(
     String id, {
     String? trustedHost,
+    String groupId = 'group',
     int epoch = 0,
     bool video = true,
     int? connectedAtMs,
@@ -36,7 +37,7 @@ void main() {
       callId: 'call',
       selfId: id,
       inviterId: 'host',
-      groupId: 'group',
+      groupId: groupId,
       video: video,
       transport: network.transport(id),
       media: device,
@@ -92,6 +93,287 @@ void main() {
       controller.dispose();
     }
     await network.dispose();
+  });
+
+  for (final group in ['group', '']) {
+    test('未同步策略且原发起人不在场，成员直接互控并保留开启确认，群标识=$group', () async {
+      final a = create('a', groupId: group)..updateMembers(['a', 'b']);
+      final b = create('b', groupId: group)..updateMembers(['a', 'b']);
+      await a.start();
+      await b.start();
+      expect(a.value.policyKnown || b.value.policyKnown, isFalse);
+      network.sent.clear();
+      expect(
+        (await a.setMemberDevice(
+          'b',
+          GroupControlDevice.microphone,
+          false,
+        )).success,
+        isTrue,
+      );
+      expect(media['b']!.microphoneOn, isFalse);
+      confirmations['a'] = (_) async => false;
+      expect(
+        (await b.setMemberDevice(
+          'a',
+          GroupControlDevice.camera,
+          true,
+        )).outcomes['a']?.status,
+        GroupControlStatus.denied,
+      );
+      expect(media['a']!.cameraOn, isFalse);
+      confirmations['a'] = (_) async => true;
+      expect(
+        (await b.setMemberDevice('a', GroupControlDevice.camera, true)).success,
+        isTrue,
+      );
+      expect(media['a']!.cameraOn, isTrue);
+      expect(network.sent.any((e) => e.$2.targetUserId == 'host'), isFalse);
+      expect(a.value.canManage || b.value.canManage, isFalse);
+    });
+  }
+
+  test('原发起人未交接直接离场，已接通的成员互控不再经过原发起人', () async {
+    await joinAll();
+    controls.remove('host')!.dispose();
+    for (final member in controls.values) {
+      member.updateMembers(['a', 'b']);
+      expect(member.value.policyKnown, isFalse);
+    }
+    network.sent.clear();
+    final a = controls['a']!;
+    final first = a.setMemberDevice('b', GroupControlDevice.camera, false);
+    final duplicate = a.setMemberDevice('b', GroupControlDevice.camera, false);
+    expect((await first).success && (await duplicate).success, isTrue);
+    expect(media['b']!.cameraOn, isFalse);
+    expect(network.sent.map((e) => e.$2.kind), [
+      GroupControlMessageKind.peerHello,
+      GroupControlMessageKind.peerReady,
+      GroupControlMessageKind.peerCommand,
+      GroupControlMessageKind.ack,
+    ]);
+    expect(network.sent.any((e) => e.$2.targetUserId == 'host'), isFalse);
+  });
+
+  test('旧端忽略直连握手时只转发一次，缺少可信转发人时明确失败', () async {
+    await joinAll();
+    network.legacyUsers.add('b');
+    final a = controls['a']!;
+    final result = await a.setMemberDevice(
+      'b',
+      GroupControlDevice.microphone,
+      false,
+    );
+    expect(result.success, isTrue);
+    expect(media['b']!.microphoneOn, isFalse);
+    expect(
+      network.sent.where(
+        (e) => e.$2.kind == GroupControlMessageKind.memberRequest,
+      ),
+      hasLength(1),
+    );
+    expect(
+      network.sent.where((e) => e.$2.kind == GroupControlMessageKind.command),
+      hasLength(1),
+    );
+    expect(
+      network.sent.where(
+        (e) => e.$2.kind == GroupControlMessageKind.peerCommand,
+      ),
+      isEmpty,
+    );
+    a.updateMembers(['a', 'b']);
+    final missing = await a.setMemberDevice(
+      'b',
+      GroupControlDevice.microphone,
+      true,
+    );
+    expect(missing.outcomes['b']?.status, GroupControlStatus.unavailable);
+    expect(a.value.pendingByUserId, isEmpty);
+    expect(
+      a.value.resultsByUserId['b']?.status,
+      GroupControlStatus.unavailable,
+    );
+    expect(media['b']!.microphoneOn, isFalse);
+  });
+
+  test('直连回执丢失不转发，重复和跨场次指令均不再操作设备', () async {
+    await joinAll();
+    network.dropAckFrom = 'b';
+    final result = await controls['a']!.setMemberDevice(
+      'b',
+      GroupControlDevice.microphone,
+      false,
+    );
+    expect(result.outcomes['b']?.status, GroupControlStatus.timeout);
+    expect(
+      network.sent.any(
+        (e) => e.$2.kind == GroupControlMessageKind.memberRequest,
+      ),
+      isFalse,
+    );
+    final command = network.sent
+        .singleWhere((e) => e.$2.kind == GroupControlMessageKind.peerCommand)
+        .$2;
+    final count = media['b']!.operations.length;
+    network.deliver('a', command);
+    network.deliver('host', command);
+    for (final change in <Map<String, Object?>>[
+      {'callId': 'other'},
+      {'groupId': ''},
+      {'commandId': 'unsolicited', 'revision': 100},
+      {'targetSessionId': 'stale'},
+      {'senderSessionId': 'stale'},
+      {'expiresAtMs': 1},
+    ]) {
+      network.deliverTo('b', 'a', withPayload(command, change));
+    }
+    await flush();
+    expect(media['b']!.operations, hasLength(count));
+    expect(
+      GroupControlMessage.decode(
+        withPayload(command, {'action': 'setAllowed', 'allowed': true}),
+      ),
+      isNull,
+    );
+    expect(
+      GroupControlMessage.decode(withPayload(command, {'hostId': 'a'})),
+      isNull,
+    );
+  });
+
+  test('不同成员先后操作同一摄像头，新的关闭使先前的开启确认失效', () async {
+    await joinAll();
+    final b = controls['b']!;
+    const camera = GroupControlDevice.camera;
+    await b.setSelfDevice(camera, false);
+    final consent = Completer<bool>();
+    confirmations['b'] = (_) => consent.future;
+    final opening = controls['a']!.setMemberDevice('b', camera, true);
+    await flush();
+    expect(b.value.isDevicePending('b', camera), isTrue);
+    final closing = await controls['host']!.setMemberDevice('b', camera, false);
+    expect(closing.success, isTrue);
+    consent.complete(true);
+    expect((await opening).outcomes['b']?.status, GroupControlStatus.expired);
+    expect(media['b']!.cameraOn, isFalse);
+    expect(b.value.pendingByUserId, isEmpty);
+  });
+
+  test('握手期间目标离场再入，旧操作不能回退给主持转发', () async {
+    await joinAll();
+    network.legacyUsers.add('b');
+    final a = controls['a']!;
+    final request = a.setMemberDevice('b', GroupControlDevice.microphone, false);
+    await flush();
+    expect(a.value.isDevicePending('b', GroupControlDevice.microphone), isTrue);
+    a.updateMembers(['host', 'a']);
+    a.updateMembers(['host', 'a', 'b']);
+    expect((await request).outcomes['b']?.status, GroupControlStatus.expired);
+    expect(
+      network.sent.any((e) => e.$2.kind == GroupControlMessageKind.memberRequest),
+      isFalse,
+    );
+    expect(media['b']!.microphoneOn, isTrue);
+  });
+
+  test('等待开启确认时请求人离开再入，旧确认不能启动设备', () async {
+    await joinAll();
+    final b = controls['b']!;
+    await b.setSelfDevice(GroupControlDevice.camera, false);
+    final consent = Completer<bool>();
+    confirmations['b'] = (_) => consent.future;
+    final request = controls['a']!.setMemberDevice(
+      'b',
+      GroupControlDevice.camera,
+      true,
+    );
+    await flush();
+    expect(b.value.isDevicePending('b', GroupControlDevice.camera), isTrue);
+    b.updateMembers(['host', 'b']);
+    b.updateMembers(['host', 'a', 'b']);
+    consent.complete(true);
+    expect((await request).outcomes['b']?.status, GroupControlStatus.expired);
+    expect(media['b']!.cameraOn, isFalse);
+  });
+
+  test('鸿蒙重入缺少发起人仍可直连，等待和离场成员不能操作设备', () async {
+    // 鸿蒙生命周期使用系统时间，对端须使用同一时钟验证消息有效期。
+    clock = DateTime.now();
+    final lifecycle = GroupControlLifecycle.harmony(ActionGuard());
+    addTearDown(lifecycle.clear);
+    lifecycle.setTransport(network.transport('a'));
+    lifecycle.updateHarmony(
+      callId: 'call',
+      selfId: 'a',
+      inviterId: '',
+      groupId: 'group',
+      video: false,
+      connectedAtMs: 0,
+      joinedIds: ['a', 'b'],
+      media: _Media(),
+      confirm: (_, _) async => true,
+    );
+    final a = lifecycle.controller!;
+    final b = create('b')..updateMembers(['a', 'b']);
+    await b.start();
+    expect(a.value.policyKnown, isFalse);
+    expect(
+      (await a.setMemberDevice(
+        'b',
+        GroupControlDevice.microphone,
+        false,
+      )).success,
+      isTrue,
+    );
+    expect(media['b']!.microphoneOn, isFalse);
+    a.updateMembers(['a']);
+    expect(
+      (await a.setMemberDevice(
+        'b',
+        GroupControlDevice.microphone,
+        true,
+      )).success,
+      isFalse,
+    );
+    expect(
+      (await a.setMemberDevice(
+        'waiting',
+        GroupControlDevice.camera,
+        true,
+      )).success,
+      isFalse,
+    );
+  });
+
+  test('鸿蒙晚到的发起人资料恢复旧版策略同步，不重建入会或覆盖设备选择', () async {
+    clock = DateTime.now();
+    final lifecycle = GroupControlLifecycle.harmony(ActionGuard());
+    addTearDown(lifecycle.clear);
+    lifecycle.setTransport(network.transport('a'));
+    final device = _Media();
+    void update(String inviter) => lifecycle.updateHarmony(
+      callId: 'call',
+      selfId: 'a',
+      inviterId: inviter,
+      groupId: 'group',
+      video: true,
+      connectedAtMs: 0,
+      joinedIds: ['host', 'a'],
+      media: device,
+      confirm: (_, _) async => true,
+    );
+    final host = create('host');
+    await host.start();
+    update('');
+    final a = lifecycle.controller!;
+    await a.setSelfDevice(GroupControlDevice.camera, false);
+    update('host');
+    await flush();
+    expect(lifecycle.controller, same(a));
+    expect(a.value.policyKnown, isTrue);
+    expect(a.value.deadlineMs, host.value.deadlineMs);
+    expect(device.cameraOn, isFalse);
   });
 
   test('普通成员可关闭主持和另一成员的设备，开启等待目标确认', () async {
@@ -424,7 +706,7 @@ void main() {
         .lastWhere(
           (e) =>
               e.$1 == 'host' &&
-              e.$2.kind == GroupControlMessageKind.command &&
+              e.$2.kind == GroupControlMessageKind.peerCommand &&
               e.$2.targetUserId == 'a',
         )
         .$2;
@@ -707,17 +989,23 @@ void main() {
 
   test('收到更高版本的同设备禁止后，迟到的本人确认不能开启', () async {
     await joinAll();
+    // 模拟对端仅支持旧版主持命令，保留旧协议的乱序与确认覆盖回归。
+    network.legacyUsers.add('a');
     final host = controls['host']!;
     final target = media['a']!;
     await host.setMemberDevice('a', GroupControlDevice.camera, false);
+    final dialog = Completer<void>();
     final confirmation = Completer<bool>();
-    confirmations['a'] = (_) => confirmation.future;
+    confirmations['a'] = (_) {
+      dialog.complete();
+      return confirmation.future;
+    };
     final requesting = host.setMemberDevice(
       'a',
       GroupControlDevice.camera,
       true,
     );
-    await flush();
+    await dialog.future.timeout(const Duration(seconds: 2));
     final packet = network.sent
         .lastWhere(
           (entry) =>
@@ -746,6 +1034,7 @@ void main() {
 
   test('摄像头收到较新指令后，未处理的麦克风指令仍可执行', () async {
     await joinAll();
+    network.legacyUsers.add('a');
     final host = controls['host']!;
     await host.setMemberDevice('a', GroupControlDevice.camera, false);
     final packet = network.sent
@@ -1058,11 +1347,22 @@ class _Media extends ChangeNotifier implements GroupControlMedia {
   }
 }
 
+/// 模拟在线定向投递，可单独模拟旧端忽略新握手及真实回执丢失。
 class _Network {
+  /// 按账号区分各端的消息流。
   final Map<String, StreamController<GroupControlInbound>> streams = {};
+
+  /// 按发送顺序保存消息，验证无重复转发和失效回执。
   final List<(String, GroupControlMessage)> sent = [];
+
+  /// 模拟主持交接可选的管理员名单。
   Set<String> admins = {};
+
+  /// 指定丢弃哪个账号的回执，保留实际设备操作。
   String? dropAckFrom;
+
+  /// 未升级的接收端只识别旧版消息类型。
+  final legacyUsers = <String>{};
   _Transport transport(String id) => _Transport(this, id);
   void deliver(String sender, GroupControlMessage packet) =>
       deliverTo(packet.targetUserId, sender, jsonEncode(packet.toJson()));
@@ -1077,6 +1377,7 @@ class _Network {
   }
 }
 
+/// 模拟已登录账号的在线私发通道，按接收端能力和回执丢失配置投递。
 class _Transport implements GroupControlTransport {
   _Transport(this.network, this.self) {
     network.streams.putIfAbsent(
@@ -1097,6 +1398,10 @@ class _Transport implements GroupControlTransport {
   Future<void> send(String targetUserId, String payload) async {
     final packet = GroupControlMessage.decode(payload)!;
     network.sent.add((self, packet));
+    if (packet.kind == GroupControlMessageKind.peerHello &&
+        network.legacyUsers.contains(targetUserId)) {
+      return;
+    }
     if (network.dropAckFrom == self &&
         packet.kind == GroupControlMessageKind.ack) {
       return;

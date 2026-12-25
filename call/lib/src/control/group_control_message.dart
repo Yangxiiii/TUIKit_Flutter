@@ -14,6 +14,16 @@ enum GroupControlMessageKind {
   sync,
   command,
   memberRequest,
+
+  /// 本次逐人操作先向设备所属成员询问入会身份。
+  peerHello,
+
+  /// 对方返回入会标识和本次操作的一次性序号。
+  peerReady,
+
+  /// 已核对两端入会的单设备关闭或开启请求。
+  peerCommand,
+
   ack,
   transfer,
   transferAck,
@@ -84,14 +94,14 @@ class GroupControlMessage {
   /// 目标 IM 用户 ID，与 C2C receiver 一致。
   final String targetUserId;
 
-  /// 目标设备本次入会的标识，只有 hello 允许尚未获知目标入会标识。
+  /// 目标设备本次入会的标识，只有两种握手请求允许尚未获知目标入会标识。
   final String targetSessionId;
 
-  /// 同一场次、同一主持权代次内递增的操作版本。
+  /// 主持操作按主持代次递增，直连操作单独使用目标设备本次入会分配的序号。
   @JsonKey(name: 'revision')
   final int version;
 
-  /// 当前主持权代次，主持权交接后递增。
+  /// 主持权交接后递增，逐人直连消息和对应回执固定为零。
   final int hostEpoch;
 
   /// 指令或同步消息的有效期，使用 UTC Unix 毫秒时间戳。
@@ -103,7 +113,7 @@ class GroupControlMessage {
   /// 目标设备的操作，开启必须由本人确认。
   final GroupControlAction? action;
 
-  /// 单人操作请求的实际设备所属成员，消息本身投递给当前主持端。
+  /// 仅旧版转发请求使用，标识主持端应将指令转发给哪位成员。
   final String? memberUserId;
 
   /// setAllowed 必填，true 只恢复权限，false 还会关闭正在采集的设备。
@@ -176,7 +186,8 @@ class GroupControlMessage {
             message.commandId,
             message.senderSessionId,
             message.targetUserId,
-            if (message.kind != GroupControlMessageKind.hello)
+            if (message.kind != GroupControlMessageKind.hello &&
+                message.kind != GroupControlMessageKind.peerHello)
               message.targetSessionId,
           ].any((id) => id.isEmpty || id != id.trim()) ||
           message.groupId != message.groupId.trim()) {
@@ -203,7 +214,24 @@ class GroupControlMessage {
         return null;
       }
       final member = message.memberUserId;
+      // 直连消息只操作一个设备，不能发布权限、主持身份或全员策略。
+      final peer = !hasPolicy &&
+          !hasStatus &&
+          hasExpiry &&
+          message.hostEpoch == 0 &&
+          message.device != null;
       final valid = switch (message.kind) {
+        GroupControlMessageKind.peerHello => peer &&
+            !hasAction &&
+            message.version == 0 &&
+            message.targetSessionId.isEmpty,
+        GroupControlMessageKind.peerReady =>
+          peer && !hasAction && message.version > 0,
+        GroupControlMessageKind.peerCommand => peer &&
+            message.version > 0 &&
+            !payload.containsKey('allowed') &&
+            (message.action == GroupControlAction.close ||
+                message.action == GroupControlAction.requestOpen),
         GroupControlMessageKind.memberRequest => !hasPolicy &&
             !hasStatus &&
             hasExpiry &&

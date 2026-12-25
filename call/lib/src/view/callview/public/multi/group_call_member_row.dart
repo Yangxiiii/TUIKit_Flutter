@@ -137,7 +137,7 @@ class GroupCallMemberRow extends StatelessWidget {
                           fontWeight: FontWeight.w400,
                           letterSpacing: 0))))));
 
-  /// 本人可关闭设备，开启受当前策略限制；远端操作须等待会控策略同步。
+  /// 本人开启受已有策略限制，逐人互控只要求本端有当前入会会话。
   Widget _device(BuildContext context, GroupCallMember member,
       {required bool microphone}) {
     final on = microphone ? member.microphoneOn : member.cameraOn;
@@ -149,8 +149,9 @@ class GroupCallMemberRow extends StatelessWidget {
     final canOpen = microphone
         ? state?.canOpenMicrophone == true
         : state?.canOpenCamera == true;
-    final permitted =
-        member.id == selfId ? on || canOpen : state?.policyKnown == true;
+    final permitted = member.id == selfId
+        ? on || canOpen
+        : state != null && state.selfId == selfId && state.sessionId.isNotEmpty;
     final enabled = !ended &&
         !pending &&
         permitted &&

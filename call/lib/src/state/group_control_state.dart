@@ -91,7 +91,7 @@ class GroupControlState {
   /// 经 SDK 初始邀请人或可信交接确认的主持人。
   final String hostId;
 
-  /// 当前主持会话是否已验证，管理权限和远端设备命令据此生效。
+  /// 主持策略和旧版转发是否已验证，新版逐人互控独立核对双方入会身份。
   final bool policyKnown;
 
   /// 当前主持策略版本，确认弹窗返回后应复核此版本。

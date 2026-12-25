@@ -8,6 +8,8 @@ import '../control/group_control_message.dart';
 import '../control/group_control_transport.dart';
 import '../state/group_control_state.dart';
 
+part 'group_control_peers.dart';
+
 /// 每次真实入会创建一个控制器；鉴权、设备执行与 ACK 都绑定此入会生命周期。
 class GroupControlController extends ValueNotifier<GroupControlState> {
   GroupControlController({
@@ -109,7 +111,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   /// 初始主持来自 SDK inviter，后续只接收当前主持的真实 IM 交接。
   String _hostId;
 
-  /// 每次可信交接递增，旧主持代次不得继续发布设备命令。
+  /// 每次可信交接递增，旧主持代次不得继续发布策略或转发设备命令。
   int _hostEpoch;
 
   /// 本端已验证的主持交接代次，仅供同账号重入保留可信主持来源。
@@ -121,7 +123,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   /// 同一场次的可信时间锚点；仅初始主持首次接通创建，后续只接受完全相同的值。
   int? _connectedAtMs, _deadlineMs;
 
-  /// 标记主持策略是否已验证，用于主持操作和远端命令校验。
+  /// 仅主持操作和旧版转发需要已验证的主持策略。
   bool _known = false;
 
   /// 权限与入会默认状态分别保存，个人设备命令不改变全员默认策略。
@@ -176,6 +178,9 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   /// 仅当前入会的 session 注册表，旧 session 在离开后进入拒绝集合。
   final Map<String, String> _sessions = {};
 
+  /// 直连只在当前控制器内交换入会身份，主持交接不改变逐人控制资格。
+  late final _peers = _GroupControlPeers(this);
+
   /// 已离场的入会标识不能通过迟到 hello 重新注册。
   final Set<String> _retiredSessions = {};
 
@@ -221,6 +226,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     if (_disposed) return;
     final next = members.where((id) => id.isNotEmpty).toSet().toList();
     for (final id in _members.where((id) => !next.contains(id))) {
+      _peers.cancel(id == selfId ? null : id);
       final session = _sessions.remove(id);
       if (session != null) _retiredSessions.add('$id/$session');
       for (final pending in _pending.values.where((p) => p.userId == id)) {
@@ -260,11 +266,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
       _ringingCameraHandoffUntil = _now().add(const Duration(seconds: 2));
     }
     if (_hostId == selfId) {
-      // 首名被叫接通后初始主持才进入此阶段；SDK 时间缺失才取同一刻本机时间。
-      _connectedAtMs ??= _now().millisecondsSinceEpoch;
-      _deadlineMs ??= _connectedAtMs! + 3600000;
-      _known = true;
-      _publish();
+      _startHostPolicy();
     } else {
       unawaited(requestSync());
     }
@@ -283,6 +285,29 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     ]);
   }
 
+  /// 只补齐同场 SDK 晚到的初始发起人，不能覆盖交接结果或重置已选择的设备。
+  void resolveInviter(String inviterId, int connectedAtMs) {
+    if (_disposed || _hostId.isNotEmpty || inviterId.isEmpty || _hostEpoch != 0) {
+      return;
+    }
+    _hostId = inviterId;
+    if (_hostId == selfId) {
+      if (connectedAtMs > 0) _connectedAtMs ??= connectedAtMs;
+      _startHostPolicy();
+    } else {
+      _publish();
+      unawaited(requestSync());
+    }
+  }
+
+  /// 首名被叫接通后初始主持才进入此阶段，SDK 时间缺失才取同一刻本机时间。
+  void _startHostPolicy() {
+    _connectedAtMs ??= _now().millisecondsSinceEpoch;
+    _deadlineMs ??= _connectedAtMs! + 3600000;
+    _known = true;
+    _publish();
+  }
+
   /// 入会及重连向可信主持请求同步。合并同会话的请求，只重试握手消息。
   Future<void> requestSync() => _guard.singleFlight(
         ('tim.call.control.sync', callId, sessionId),
@@ -294,6 +319,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
                 attempt < _maxSyncAttempts && !response.isCompleted;
                 attempt++) {
               if (_disposed ||
+                  _hostId.isEmpty ||
                   _hostId == selfId ||
                   !_members.contains(selfId)) {
                 return;
@@ -359,19 +385,32 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     if (userId == selfId) {
       return GroupControlResult({selfId: await setSelfDevice(device, enabled)});
     }
-    if (_disposed ||
-        !_known ||
-        !_members.contains(selfId) ||
-        !_members.contains(userId)) {
+    if (_disposed || !_members.contains(selfId) || !_members.contains(userId)) {
       return _denied();
     }
     final action =
         enabled ? GroupControlAction.requestOpen : GroupControlAction.close;
+    return _guard.singleFlight(
+      ('tim.call.control.peer', callId, sessionId, userId, device),
+      () => _peers.request(userId, device, action),
+    );
+  }
+
+  /// 旧版未响应直连握手时，沿用已验证的主持会话和原版命令格式。
+  Future<GroupControlResult> _legacyMemberDevice(
+    String userId,
+    GroupControlDevice device,
+    GroupControlAction action,
+  ) async {
+    if (!_known || !_members.contains(_hostId) || _sessions[_hostId] == null) {
+      return GroupControlResult({
+        userId: const GroupControlOutcome(
+          GroupControlStatus.unavailable,
+          error: '成员尚未接入会控',
+        ),
+      });
+    }
     if (!value.canManage) {
-      if (!_members.contains(_hostId) || _sessions[_hostId] == null) {
-        return _denied();
-      }
-      final pending = _beginPending(userId, device);
       final result = await _sendAndWait(_message(
         GroupControlMessageKind.memberRequest,
         _hostId,
@@ -380,17 +419,15 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
         action: action,
         memberUserId: userId,
       ));
-      _finishPending(pending, result);
       return GroupControlResult({userId: result});
     }
     return _hostAction(
-      'device/$userId/${device.name}/$enabled',
+      'device/$userId/${device.name}/${action.name}',
       () => _broadcast(
         GroupControlMessageKind.command,
         targets: [userId],
         device: device,
-        action:
-            enabled ? GroupControlAction.requestOpen : GroupControlAction.close,
+        action: action,
       ),
     );
   }
@@ -657,7 +694,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     }
   }
 
-  /// 回执直接完成等待，其余消息按接收顺序验证可信主持和入会身份。
+  /// 先核对场次与实际在场账号，再按消息类型验证双方入会身份或主持权限。
   void _received(GroupControlInbound inbound) {
     if (_disposed) return;
     final message = GroupControlMessage.decode(inbound.payload);
@@ -673,6 +710,13 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
       _receiveAck(inbound.senderId, message);
       return;
     }
+    // 逐人互控不经过主持转发，旧版命令、策略和交接仍在下方严格验证主持。
+    if (message.kind == GroupControlMessageKind.peerHello ||
+        message.kind == GroupControlMessageKind.peerReady ||
+        message.kind == GroupControlMessageKind.peerCommand) {
+      _peers.receive(inbound.senderId, message);
+      return;
+    }
     if (message.kind == GroupControlMessageKind.memberRequest) {
       unawaited(_receiveMemberRequest(inbound.senderId, message)
           .catchError((Object _, StackTrace _) {}));
@@ -683,7 +727,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
         .catchError((Object _, StackTrace _) {});
   }
 
-  /// 主持端验证当前入会身份，使用自己的版本转发并回报目标设备结果。
+  /// 兼容旧版请求，主持端验证当前入会身份，使用自己的版本转发并回报目标设备结果。
   Future<void> _receiveMemberRequest(
       String sender, GroupControlMessage request) async {
     final target = request.memberUserId!;
@@ -742,7 +786,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     if (current()) await _send(_replyMessage(sender, request, outcome));
   }
 
-  /// 只以已登记的对端会话、主持代次和实际设备状态完成等待。
+  /// 按待处理指令校验对端入会、代次、序号和实际设备状态，直连回执沿用零代次。
   void _receiveAck(String sender, GroupControlMessage ack) {
     final pending = _pending[ack.commandId];
     if (pending == null ||
@@ -802,7 +846,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
         null => command.kind == GroupControlMessageKind.transfer,
       };
 
-  /// hello 从 SDK 在场成员登记会话，命令和同步必须来自当前可信主持。
+  /// 旧版 hello 从 SDK 在场成员登记会话，旧版命令和同步必须来自当前可信主持。
   Future<void> _receive(String sender, GroupControlMessage message) async {
     if (_disposed || !_members.contains(sender)) return;
     final expired = _remaining(message) == Duration.zero;
@@ -928,13 +972,16 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
       return;
     }
     final device = message.device!;
-    if (message.version <= (_deviceVersions[device] ?? -1) ||
-        (message.action == GroupControlAction.setAllowed &&
-            message.version < _policyVersion)) {
-      return;
+    // 直连序号已在握手中核验，不能推进或覆盖旧版主持策略的版本。
+    if (message.kind != GroupControlMessageKind.peerCommand) {
+      if (message.version <= (_deviceVersions[device] ?? -1) ||
+          (message.action == GroupControlAction.setAllowed &&
+              message.version < _policyVersion)) {
+        return;
+      }
+      _deviceVersions[device] = message.version;
+      if (message.version > _version) _version = message.version;
     }
-    _deviceVersions[device] = message.version;
-    if (message.version > _version) _version = message.version;
     _runningCommands.add(key);
     final pending = _beginPending(selfId, device);
     unawaited(
@@ -956,7 +1003,8 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   ) async {
     GroupControlOutcome outcome;
     try {
-      outcome = await _apply(message);
+      outcome = await _apply(message,
+          ownsDevice: () => identical(_pendingOwners[pending.$1], pending.$2));
     } catch (_) {
       outcome = _actual(GroupControlStatus.failed, '设备执行失败');
     } finally {
@@ -981,15 +1029,22 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   }
 
   /// 远端开启需要本次指令的本人许可，授权恢复本身不启动采集。
-  Future<GroupControlOutcome> _apply(GroupControlMessage message) async {
+  Future<GroupControlOutcome> _apply(GroupControlMessage message,
+      {bool Function()? ownsDevice}) async {
     final device = message.device!;
-    bool current() =>
-        !_disposed &&
-        _known &&
-        _hostEpoch == message.hostEpoch &&
-        _sessions[_hostId] == message.senderSessionId &&
-        _deviceVersions[device] == message.version &&
-        _remaining(message) != Duration.zero;
+    final direct = message.kind == GroupControlMessageKind.peerCommand;
+    // 开启确认期间离场、重入或收到同一设备的新操作，旧同意均不得再生效。
+    bool current() {
+      if (_disposed || ownsDevice?.call() == false ||
+          _remaining(message) == Duration.zero) {
+        return false;
+      }
+      if (direct) return _peers.isCurrent(message);
+      return _known &&
+          _hostEpoch == message.hostEpoch &&
+          _sessions[_hostId] == message.senderSessionId &&
+          _deviceVersions[device] == message.version;
+    }
     if (!current()) return _actual(GroupControlStatus.expired);
     // 更新授权后立即生效，即使本机暂时未确认停止采集也禁止用户重新开启。
     if (message.action == GroupControlAction.setAllowed) {
@@ -1010,6 +1065,8 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
         return _actual(GroupControlStatus.denied);
       }
     }
+    // 迟到的入会默认策略不能反转成员刚刚确认的镜头选择。
+    if (direct && device == GroupControlDevice.camera) _selfCameraSelected = true;
     return _executeDevice(device, opening, isCommandCurrent: current);
   }
 
@@ -1139,6 +1196,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     bool? allowed,
     String? nextHost,
     String? memberUserId,
+    int? peerRevision,
     int? deadlineMs,
   }) {
     final carriesPolicy = kind == GroupControlMessageKind.sync ||
@@ -1157,11 +1215,11 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
       senderSessionId: sessionId,
       targetUserId: target,
       targetSessionId: targetSession ?? _sessions[target] ?? '',
-      version: _version,
+      version: peerRevision ?? _version,
       expiresAtMs:
           deadlineMs != null && deadlineMs < expires ? deadlineMs : expires,
       hostId: carriesPolicy ? nextHost ?? _hostId : null,
-      hostEpoch: _hostEpoch + (nextHost == null ? 0 : 1),
+      hostEpoch: peerRevision == null ? _hostEpoch + (nextHost == null ? 0 : 1) : 0,
       allowSelfUnmute: carriesPolicy ? _allowUnmute : null,
       muteBlocksUnmute: carriesPolicy ? _muteBlocksUnmute : null,
       allowVideo: carriesPolicy ? _allowVideo : null,
@@ -1285,6 +1343,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   @override
   void dispose() {
     _disposed = true;
+    _peers.cancel();
     _finishSyncRequest();
     _subscription.cancel();
     _media.changes.removeListener(_onMediaChanged);
