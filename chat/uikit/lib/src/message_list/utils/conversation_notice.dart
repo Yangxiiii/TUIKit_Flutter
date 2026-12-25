@@ -79,7 +79,29 @@ final class ConversationNotice {
   /// 手机号查看通知使用独立载荷，名片目标来自载荷中的用户 ID。
   bool get isPhoneView => type == _viewPhoneBusinessId;
 
-  /// PC 抖一抖提示自带两人的姓名，不需要额外添加摘要发送人。
+  /// 动作两侧的空格属于正文，不占用姓名的点击区域。
+  static const _windowShakeAction = ' 抖了抖 ';
+
+  /// 发送描述、正文及摘要统一使用同一文案，旧记录无需改写。
+  static String windowShakeText(String sender, String target) =>
+      '$sender$_windowShakeAction$target';
+
+  /// 按载荷拆出双方身份，同名或姓名中含动作文字时也能分别打开名片。
+  List<({String text, String? userId})> windowShakeParts() {
+    if (!isWindowShake) return const [];
+    final (sender, target) = windowShakeIds;
+    return [
+      (text: _data['senderName'] as String, userId: sender),
+      (text: _windowShakeAction, userId: null),
+      (text: _data['targetName'] as String, userId: target),
+    ];
+  }
+
+  /// 旧记录可能只带一侧身份，分组时只比较可确认的账号。
+  (String?, String?) get windowShakeIds =>
+      (_data['senderId'] as String?, _data['targetId'] as String?);
+
+  /// 抖一抖提示自带两人的姓名，不需要额外添加摘要发送人。
   bool get isWindowShake => type == _windowShakeBusinessId;
 
   /// 从后端置顶通知读取已校验的操作人身份和姓名快照。
@@ -376,6 +398,12 @@ final class ConversationNotice {
       return _parseViewPhone(decoded['payload'], message);
     }
     if (protocol == _windowShakeBusinessId) {
+      // 纯载荷校验由调用方确认会话，带 SDK 元数据时严格限制为单聊自定义消息。
+      if (message != null &&
+          (message.conversationType != ConversationType.c2c ||
+              message.messageType != MessageType.custom)) {
+        return null;
+      }
       final payload = decoded['payload'];
       if (payload is! Map<String, dynamic>) return null;
       final sender = payload['senderName'];
@@ -556,9 +584,7 @@ final class ConversationNotice {
     return switch (type) {
       'message.recalled' => '${person('operator')}撤回了一条消息',
       _viewPhoneBusinessId => joinParts(phoneViewParts()),
-      _windowShakeBusinessId =>
-        '${resolve(_data['senderId'] as String?, _data['senderName'] as String)} 抖了 '
-            '${resolve(_data['targetId'] as String?, _data['targetName'] as String)} 一下',
+      _windowShakeBusinessId => joinParts(windowShakeParts()),
       'member.phone_viewed' => '${person('viewer')}查看了${person('target')}的手机号',
       'group.created' => joinParts(groupCreationParts()),
       'group.members_invited' => _data['operator'] == null

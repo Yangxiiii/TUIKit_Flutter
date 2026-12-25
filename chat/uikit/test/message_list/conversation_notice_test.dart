@@ -37,6 +37,20 @@ MessageInfo _custom(String id, String data, {MessageSenderInfo? from}) =>
       messagePayload: CustomMessagePayload(customData: data),
     );
 
+/// 直接点系统行内指定文字，确保离线手势拦截和姓名实际命中范围都参与测试。
+Future<void> _tapShakePart(WidgetTester tester, int offset) async {
+  final paragraph = tester.renderObject<RenderParagraph>(find.descendant(
+    of: find.byType(ConversationPeopleNotice),
+    matching: find.byType(RichText),
+  ));
+  final box = paragraph
+      .getBoxesForSelection(
+        TextSelection(baseOffset: offset, extentOffset: offset + 1),
+      )
+      .first;
+  await tester.tapAt(paragraph.localToGlobal(box.toRect().center));
+}
+
 void main() {
   const multipartPreviews = {
     'group.created': '创建群聊',
@@ -137,20 +151,6 @@ void main() {
         '管理员昵称 置顶了内容',
       ),
       (
-        notice(
-            'shake',
-            jsonEncode({
-              'businessID': 'oa_window_shake',
-              'version': 1,
-              'payload': {
-                'senderId': 'u001',
-                'senderName': '旧发起人姓名',
-                'targetName': '旧对端姓名',
-              },
-            })),
-        '管理员昵称 抖了 旧对端姓名 一下',
-      ),
-      (
         MessageInfo(
           msgID: 'recalled',
           to: 'group',
@@ -190,8 +190,67 @@ void main() {
     }
   });
 
-  testWidgets('PC 抖一抖使用无底色的灰色居中文字，姓名没有名片入口', (tester) async {
-    const text = '张三 抖了 李四 一下';
+  testWidgets('旧抖一抖正文和摘要更新已知姓名，缺一侧账号保留快照', (tester) async {
+    final tapped = <String>[];
+    final message = _custom(
+        'legacy',
+        jsonEncode({
+          'businessID': 'oa_window_shake',
+          'version': 1,
+          'payload': {
+            'senderId': '001',
+            'senderName': '旧名',
+            'targetName': '李四',
+            'description': '旧名 抖了 李四 一下',
+          },
+        }))
+      ..conversationType = ConversationType.c2c;
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: AppUserAvatarScope(
+      accountId: 'me',
+      requestUsers: null,
+      profiles: const {
+        (userId: '001', groupId: null): (
+          realName: '张三',
+          nickname: null,
+          avatarUrl: null,
+          sort: null,
+          signature: null
+        ),
+      },
+      child: Column(children: [
+        MessageItem(
+            message: message,
+            conversationID: 'c2c_001',
+            maxWidth: 360,
+            config: ChatMessageListConfig(
+                onDirectSenderAvatarTap: (_, id) => tapped.add(id)),
+            messageListStore: null,
+            isHighlighted: false),
+        ConversationItem(
+            conversation: ConversationInfo(
+                conversationID: 'c2c_001',
+                type: ConversationType.c2c,
+                lastMessage: message),
+            contentBuilder: (_, subtitle) => subtitle,
+            config: const ChatConversationActionConfig()),
+      ]),
+    ))));
+    expect(find.text('张三 抖了抖 李四', findRichText: true), findsNWidgets(2));
+    final line = tester.widget<ConversationPeopleNotice>(
+        find.byType(ConversationPeopleNotice));
+    expect(line.parts.map((part) => part.userId), ['001', null, null]);
+    await _tapShakePart(tester, 0);
+    await _tapShakePart(tester, 7);
+    expect(tapped, ['001']);
+    message.conversationType = ConversationType.group;
+    expect(ConversationNotice.fromMessage(message), isNull);
+  });
+
+  testWidgets('桌面抖一抖按双方原始账号打开名片，动作和会话摘要保持纯文本', (tester) async {
+    const text = '张三 抖了抖 李四';
+    final tapped = <String>[];
     final message = _custom(
       'window-shake',
       jsonEncode({
@@ -206,32 +265,36 @@ void main() {
         },
       }),
       from: MessageSenderInfo(userID: 'u001', nickname: '张三'),
-    );
-    await tester.pumpWidget(MaterialApp(
-      home: Scaffold(
-        body: Column(
-          children: [
-            MessageItem(
-              message: message,
-              conversationID: 'c2c_u001',
-              maxWidth: 360,
-              config: const ChatMessageListConfig(),
-              messageListStore: null,
-              isHighlighted: false,
+    )..conversationType = ConversationType.c2c;
+    await tester.pumpWidget(AppUserAvatarScope(
+        accountId: '200',
+        requestUsers: null,
+        child: MaterialApp(
+          home: Scaffold(
+            body: Column(
+              children: [
+                MessageItem(
+                  message: message,
+                  conversationID: 'c2c_u001',
+                  maxWidth: 360,
+                  config: ChatMessageListConfig(
+                      onDirectSenderAvatarTap: (_, id) => tapped.add(id)),
+                  messageListStore: _NoticeListStore(),
+                  isHighlighted: false,
+                ),
+                ConversationItem(
+                  conversation: ConversationInfo(
+                    conversationID: 'c2c_u001',
+                    type: ConversationType.c2c,
+                    lastMessage: message,
+                  ),
+                  contentBuilder: (_, subtitle) => subtitle,
+                  config: const ChatConversationActionConfig(),
+                ),
+              ],
             ),
-            ConversationItem(
-              conversation: ConversationInfo(
-                conversationID: 'group_test',
-                type: ConversationType.group,
-                lastMessage: message,
-              ),
-              contentBuilder: (_, subtitle) => subtitle,
-              config: const ChatConversationActionConfig(),
-            ),
-          ],
-        ),
-      ),
-    ));
+          ),
+        )));
 
     final row = find.byType(MessageItem);
     final systemText = find.descendant(
@@ -242,16 +305,29 @@ void main() {
     );
     final paragraph = tester.widget<Text>(systemText);
     final colors = tester.element(systemText).appColors;
-    final span = (paragraph.textSpan! as TextSpan).children!.single as TextSpan;
+    final spans = (paragraph.textSpan! as TextSpan).children!.cast<TextSpan>();
     expect(find.byType(SystemMessageWidget), findsNothing);
     expect(paragraph.textAlign, TextAlign.center);
     expect(tester.getCenter(systemText).dx, tester.getCenter(row).dx);
     expect(paragraph.style!.color, colors.textSecondary);
     expect(paragraph.style!.height, 16 / 12);
-    expect(span.text, text);
-    expect(span.style, isNull);
-    expect(span.semanticsIdentifier, isNull);
-    expect(span.recognizer, isNull);
+    expect(spans.map((span) => span.text), ['张三', ' 抖了抖 ', '李四']);
+    expect(spans[1].style, isNull);
+    expect(spans[1].recognizer, isNull);
+    for (final (index, id) in [(0, 'u001'), (2, '200')]) {
+      expect(spans[index].style?.color, colors.chatMention);
+      final identifier = 'tim.windowShake.window-shake.$id';
+      expect(spans[index].semanticsIdentifier, identifier);
+      final node = tester
+          .getSemantics(systemText)
+          .debugListChildrenInOrder(DebugSemanticsDumpOrder.traversalOrder)
+          .singleWhere((node) => node.identifier == identifier);
+      expect(node.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+    }
+    await _tapShakePart(tester, 0);
+    await _tapShakePart(tester, 3);
+    await _tapShakePart(tester, 7);
+    expect(tapped, ['u001', '200']);
     expect(
       find.descendant(
         of: find.byType(ConversationItem),
@@ -259,6 +335,48 @@ void main() {
       ),
       findsOneWidget,
     );
+  });
+
+  testWidgets('抖一抖不允许跳往会话外账号，预览和转发详情无名片入口', (tester) async {
+    final message = _custom(
+        'restricted',
+        jsonEncode({
+          'businessID': 'oa_window_shake',
+          'version': 1,
+          'payload': {
+            'senderId': 'peer',
+            'senderName': '张三',
+            'targetId': 'other',
+            'targetName': '李四',
+          },
+        }))
+      ..conversationType = ConversationType.c2c;
+    for (final mode in ['chat', 'preview', 'merged', 'disabled']) {
+      await tester.pumpWidget(AppUserAvatarScope(
+        accountId: 'me',
+        requestUsers: null,
+        child: MaterialApp(
+            home: Scaffold(
+                body: MessageItem(
+          message: message,
+          conversationID: 'c2c_peer',
+          maxWidth: 360,
+          config: ChatMessageListConfig(
+            previewOnly: mode == 'preview',
+            onDirectSenderAvatarTap:
+                mode == 'disabled' ? null : (_, __) => fail('不应跳转'),
+          ),
+          messageListStore: null,
+          isInMergedDetailView: mode == 'merged',
+          isHighlighted: false,
+        ))),
+      ));
+      final line = tester.widget<ConversationPeopleNotice>(
+          find.byType(ConversationPeopleNotice));
+      expect(line.parts.map((part) => part.userId),
+          [mode == 'chat' ? 'peer' : null, null, null]);
+      await _tapShakePart(tester, 7);
+    }
   });
 
   testWidgets('系统管理员转让仅保留新群主名片，同名普通账号仍显示操作人', (tester) async {

@@ -6,6 +6,9 @@ class LocalMessageWindow {
   /// 仅保留 SDK 尚未接管的本机与归档候选，游标和退出位置由列表持有。
   final Map<String, MessageInfo> _pending = {};
 
+  /// 仅在首屏交接期间保留同一批本机消息的身份，不能用单聊序号推断连续性。
+  final Set<String> _entryIds = {};
+
   /// 本地读取期间可能已收到删除事件，迟到的本地结果不能重新插入这些消息。
   final Set<String> _deleted = {};
 
@@ -22,14 +25,20 @@ class LocalMessageWindow {
   bool get hasPendingMessages => _pending.isNotEmpty;
 
   /// 安装本地首屏或归档续页；已确认的删除、撤回和修改优先于迟到候选。
-  void seed(List<MessageInfo> messages) {
+  void seed(List<MessageInfo> messages, {bool isDirectEntry = false}) {
     reconcileRevocations(messages);
     for (final message in messages) {
       if (!_deleted.contains(message.msgID)) {
         _pending.putIfAbsent(message.msgID, () => message);
+        if (isDirectEntry) _entryIds.add(message.msgID);
       }
     }
   }
+
+  /// 两侧来自不同窗口时，只有同批本机首屏已覆盖相邻两条才允许跨来源合并。
+  bool hasHistoryGap(String olderId, String newerId) =>
+      isPending(olderId) != isPending(newerId) &&
+      !(_entryIds.contains(olderId) && _entryIds.contains(newerId));
 
   /// SDK 结果优先并按 ID 去重，同秒消息保留来源顺序。
   List<MessageInfo> merge(Iterable<MessageInfo> newestFirst) {
@@ -42,6 +51,7 @@ class LocalMessageWindow {
         byId.putIfAbsent(message.msgID, () => message);
       }
     }
+    if (_pending.isEmpty) _entryIds.clear();
     byId.addAll(_pending);
     // 同一秒内的对端消息仍须留在原位，作为下一段连续发送的分界。
     final ordered = byId.values.toList();
@@ -89,5 +99,8 @@ class LocalMessageWindow {
   }
 
   /// 显式跳转到历史位置后，最新本地窗口不能混入新的定位结果。
-  void clear() => _pending.clear();
+  void clear() {
+    _pending.clear();
+    _entryIds.clear();
+  }
 }

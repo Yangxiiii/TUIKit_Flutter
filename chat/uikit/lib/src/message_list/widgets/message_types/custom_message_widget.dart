@@ -40,6 +40,7 @@ import '../../chat_link_preview.dart';
 import '../message_actions_scope.dart';
 import 'chat_link_preview_list.dart';
 import 'system_message_widget.dart';
+import '../window_shake_counter.dart';
 
 part 'rich_content_body.dart';
 part 'announcement_html_body.dart';
@@ -86,6 +87,9 @@ class CustomMessageWidget extends StatelessWidget {
   /// 气泡已核对归属的单聊置顶操作人，旧通知没有可用于名片跳转的身份。
   final String? directStickyOperatorId;
 
+  /// 宿主允许打开单聊名片时的对端账号，限制自定义载荷可跳转的范围。
+  final String? windowShakePeerId;
+
   const CustomMessageWidget({
     super.key,
     required this.message,
@@ -100,7 +104,37 @@ class CustomMessageWidget extends StatelessWidget {
     this.conversationMedia,
     this.fileReactionBar,
     this.directStickyOperatorId,
+    this.windowShakePeerId,
   });
+
+  /// 只有当前单聊双方的明确账号可跳转，历史快照不按姓名或发送方向推断身份。
+  Widget _buildWindowShake(BuildContext context, ConversationNotice notice) {
+    final account = app.AppUserAvatarScope.maybeOf(context)?.accountId;
+    final peer = windowShakePeerId;
+    final open = peer == null ? null : config.onDirectSenderAvatarTap;
+
+    // 展示名称与摘要共用个人资料规则，点击始终携带原始账号，次数独立渲染。
+    return ConversationPeopleNotice(
+      parts: [
+        for (final (text: text, userId: id) in notice.windowShakeParts())
+          (
+            text: id == null
+                ? text
+                : chatPersonDisplayName(context, id,
+                    fallback: text, snapshot: text),
+            userId: open != null &&
+                    id != null &&
+                    id.trim().isNotEmpty &&
+                    (id == account || id == peer)
+                ? id
+                : null,
+          ),
+      ],
+      trailing: WindowShakeCounter.suffix(context),
+      semanticsPrefix: 'tim.windowShake.${message.msgID}',
+      onPersonTap: open,
+    );
+  }
 
   /// 普通自定义气泡和图文混排的宽度上限，单位为逻辑像素。
   static double bubbleMaxWidth(double rowWidth) => rowWidth * 0.7;
@@ -143,22 +177,7 @@ class CustomMessageWidget extends StatelessWidget {
         return _buildStickyNotice(
             context, sticky.userId, sticky.name, sticky.actionText);
       }
-      // 整句抖一抖提示共用无底色的居中排版，姓名随正文使用辅助文字色。
-      if (notice.isWindowShake) {
-        return ConversationPeopleNotice(
-          parts: [
-            (
-              text: MessageUtil.conversationNoticeText(
-                notice,
-                displayName: resolveName,
-              ),
-              userId: null,
-            ),
-          ],
-          semanticsPrefix: 'tim.windowShake.${message.msgID}',
-          onPersonTap: null,
-        );
-      }
+      if (notice.isWindowShake) return _buildWindowShake(context, notice);
       if (notice.type == 'group.created') {
         return ConversationPeopleNotice(
           key: ValueKey(notice.eventId),

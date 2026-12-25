@@ -1909,6 +1909,94 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('抖一抖搜索定位首条，保留原始消息，实时增长只缩放次数', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/single');
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    MessageList.clearViewportSnapshots();
+    addTearDown(MessageList.clearViewportSnapshots);
+    final history = sdk.messages.historyGate =
+        Completer<V2TimValueCallback<List<V2TimMessage>>>();
+    V2TimMessage shake(int second, {int status = 2}) {
+      final custom = V2TimCustomElem(
+          data: jsonEncode({
+        'businessID': 'oa_window_shake',
+        'version': 1,
+        'payload': {'senderName': '张三', 'targetName': '李四'},
+      }));
+      return V2TimMessage.fromJson({
+        'message_msg_id': 'shake-$second',
+        'message_status': status,
+        'message_conv_type': 1,
+        'message_conv_id': 'visual',
+        'message_sender': 'visual',
+        'message_is_from_self': false,
+        'message_server_time': 1800000000 + second,
+        'message_risk_type_identified': 0,
+        'message_elem_array': [custom.toJson()],
+      })
+        ..customElem = custom;
+    }
+
+    // 通过 SDK 历史回包进入聊天，失败和发送中记录不占行也不打断分组。
+    var ids = <String>[];
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: Column(children: [
+      MessageList(
+        conversationID: 'c2c_visual',
+        locateMessage: ChatUtil.convertToUIMessage(shake(5)),
+        onMessagesChanged: (messages) =>
+            ids = messages.map((m) => m.msgID).toList(),
+      ),
+    ]))));
+    await tester.pump(const Duration(milliseconds: 200));
+    history.complete(V2TimValueCallback(code: 0, desc: '', data: [
+      shake(5),
+      shake(4, status: 3),
+      shake(3, status: 1),
+      shake(0),
+    ]));
+    await tester.pumpAndSettle();
+    expect(ids, ['shake-5', 'shake-0']);
+    final row = tester.widget<MessageItem>(find.byType(MessageItem));
+    expect(row.message.msgID, 'shake-0');
+    expect(row.isHighlighted, isTrue);
+    expect(find.text(' x2'), findsOneWidget);
+
+    // 实时消息重新播放次数动画，重复回流不叠加，恰好十秒另起一行。
+    sdk.messages.listener!.onRecvNewMessage(shake(9));
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 150));
+    final scale =
+        find.ancestor(of: find.text(' x3'), matching: find.byType(Transform));
+    expect(tester.widget<Transform>(scale.first).transform.getMaxScaleOnAxis(),
+        greaterThan(1));
+    await tester.pumpAndSettle();
+    sdk.messages.listener!.onRecvNewMessage(shake(0));
+    sdk.messages.listener!.onRecvNewMessage(shake(10));
+    await tester.pumpAndSettle();
+    expect(find.text(' x3'), findsOneWidget);
+    expect(find.byType(MessageItem), findsNWidgets(2));
+    expect(ids, ['shake-10', 'shake-9', 'shake-5', 'shake-0']);
+
+    // 手机发送成功由本地通知加入同一窗口，反向发送必须单独计数。
+    for (final second in [11, 12]) {
+      final sent = ChatUtil.convertToUIMessage(shake(second))
+        ..from = MessageSenderInfo(userID: 'me')
+        ..isSentBySelf = true;
+      publishSentChatMessage('c2c_visual', sent);
+      await tester.pumpAndSettle();
+    }
+    expect(find.byType(MessageItem), findsNWidgets(3));
+    expect(find.text(' x2'), findsOneWidget);
+    expect(find.text(' x3'), findsOneWidget);
+    expect(ids.take(2), ['shake-12', 'shake-11']);
+  });
+
   testWidgets('桌面拒接的缓存、实时回执和云端历史只生成一个单聊气泡', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final original = TencentImSDKPlugin.v2TIMManager;

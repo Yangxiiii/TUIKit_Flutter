@@ -259,7 +259,7 @@ class MessageInputState extends State<MessageInput>
   late final ActionGuard _textSendGuard =
       widget.config.actionGuard ?? ActionGuard();
 
-  /// SDK 等待时间可能超过节流窗口，原请求结束前不再创建抖一抖消息。
+  /// 只在本次投递完成前拦截重复点击，成功或失败后均可立即再发。
   Future<void>? _windowShakeTask;
 
   /// 每次正文或展开草稿实际变化时递增，阻止迟到的旧草稿覆盖新编辑。
@@ -4127,13 +4127,9 @@ class MessageInputState extends State<MessageInput>
   Future<void> _sendWindowShake() async {
     final send = widget.config.onWindowShake;
     if (send == null || widget.sendMuted || _windowShakeTask != null) return;
-    final account = LoginStore.shared.loginState.loginUserInfo?.userID;
-    // 短时间重复点击复用同一任务，慢请求结束后再释放当前输入区。
+    // 连续抖动按每次成功投递计数，不能复用已完成的正文节流结果。
     try {
-      _windowShakeTask = _textSendGuard.throttleAsync<void>(
-        ('tim.windowShake.send', account, widget.conversationID),
-        send,
-      );
+      _windowShakeTask = send();
       await _windowShakeTask;
     } finally {
       _windowShakeTask = null;

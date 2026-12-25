@@ -6,6 +6,8 @@ import '../navigation/chat_entry_trace.dart';
 import 'utils/calling_message_data_provider.dart';
 import 'utils/chat_message_visibility.dart';
 import 'utils/conversation_notice.dart';
+import 'utils/window_shake_groups.dart';
+import 'widgets/window_shake_counter.dart';
 import 'utils/group_call_attributes_observer.dart';
 import 'utils/group_call_record_message.dart';
 import 'utils/group_message_window_repeat_filter.dart';
@@ -530,9 +532,17 @@ class _MessageListState extends State<MessageList>
               hideDeleted: widget.offlineMessages != null)) {
         continue;
       }
+      // 未确认投递的抖动不占行，也不能抢占成功回流的消息 ID。
+      if (ChatMessageVisibility.isUndeliveredShake(message)) {
+        continue;
+      }
       // 群服务代发回查和实时 SDK 推送可能以任意顺序提交同一个真实消息 ID。
-      if (message.msgID.isEmpty || seen.add(message.msgID))
+      // 抖动重放可能落在普通消息之后，交由通知层按正序保留原位的第一份。
+      if (message.msgID.isEmpty ||
+          seen.add(message.msgID) ||
+          ConversationNotice.fromMessage(message)?.isWindowShake == true) {
         visible.add(message);
+      }
     }
     if (widget.offlineMessages == null && _navigationState is _NavIdle) {
       for (final transfer in widget.config.fileTransfers.values) {
@@ -552,8 +562,14 @@ class _MessageListState extends State<MessageList>
       }
     }
     _localWindow.reconcileRevocations(visible);
-    return ChatMessageVisibility.visibleMessages(visible,
+    final rows = ChatMessageVisibility.visibleMessages(visible,
         orderUploads: _uploadMessageOrder.apply, viewerId: _viewerId);
+    // 只合并实时单聊中同场的正式发起、接听与时长，不改变离线历史和搜索来源。
+    return widget.offlineMessages == null &&
+            widget.config.callMessageDeviceState != null &&
+            widget.conversationID.startsWith('c2c_')
+        ? CallingMessageDataProvider.directCallRows(rows)
+        : rows;
   }
 
   /// 缓存首帧可能早于 IM 资料，气泡归属与未读判断优先使用同一宿主账号。
@@ -679,6 +695,34 @@ class _MessageListState extends State<MessageList>
   final ItemPositionsListener _itemPositionsListener =
       ItemPositionsListener.create();
   List<MessageInfo> _messages = [];
+
+  /// 仅缓存当前窗口的行索引，分隔线或消息列表变化时失效。
+  ({
+    List<MessageInfo> source,
+    int divider,
+    WindowShakeGroups groups
+  })? _shakeCache;
+
+  /// 实时新增的末条仅在首次布局允许播放次数动画，滚回旧行不重播。
+  String? _liveShakeId;
+
+  /// 聊天布局和搜索共用分组，不改变宿主保存的消息窗口及分页索引。
+  WindowShakeGroups? _shakeGroups(int divider) {
+    if (!widget.conversationID.startsWith('c2c_')) return null;
+    final cached = _shakeCache;
+    if (cached != null &&
+        identical(cached.source, _messages) &&
+        cached.divider == divider) {
+      return cached.groups;
+    }
+
+    // SDK 和本机窗口未衔接时保留分界。已按最早时间续查的归档可以连续计数。
+    final groups = WindowShakeGroups.build(_messages,
+        unreadDivider: divider,
+        hasHistoryGap: _archiveLoaded ? null : _localWindow.hasHistoryGap);
+    _shakeCache = (source: _messages, divider: divider, groups: groups);
+    return groups;
+  }
 
   /// 补齐 SDK 尚未接管的本机和归档记录，不取代原 SDK 消息源。
   final LocalMessageWindow _localWindow = LocalMessageWindow();
@@ -934,6 +978,13 @@ class _MessageListState extends State<MessageList>
       // 复用在线列表的渲染和滚动，冷启动时无需触碰尚未登录的 SDK。
       widget.onOfflineViewportChanged?.call(null);
       _messages = _visibleMessages(cached);
+      final target = widget.locateMessage;
+      // 离线打开抖动搜索结果时，首帧也定位到缓存中的可见组首。
+      if (target != null &&
+          ConversationNotice.fromMessage(target)?.isWindowShake == true &&
+          _setInitialViewport(target, alignment: 0)) {
+        _scrollToMessageAndHighlight(_messages[_initialScrollIndex].msgID);
+      }
       if (_isMultiSelectMode) _retainSelection(_messages);
       _isInitialViewportReady = true;
       _notifyInitialViewportAfterLayout();
@@ -1350,7 +1401,8 @@ class _MessageListState extends State<MessageList>
         return false;
       }
       ChatEntryTrace.mark('list.local_merge.start');
-      _localWindow.seed(local);
+      _localWindow.seed(local,
+          isDirectEntry: widget.conversationID.startsWith('c2c_'));
       setState(() {
         _messages = _visibleMessages(_localWindow
             .merge(_messageListStore.state.messageList.value.reversed));
@@ -1559,7 +1611,9 @@ class _MessageListState extends State<MessageList>
   int _findLocatedMessageIndex(MessageInfo target) {
     if (target.msgID.isEmpty) return -1;
     final exact = _messages.indexWhere((item) => item.msgID == target.msgID);
-    if (exact != -1) return exact;
+    if (exact != -1) {
+      return _shakeGroups(_findUnreadDividerIndex())?.anchor(exact) ?? exact;
+    }
     if ((target.sequence ?? 0) <= 0 ||
         target.timestamp == null ||
         target.from.userID.isEmpty) {
@@ -1578,7 +1632,7 @@ class _MessageListState extends State<MessageList>
         found = index;
       }
     }
-    return found;
+    return _shakeGroups(_findUnreadDividerIndex())?.anchor(found) ?? found;
   }
 
   /// SDK 窗口接管本地同 ID 消息，并复用已有导航和锚点补偿处理新增项。
@@ -1771,6 +1825,21 @@ class _MessageListState extends State<MessageList>
                 !_isUserAtBottom()));
 
     setState(() {
+      // 只响应最新端的真实追加，翻页、定位、离线回放和重复回调不启动次数动画。
+      if (fromSdk &&
+          insertedAtHead > 0 &&
+          !isLoading &&
+          !_isInitialLoad &&
+          !_isLoadingNewer &&
+          _navigationState is _NavIdle &&
+          !state.hasNewerMessages.value &&
+          ConversationNotice.fromMessage(nextMessages.first)?.isWindowShake ==
+              true &&
+          !_messages.any((m) => m.msgID == nextMessages.first.msgID)) {
+        _liveShakeId = nextMessages.first.msgID;
+        WidgetsBinding.instance
+            .addPostFrameCallback((_) => _liveShakeId = null);
+      }
       _messages = nextMessages;
       if (_navigationState is _NavIdle || _navigationState is _NavToUnread) {
         _refreshEntryUnread();
@@ -1817,26 +1886,27 @@ class _MessageListState extends State<MessageList>
                             notice.eventId)))) {
           return;
         }
-        // 群系统消息仍进聊天历史，但不增加新消息条数或清空普通未读。
-        final isGroupNotice =
-            _isGroupConversation && _isRealtimeNotice(message, notice, sticky);
+        // 单聊抖动和群系统消息保留历史，不增加新消息条数或清空普通未读。
+        final silentNotice = notice?.isWindowShake == true ||
+            (_isGroupConversation &&
+                _isRealtimeNotice(message, notice, sticky));
         // 用户尚未操作时保留定位目标，新增消息交给提醒入口。
         final isAtBottom = _navigationState is! _NavToLoadedMessage &&
             !_locationHighlight.awaitingInteraction &&
             _isUserAtBottom();
-        if (!isGroupNotice &&
+        if (!silentNotice &&
             widget.config.isSupportTongue &&
             (!isAtBottom || widget.groupMentionConversations != null)) {
           _queueIncomingMention(message);
         }
         // 先登记提及再判断能否清未读，避免本机的整组上报覆盖刚到的提及。
-        if (!isGroupNotice && notice == null && sticky == null) {
+        if (!silentNotice && notice == null && sticky == null) {
           _clearUnreadCount();
         }
         if (!isLoading && isAtBottom) {
           _scrollToBottom();
         } else if (!isAtBottom &&
-            !isGroupNotice &&
+            !silentNotice &&
             widget.config.isSupportTongue) {
           setState(() {
             if (!_pendingNewMessages
@@ -2240,13 +2310,15 @@ class _MessageListState extends State<MessageList>
     ChatMessageReplyView? replies,
     List<MessageInfo>? mediaWindow, {
     required bool showUnreadDivider,
+    required WindowShakeGroups? shakes,
     Widget? ringing,
     bool ringingBefore = false,
   }) {
     if (index >= _messages.length) return Container();
     final message = _messages[index];
-
-    if (StickyMessageEvent.fromMessage(message)?.isControl == true ||
+    // 组内其余消息不占高度，保持原索引供上下翻页、撤回和已读锚点使用。
+    if ((shakes != null && shakes.anchor(index) != index) ||
+        StickyMessageEvent.fromMessage(message)?.isControl == true ||
         (!widget.config.isShowSystemMessage && _isSystemMessage(message))) {
       return ringing ?? const SizedBox.shrink();
     }
@@ -2286,6 +2358,13 @@ class _MessageListState extends State<MessageList>
                 ? 8.0
                 : widget.config.cellSpacing;
 
+    final item = _buildMessageItem(
+      message,
+      isContinuation: isContinuation,
+      replyQuote: replies?.quotes[message.msgID],
+      replyIds: replies?.replies[message.msgID] ?? const [],
+      mediaWindow: mediaWindow,
+    );
     return Padding(
       padding: EdgeInsets.only(top: topSpacing),
       child: Column(
@@ -2298,13 +2377,14 @@ class _MessageListState extends State<MessageList>
           // 分割线随首条新消息滚动，位于该行原有的时间标签和气泡之前。
           if (showUnreadDivider) _buildUnreadDivider(context),
           if (shouldShowTime) _buildTimeDivider(timeString, colors),
-          _buildMessageItem(
-            message,
-            isContinuation: isContinuation,
-            replyQuote: replies?.quotes[message.msgID],
-            replyIds: replies?.replies[message.msgID] ?? const [],
-            mediaWindow: mediaWindow,
-          ),
+          if (shakes?.counter(index) case final counter?)
+            WindowShakeCounter(
+              counter: counter,
+              animate: _liveShakeId == counter.latestId,
+              child: item,
+            )
+          else
+            item,
           if (_isLoadingNewer && index == _messages.length - 1)
             const Padding(
               padding: EdgeInsets.all(16),
@@ -2751,6 +2831,7 @@ class _MessageListState extends State<MessageList>
                               replies,
                               mediaWindow,
                               showUnreadDivider: index == unreadDividerIndex,
+                              shakes: _shakeGroups(unreadDividerIndex),
                               ringing: directRinging?.index == index
                                   ? directRinging?.row
                                   : null,

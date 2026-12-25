@@ -405,6 +405,9 @@ class MessageUtil {
               ? localizations.groupJoinedBySelf
               : localizations.groupJoinedByAnother;
         }
+        if (notice?.isWindowShake == true) {
+          return windowShakeText(context, notice!);
+        }
         if (notice != null) return conversationNoticeText(notice);
         final announcement = OaAnnouncementMessage.fromMessage(messageInfo);
         if (announcement != null) return announcement.preview;
@@ -539,6 +542,13 @@ class MessageUtil {
 
     return false;
   }
+
+  /// 单聊正文、搜索和会话摘要共用个人资料，缺少账号或资料时保留各自的姓名快照。
+  static String windowShakeText(
+          BuildContext context, ConversationNotice notice) =>
+      conversationNoticeText(notice,
+          displayName: (id, snapshot) => chatPersonDisplayName(context, id,
+              fallback: snapshot, snapshot: snapshot));
 
   /// 撤回由原消息状态展示。消息正文可传入群名称规则，摘要保留事件快照。
   static String conversationNoticeText(

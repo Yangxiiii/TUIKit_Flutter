@@ -704,6 +704,7 @@ class _MessageBubbleState extends State<MessageBubble> {
             replyDetail: widget.replyDetail,
             fileReactionBar: isFile ? bodyReactionBar : null,
             directStickyOperatorId: directStickyOperatorId,
+            windowShakePeerId: _windowShakePeerId,
             conversationMedia:
                 !widget.isInMergedDetailView && widget.conversationID.isNotEmpty
                     ? (
@@ -885,6 +886,20 @@ class _MessageBubbleState extends State<MessageBubble> {
       ? null
       : _handleLongPress;
 
+  /// 只在允许查看单聊头像名片的原会话开放姓名点击，转发详情和预览保持只读。
+  String? get _windowShakePeerId {
+    final id = widget.conversationID;
+    if (widget.isInMergedDetailView ||
+        widget.config.previewOnly ||
+        widget.config.onDirectSenderAvatarTap == null ||
+        widget.message.conversationType != ConversationType.c2c ||
+        !id.startsWith('c2c_')) {
+      return null;
+    }
+    final peer = id.substring(4);
+    return peer.trim().isEmpty ? null : peer;
+  }
+
   /// 只为已接入名片入口的系统提示恢复离线点击，其他自定义正文仍需 SDK。
   bool _canOpenOfflineNoticeProfile(String? directStickyOperatorId) {
     if (directStickyOperatorId != null) return true;
@@ -897,6 +912,8 @@ class _MessageBubbleState extends State<MessageBubble> {
           StickyMessageEvent.fromMessage(widget.message)?.isControl == false;
     }
     return switch (notice) {
+      ConversationNotice(:final isWindowShake) when isWindowShake =>
+        _windowShakePeerId != null,
       ConversationNotice(:final isPhoneView) when isPhoneView =>
         config.onPhoneViewPersonTap != null,
       ConversationNotice(:final stickyNotice) when stickyNotice != null =>

@@ -3108,7 +3108,8 @@ void main() {
     await tester.pump();
     await tester.tap(shake);
     await tester.pump();
-    expect(calls, 2);
+    // 第二次已立即完成，同一时刻的下一次点击也应独立投递。
+    expect(calls, 3);
     final draft =
         tester.widget<ExtendedTextField>(find.byType(ExtendedTextField).first);
     expect(draft.controller!.text, '保留草稿');
