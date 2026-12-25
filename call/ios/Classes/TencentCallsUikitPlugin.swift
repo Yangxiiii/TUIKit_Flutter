@@ -21,6 +21,9 @@ public class TencentCallsUikitPlugin: NSObject, FlutterPlugin, VoIPDataSyncHandl
 
     /// 仅当通话关闭了系统自动锁屏时负责恢复，保留宿主原有设置。
     private var ownsIdleTimer = false
+
+    /// 仅在应用内被叫等待时持有锁定监听，每次换场先释放上一轮。
+    private var incomingLockObserver: NSObjectProtocol?
     
     init(channel: FlutterMethodChannel, voipActionChannel: FlutterMethodChannel) {
         voIPDataSyncHandler = VoIPDataSyncHandler.shared
@@ -56,9 +59,27 @@ public class TencentCallsUikitPlugin: NSObject, FlutterPlugin, VoIPDataSyncHandl
 
     /// 通话未正常结束就解绑引擎时，释放音频代理和常亮设置。
     public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
+        observeIncomingScreenOff(nil)
         NotificationCenter.default.removeObserver(self, name: AVAudioSession.interruptionNotification, object: nil)
         connectedAudioSession.trackConnectedCall(nil)
         setCallScreenOn(false)
+    }
+
+    /// 把锁定前的系统通知转交给发起监听的那一轮，迟到事件由通话层核对序号。
+    private func observeIncomingScreenOff(_ generation: Int?) {
+        let center = NotificationCenter.default
+        if let observer = incomingLockObserver {
+            center.removeObserver(observer)
+            incomingLockObserver = nil
+        }
+        guard let generation, generation > 0 else { return }
+        // 捕获当次序号，避免旧通知到达主线程时读到下一通的序号。
+        incomingLockObserver = center.addObserver(
+            forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.channel.invokeMethod("iosIncomingScreenOff", arguments: generation)
+        }
     }
 
     /// 仅转交系统明确报告的中断状态，未知通知不得触发恢复。
@@ -87,6 +108,9 @@ public class TencentCallsUikitPlugin: NSObject, FlutterPlugin, VoIPDataSyncHandl
 
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         switch call.method {
+        case "observeIncomingScreenOff":
+            observeIncomingScreenOff(call.arguments as? Int)
+            result(nil)
         case "setCallScreenOn":
             setCallScreenOn(call.arguments as? Bool == true)
             result(nil)

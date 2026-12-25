@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show AppLifecycleState;
 
 import 'package:tuikit_atomic_x/atomicx.dart';
 import 'package:file/file.dart';
@@ -36,7 +37,13 @@ class CallingBellFeature {
   static const int _volume = 100;
   static const _channel = MethodChannel('tencent_calls_uikit');
 
+  /// 铃声缓存所在的文件系统，测试可换成内存文件。
   FileSystem fileSystem = const LocalFileSystem();
+
+  /// 异步取得当前引擎的音效管理器，测试可替换以验证实际播放和停止的顺序。
+  @visibleForTesting
+  Future<TXAudioEffectManager> Function() loadAudioEffects = () async =>
+      (await TRTCCloud.sharedInstance()).getAudioEffectManager();
 
   /// 本轮提示从准备到结束均占用，防止息屏后等待状态刷新重播。
   bool isPlaying = false;
@@ -45,6 +52,8 @@ class CallingBellFeature {
   bool isVibrating = false;
 
   VoidCallback? _selfInfoListener;
+  /// 按初始化时绑定的生命周期对象解绑，避免旧会话在解锁后继续响应。
+  ValueListenable<AppLifecycleState?>? _iosLifecycle;
   bool _initialized = false;
 
   /// 用于区分异步准备中的铃声，防止上一通结束后开始响铃。
@@ -52,6 +61,9 @@ class CallingBellFeature {
 
   /// 准备期间可先标记息屏静音，否则在提交播放时登记播放端。
   _RingPlayer? _ringPlayer;
+
+  /// 保存本轮实际使用的音效实例，停铃时不得重新异步取引擎并误停下一轮同编号音源。
+  TXAudioEffectManager? _playingEffects;
 
   /// 由 iOS 系统提示的来电，回到前台或收到迟到的等待事件时也不重新播放。
   String? _silencedIncomingCallId;
@@ -61,7 +73,7 @@ class CallingBellFeature {
 
   CallingBellFeature._();
 
-  /// 监听通话状态，iOS 退到后台时同步把被叫提示交给系统。
+  /// 监听通话状态，iOS 还要区分前台开始的振铃和后台新到的系统来电。
   void init({bool Function(String)? hasAndroidCallEnded}) {
     if (_initialized) {
       return;
@@ -71,7 +83,8 @@ class CallingBellFeature {
     _selfInfoListener = _onSelfInfoChanged;
     CallStore.shared.state.selfInfo.addListener(_selfInfoListener!);
     if (defaultTargetPlatform == TargetPlatform.iOS) {
-      AppLifecycle.instance.currentState.addListener(_onSelfInfoChanged);
+      _iosLifecycle = AppLifecycle.instance.currentState;
+      _iosLifecycle!.addListener(_onSelfInfoChanged);
     } else if (defaultTargetPlatform == TargetPlatform.android && _isCalled()) {
       // FCM 唤醒后 SDK 可能已写入等待状态，监听建立时复核当前来电的铃声。
       _onSelfInfoChanged();
@@ -87,9 +100,8 @@ class CallingBellFeature {
       CallStore.shared.state.selfInfo.removeListener(_selfInfoListener!);
       _selfInfoListener = null;
     }
-    if (defaultTargetPlatform == TargetPlatform.iOS) {
-      AppLifecycle.instance.currentState.removeListener(_onSelfInfoChanged);
-    }
+    _iosLifecycle?.removeListener(_onSelfInfoChanged);
+    _iosLifecycle = null;
     _initialized = false;
     _hasAndroidCallEnded = null;
     _silencedIncomingCallId = null;
@@ -111,10 +123,9 @@ class CallingBellFeature {
     if (_silencedIncomingCallId == callId) _silencedIncomingCallId = null;
   }
 
-  /// 只停下息屏时仍待接听的本轮铃声，振动和接听操作留给原通话流程。
-  void silenceAndroidRing(int generation) {
-    if (defaultTargetPlatform != TargetPlatform.android ||
-        generation != _ringGeneration ||
+  /// 仅静音本轮仍待接听的应用内来电，保留振动和接听操作。
+  void silenceIncomingRing(int generation) {
+    if (generation != _ringGeneration ||
         !isPlaying ||
         !_isCalled() ||
         CallStore.shared.state.selfInfo.value.status !=
@@ -124,12 +135,14 @@ class CallingBellFeature {
     // 文件和音频实例都可能尚未就绪，先标记静音再停止已启动的播放器。
     final player = _ringPlayer;
     _ringPlayer = _RingPlayer.silenced;
-    if (player == _RingPlayer.trtc) unawaited(_stopByTRTC());
+    if (player == _RingPlayer.trtc) _stopByTRTC();
   }
 
-  /// 空序号解除监听。旧版宿主没有该事件，保持原有振铃行为。
+  /// 绑定本轮振铃序号，传空解除监听。旧宿主缺少此方法时仍按原生命周期处理。
   void _observeIncomingScreenOff(int? generation) {
-    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+    if (!kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.iOS)) {
       _channel
           .invokeMethod<void>('observeIncomingScreenOff', generation)
           .ignore();
@@ -156,11 +169,19 @@ class CallingBellFeature {
     }
 
     final status = CallStore.shared.state.selfInfo.value.status;
-    // iOS 后台使用系统来电提示。IM 邀请可能比 PushKit 早到，App 铃声不能抢先播放。
+    // 前台已开始的提示与后台新到的系统来电分开处理。
     if (status == CallParticipantStatus.waiting &&
         defaultTargetPlatform == TargetPlatform.iOS &&
         _isCalled() &&
         !AppLifecycle.instance.isForeground) {
+      if (isPlaying) {
+        // 短暂失焦不代表锁屏。受保护数据通知可能迟到，真正进入后台时兜底静音。
+        if (_iosLifecycle?.value == AppLifecycleState.paused) {
+          silenceIncomingRing(_ringGeneration);
+        }
+        return;
+      }
+      // IM 邀请可能比系统推送早到，解锁后同一邀请不能补响。
       if (activeCall.callId.isNotEmpty) {
         _silencedIncomingCallId = activeCall.callId;
       }
@@ -187,10 +208,8 @@ class CallingBellFeature {
 
     // 系统路由与铃声文件并行准备，主叫须按本场确认的设备播放拨号音。
     final incoming = _isCalled();
-    // 在异步准备前绑定前台来电，息屏广播可能晚于应用退后台回调。
-    if (incoming &&
-        defaultTargetPlatform == TargetPlatform.android &&
-        AppLifecycle.instance.isForeground) {
+    // 文件准备期间也可能锁屏，先登记本轮监听，主叫拨号音不参与。
+    if (incoming && AppLifecycle.instance.isForeground) {
       _observeIncomingScreenOff(generation);
     }
     final manager = CallManager.instance;
@@ -252,7 +271,7 @@ class CallingBellFeature {
         // 旧宿主不持有原生播放器。
       }
     } else if (player == _RingPlayer.trtc) {
-      unawaited(_stopByTRTC());
+      _stopByTRTC();
     }
   }
 
@@ -345,12 +364,12 @@ class CallingBellFeature {
 
   /// SDK 音频实例异步就绪时再次校验，避免刚结束的来电重新响铃。
   Future<void> _playByTRTC(String filePath, int generation) async {
-    final trtcCloud = await TRTCCloud.sharedInstance();
+    final audioEffectManager = await loadAudioEffects();
     if (generation != _ringGeneration || _ringPlayer == _RingPlayer.silenced) {
       return;
     }
     _ringPlayer = _RingPlayer.trtc;
-    final audioEffectManager = trtcCloud.getAudioEffectManager();
+    _playingEffects = audioEffectManager;
 
     final param = AudioMusicParam(
       id: _musicId,
@@ -362,10 +381,11 @@ class CallingBellFeature {
     audioEffectManager.setMusicPlayoutVolume(_musicId, _volume);
   }
 
-  Future<void> _stopByTRTC() async {
-    final trtcCloud = await TRTCCloud.sharedInstance();
-    final audioEffectManager = trtcCloud.getAudioEffectManager();
-    audioEffectManager.stopPlayMusic(_musicId);
+  /// 仅停止应用自己的提示音，不改变媒体会话和振动。
+  void _stopByTRTC() {
+    final effects = _playingEffects;
+    _playingEffects = null;
+    effects?.stopPlayMusic(_musicId);
   }
 
   @visibleForTesting

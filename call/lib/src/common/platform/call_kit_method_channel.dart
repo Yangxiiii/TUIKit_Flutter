@@ -145,7 +145,7 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
   void imSDKInitSuccess() {
     if (kIsWeb) return;
     if (Platform.isAndroid) {
-      // 原生端只转发初始化事件，通道异常也不应逸出到应用会话。
+      // 原生端转发初始化事件，新荣耀同时准备来电渠道。设置准备失败不应阻断通话登录。
       methodChannel.invokeMethod<void>('imSDKInitSuccess').ignore();
     }
   }
@@ -263,10 +263,15 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
         _handleVoipChangeAudioPlaybackDevice(call);
         break;
       case "androidIncomingScreenOff":
+      case "iosIncomingScreenOff":
         // 仅接受原生监听回传的振铃序号，避免无效广播影响当前来电。
         final generation = call.arguments;
-        if (generation is int) {
-          CallingBellFeature.instance.silenceAndroidRing(generation);
+        if (generation is int &&
+            ((call.method == 'androidIncomingScreenOff' &&
+                    defaultTargetPlatform == TargetPlatform.android) ||
+                (call.method == 'iosIncomingScreenOff' &&
+                    defaultTargetPlatform == TargetPlatform.iOS))) {
+          CallingBellFeature.instance.silenceIncomingRing(generation);
         }
         break;
       case "systemPhoneConnected":

@@ -12,6 +12,7 @@
 
 import { media } from '@kit.MediaKit';
 import { audio } from '@kit.AudioKit';
+import { commonEventManager, power } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import {
   CallStore,
@@ -45,6 +46,10 @@ export class CallingBellFeature {
   private appStateUnsubscribe: (() => void) | null = null;
   /** 停止或重新播放时废弃旧的播放器创建、文件读取及状态回调。 */
   private playbackGeneration: number = 0;
+  /** 仅为已在前台开始准备的被叫铃声订阅息屏，随该播放器释放。 */
+  private screenOffSubscriber: commonEventManager.CommonEventSubscriber | null = null;
+  /** 同轮等待状态刷新不能补响，离开等待后允许同一群通话再次邀请。 */
+  private silencedCallId: string | null = null;
   /** 本次拨号音在准备前绑定的用途。语音主叫手动外放时与腾讯外放音轨一致，不改变邀请类型。 */
   private dialingUsage: audio.StreamUsage = audio.StreamUsage.STREAM_USAGE_VOICE_COMMUNICATION;
   /** 只保存当前播放器已确认的输出，旧音轨回执不能确认新播放器。 */
@@ -178,10 +183,9 @@ export class CallingBellFeature {
     }
   }
 
-  /** Skipped in mute mode; deferred to foreground when app is currently background. */
-
-  /* 静音模式下跳过；如果应用当前在后台，则延迟到前台再播放。 */
+  /** 静音时跳过提示，后台新来电沿用系统通知，返回前台再检查待接听状态。 */
   startRinging(): void {
+    if (this.silencedCallId === CallStore.shared().state.activeCall.callId) return;
     if (GlobalState().enableMuteMode) {
       Logger.info('CallingBellFeature: mute mode enabled, skip ringing');
       return;
@@ -199,7 +203,9 @@ export class CallingBellFeature {
     void this.startBell(BellKind.hangup, false);
   }
 
+  /** 离开本轮等待时清理静音和待播状态，允许下一轮重新响铃。 */
   stopAll(): void {
+    this.silencedCallId = null;
     this.pendingRing = false;
     this.unsubscribeAppState();
     this.releasePlayer();
@@ -221,6 +227,41 @@ export class CallingBellFeature {
     }
   }
 
+  /** 只停本轮被叫铃声，保持振动、接听入口及后台通话任务。 */
+  private silenceIncoming(generation: number): void {
+    if (generation !== this.playbackGeneration || this.currentKind !== BellKind.ringing) return;
+    const state = CallStore.shared().state;
+    if (state.selfInfo.status !== CallParticipantStatus.waiting ||
+      state.activeCall.inviterId === state.selfInfo.id) return;
+    this.silencedCallId = state.activeCall.callId;
+    this.pendingRing = false;
+    this.unsubscribeAppState();
+    // 同步作废正在取音源或准备播放的请求，异步释放已经出声的播放器。
+    void this.releasePlayer();
+  }
+
+  /** 监听本轮开始后的息屏，普通切后台不触发。订阅建立前的快速息屏由电源状态补查。 */
+  private observeScreenOff(generation: number): void {
+    try {
+      // 最低支持版本已提供同步创建接口，在请求播放器之前就建立监听。
+      const event = commonEventManager.Support.COMMON_EVENT_SCREEN_OFF;
+      const subscriber = commonEventManager.createSubscriberSync({ events: [event] });
+      commonEventManager.subscribe(subscriber, (error, data) => {
+        if (error?.code || !data) {
+          Logger.warn('接收来电息屏事件失败', error);
+          return;
+        }
+        if (data.event === event) this.silenceIncoming(generation);
+      });
+      this.screenOffSubscriber = subscriber;
+      if (!power.isActive()) this.silenceIncoming(generation);
+    } catch (error) {
+      // 系统事件不可用时仍允许来电正常提示。
+      Logger.warn('监听来电息屏失败', error);
+    }
+  }
+
+  /** 后台新邀请仅在返回前台且仍然待接听时开始播放。 */
   private subscribeAppStateOnce(): void {
     if (this.appStateUnsubscribe !== null) {
       return;
@@ -277,6 +318,10 @@ export class CallingBellFeature {
     const valid = (): boolean => generation === this.playbackGeneration && (!current || current());
     this.currentKind = kind;
     this.looping = loop;
+    if (kind === BellKind.ringing) {
+      this.observeScreenOff(generation);
+      if (!valid()) return;
+    }
     // 锁定请求时的媒体类型，异步创建播放器期间不能读取下一场来电的类型。
     const isVideo = CallStore.shared().state.activeCall.mediaType === CallMediaType.video;
     const fileName = CallingBellFeature.fileNameFor(kind, this.customRingPath, isVideo);
@@ -396,6 +441,16 @@ export class CallingBellFeature {
   /** 同步撤销当前播放器和还在初始化的播放请求，再异步释放系统资源。 */
   private async releasePlayer(): Promise<void> {
     this.playbackGeneration++;
+    // 先废弃事件序号，系统注销期间到达的回调不得影响下一通。
+    const subscriber = this.screenOffSubscriber;
+    this.screenOffSubscriber = null;
+    if (subscriber) {
+      try {
+        commonEventManager.unsubscribe(subscriber);
+      } catch (error) {
+        Logger.warn('注销来电息屏监听失败', error);
+      }
+    }
     this.voiceOutput = undefined;
     this.existingStreams = undefined;
     this.voiceStreamId = undefined;

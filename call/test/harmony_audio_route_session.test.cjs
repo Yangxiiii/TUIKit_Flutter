@@ -394,7 +394,7 @@ test('菜单切换系统输出，通话结束后恢复原有音频会话', async
 
 // 让系统首选设备与播放器实际设备独立变化，复现系统先确认外放、原音轨仍在听筒的情况。
 async function waitingCall({ follow = false, stuck = false, legacy = false, hidden = false,
-  mediaType = 'audio', incoming = false } = {}) {
+  mediaType = 'audio', incoming = false, screenOn = true, background = false, delayFile } = {}) {
   const state = {
     activeCall: { callId: 'a', mediaType, inviterId: incoming ? 'peer' : 'me' },
     selfInfo: { status: 'waiting', id: 'me' },
@@ -433,7 +433,25 @@ async function waitingCall({ follow = false, stuck = false, legacy = false, hidd
       }),
     }),
   };
+  // 保留注销后的回调，模拟旧息屏事件与下一通来电交错。
+  const screen = { listeners: new Set(), background, screenOn };
+  const event = 'usual.event.SCREEN_OFF';
   const modules = {
+    '@kit.BasicServicesKit': {
+      power: { isActive: () => screen.screenOn },
+      commonEventManager: {
+        Support: { COMMON_EVENT_SCREEN_OFF: event },
+        createSubscriberSync(info) {
+          assert.equal(info.events[0], event);
+          return {};
+        },
+        subscribe(subscriber, callback) {
+          subscriber.off = () => callback(null, { event });
+          screen.listeners.add(subscriber);
+        },
+        unsubscribe(subscriber) { screen.listeners.delete(subscriber); },
+      },
+    },
     '@kit.AudioKit': { audio },
     '@ohos.deviceInfo': { default: { sdkApiVersion: legacy ? 12 : 24 } },
     '@kit.MediaKit': { media: { async createAVPlayer() {
@@ -475,7 +493,10 @@ async function waitingCall({ follow = false, stuck = false, legacy = false, hidd
     },
     '../common/Constants': { Constants: { DEFAULT_DIALING_FILE: 'dial.mp3' } },
     '../state/GlobalState': { GlobalState: () => ({ enableMuteMode: false }) },
-    './AppStateObserver': { AppStateObserver: () => ({ isBackground: () => false }) },
+    './AppStateObserver': { AppStateObserver: () => ({
+      isBackground: () => screen.background,
+      addListener(cb) { screen.change = cb; return () => { screen.change = undefined; }; },
+    }) },
     './CallStatusObserver': { CallStatusObserver: () => ({ addListener() {} }) },
     '../../state/ViewState': { CallRoute: { none: 0 }, ViewState: () => ({ router: 1 }) },
   };
@@ -492,15 +513,77 @@ async function waitingCall({ follow = false, stuck = false, legacy = false, hidd
   const feature = load('feature/CallingBellFeature.ets');
   modules['../../feature/CallingBellFeature'] = feature;
   const bell = feature.CallingBellFeature.shared();
-  bell.init({ resourceManager: { getRawFd: async () => ({ fd: 5, offset: 0, length: 100 }) } });
+  bell.init({ resourceManager: { getRawFd: async () => {
+    if (delayFile) await delayFile;
+    return { fd: 5, offset: 0, length: 100 };
+  } } });
   const { FlutterCallPresentation } = load('components/plugin/FlutterCallPresentation.ets');
   const view = new FlutterCallPresentation({}, {}, false);
   view.presentationId = '1';
   if (incoming) bell.startRinging();
   else bell.startDialing();
   await new Promise(setImmediate);
-  return { state, view, players, routes, bell };
+  return { state, view, players, routes, bell, screen };
 }
+
+for (const mediaType of ['audio', 'video']) {
+  test(`鸿蒙 ${mediaType} 息屏只停当前铃声，亮屏不补响，旧回调不能静音重邀`, async () => {
+    const { bell, state, screen, players } = await waitingCall({ incoming: true, mediaType });
+    const [first] = screen.listeners;
+    assert.equal(players[0].playing, true);
+    first.off();
+    assert.equal(players[0].playing, false);
+    assert.equal(state.selfInfo.status, 'waiting');
+    assert.equal(screen.listeners.size, 0);
+    bell.syncWithCallState();
+    await new Promise(setImmediate);
+    assert.equal(players.length, 1);
+
+    // 同一群通话允许再次邀请，旧订阅不能影响第二轮。
+    bell.stopAll();
+    bell.startRinging();
+    await new Promise(setImmediate);
+    first.off();
+    assert.equal(players[1].playing, true);
+    const [second] = screen.listeners;
+    state.selfInfo.status = 'accept';
+    second.off();
+    assert.equal(players[1].playing, true);
+    bell.stopAll();
+    assert.equal(screen.listeners.size, 0);
+  });
+}
+
+test('鸿蒙快速息屏覆盖准备阶段，主叫及原本在后台的新来电不受影响', async () => {
+  const early = await waitingCall({ incoming: true, screenOn: false });
+  assert.ok(early.players.every(player => !player.playing));
+  assert.equal(early.screen.listeners.size, 0);
+  const outgoing = await waitingCall({ screenOn: false });
+  assert.equal(outgoing.screen.listeners.size, 0);
+  assert.equal(outgoing.players[0].playing, true);
+  outgoing.bell.stopAll();
+
+  const { screen, players, bell } = await waitingCall({ incoming: true, background: true });
+  assert.equal(screen.listeners.size, 0);
+  assert.equal(players.length, 0);
+  screen.background = false;
+  screen.change(false);
+  await new Promise(setImmediate);
+  assert.equal(players[0].playing, true);
+  bell.stopAll();
+});
+
+test('鸿蒙息屏后音源才就绪，不遗留监听或恢复铃声', async () => {
+  let finish;
+  const delayFile = new Promise(resolve => { finish = resolve; });
+  const { screen, players } = await waitingCall({ incoming: true, delayFile });
+  const [listener] = screen.listeners;
+  listener.off();
+  finish();
+  await new Promise(setImmediate);
+  assert.equal(screen.listeners.size, 0);
+  assert.equal(players[0].playing, false);
+});
 
 test('主叫语音等待时系统先报外放，重建拨号音并保留进度和手动选择', async () => {
   const { view, players, routes } = await waitingCall();

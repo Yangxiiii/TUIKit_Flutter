@@ -17,6 +17,7 @@ import 'package:tencent_cloud_chat_sdk/models/v2_tim_callback.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_user_full_info.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_value_callback.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
+import 'package:tencent_rtc_sdk/tx_audio_effect_manager.dart';
 import 'package:tencent_calls_uikit/src/bridge/bootloader/bootloader.dart';
 import 'package:tencent_calls_uikit/src/common/platform/call_kit_platform_interface.dart';
 import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
@@ -152,7 +153,7 @@ void main() {
     ]);
   }, variant: const TargetPlatformVariant({TargetPlatform.android}));
 
-  testWidgets('安卓前台来电准备期间息屏只停本次铃声，亮屏刷新仍可接听', (tester) async {
+  testWidgets('前台来电准备期间息屏只停本次铃声，亮屏刷新仍可接听', (tester) async {
     TUICallEngine.instance = _Engine();
     SharedPreferences.setMockInitialValues({});
     final state = CallStore.shared.state;
@@ -191,15 +192,20 @@ void main() {
           .createSync(recursive: true);
     lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
     active.value = _Call('', id: 'voice');
-    self.value = _Participant('self');
+    final ios = defaultTargetPlatform == TargetPlatform.iOS;
+    if (!ios) self.value = _Participant('self');
     bell.init();
+    if (ios) self.value = _Participant('self');
     await tester.pump();
     final watch = events.singleWhere((e) => e.method == 'observeIncomingScreenOff');
     expect(watch.arguments, isA<int>());
     lifecycle.didChangeAppLifecycleState(AppLifecycleState.paused);
     await messenger.handlePlatformMessage(
       channel.name,
-      channel.codec.encodeMethodCall(MethodCall('androidIncomingScreenOff', watch.arguments)),
+      channel.codec.encodeMethodCall(MethodCall(
+        ios ? 'iosIncomingScreenOff' : 'androidIncomingScreenOff',
+        watch.arguments,
+      )),
       (_) {},
     );
     directory.complete('/fixture');
@@ -207,7 +213,7 @@ void main() {
 
     // 恢复同一邀请只能保留原有振动，接听后必须同时撤销监听和振动。
     lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
-    bell.refreshAndroidIncomingCall();
+    if (!ios) bell.refreshAndroidIncomingCall();
     await tester.pump();
     expect(self.value.status, CallParticipantStatus.waiting);
     expect(events.where((e) => e.method == 'startVibration'), hasLength(1));
@@ -216,7 +222,84 @@ void main() {
     await tester.pump();
     expect(bell.isVibrating, isFalse);
     expect(events.lastWhere((e) => e.method == 'observeIncomingScreenOff').arguments, isNull);
-  }, variant: const TargetPlatformVariant({TargetPlatform.android}));
+  }, variant: const TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}));
+
+  testWidgets('iOS 前台来电锁屏保留振动，重邀不受旧通知影响，退后台兜底停铃', (tester) async {
+    SharedPreferences.setMockInitialValues({'key_ring_path': '/fixture/incoming.mp3'});
+    final state = CallStore.shared.state;
+    final active = state.activeCall as ValueNotifier<CallInfo>;
+    final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+    final originalCall = active.value;
+    final originalSelf = self.value;
+    final lifecycle = AppLifecycle.instance;
+    final previous = lifecycle.currentState.value;
+    final bell = CallingBellFeature.instance;
+    final load = bell.loadAudioEffects;
+    final effects = _IncomingEffects();
+    const channel = MethodChannel('tencent_calls_uikit');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final events = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      events.add(call);
+      return null;
+    });
+    addTearDown(() {
+      bell.dispose();
+      bell.loadAudioEffects = load;
+      active.value = originalCall;
+      self.value = originalSelf;
+      if (previous != null) lifecycle.didChangeAppLifecycleState(previous);
+      messenger.setMockMethodCallHandler(channel, null);
+      SharedPreferences.setMockInitialValues({});
+    });
+
+    // 从真实平台通道提交本次和迟到的锁屏事件。
+    Future<void> lock(Object? generation) async {
+      await messenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(MethodCall('iosIncomingScreenOff', generation)),
+        (_) {},
+      );
+      await tester.pump();
+    }
+
+    lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    bell.loadAudioEffects = () async => effects;
+    bell.init();
+    active.value = _Call('group', video: true);
+    self.value = _Participant('self');
+    await tester.pump();
+    final first = events.singleWhere((e) => e.method == 'observeIncomingScreenOff');
+    expect(first.arguments, isA<int>());
+    lifecycle.didChangeAppLifecycleState(AppLifecycleState.inactive);
+    await lock(null);
+    expect(effects.actions, ['播放']);
+    await lock(first.arguments);
+    await lock(first.arguments);
+    lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    self.value = _Participant('self');
+    await tester.pump();
+    expect(effects.actions, ['播放', '停止']);
+    expect(bell.isVibrating, isTrue);
+    expect(events.where((e) => e.method == 'stopVibration'), isEmpty);
+
+    // 取消后下一通正常响铃，系统未提供锁定通知时仍能停止声音。
+    self.value = _Participant('self', status: CallParticipantStatus.none);
+    await tester.pump();
+    expect(bell.isVibrating, isFalse);
+    active.value = _Call('', id: 'next');
+    self.value = _Participant('self');
+    await lock(first.arguments);
+    expect(effects.actions, ['播放', '停止', '播放']);
+    lifecycle.didChangeAppLifecycleState(AppLifecycleState.paused);
+    await tester.pump();
+    expect(effects.actions, ['播放', '停止', '播放', '停止']);
+    expect(bell.isVibrating, isTrue);
+    self.value = _Participant('self', status: CallParticipantStatus.accept);
+    await tester.pump();
+    expect(bell.isVibrating, isFalse);
+    expect(events.where((e) => e.method == 'stopVibration'), hasLength(2));
+  }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
 
   testWidgets(
     '安卓主叫首帧使用本场路由，系统确认前不播放拨号音',
@@ -1917,6 +2000,21 @@ Future<Object?> _sendPredictiveBack(WidgetTester tester, String method) async {
   );
   final data = await reply.future;
   return data == null ? null : channel.codec.decodeEnvelope(data);
+}
+
+/// 记录通话组件实际交给音效接口的播放与停止操作。
+class _IncomingEffects extends Fake implements TXAudioEffectManager {
+  /// 仅记录与停铃时序有关的音效指令。
+  final actions = <String>[];
+
+  @override
+  void startPlayMusic(AudioMusicParam musicParam) => actions.add('播放');
+
+  @override
+  void stopPlayMusic(int id) => actions.add('停止');
+
+  @override
+  void setMusicPlayoutVolume(int id, int volume) {}
 }
 
 class _Call extends FakeCallInfo {
