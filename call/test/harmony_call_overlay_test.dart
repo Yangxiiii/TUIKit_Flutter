@@ -86,6 +86,7 @@ void main() {
     final originalOffset = scroll.offset;
     snapshot = {
       'id': 'same-call',
+      'callId': 'pip-current',
       'accepted': true,
       'duration': 27,
       'self': {'id': 'self', 'name': '本人', 'avatar': ''},
@@ -127,6 +128,26 @@ void main() {
     expect(await tester.binding.handlePopRoute(), isTrue);
     expect(router.backs, 1);
 
+    // 旧场次恢复回调不能改变新通话，当前场次恢复后仍能手动缩小和展开。
+    Future<void> restorePip(String id) async {
+      await messenger.handlePlatformMessage(
+        channel.name,
+        const StandardMethodCodec().encodeMethodCall(
+          MethodCall('harmonyPipRestore', id),
+        ),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await restorePip('pip-previous');
+    expect(restore, findsOneWidget);
+    await restorePip('pip-current');
+    expect(minimize, findsOneWidget);
+    expect(scroll.offset, originalOffset);
+    expect(await tester.binding.handlePopRoute(), isTrue);
+    await tester.pumpAndSettle();
+    expect(restore, findsOneWidget);
     await tester.tap(find.text('00:27'));
     await tester.pumpAndSettle();
     expect(minimize, findsOneWidget);

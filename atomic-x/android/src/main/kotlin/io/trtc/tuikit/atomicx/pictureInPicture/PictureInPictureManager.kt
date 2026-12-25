@@ -1,73 +1,39 @@
 package io.trtc.tuikit.atomicx
 
 import android.app.Activity
-import android.app.Application
+import android.app.KeyguardManager
 import android.app.PictureInPictureParams
 import android.content.pm.PackageManager
 import android.os.Build
-import android.os.Bundle
 import android.util.Log
 import android.util.Rational
-import androidx.annotation.NonNull
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
-import io.flutter.plugin.common.MethodChannel.MethodCallHandler
-import io.flutter.plugin.common.MethodChannel.Result
 
-class PictureInPictureManager(
-    private val pluginBinding: FlutterPlugin.FlutterPluginBinding,
-) : EventChannel.StreamHandler, MethodCallHandler {
-
-    companion object {
-        private const val TAG = "PictureInPictureManager"
-        private const val STATE_ENTER_PIP = "state_enter_pip"
-        private const val STATE_LEAVE_PIP = "state_leave_pip"
-    }
-
-    var activity: Activity? = null
-    var application: Application? = null
-    private var channel : MethodChannel
-    private var enablePictureInPicture = false
+/** 只为当前引擎的通话窗口配置系统画中画，设备不支持时保留普通后台通话。 */
+class PictureInPictureManager(binding: FlutterPlugin.FlutterPluginBinding) :
+    EventChannel.StreamHandler, MethodChannel.MethodCallHandler {
+    private val channel = MethodChannel(binding.binaryMessenger, "atomic_x/pip")
+    private val events = EventChannel(binding.binaryMessenger, "atomic_x_pip_events")
     private var eventSink: EventChannel.EventSink? = null
 
-    private val activityCallback = object : Application.ActivityLifecycleCallbacks {
-        override fun onActivityPaused(@NonNull activity: Activity) {
-            Log.i(TAG, "onActivityPaused: $activity")
-            if (this@PictureInPictureManager.activity == activity) {
-                enterPictureInPicture(activity)
-            }
-        }
-
-        override fun onActivityStopped(activity: Activity) {}
-
-        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
-
-        override fun onActivityDestroyed(activity: Activity) {}
-
-        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
-
-        override fun onActivityStarted(activity: Activity) {}
-
-        override fun onActivityResumed(@NonNull activity: Activity) {
-            Log.i(TAG, "onActivityResumed: $activity")
-            if (this@PictureInPictureManager.activity == activity) {
-                onLeavePip()
-            }
-        }
-    }
+    /** 旋转或折叠屏重建时暂时为空，保留本次通话的启用意图。 */
+    private var activity: Activity? = null
+    /** 来自 Flutter 的通话资格，不能由窗口恢复事件自行开启。 */
+    private var enabled = false
+    /** 已通知的系统状态，重复回调不重复切路由。 */
+    private var inPip = false
 
     init {
-        channel = MethodChannel(pluginBinding.binaryMessenger, "atomic_x/pip")
         channel.setMethodCallHandler(this)
-
-        val eventChannel = EventChannel(pluginBinding.binaryMessenger, "atomic_x_pip_events")
-        eventChannel.setStreamHandler(this)
+        events.setStreamHandler(this)
     }
 
-    override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
-        eventSink = events
+    override fun onListen(arguments: Any?, sink: EventChannel.EventSink) {
+        eventSink = sink
+        if (inPip) sink.success("state_enter_pip")
     }
 
     override fun onCancel(arguments: Any?) {
@@ -77,117 +43,106 @@ class PictureInPictureManager(
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "enablePictureInPicture" -> {
-                enablePictureInPicture(call, result)
+                val enable = call.argument<Map<String, Any>>("params")?.get("enable") as? Boolean
+                if (enable == null) {
+                    result.error("INVALID_PARAMS", "缺少画中画开关", null)
+                    return
+                }
+                enabled = enable
+                val host = activity
+                // 配置变更期间先保存意图，宿主重新绑定后再同步系统状态。
+                result.success(host == null || configure(host))
             }
-            "closePictureInPicture" -> {
-                closePictureInPicture(result)
-            }
-            else -> {
-                result.notImplemented()
-            }
+            "closePictureInPicture" -> result.success(closeIfPinned())
+            else -> result.notImplemented()
         }
     }
 
-    fun updateActivity(activity: Activity?) {
-        this.activity = activity
-    }
-
-    fun attachToActivity(activity: Activity?) {
-        this.activity = activity
-        if (activity != null) {
-            application = activity.application
-            application?.registerActivityLifecycleCallbacks(activityCallback)
+    /** 重新绑定后同步系统实际状态，避免普通窗口收到旧窗口的恢复回调。 */
+    fun updateActivity(host: Activity?) {
+        activity = host
+        if (host != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (enabled) configure(host)
+            onModeChanged(host, host.isInPictureInPictureMode)
         }
     }
 
+    /** 预热引擎在宿主就绪后补齐通话配置。 */
+    fun attachToActivity(host: Activity?) = updateActivity(host)
+
+    /** 窗口真正解绑时撤销自动进入，不能让后续非通话页面沿用配置。 */
     fun detachFromActivity() {
+        val host = activity
+        if (enabled && host != null) {
+            enabled = false
+            configure(host)
+        }
         activity = null
-        application?.unregisterActivityLifecycleCallbacks(activityCallback)
+        inPip = false
     }
 
+    /** 引擎退出时解除两个通道，迟到的窗口事件不会再发往 Dart。 */
     fun dispose() {
-        activity = null
-        application?.unregisterActivityLifecycleCallbacks(activityCallback)
-        application = null
+        detachFromActivity()
+        eventSink = null
         channel.setMethodCallHandler(null)
+        events.setStreamHandler(null)
     }
 
-    private fun enablePictureInPicture(call: MethodCall, result: Result) {
-        val activity = activity
-        if (activity == null) {
-            result.error("NO_ACTIVITY", "No activity available", null)
-            return
-        }
-
-        val paramsMap = call.argument<Map<String, Any>>("params")
-        if (paramsMap != null) {
-            val enableParam = paramsMap["enable"] as? Boolean
-            if (enableParam != null) {
-                val success = enablePIP(activity, enableParam)
-                result.success(success)
-            } else {
-                result.error("INVALID_PARAMS", "Enable parameter is required", null)
-            }
-        } else {
-            result.error("INVALID_PARAMS", "Params parameter is required", null)
+    /** Android 12 起系统处理返回桌面的动画，旧系统仅在用户离开时发起。 */
+    private fun configure(host: Activity): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            !host.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        return try {
+            host.setPictureInPictureParams(
+                PictureInPictureParams.Builder().setAspectRatio(Rational(9, 16))
+                    .setAutoEnterEnabled(enabled).build()
+            )
+            true
+        } catch (error: RuntimeException) {
+            Log.w("CallPip", "系统未接受画中画配置", error)
+            false
         }
     }
 
-    private fun closePictureInPicture(result: Result) {
-        val activity = activity
-        if (activity == null) {
-            result.error("NO_ACTIVITY", "No activity available", null)
-            return
-        }
-
+    /** 页面暂停也可能由系统弹窗或锁屏引起，只有用户主动离开才允许旧系统缩小。 */
+    fun onHostLeaving(host: Activity) {
+        if (host !== activity || !enabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S || host.isFinishing || host.isDestroyed ||
+            host.isChangingConfigurations || host.isInPictureInPictureMode ||
+            host.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true ||
+            !host.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
         try {
-            activity.moveTaskToBack(false)
-            
-            onLeavePip()
-            
-            result.success(true)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to close picture in picture : ${e.message}")
-            result.error("CLOSE_FAILED", "Failed to close picture in picture", null)
+            host.enterPictureInPictureMode(
+                PictureInPictureParams.Builder().setAspectRatio(Rational(9, 16)).build()
+            )
+        } catch (error: RuntimeException) {
+            Log.w("CallPip", "进入画中画失败，保留后台通话", error)
         }
     }
 
-    private fun enablePIP(activity: Activity, enable: Boolean): Boolean {
-        Log.i(TAG, "enablePictureInPicture, enable: $enable")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
-            enablePictureInPicture = enable
-            return true
-        }
-        return false
-    }
-
-    private fun enterPictureInPicture(activity: Activity) {
-        if (!enablePictureInPicture) {
+    /** 请求受理不代表已进入，布局只跟随系统回调。 */
+    fun onModeChanged(host: Activity, active: Boolean) {
+        if (host !== activity || active == inPip) return
+        if (active && !enabled) {
+            // 发起后通话已经结束，避免在系统小窗里展示聊天内容。
+            closeIfPinned()
             return
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val aspectRatio = Rational(9, 16)
-            val params = PictureInPictureParams.Builder().setAspectRatio(aspectRatio).build()
-            try {
-                val ok = activity.enterPictureInPictureMode(params)
-                onEnterPip(ok)
-            } catch (e: Exception) {
-                Log.e(TAG, e.toString())
-            }
+        inPip = active
+        eventSink?.success(if (active) "state_enter_pip" else "state_leave_pip")
+    }
+
+    /** 通话结束时只收起仍处于画中画的任务，不能把已恢复的前台页面推到后台。 */
+    private fun closeIfPinned(): Boolean {
+        val host = activity ?: return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !host.isInPictureInPictureMode) return false
+        return try {
+            host.moveTaskToBack(false)
+        } catch (error: RuntimeException) {
+            Log.w("CallPip", "关闭画中画失败", error)
+            false
         }
     }
-
-    private fun onLeavePip() {
-        Log.i(TAG, "onLeavePip")
-        eventSink?.success(STATE_LEAVE_PIP)
-    }
-
-    private fun onEnterPip(success: Boolean) {
-        Log.i(TAG, "onEnterPip: $success")
-        if (success) {
-            eventSink?.success(STATE_ENTER_PIP)
-        }
-    }
-
 }

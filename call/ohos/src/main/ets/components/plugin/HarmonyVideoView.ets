@@ -3,13 +3,11 @@ import {
 } from '@ohos/flutter_ohos';
 import { Params } from '@ohos/flutter_ohos/src/main/ets/plugin/platform/PlatformView';
 import {
-  CallParticipantInfo, CallParticipantStatus, CallState, CallStore,
-  DeviceState, DeviceStatus, DeviceStore,
+  CallParticipantInfo, CallState, CallStore,
+  DeviceState, DeviceStore,
 } from '@tencentcloud/atomicxcore';
-import { CallVideoManager } from '@tencentcloud/atomicxcore/src/main/ets/impl/view/call/CallVideoManager';
-import { EngineBridge } from '@tencentcloud/atomicxcore/src/main/ets/engine/EngineBridge';
-import { Logger } from '../../common/utils/Logger';
-import { ViewState } from '../../state/ViewState';
+import { PipManager, PipState } from '../../manager/PipManager';
+import { HarmonyCallTexture } from './HarmonyCallTexture';
 
 export const HARMONY_VIDEO_VIEW: string = 'oa.harmony.call.video';
 
@@ -34,6 +32,23 @@ export struct HarmonyParticipantSurface {
   /** 本机镜头开关由 SDK 提供，以实际采集状态决定是否绑定。 */
   @State private deviceState: DeviceState = DeviceStore.shared().state;
 
+  /** 系统窗口渲染期间撤下原纹理，退出后由新节点重新绑定同场画面。 */
+  @State private pipActive: boolean = false;
+  /** 与当前平台视图一同解绑，避免旧纹理在下一通重新订阅。 */
+  private unsubscribePip: (() => void) | null = null;
+
+  aboutToAppear(): void {
+    this.unsubscribePip = PipManager().onStateChange((state: PipState): void => {
+      this.pipActive = state === PipState.starting || state === PipState.started ||
+        state === PipState.restoring || state === PipState.aboutToStop;
+    });
+  }
+
+  aboutToDisappear(): void {
+    this.unsubscribePip?.();
+    this.unsubscribePip = null;
+  }
+
   /** 原生订阅绑定 SDK 当前会话中的真实参与者对象。 */
   private findParticipant(): CallParticipantInfo | undefined {
     if (this.userId.length === 0) return undefined;
@@ -44,7 +59,7 @@ export struct HarmonyParticipantSurface {
 
   build() {
     Stack() {
-      if (this.findParticipant() !== undefined) {
+      if (!this.pipActive && this.findParticipant() !== undefined) {
         HarmonyCallTexture({
           participant: this.findParticipant()!,
           deviceState: this.deviceState,
@@ -53,62 +68,6 @@ export struct HarmonyParticipantSurface {
         });
       }
     }.width('100%').height('100%');
-  }
-}
-
-/** 将单路 SDK 视频绘到能随 ArkUI 节点导出至 Flutter 的纹理。 */
-@Component
-struct HarmonyCallTexture {
-  /** 对端的摄像头状态随 SDK 成员变化更新。 */
-  @ObjectLink participant: CallParticipantInfo;
-  /** 本端镜头关闭时不能由视图重新启动。 */
-  @ObjectLink deviceState: DeviceState;
-  /** 本端使用预览，对端使用订阅。 */
-  isLocal: boolean = false;
-  /** SDK 以 XComponent 的标识查找渲染输出。 */
-  viewName: string = '';
-  /** 只释放此纹理成功接管的对端订阅。 */
-  private boundRemoteId: string = '';
-
-  build() {
-    // SDK 内置视频节点使用独立的 SURFACE，Flutter 平台视图需要可合成的 TEXTURE。
-    if (this.isLocal ? this.deviceState.cameraStatus === DeviceStatus.on : this.participant.isCameraOpened) {
-      XComponent({ id: this.viewName, type: XComponentType.TEXTURE, libraryname: 'liteavsdk' })
-        .width('100%')
-        .height('100%')
-        .onLoad((): void => this.bindVideo())
-        .onDestroy((): void => this.unbindRemote());
-    }
-  }
-
-  /** 原生节点就绪后才绑定 SDK 视频，保留用户当前选择的镜头方向。 */
-  private bindVideo(): void {
-    const state = CallStore.shared().state;
-    // 语音邀请也可手动开镜头，接听前只允许绑定本端采集。
-    if (state.activeCall.mediaType === undefined ||
-      state.selfInfo.status === CallParticipantStatus.none ||
-      (!this.isLocal && state.selfInfo.status !== CallParticipantStatus.accept)) return;
-    if (this.isLocal) {
-      if (state.selfInfo.id !== this.participant.id || this.deviceState.cameraStatus !== DeviceStatus.on) return;
-      // SDK 绑定纹理时会重新传入朝向，使用本场选择避免切换布局时翻回另一侧。
-      void EngineBridge.call('DeviceModule.openLocalCamera', JSON.stringify({
-        isFront: ViewState().isFrontCamera,
-        view: this.viewName,
-      })).catch((error: Object): void => {
-        Logger.warn('Flutter video texture local bind failed', error);
-      });
-    } else {
-      this.boundRemoteId = this.participant.id;
-      CallVideoManager.shared.startRemoteView(this.boundRemoteId, this.viewName);
-    }
-    Logger.info('Flutter video texture attached', this.isLocal ? 'local' : 'remote');
-  }
-
-  /** 带旧目标标识退订，避免主小画面切换时取消新视图的订阅。 */
-  private unbindRemote(): void {
-    if (this.boundRemoteId.length === 0) return;
-    CallVideoManager.shared.stopRemoteView(this.boundRemoteId, this.viewName);
-    this.boundRemoteId = '';
   }
 }
 

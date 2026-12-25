@@ -156,6 +156,15 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
 
   /// 处理原生通话展示和消息状态，结束界面时作废在途读操作。
   Future<Object?> _onNativeEvent(MethodCall event) async {
+    if (event.method == 'harmonyPipRestore') {
+      // 仅系统还原同一已接通场次才展开，普通后台恢复保留原有小窗状态。
+      final call = _call;
+      if (mounted && _compact && call != null && call.accepted &&
+          call.sdkCallId.isNotEmpty && call.sdkCallId == event.arguments) {
+        setState(() => _compact = false);
+      }
+      return null;
+    }
     if (event.method == 'harmonyCallMessageState') {
       final data = event.arguments;
       // 校验原生参数后交给 CallKit 复核登录账号，避免旧窗口更新聊天状态。

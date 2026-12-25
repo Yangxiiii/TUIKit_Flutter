@@ -10,7 +10,7 @@ import 'public/multi/android_group_call_window.dart';
 
 /// 依据真实通话形态选择单聊、群聊或系统画中画。
 class CallView extends StatefulWidget {
-  /// 系统画中画复用 SDK 布局。
+  /// 系统画中画按 iOS 的成员区域合成，不跟随音量切换主画面。
   final bool isPipMode;
 
   /// 宿主转写配置，不改变媒体生命周期。
@@ -61,8 +61,7 @@ class _CallViewState extends State<CallView> {
             final activeCall = CallStore.shared.state.activeCall.value;
             final groupCall = GlobalState.instance.groupCall.value;
             if (widget.isPipMode) {
-              controller.setLayoutTemplate(CallLayoutTemplate.pip);
-              return CallPipWidget(controller: controller);
+              return const CallPipWidget();
             }
 
             if (groupCall != null ||

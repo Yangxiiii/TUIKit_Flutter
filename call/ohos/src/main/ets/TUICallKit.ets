@@ -237,7 +237,6 @@ class TUICallKitImpl extends TUICallKit {
     ScreenStateManager().init(context);
     CallingBellFeature.shared().init(context);
     CallingVibratorFeature.shared().init();
-    PipManager().init(context);
     IncomingNotificationFeature.shared().init(context);
     CallStatusObserver().addListener((status: CallParticipantStatus): void => {
       this.handleIncomingStatus(status);
@@ -246,8 +245,10 @@ class TUICallKitImpl extends TUICallKit {
     Logger.info('TUICallKitImpl initialized, version=', Constants.TUICALL_VERSION);
   }
 
+  /** 绑定主窗口后才能为已接通场次准备系统画中画。 */
   attach(windowStage: window.WindowStage): void {
     Toast.bindHost(windowStage);
+    PipManager().init(this.context, windowStage);
     SubWindowManager.shared().attach(windowStage);
     this.observeSystemPhone();
   }
@@ -307,6 +308,7 @@ class TUICallKitImpl extends TUICallKit {
     }
   }
 
+  /** 窗口解绑时同步撤销自动画中画，通话结束仍由原会话逻辑处理。 */
   detach(): void {
     for (const unsubscribe of this.phoneStateObservers) {
       try {
@@ -316,6 +318,7 @@ class TUICallKitImpl extends TUICallKit {
       }
     }
     this.phoneStateObservers = [];
+    void PipManager().destroy(true);
     SubWindowManager.shared().detach();
     Toast.unbindHost();
   }

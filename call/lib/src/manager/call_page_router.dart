@@ -23,6 +23,18 @@ import '../view/callview/public/multi/group_device_open_dialog.dart';
 import '../view/component/incoming_banner/incoming_banner_widget.dart';
 import '../view/component/inviter/invite_user_widget.dart';
 
+/// 仅本机有效场次可占用系统窗口，单聊语音不因异常摄像头状态升级为视频。
+String? androidPipCallId({
+  required String callId,
+  required bool visible,
+  required bool accepted,
+  required bool ended,
+  required bool video,
+  required bool group,
+}) => visible && accepted && !ended && callId.isNotEmpty && (video || group)
+    ? callId
+    : null;
+
 enum CallPageType { none, calling, floating, invite, banner, pip }
 
 class CallPageCallbacks {
@@ -79,8 +91,17 @@ class CallPageRouter {
     OverlayEntry? coveredCall,
     VoidCallback dismiss,
   })>[];
+
+  /// 当前通话独占主窗口的系统画中画，切场时先撤销旧场次的进入资格。
   final AndroidPipFeature pipController = AndroidPipFeature();
 
+  /// 监听本机接通、场次变化和多人结果，避免只在首次打开页面时判断。
+  Listenable? _pipSource;
+
+  /// 仅在资格变化时下发配置，避免成员音量等高频事件反复切换系统开关。
+  String? _pipCallId;
+
+  /// 当前通话浮层的实际展示形态。
   CallPageType _currentPageType = CallPageType.none;
   CallPageType getCurrentPageRoute() => _currentPageType;
 
@@ -323,6 +344,7 @@ class CallPageRouter {
 
   /// 当前通话可接收返回时，避免被遮挡的 Android 页面抢到预测性返回。
   void _updateHostBackAvailability() {
+    _syncAndroidPip();
     final route = _callingRoute;
     _setHostCallHandlesBack?.call(
       _visiblePermissionAlert != null ||
@@ -370,26 +392,76 @@ class CallPageRouter {
     }
   }
 
-  /// 可直接替换来电横幅，使群聊接听或系统唤回后的首帧展示完整通话页。
-  void showCallingPage({bool replaceIncomingBanner = false}) {
+  /// 仅已接通的单聊视频、群聊和临时多人通话可在离开应用时进入系统画中画。
+  String? _eligiblePipCall() {
+    final state = CallStore.shared.state;
+    final call = state.activeCall.value;
+    final group = GlobalState.instance.groupCall.value;
+    // 选人、权限提示或管理界面覆盖通话时，不把这些内容带到桌面。
+    final visible = _currentPageType == CallPageType.pip ||
+        ((_currentPageType == CallPageType.floating ||
+                (_currentPageType == CallPageType.calling &&
+                    _callingRoute?.isCurrent == true)) &&
+            _visiblePermissionAlert == null &&
+            !_hostDialogIsAboveCall);
+    return androidPipCallId(
+      callId: call.callId,
+      visible: visible,
+      accepted: state.selfInfo.value.status == CallParticipantStatus.accept,
+      ended: group?.ended == true,
+      video: _isVideoCall,
+      group: !_isSingleCall || state.allParticipants.value.length > 2,
+    );
+  }
+
+  /// Android 的启用请求与进入事件分离，旧场次和被遮挡的页面不能抢新路由。
+  void _syncAndroidPip() {
+    if (_pipSource == null) return;
+    final id = _eligiblePipCall();
+    if (_pipCallId == id) return;
+    _pipCallId = id;
+    if (id == null) {
+      unawaited(pipController.disable());
+      return;
+    }
     pipController.onEnterPip = () {
-      if (_currentPageType != CallPageType.none) {
-        _showPage(CallPageType.pip, isManualSwitch: true);
+      if (_pipCallId == id && _eligiblePipCall() == id) {
+        showPipPage();
       }
     };
-
     pipController.onLeavePip = () {
-      if (_currentPageType != CallPageType.none) {
+      if (_currentPageType == CallPageType.pip && _pipCallId == id) {
         _showPage(CallPageType.calling, isManualSwitch: true);
       }
     };
+    unawaited(pipController.enable());
+  }
 
-    pipController.enable();
+  /// 在真正的通话浮层挂载后订阅，预拨号、来电横幅和其他端不配置主窗口。
+  void _watchAndroidPip() {
+    if (!Platform.isAndroid ||
+        _pipSource != null ||
+        _callOverlayEntry == null) {
+      return;
+    }
+    final state = CallStore.shared.state;
+    _pipSource = Listenable.merge([
+      state.selfInfo,
+      state.activeCall,
+      state.allParticipants,
+      GlobalState.instance.groupCall,
+    ])..addListener(_syncAndroidPip);
+    _syncAndroidPip();
+  }
+
+  /// 可直接替换来电横幅，使群聊接听或系统唤回后的首帧展示完整通话页。
+  void showCallingPage({bool replaceIncomingBanner = false}) {
     _showPage(
       CallPageType.calling,
       isManualSwitch: true,
       replaceIncomingBanner: replaceIncomingBanner,
     );
+    _watchAndroidPip();
     // 等首帧才准备本机设备，系统来电预建的页面须等 App 真正回到前台。
     WidgetsBinding.instance.addPostFrameCallback(
       (_) => prepareVisibleWaitingMedia(),
@@ -580,15 +652,8 @@ class CallPageRouter {
   void closeInvitePage() => _hidePage(CallPageType.invite);
   void closeIncomingBanner() => _hidePage(CallPageType.banner);
 
+  /// 结束通话时先撤销系统小窗，再移除通话浮层，避免露出底层聊天内容。
   void closeAllPage() {
-    pipController.onEnterPip = null;
-    pipController.onLeavePip = null;
-
-    if (pipController.isInPipMode) {
-      pipController.closePictureInPicture();
-    }
-
-    pipController.disable();
     _removeCallOverlay();
     _hasManuallyShownCalling = false;
     _originScreenSize = Size.zero;
@@ -663,7 +728,17 @@ class CallPageRouter {
     final isFromSmallToFull =
         _isSmallWindow(previousPageType) && !_isSmallWindow(targetPageType);
 
-    if (isFromSmallToFull) {
+    if (previousPageType == CallPageType.pip ||
+        targetPageType == CallPageType.pip) {
+      // 系统负责窗口动画，直接替换布局，不能在画中画里播放小窗位移动画。
+      _shouldAnimateRect = false;
+      _currentPageType = targetPageType;
+      _callOverlayEntry?.markNeedsBuild();
+      _updateHostBackAvailability();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _navigateToPage(targetPageType, navigatorKey);
+      });
+    } else if (isFromSmallToFull) {
       // Small window → Fullscreen:
       // Immediately update page type and rebuild overlay, then navigate route.
       //
@@ -724,7 +799,19 @@ class CallPageRouter {
     _removeCallOverlay();
   }
 
+  /// 结束、换场和引擎销毁共用同一清理入口。
   void _removeCallOverlay() {
+    // 先断开监听，关闭系统窗口产生的迟到事件不再导航。
+    if (_pipSource != null) {
+      _pipSource!.removeListener(_syncAndroidPip);
+      _pipSource = null;
+      pipController.onEnterPip = null;
+      pipController.onLeavePip = null;
+      if (_pipCallId != null) {
+        _pipCallId = null;
+        unawaited(pipController.disable());
+      }
+    }
     _cancelDeviceOpen?.call();
     final presentation = _callOverlayEntry;
     if (presentation != null) {

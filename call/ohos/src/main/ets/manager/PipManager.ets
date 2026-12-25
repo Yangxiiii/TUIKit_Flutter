@@ -1,249 +1,217 @@
-// System-level Picture-in-Picture controller wrapper.
-//
-// Drag-close behaviour (PiPState.ABOUT_TO_STOP from the recents/system UI):
-// ends the entire call via `CallStore.shared().hangup()` regardless of
-// caller/callee role (per product decision; CallStore exposes no `leave()`).
-//
-// 系统级画中画控制器包装器。
-//
-// 拖拽关闭行为（来自最近使用/系统 UI 的 PiPState.ABOUT_TO_STOP）：无论是拨出方还是接听方，都会通过 `CallStore.shared().hangup()`
-// 结束整个通话（按照产品决策；CallStore 没有提供 `leave()` 方法）。
-
 import { common } from '@kit.AbilityKit';
-import { PiPWindow } from '@kit.ArkUI';
-import { CallStore } from '@tencentcloud/atomicxcore';
+import { PiPWindow, window } from '@kit.ArkUI';
+import { CallMediaType, CallParticipantStatus, CallStore } from '@tencentcloud/atomicxcore';
 import { Logger } from '../common/utils/Logger';
-import { CallEndedFlag } from '../state/CallEndedFlag';
+import { AppStateObserver } from '../feature/AppStateObserver';
+import { CallStatusObserver } from '../feature/CallStatusObserver';
+import { ViewState } from '../state/ViewState';
+import { CallPipSource } from './CallPipContent';
 
-const PIP_DISABLED: boolean = true;
-
+/** 还原和停止分开通知，只有用户还原才需要展开应用内小窗。 */
 export enum PipState {
   stopped = 0,
   starting = 1,
   started = 2,
   aboutToStop = 3,
+  restoring = 4,
   error = 99,
 }
 
 type StateChangeCallback = (state: PipState) => void;
 
+/** 只为本机已接通的场次注册系统自动画中画，窗口关闭不代表用户要求挂断。 */
 class PipManagerImpl {
+  /** 主窗口随 Ability 重建，不能在后台用失效窗口创建新节点。 */
+  private stage: window.WindowStage | null = null;
   private context: common.UIAbilityContext | null = null;
-  private xcomponentController: XComponentController | null = null;
+  /** 场次和源节点共同隔离快速重拨、同场重入以及迟到的异步创建结果。 */
+  private callId: string = '';
+  private source: CallPipSource | null = null;
+  /** 只接受本场控制器的窗口事件，关闭前立即清空引用。 */
   private controller: PiPWindow.PiPController | null = null;
+  /** 每次挂载使用新的原生节点标识，避免与尚未释放的旧节点冲突。 */
+  private sequence: number = 0;
+  /** 系统确认的当前窗口状态，前台视频按此交接渲染目标。 */
   private currentState: PipState = PipState.stopped;
-  private stateCallbacks: Set<StateChangeCallback> = new Set();
-  private isCreating: boolean = false;
+  private readonly listeners: Set<StateChangeCallback> = new Set();
+  /** 主窗口解绑时同步解除应用与 SDK 状态监听。 */
+  private subscriptions: Array<() => void> = [];
 
-  init(context: common.UIAbilityContext, xcomponentController?: XComponentController): void {
-    if (PIP_DISABLED) {
-      return;
-    }
+  /** 只在主窗口可用时安装监听，锁屏接听可在下一次回到前台时补建。 */
+  init(context: common.UIAbilityContext, stage: window.WindowStage): void {
+    if (this.stage === stage) return;
+    void this.destroy(true);
+    this.stage = stage;
     this.context = context;
-    this.xcomponentController = xcomponentController ?? null;
+    this.subscriptions.push(CallStatusObserver().addListener((): void => this.sync()));
+    this.subscriptions.push(AppStateObserver().addListener((background: boolean): void => {
+      if (!background) this.sync();
+    }));
+    this.sync();
   }
 
-  /**
-   * Capability gate. Hosts MUST use this to decide whether to show the
-   * "minimize" button — no in-app fallback overlay is provided. PiP is gated
-   * by Window SessionManager and only available on phones (not tablet 2-in-1
-   * / TV / car).
-   *
-   * 能力门控。主机必须使用它来决定是否显示“最小化”按钮——应用内不提供备用覆盖层。PiP 受窗口 SessionManager 控制，仅在手机上可用（不支持平板 2 合 1 / 电视 / 车载设备）。
-   */
-  isSupported(): boolean {
-    if (PIP_DISABLED) {
-      return false;
-    }
-    try {
-      return canIUse('SystemCapability.Window.SessionManager');
-    } catch (e) {
-      Logger.warn('PipManager.isSupported: canIUse threw, treating as unsupported', e);
-      return false;
-    }
-  }
-
-  onStateChange(cb: StateChangeCallback): () => void {
-    this.stateCallbacks.add(cb);
-    // Replay current state so latecomers can sync immediately.
-    //
-    // 重放当前状态，让后来的用户可以立即同步。
-    cb(this.currentState);
+  /** 订阅时回放当前窗口状态，后挂载的纹理不能抢走小窗的渲染目标。 */
+  onStateChange(callback: StateChangeCallback): () => void {
+    this.listeners.add(callback);
+    callback(this.currentState);
     return (): void => {
-      this.stateCallbacks.delete(cb);
+      this.listeners.delete(callback);
     };
   }
 
-  getState(): PipState {
-    return this.currentState;
+  /** 只使用本机 SDK 事实，单聊语音不因对端错误上报摄像头而启用画中画。 */
+  private eligibleCall(): string {
+    const state = CallStore.shared().state;
+    const call = state.activeCall;
+    if (!call.callId || state.selfInfo.status !== CallParticipantStatus.accept ||
+      (call.mediaType !== CallMediaType.audio && call.mediaType !== CallMediaType.video)) return '';
+    const group = !!call.chatGroupId || call.inviteeIds.length > 1 ||
+      state.allParticipants.length > 2 || ViewState().temporaryMulti;
+    return call.mediaType === CallMediaType.video || group ? call.callId : '';
   }
 
-  /** Returns true when the system has accepted the request (not necessarily already in `started`). */
-
-  /* 当系统接受请求时返回 true（不一定表示已经进入 `started` 状态）。 */
-  async enter(): Promise<boolean> {
-    if (PIP_DISABLED) {
-      return false;
-    }
-    if (!this.isSupported()) {
-      Logger.warn('PipManager.enter: PiP not supported on this device');
-      return false;
-    }
-    if (!this.context) {
-      Logger.error('PipManager.enter: context not initialized; call init() first');
-      return false;
-    }
-    if (this.currentState === PipState.started || this.currentState === PipState.starting) {
-      Logger.info('PipManager.enter: already starting/started, skip');
-      return true;
-    }
-    if (this.isCreating) {
-      Logger.info('PipManager.enter: creation in flight, skip');
-      return false;
-    }
-
+  /** 先在前台准备真实源节点，再交给系统判断用户离开、授权和自动启动时机。 */
+  private sync(): void {
+    const id = this.eligibleCall();
+    if (id === this.callId) return;
+    void this.destroy();
+    if (!id || !this.stage || !this.context || AppStateObserver().isBackground()) return;
     try {
-      if (!this.controller) {
-        this.isCreating = true;
-        // `componentController` is required on PiPConfiguration. We have no
-        // dedicated video XComponent (the in-app video is rendered by
-        // CallCoreView), so when the host has not provided one, fall back
-        // to a placeholder — VIDEO_CALL template will then show the system
-        // default placeholder UI inside the PiP window.
-        //
-        // 在 PiPConfiguration 上需要 `componentController`。我们没有专用的视频 XComponent（应用内视频由 CallCoreView
-        // 渲染），所以当宿主没有提供时，会回退到占位符 —— VIDEO_CALL 模板会在 PiP 窗口中显示系统默认的占位符 UI。
-        if (this.xcomponentController === null) {
-          this.xcomponentController = new XComponentController();
+      if (!canIUse('SystemCapability.Window.SessionManager') || !PiPWindow.isPiPEnabled()) return;
+      const ui = this.stage.getMainWindowSync().getUIContext();
+      const generation = ++this.sequence;
+      this.callId = id;
+      this.source = new CallPipSource(ui, 'oa_call_pip_' + generation.toString(), (): void => {
+        if (generation === this.sequence && this.source && this.context) {
+          void this.prepare(this.source, this.context);
         }
-        const config: PiPWindow.PiPConfiguration = {
-          context: this.context,
-          componentController: this.xcomponentController,
-          templateType: PiPWindow.PiPTemplateType.VIDEO_CALL,
-          contentWidth: 360,
-          contentHeight: 640,
-        };
-        this.controller = await PiPWindow.create(config);
-        this.bindControllerListeners();
-        this.isCreating = false;
-      }
-
-      this.setState(PipState.starting);
-      await this.controller.startPiP();
-      // startPiP resolves when the request is accepted; the visible
-      // transition is reported via the stateChange listener (-> started).
-      //
-      // 当请求被接受时，startPiP 会被解决；可见的过渡效果通过 stateChange 监听器（-> started）报告。
-      return true;
-    } catch (e) {
-      this.isCreating = false;
-      Logger.error('PipManager.enter failed', e);
-      this.setState(PipState.error);
-      return false;
+      });
+      this.source.mount();
+    } catch (error) {
+      Logger.warn('画中画源节点不可用，保留后台通话', error);
+      void this.destroy();
     }
   }
 
-  async exit(): Promise<void> {
-    if (!this.controller || this.currentState === PipState.stopped) {
-      return;
-    }
+  /** 创建完成时再次核对场次，不能让挂断前的回包重新开启自动进入。 */
+  private async prepare(source: CallPipSource, context: common.UIAbilityContext): Promise<void> {
+    if (this.controller || this.source !== source) return;
     try {
-      await this.controller.stopPiP();
-    } catch (e) {
-      Logger.warn('PipManager.exit failed', e);
+      const controller = await PiPWindow.create({
+        context: context,
+        componentController: source.controller,
+        customUIController: source.content,
+        templateType: PiPWindow.PiPTemplateType.VIDEO_CALL,
+        contentWidth: 360,
+        contentHeight: 640,
+        controlGroups: [],
+      });
+      // 创建期间可能结束或重拨，旧控制器不能再绑定自动启动及还原事件。
+      if (this.source !== source || this.controller) return;
+      if (this.callId !== this.eligibleCall()) {
+        void this.destroy();
+        return;
+      }
+      this.controller = controller;
+      controller.on('stateChange', (state: PiPWindow.PiPState, reason: string): void => {
+        if (controller !== this.controller) return;
+        // SDK 可能先切换场次再通知窗口。旧窗口还原不能展开新场次。
+        if (this.callId !== this.eligibleCall()) {
+          void this.destroy();
+          return;
+        }
+        this.handleState(state, reason);
+      });
+      controller.setAutoStartEnabled(true);
+    } catch (error) {
+      if (this.source !== source) return;
+      Logger.warn('系统未接受自动画中画，保留后台通话', error);
+      void this.destroy();
     }
   }
 
-  async destroy(): Promise<void> {
-    this.stateCallbacks.clear();
-    if (!this.controller) {
-      return;
+  /** 关闭、恢复和程序主动回收都可能收到停止事件，不能据此提交挂断。 */
+  private handleState(state: PiPWindow.PiPState, reason: string): void {
+    switch (state) {
+      case PiPWindow.PiPState.ABOUT_TO_START:
+        this.publish(PipState.starting);
+        break;
+      case PiPWindow.PiPState.STARTED:
+        this.publish(PipState.started);
+        break;
+      case PiPWindow.PiPState.ABOUT_TO_RESTORE:
+        this.publish(PipState.restoring);
+        break;
+      case PiPWindow.PiPState.ABOUT_TO_STOP:
+        this.publish(PipState.aboutToStop);
+        break;
+      case PiPWindow.PiPState.STOPPED:
+        this.source?.content.release();
+        this.publish(PipState.stopped);
+        break;
+      case PiPWindow.PiPState.ERROR:
+        Logger.warn('画中画启动失败', reason);
+        this.publish(PipState.error);
+        void this.destroy();
+        break;
     }
-    const ctrl = this.controller;
+  }
+
+  /** 场次结束立即取消自动进入；仅在窗口解绑时注销跨通话监听。 */
+  async destroy(detach: boolean = false): Promise<void> {
+    if (detach) {
+      for (const unsubscribe of this.subscriptions) unsubscribe();
+      this.subscriptions = [];
+      this.context = null;
+      this.stage = null;
+    }
+    // 先作废控制器的监听身份，停止旧窗口时不会复原或挂断下一场。
+    const controller = this.controller;
+    const source = this.source;
+    const active = this.currentState !== PipState.stopped && this.currentState !== PipState.error;
     this.controller = null;
-    this.setState(PipState.stopped);
-    try {
-      await ctrl.stopPiP();
-    } catch {
-      // tearing down anyway
-      //
-      // 无论如何都在拆除。
-    }
-  }
-
-  private bindControllerListeners(): void {
-    if (!this.controller) {
-      return;
-    }
-    this.controller.on('stateChange', (state: PiPWindow.PiPState, reason: string): void => {
-      Logger.info('PipManager state change:', state, reason);
-      switch (state) {
-        case PiPWindow.PiPState.ABOUT_TO_START:
-          this.setState(PipState.starting);
-          break;
-        case PiPWindow.PiPState.STARTED:
-          this.setState(PipState.started);
-          break;
-        case PiPWindow.PiPState.ABOUT_TO_STOP:
-          this.setState(PipState.aboutToStop);
-          this.handleAboutToStop();
-          break;
-        case PiPWindow.PiPState.STOPPED:
-        case PiPWindow.PiPState.ABOUT_TO_RESTORE:
-          this.setState(PipState.stopped);
-          break;
-        case PiPWindow.PiPState.ERROR:
-          this.setState(PipState.error);
-          break;
-        default:
-          break;
-      }
-    });
-  }
-
-  /**
-   * ABOUT_TO_STOP fires both on user drag-close AND on programmatic
-   * `stopPiP()` from our own `exit()`. Guard with `activeCall.callId` so we
-   * don't try to hang up a call that has already ended through other paths.
-   *
-   * ABOUT_TO_STOP 会在用户拖动关闭和我们自己通过 `exit()` 调用的程序性 `stopPiP()` 时触发。用 `activeCall.callId`
-   * 做保护，这样我们就不会尝试挂断已经通过其他路径结束的通话。
-   */
-  private handleAboutToStop(): void {
-    const activeCallId = CallStore.shared().state.activeCall.callId;
-    if (!activeCallId) {
-      return;
-    }
-    Logger.info('PipManager: PiP about to stop, hanging up call', activeCallId);
-    // Self-initiated end → mark before hangup() so handleCallEnded suppresses
-    // the "the other party hung up" toast (the engine sometimes echoes the
-    // peer id back as `userId` on HarmonyOS, see CallEndedFlag).
-    //
-    // 自行结束 → 在 hangup() 前标记，这样 handleCallEnded 会抑制“对方挂断”提示（引擎有时会在 HarmonyOS 上将对端id回显为 `userId`，见
-    // CallEndedFlag）。
-    CallEndedFlag().markSelfEnded();
-    CallStore.shared().hangup().catch((e: Error): void => {
-      Logger.warn('PipManager: hangup on PiP close failed', e);
-    });
-  }
-
-  private setState(state: PipState): void {
-    if (this.currentState === state) {
-      return;
-    }
-    this.currentState = state;
-    this.stateCallbacks.forEach((cb): void => {
+    this.source = null;
+    this.callId = '';
+    this.publish(PipState.stopped);
+    if (controller) {
       try {
-        cb(state);
-      } catch (e) {
-        Logger.warn('PipManager.stateCallback threw', e);
+        controller.setAutoStartEnabled(false);
+        controller.off('stateChange');
+      } catch (error) {
+        Logger.warn('撤销画中画配置失败', error);
+      }
+      if (active) {
+        try {
+          await controller.stopPiP();
+        } catch (error) {
+          Logger.warn('系统已收起画中画或窗口不可用', error);
+        }
+      }
+    }
+    try {
+      source?.dispose();
+    } catch (error) {
+      Logger.warn('画中画源窗口已释放', error);
+    }
+  }
+
+  /** 个别展示节点可能已销毁，不能阻断其他订阅者恢复画面。 */
+  private publish(state: PipState): void {
+    if (this.currentState === state) return;
+    this.currentState = state;
+    this.listeners.forEach((callback: StateChangeCallback): void => {
+      try {
+        callback(state);
+      } catch (error) {
+        Logger.warn('同步画中画状态失败', error);
       }
     });
   }
 }
 
-const _instance: PipManagerImpl = new PipManagerImpl();
+const instance: PipManagerImpl = new PipManagerImpl();
 
+/** 与当前通话 SDK 和主窗口共用一份系统画中画状态。 */
 export function PipManager(): PipManagerImpl {
-  return _instance;
+  return instance;
 }

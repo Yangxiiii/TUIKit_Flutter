@@ -13,6 +13,7 @@ import {
 } from '@ohos/flutter_ohos';
 import { CallMediaType, CallParams, CallParticipantStatus, CallStore, CloudRecordPolicy, LoginStore } from '@tencentcloud/atomicxcore';
 import { TUICallKit } from '../../TUICallKit';
+import { PipManager, PipState } from '../../manager/PipManager';
 import { RouterManager } from '../../manager/RouterManager';
 import { Logger } from '../../common/utils/Logger';
 import { Permission } from '../../common/utils/Permission';
@@ -29,6 +30,8 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
   private context: common.UIAbilityContext | null = null;
   /** Flutter 可展示通话后才接管，卸载引擎时释放对窗口的引用。 */
   private presentation: FlutterCallPresentation | null = null;
+  /** 只为当前 Flutter 展示通道转交系统小窗还原请求。 */
+  private unsubscribePip: (() => void) | null = null;
 
   getUniqueClassName(): string {
     return 'TencentCallsUikitPlugin';
@@ -106,6 +109,14 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
           // 缺省值兼容尚未传入显示模式的旧宿主，保留已验证的原生窗口。
           const presentation = new FlutterCallPresentation(channel, context, call.argument('nativeVideo') !== false);
           this.presentation = presentation;
+          this.unsubscribePip = PipManager().onStateChange((state: PipState): void => {
+            if (state !== PipState.restoring || this.presentation !== presentation) return;
+            // 只上报本机仍接通的场次，旧客户端忽略此单向事件即可。
+            const current = CallStore.shared().state;
+            if (current.selfInfo.status === CallParticipantStatus.accept && current.activeCall.callId) {
+              channel.invokeMethod('harmonyPipRestore', current.activeCall.callId);
+            }
+          });
           RouterManager.bindFlutterPresenter((route, unansweredCallId): boolean =>
             presentation.present(route, unansweredCallId));
           // 通话窗口关闭后 Dart 浮层仍存在，可安全呈现结束提示。
@@ -236,6 +247,8 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
 
   /** 引擎或 Ability 离开后清除 Flutter 接管，后续由原生窗口处理通话。 */
   private detachPresentation(): void {
+    this.unsubscribePip?.();
+    this.unsubscribePip = null;
     if (this.presentation !== null) {
       const context = this.context;
       if (context !== null) TUICallKit.createInstance(context).setChatCallStatusListener(null);

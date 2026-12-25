@@ -64,11 +64,6 @@ class _CallMainWidgetState extends State<CallMainWidget>
     GlobalState.instance.groupCall,
   ]);
 
-  double get originWidth =>
-      widget.callbacks?.getOriginScreenSize?.call().width ?? 0;
-  double get originHeight =>
-      widget.callbacks?.getOriginScreenSize?.call().height ?? 0;
-
   @override
   void initState() {
     _currentPageType = widget.callPageType;
@@ -169,48 +164,12 @@ class _CallMainWidgetState extends State<CallMainWidget>
     }
   }
 
-  Widget _buildPipWindowWidget() {
-    final pipWidth = MediaQuery.of(context).size.width;
-    final pipHeight = MediaQuery.of(context).size.height;
-    final scale = originWidth > 0 ? pipWidth / originWidth : 1.0;
-
-    return Scaffold(
-      body: SizedBox(
-        width: pipWidth,
-        height: pipHeight,
-        child: Container(
-          width: pipWidth,
-          height: pipHeight,
-          decoration: const BoxDecoration(color: Colors.transparent),
-          child: MediaQuery(
-            data: MediaQuery.of(context).copyWith(
-              size: Size(
-                originWidth > 0 ? originWidth : pipWidth,
-                originHeight > 0 ? originHeight : pipHeight,
-              ),
-            ),
-            child: ClipRect(
-              child: Transform.scale(
-                scale: scale,
-                alignment: Alignment.center,
-                child: OverflowBox(
-                  maxWidth: originWidth,
-                  maxHeight: originHeight,
-                  alignment: Alignment.center,
-                  child: CallView(
-                    key: _callViewKey,
-                    isPipMode: true,
-                    enableAITranscriber:
-                        GlobalState.instance.enableAITranscriber,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  /// 直接使用系统小窗约束，避免按原屏幕比例缩放时裁掉本机画面或底排成员。
+  Widget _buildPipWindowWidget() => CallView(
+        key: _callViewKey,
+        isPipMode: true,
+        enableAITranscriber: GlobalState.instance.enableAITranscriber,
+      );
 
   /// 由外层接收整个悬浮窗的拖动和恢复手势。
   Widget _buildFloatWindowWidget() => Semantics(

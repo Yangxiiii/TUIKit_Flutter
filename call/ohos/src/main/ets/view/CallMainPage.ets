@@ -20,16 +20,16 @@ export struct CallMainPage {
   @ObjectLink callState_allParticipants: CallParticipantInfo[];
   @ObjectLink deviceState: DeviceState;
 
-  /** True while the host ability is in system PiP. Hides the top action bar. */
-
-  /* 当主能力在系统 PiP 时为 true。隐藏顶部操作栏。 */
+  /** 系统小窗接管后释放原生全屏渲染目标，恢复时重新绑定。 */
   @State private isInPipMode: boolean = false;
 
+  /** 页面离开后不得再参与系统小窗的渲染交接。 */
   private pipUnsubscribe: (() => void) | null = null;
 
   aboutToAppear(): void {
     this.pipUnsubscribe = PipManager().onStateChange((state: PipState): void => {
-      this.isInPipMode = state === PipState.started || state === PipState.starting;
+      this.isInPipMode = state === PipState.started || state === PipState.starting ||
+        state === PipState.restoring || state === PipState.aboutToStop;
     });
     this.bootstrapMediaForCall();
   }
@@ -43,13 +43,16 @@ export struct CallMainPage {
 
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
-      CallView({
-        viewState: this.viewState,
-        callState_activeCall: this.callState_activeCall,
-        callState_selfInfo: this.callState_selfInfo,
-        callState_allParticipants: this.callState_allParticipants,
-        deviceState: this.deviceState,
-      });
+      // 系统画中画持有独立 SDK 布局，原生回退页不能同时抢占同一视频流。
+      if (!this.isInPipMode) {
+        CallView({
+          viewState: this.viewState,
+          callState_activeCall: this.callState_activeCall,
+          callState_selfInfo: this.callState_selfInfo,
+          callState_allParticipants: this.callState_allParticipants,
+          deviceState: this.deviceState,
+        });
+      }
 
       if (!this.isInPipMode && this.isChatGroupCall()) {
         Image(CallKitBundle.imageMap('icon_add_user'))
