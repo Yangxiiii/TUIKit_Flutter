@@ -97,7 +97,8 @@ class ConversationItem extends StatefulWidget {
 /// 维护会话摘要解析和按压交互，可见布局允许业务按设计替换。
 class _ConversationItemState extends State<ConversationItem> {
   /// 会话摘要在各平台使用同一基础字号，保留 UIKit 的字体和字重。
-  static final _subtitleStyle = FontScheme.caption2Regular.copyWith(fontSize: 14);
+  static final _subtitleStyle =
+      FontScheme.caption2Regular.copyWith(fontSize: 14);
 
   late AppLocalizedText atomicLocale;
 
@@ -321,14 +322,6 @@ class _ConversationItemState extends State<ConversationItem> {
         );
 
     replaceText = singleLineConversationPreview(replaceText);
-    // 在线SDK与离线还原都从同一个音频载荷取秒数；草稿和撤回摘要继续优先。
-    final audio = lastMessage?.messagePayload;
-    if (widget.conversation.type == ConversationType.c2c &&
-        lastMessage?.status != MessageStatus.revoked &&
-        lastMessage?.messageType == MessageType.audio &&
-        audio is AudioMessagePayload) {
-      replaceText = voiceConversationPreview(replaceText, audio.audioDuration);
-    }
     final unreadPrefix = _unreadPrefix();
     // 通知正文自带主体时省略 IM 投递账号，抖一抖只显示一次发送人的姓名。
     final omitSender = multipartPreview != null ||

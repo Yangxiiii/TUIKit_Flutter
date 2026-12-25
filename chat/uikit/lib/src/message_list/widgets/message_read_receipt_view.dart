@@ -1,4 +1,3 @@
-import 'package:app_ui/app_ui.dart';
 import 'dart:io';
 
 import 'package:tuikit_atomic_x/base_component/base_component.dart';
@@ -7,6 +6,7 @@ import 'package:flutter/material.dart' hide IconButton;
 import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../chat_display_name.dart';
+import '../../conversation_list/conversation_preview.dart';
 
 /// 显示 SDK 的已读、未读成员及分页状态，姓名按当前聊天资料解析。
 class MessageReadReceiptView extends StatefulWidget {
@@ -187,8 +187,12 @@ class _MessageReadReceiptViewState extends State<MessageReadReceiptView> {
   Widget _buildMessageContent(SemanticColorScheme colorsTheme) {
     final payload = widget.message.messagePayload;
     if (payload == null) {
+      // 旧语音回执可能只保留消息类型，仍展示语音标签。
       return _buildDefaultMessagePreview(
-          colorsTheme, '[${_atomicLocale.message}]');
+          colorsTheme,
+          widget.message.messageType == MessageType.audio
+              ? _atomicLocale.messageTypeVoice
+              : '[${_atomicLocale.message}]');
     }
 
     switch (payload) {
@@ -224,7 +228,7 @@ class _MessageReadReceiptViewState extends State<MessageReadReceiptView> {
         ),
       ),
       child: Text(
-        payload.text ?? '',
+        payload.text,
         style: FontScheme.caption2Medium.copyWith(
           color: colorsTheme.textColorAntiPrimary,
         ),
@@ -297,8 +301,9 @@ class _MessageReadReceiptViewState extends State<MessageReadReceiptView> {
 
   Widget _buildAudioMessagePayloadPreview(
       SemanticColorScheme colorsTheme, AudioMessagePayload payload) {
-    final duration = payload.audioDuration;
-    final displayText = _formatDuration(duration);
+    // 回执页顶部保留原波形，文字与其他语音摘要使用同一秒数规则。
+    final displayText =
+        voicePayloadPreview(_atomicLocale.messageTypeVoice, payload);
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
@@ -588,16 +593,6 @@ class _MessageReadReceiptViewState extends State<MessageReadReceiptView> {
         ),
       ),
     );
-  }
-
-  String _formatDuration(int duration) {
-    final seconds = duration % 60;
-    final minutes = duration ~/ 60;
-    if (minutes > 0) {
-      return '$minutes:${seconds.toString().padLeft(2, '0')}';
-    } else {
-      return '$seconds"';
-    }
   }
 
   String _formatFileSize(int size) {

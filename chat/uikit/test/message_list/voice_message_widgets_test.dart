@@ -12,6 +12,7 @@ import 'package:tencent_chat_uikit/src/message_list/widgets/message_actions_scop
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_attachments.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_bubble.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_item.dart';
+import 'package:tencent_chat_uikit/src/message_list/widgets/message_read_receipt_view.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_tooltip.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/sound_message_widget.dart';
 import 'package:tuikit_atomic_x/permission/permission.dart';
@@ -34,7 +35,41 @@ MessageInfo _voice(
       messagePayload: AudioMessagePayload(audioDuration: seconds, asrText: asr),
     );
 
+/// 回执页使用真实的监听状态，成员查询返回空结果，避免测试调用原生 IM。
+final class _ReceiptActions extends Fake implements MessageActionStore {
+  _ReceiptActions(MessageInfo message)
+      : state = MessageActionStore.create(message).state;
+
+  /// 供回执页注册和移除成员列表监听。
+  @override
+  final MessageActionState state;
+
+  @override
+  Future<CompletionHandler> loadReadMembers({required int count}) async =>
+      CompletionHandler();
+
+  @override
+  Future<CompletionHandler> loadUnreadMembers({required int count}) async =>
+      CompletionHandler();
+}
+
 void main() {
+  testWidgets('已读回执中的语音预览使用秒数，缺少载荷时保留标签', (tester) async {
+    final store = MessageListStore.create(conversationID: 'group_g');
+    for (final seconds in [60, 0, null]) {
+      final voice = _voice(seconds ?? 0, conversation: ConversationType.group);
+      if (seconds == null) voice.messagePayload = null;
+      await tester.pumpWidget(_host(MessageReadReceiptView(
+        key: ValueKey(seconds),
+        message: voice,
+        messageListStore: store,
+        messageActionStore: _ReceiptActions(voice),
+      )));
+      await tester.pump();
+      expect(find.text(seconds == 60 ? '[语音] 60″' : '[语音]'), findsOneWidget);
+    }
+  });
+
   testWidgets('单聊语音按时长扩展并独立显示红点、转换、过期状态', (tester) async {
     final state = AsrDisplayManager();
     final bubble = GlobalKey();

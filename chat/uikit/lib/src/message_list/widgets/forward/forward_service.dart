@@ -1,10 +1,10 @@
 import 'package:tencent_chat_uikit/src/message_list/utils/oa_sticker_message.dart';
-import 'package:app_ui/app_ui.dart';
 import 'dart:convert';
 
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
 import 'package:tuikit_atomic_x/base_component/base_component.dart';
+import 'package:tencent_chat_uikit/src/conversation_list/conversation_preview.dart';
 import 'package:tencent_chat_uikit/src/emoji_picker/emoji_manager.dart';
 import 'package:tencent_chat_uikit/src/message_list/message_list_config.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/forward/forward_target_selector.dart';
@@ -374,7 +374,8 @@ class ForwardService {
       case MessageType.video:
         return locale.messageTypeVideo;
       case MessageType.audio:
-        return locale.messageTypeVoice;
+        return voicePayloadPreview(
+            locale.messageTypeVoice, message.messagePayload);
       case MessageType.file:
         return locale.messageTypeFile;
       case MessageType.face:
@@ -595,7 +596,8 @@ class ForwardService {
       case MessageType.file:
         return locale.messageTypeFile;
       case MessageType.audio:
-        return locale.messageTypeVoice;
+        return voicePayloadPreview(
+            locale.messageTypeVoice, message.messagePayload);
       case MessageType.face:
         return locale.messageTypeSticker;
       case MessageType.merged:

@@ -140,31 +140,7 @@ class QuotePreviewBar extends StatelessWidget {
     final textStyle = FontScheme.caption2Regular.copyWith(color: foreground);
     final prefix = senderName.isNotEmpty ? '$senderName：' : '';
 
-    // Audio and file use Icon prefix
-    //
-    // 音频和文件使用图标前缀
-    if (payload is AudioMessagePayload) {
-      final duration = payload.audioDuration;
-      final minutes = duration ~/ 60;
-      final seconds = duration % 60;
-      final timeText =
-          '${minutes > 0 ? "$minutes:" : ""}${seconds.toString().padLeft(2, '0')}"';
-      return Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (prefix.isNotEmpty)
-            Text(prefix,
-                style: textStyle, maxLines: 1, overflow: TextOverflow.ellipsis),
-          Icon(Icons.volume_up, size: 14, color: colors.textColorSecondary),
-          const SizedBox(width: 2),
-          Flexible(
-              child: Text(timeText,
-                  style: textStyle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis)),
-        ],
-      );
-    }
+    // 文件保留图标，语音沿用与会话列表一致的文字摘要。
     if (payload is FileMessagePayload) {
       return Row(
         mainAxisSize: MainAxisSize.min,
@@ -210,8 +186,8 @@ class QuotePreviewBar extends StatelessWidget {
         return locale.messageTypeImage;
       case VideoMessagePayload _:
         return locale.messageTypeVideo;
-      case AudioMessagePayload _:
-        return '';
+      case AudioMessagePayload p:
+        return voicePayloadPreview(locale.messageTypeVoice, p);
       case FileMessagePayload _:
         return '';
       case FaceMessagePayload p:

@@ -141,8 +141,12 @@ void main() {
   });
 
   test('语音会话摘要保留空格和设计秒号，历史未知秒数不伪造', () {
-    expect(voiceConversationPreview('[语音]', 10), "[语音] 10''");
-    expect(voiceConversationPreview('[语音]', 60), "[语音] 60''");
+    expect(voiceConversationPreview('[语音]', 1), '[语音] 1″');
+    expect(voiceConversationPreview('[语音]', 10), '[语音] 10″');
+    expect(voiceConversationPreview('[语音]', 60), '[语音] 60″');
+    expect(voiceConversationPreview('[Voice]', 12), '[Voice] 12″');
+    expect(voiceConversationPreview('[语音]', 0), '[语音]');
+    expect(voiceConversationPreview('[语音]', -1), '[语音]');
     expect(voiceConversationPreview('[语音]', null), '[语音]');
   });
   testWidgets('单行富文本保留列表、引用、代码和转义，撤回及未知协议不使用旧正文', (tester) async {

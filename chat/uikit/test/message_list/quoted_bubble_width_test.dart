@@ -10,6 +10,35 @@ import 'package:tencent_chat_uikit/src/third_party/extended_text/src/extended/wi
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 
 void main() {
+  testWidgets('语音输入引用和已发送引用统一使用秒数摘要', (tester) async {
+    final payload = AudioMessagePayload(audioDuration: 60);
+    final message =
+        MessageInfo(messageType: MessageType.audio, messagePayload: payload);
+    final quote = MessageQuoteInfo(
+        msgID: 'voice',
+        status: MessageStatus.sendSuccess,
+        messageType: MessageType.audio,
+        messagePayload: payload);
+    await tester.pumpWidget(MaterialApp(
+      theme: AppThemeFactory.create(
+          const AppNormalColorScheme(), Brightness.light),
+      home: Scaffold(
+        body: Column(children: [
+          QuotePreviewBar(
+              quotedMessage: message, onClose: () {}, compactReply: true),
+          QuotePreviewBar(quotedMessage: message, onClose: () {}),
+          QuoteMessagePreview(
+              quoteInfo: quote, compactIdentifier: 'test.quote'),
+          QuoteMessagePreview(quoteInfo: quote),
+        ]),
+      ),
+    ));
+    final summaries = tester.renderObjectList<ExtendedRenderParagraph>(
+        find.byType(ExtendedRichText));
+    expect(summaries.map((item) => item.text.toPlainText()),
+        List.filled(4, '[语音] 60″'));
+  });
+
   testWidgets('带换行的引用摘要只在实际溢出时省略', (tester) async {
     final longTail = List.filled(30, '末尾内容').join('');
     for (final (original, displayed, overflows) in [

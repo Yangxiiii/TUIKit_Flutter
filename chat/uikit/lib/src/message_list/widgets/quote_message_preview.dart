@@ -307,25 +307,8 @@ class QuoteMessagePreview extends StatelessWidget {
       color: foreground,
     );
 
-    // Audio and file types use Icon prefix instead of emoji
-    //
-    // 音频和文件类型使用图标前缀而非表情符号
+    // 语音与普通文字共用摘要布局，文件保留名称前的图标。
     switch (payload) {
-      case AudioMessagePayload p:
-        final duration = p.audioDuration;
-        final minutes = duration ~/ 60;
-        final seconds = duration % 60;
-        final timeText =
-            '${minutes > 0 ? "$minutes:" : ""}${seconds.toString().padLeft(2, '0')}"';
-        return Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.volume_up, size: 14, color: foreground),
-            const SizedBox(width: 2),
-            Text(timeText,
-                style: textStyle, maxLines: 1, overflow: TextOverflow.ellipsis),
-          ],
-        );
       case FileMessagePayload p:
         return Row(
           mainAxisSize: MainAxisSize.min,
@@ -398,10 +381,7 @@ class QuoteMessagePreview extends StatelessWidget {
       case VideoMessagePayload _:
         return locale.messageTypeVideo;
       case AudioMessagePayload p:
-        final duration = p.audioDuration;
-        final minutes = duration ~/ 60;
-        final seconds = duration % 60;
-        return '${minutes > 0 ? "$minutes:" : ""}${seconds.toString().padLeft(2, '0')}"';
+        return voicePayloadPreview(locale.messageTypeVoice, p);
       case FileMessagePayload p:
         return p.fileName ?? locale.messageTypeFile;
       case FaceMessagePayload p:

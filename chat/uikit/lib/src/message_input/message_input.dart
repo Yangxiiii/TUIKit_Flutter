@@ -2769,7 +2769,8 @@ class MessageInputState extends State<MessageInput>
         content = atomicLocale.messageTypeFile;
         break;
       case MessageType.audio:
-        content = atomicLocale.messageTypeVoice;
+        content = voicePayloadPreview(
+            atomicLocale.messageTypeVoice, message.messagePayload);
         break;
       case MessageType.face:
         // 纯表情通过 SDK 表情元素发送，其他贴纸仍沿用通用类型文案。

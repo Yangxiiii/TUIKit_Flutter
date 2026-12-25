@@ -7,6 +7,7 @@ import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:tencent_chat_uikit/src/common/utils/uikit_util.dart';
 import 'package:flutter/cupertino.dart';
 
+import '../../conversation_list/conversation_preview.dart';
 import '../../chat_display_name.dart';
 import '../message_recall_config.dart';
 import 'calling_message_data_provider.dart';
@@ -366,7 +367,8 @@ class MessageUtil {
         return localizations.messageTypeImage;
 
       case MessageType.audio:
-        return localizations.messageTypeVoice;
+        return voicePayloadPreview(
+            localizations.messageTypeVoice, messageInfo.messagePayload);
 
       case MessageType.file:
         return localizations.messageTypeFile;
