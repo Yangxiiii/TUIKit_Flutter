@@ -11,6 +11,7 @@ import 'package:tencent_calls_uikit/src/view/callview/public/float/call_scene.da
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_scene.dart';
 import 'package:tencent_calls_uikit/src/view/harmony_call_overlay.dart';
 import 'package:tencent_calls_uikit/src/view/outgoing_call_preparation.dart';
+import 'package:tencent_calls_uikit/src/view/outgoing_call_scene.dart';
 
 import 'support/repository_assets.dart';
 
@@ -19,6 +20,49 @@ const _target = (selfId: 'self', invitees: ['peer'], groupId: '', video: false);
 void main() {
   Finder cancelButton() =>
       find.bySemanticsIdentifier('tim.call.preparing.cancel');
+
+  testWidgets('单聊准备页复用本人和对端头像，资料延迟返回时原位替换文字占位', (tester) async {
+    const scene = OutgoingCallScene(preview: (target: _target, cancel: null));
+    const photo = 'https://example.invalid/peer.jpg';
+    // 保持准备组件实例不变，只更新外层资料，验证缓存回填会通知已显示的浮层。
+    await tester.pumpWidget(_withProfiles(scene));
+    final single = find.byType(CallScene);
+    expect(tester.widget<CallScene>(single).self.avatarUrl, _selfPhoto);
+    expect(tester.widget<CallScene>(single).remote?.avatarUrl, isEmpty);
+    expect(find.text('小明'), findsWidgets);
+
+    await tester.pumpWidget(_withProfiles(scene, peerPhoto: photo));
+    expect(tester.widget<CallScene>(single).remote?.avatarUrl, photo);
+    final avatars = tester.widgetList<AppUserAvatar>(
+      find.byType(AppUserAvatar),
+    );
+    expect(avatars.where((a) => a.userId == 'peer').map((a) => a.url).toSet(), {
+      photo,
+    });
+  });
+
+  testWidgets('群内单选和临时多人准备页按个人标识匹配头像，缺图成员保留占位', (tester) async {
+    const photo = 'https://example.invalid/peer.jpg';
+    for (final group in [true, false]) {
+      final target = (
+        selfId: 'self',
+        invitees: group ? ['peer'] : ['other', 'peer'],
+        groupId: group ? 'group' : '',
+        video: true,
+      );
+      await tester.pumpWidget(
+        _withProfiles(
+          OutgoingCallScene(preview: (target: target, cancel: null)),
+          peerPhoto: photo,
+        ),
+      );
+      final scene = tester.widget<GroupCallScene>(find.byType(GroupCallScene));
+      expect(
+        {for (final user in scene.members) user.id: user.avatarUrl},
+        {'self': _selfPhoto, 'peer': photo, if (!group) 'other': ''},
+      );
+    }
+  });
 
   testWidgets('设备权限前不入页，业务失败先关页再提示一次', (tester) async {
     final cancel = cancelButton();
@@ -330,6 +374,44 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }
+
+/// 本人头像与对端头像使用不同地址，验证宫格没有错用发起人的资料。
+const _selfPhoto = 'https://example.invalid/self.jpg';
+
+/// 模拟聊天列表所在的账号资料作用域，群名片与个人头像分开提供。
+Widget _withProfiles(Widget child, {String? peerPhoto}) => MaterialApp(
+  home: DefaultAssetBundle(
+    bundle: RepositoryAssets(),
+    child: AppUserAvatarScope(
+      accountId: 'self',
+      requestUsers: null,
+      profiles: {
+        (userId: 'self', groupId: null): (
+          realName: '本人',
+          nickname: null,
+          avatarUrl: _selfPhoto,
+          sort: null,
+          signature: null,
+        ),
+        (userId: 'peer', groupId: null): (
+          realName: '王小明',
+          nickname: null,
+          avatarUrl: peerPhoto,
+          sort: '1',
+          signature: null,
+        ),
+        (userId: 'peer', groupId: 'group'): (
+          realName: null,
+          nickname: '群名片',
+          avatarUrl: null,
+          sort: null,
+          signature: null,
+        ),
+      },
+      child: child,
+    ),
+  ),
+);
 
 /// 使用真实通话路由和宿主导航器，确认准备期间没有额外页面入栈。
 Future<

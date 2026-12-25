@@ -39,10 +39,10 @@ class OutgoingCallScene extends StatelessWidget {
       child: target.groupId.isNotEmpty || target.invitees.length > 1
           ? _group(context, target, status, controls)
           : CallScene(
-              self: _user(target.selfId),
+              self: _user(context, target.selfId),
               remote: target.invitees.isEmpty
                   ? null
-                  : _user(target.invitees.first),
+                  : _user(context, target.invitees.first),
               video: target.video,
               accepted: false,
               localInMainView: false,
@@ -55,9 +55,18 @@ class OutgoingCallScene extends StatelessWidget {
     );
   }
 
-  /// 单聊布局从共享资料缓存读取姓名和头像，不提前打开镜头。
-  CallSceneUser _user(String id) =>
-      (id: id, name: '', avatarUrl: '', subtitle: '', cameraOn: false);
+  /// 准备阶段只有用户标识，复用会话列表的个人头像，缺图时由原组件显示姓名。
+  String _avatar(BuildContext context, String id) =>
+      AppUserAvatarScope.avatarUrlFor(context, id, null) ?? '';
+
+  /// 单聊姓名仍由通话布局解析，读取头像不等待资料请求或提前打开镜头。
+  CallSceneUser _user(BuildContext context, String id) => (
+    id: id,
+    name: '',
+    avatarUrl: _avatar(context, id),
+    subtitle: '',
+    cameraOn: false,
+  );
 
   /// 群成员仅用于准备阶段的头像预览，不标为已加入或已响铃。
   Widget _group(
@@ -80,6 +89,8 @@ class OutgoingCallScene extends StatelessWidget {
         for (final id in ids)
           GroupCallMember(
             id: id,
+            // 群名片只参与姓名显示，宫格头像始终按个人标识读取。
+            avatarUrl: _avatar(context, id),
             name: AppUserAvatarScope.personName(
               context,
               id,
