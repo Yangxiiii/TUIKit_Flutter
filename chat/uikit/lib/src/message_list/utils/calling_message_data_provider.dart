@@ -197,6 +197,80 @@ final class CallMessageDeviceState {
   }
 }
 
+/// 只在当前在线窗口保留通话气泡的位置，消息操作和历史游标仍使用正式消息。
+final class CallBubbleOrder {
+  /// 本机结束回调可能早于时长消息，按账号、对端和场次保留已展示的预览时间。
+  final _previews = <(String, String, String), int>{};
+
+  /// 区分同场接管与真正的新消息，同时供时间分隔条读取原始展示时刻。
+  final _updates = <String, int?>{};
+
+  /// 只记录有明确场次的预览，未分配场次时不按联系人猜测归属。
+  void remember(DirectCallRinging call) {
+    if (call.callId.isEmpty || call.startedAtSeconds <= 0) return;
+    _previews[(call.accountId, call.peerId, call.callId)] =
+        call.startedAtSeconds;
+  }
+
+  /// 接管原位置的消息仍参与已读处理，但不推动聊天窗口滚动。
+  bool isUpdate(MessageInfo message) =>
+      message.msgID.isNotEmpty && _updates.containsKey(message.msgID);
+
+  /// 仅覆盖展示时间，不改写 SDK 消息时间和序号。
+  int? displayTime(MessageInfo message) => _updates[message.msgID];
+
+  /// 输入按新到旧排列。先确定每场的真实结果，再恢复发起行和本机预览的原位置。
+  List<MessageInfo> apply(List<MessageInfo> source, List<MessageInfo> rows,
+      String viewerId, int? Function(MessageInfo) timestamp) {
+    final positions = <MessageInfo, MessageInfo>{
+      ...GroupCallRecordMessage.startPositions(source, rows, viewerId),
+    };
+    final previews = <MessageInfo, int>{};
+    final visible = CallingMessageDataProvider.directCallRows(rows,
+        onSelected: (id, first, result) {
+      final time = _previews[(viewerId, result.to, id)];
+      // 与正式发起同秒时沿用其精确顺序。仅有结束消息时仍须接管本机预览。
+      if (time != null && (first == null || time < (first.timestamp ?? time))) {
+        previews[result] = time;
+      } else if (first != null && (first != result || time != null)) {
+        positions[result] = first;
+      }
+    });
+
+    // 上传、删除等局部刷新可能只传入已经合并的行，保留仍在窗口内的展示时间。
+    if (_updates.isNotEmpty) {
+      final ids = visible.map((row) => row.msgID).toSet();
+      _updates.removeWhere((id, _) => !ids.contains(id));
+    }
+    if (positions.isEmpty && previews.isEmpty) return visible;
+
+    // 按原行还原顺序，避免同秒文字和相邻重拨互换位置。合并通知沿用原 ID，
+    // 暂无 ID 的本地行则按对象区分，不能互相覆盖。
+    Object key(MessageInfo row) => row.msgID.isEmpty ? row : row.msgID;
+    final slots = <Object, MessageInfo>{};
+    for (final row in visible) {
+      if (previews.containsKey(row)) continue;
+      final start = positions[row];
+      if (start != null && row.msgID.isNotEmpty) {
+        _updates[row.msgID] = start.timestamp;
+      }
+      slots[key(start ?? row)] = row;
+    }
+    final ordered = [
+      for (final row in source)
+        if (slots.remove(key(row)) case final item?) item,
+    ];
+    // 无正式发起行的单聊与振铃预览使用完全相同的插入边界。
+    for (final entry in previews.entries.toList().reversed) {
+      if (entry.key.msgID.isNotEmpty) _updates[entry.key.msgID] = entry.value;
+      final index = ordered.indexWhere(
+          (row) => (displayTime(row) ?? timestamp(row) ?? 0) <= entry.value);
+      ordered.insert(index < 0 ? ordered.length : index, entry.key);
+    }
+    return ordered;
+  }
+}
+
 /// 解析腾讯通话信令与 OA 通话消息，为聊天气泡、会话摘要及历史过滤提供展示信息。
 class CallingMessageDataProvider {
   Map<String, dynamic> _jsonData = {};
@@ -577,8 +651,12 @@ class CallingMessageDataProvider {
   }
 
   /// 在线单聊窗口只展示同场进度最高的可见记录，保留原始消息供回拨、多选和定位。
-  static List<MessageInfo> directCallRows(List<MessageInfo> visible) {
+  /// [onSelected] 在所有回执比较完成后，提供场次标识、可选的发起或接听行及最终消息。
+  static List<MessageInfo> directCallRows(List<MessageInfo> visible,
+      {void Function(String id, MessageInfo? first, MessageInfo result)?
+          onSelected}) {
     final selected = <(String, String), ({int stage, MessageInfo message})>{};
+    final starts = <(String, String), ({int stage, MessageInfo message})>{};
     final hidden = <MessageInfo>{};
     for (final message in visible) {
       // 仅处理已按会话过滤的正式单聊记录，缺少场次标识的旧消息不能按时间合并。
@@ -599,15 +677,23 @@ class CallingMessageDataProvider {
       final id = signal._directCallId;
       if (id == null) continue;
 
-      // 记录可能乱序到达。拒接、取消、转语音等独立动作不参与接通进度替换。
+      // 同一邀请的结束结果覆盖等待状态，转语音等独立动作保留原行。
       final stage = switch (signal.protocolType) {
         CallProtocolType.send => 1,
         CallProtocolType.accept => 2,
-        CallProtocolType.hangup => 3,
+        CallProtocolType.reject ||
+        CallProtocolType.cancel ||
+        CallProtocolType.timeout ||
+        CallProtocolType.lineBusy => 3,
+        CallProtocolType.hangup => 4,
         _ => 0,
       };
       if (stage == 0) continue;
       final key = (message.to, id);
+      // 优先发起行，没有发起行时沿用接听行。同阶段重复投递保留最早的位置。
+      if (stage <= 2 && stage <= (starts[key]?.stage ?? 2)) {
+        starts[key] = (stage: stage, message: message);
+      }
       final previous = selected[key];
       if (previous == null || previous.stage < stage) {
         if (previous != null) hidden.add(previous.message);
@@ -615,6 +701,11 @@ class CallingMessageDataProvider {
       } else {
         hidden.add(message);
       }
+    }
+    // 结束消息和发起消息可能乱序，扫描完整个窗口后才能确定接管位置。
+    for (final entry in selected.entries) {
+      final result = entry.value.message;
+      onSelected?.call(entry.key.$2, starts[entry.key]?.message, result);
     }
     return hidden.isEmpty
         ? visible

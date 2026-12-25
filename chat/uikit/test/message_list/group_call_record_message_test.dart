@@ -57,6 +57,31 @@ MessageInfo _message(String id, String reporter,
 }
 
 void main() {
+  for (final group in ['', 'group']) {
+    test('${group.isEmpty ? '临时多人' : '群聊'}终态只接管同次邀请的原位置，保留真实消息和历史顺序', () {
+      MessageInfo start(String id) => _message(id, 'caller',
+          attemptId: id,
+          group: group,
+          outcome: GroupCallRecordOutcome.started)
+        ..timestamp = 10;
+      final first = start('first');
+      final next = start('next');
+      final text = MessageInfo(msgID: 'text', timestamp: 10);
+      final result = _message('end', 'peer', group: group, attemptId: 'first')
+        ..timestamp = 80;
+      final source = [result, next, text, first];
+      final history = GroupCallRecordMessage.visibleMessages(source, 'peer');
+      final order = CallBubbleOrder();
+      final rows = order.apply(source, history, 'peer', (row) => row.timestamp);
+      expect(rows, [next, text, result]);
+      expect(order.displayTime(result), 10);
+      expect(order.isUpdate(result), isTrue);
+      expect(order.isUpdate(next), isFalse);
+      expect(result.timestamp, 80);
+      expect(history, [result, next, text]);
+    });
+  }
+
   test('临时多人双方只看最后一轮，旧时长及整场结果乱序到达不覆盖新拒接', () {
     final first = _message('first', 'peer', seconds: 30);
     final refused = _message('second', 'peer', revision: 2,

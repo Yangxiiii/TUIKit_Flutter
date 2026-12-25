@@ -173,11 +173,45 @@ abstract final class GroupCallRecordMessage {
     if (record == null || record.isStarted || record.attemptId == null) {
       return false;
     }
+    return _startKey(start, viewerId) == _recordAttemptKey(record);
+  }
+
+  /// 仅在线窗口需要找回被隐藏的发起行。终态仍由原有权限、个人时长和版本规则选定。
+  static Map<MessageInfo, MessageInfo> startPositions(
+      List<MessageInfo> source, List<MessageInfo> rows, String viewerId) {
+    if (source.length == rows.length) return const {};
+    final results = <String, MessageInfo>{};
+    for (final row in rows) {
+      if (row.messagePayload is! CustomMessagePayload) continue;
+      final record = fromMessage(row, viewerId);
+      if (record != null && !record.isStarted && record.attemptId != null) {
+        results[_recordAttemptKey(record)] = row;
+      }
+    }
+    if (results.isEmpty) return const {};
+
+    // 只匹配当前会话、主被叫和同一请求。重发时沿用原有的成功副本优先规则。
+    final positions = <MessageInfo, MessageInfo>{};
+    for (final message in source) {
+      if (message.messagePayload is! CustomMessagePayload) continue;
+      final result = results[_startKey(message, viewerId)];
+      if (result == null) continue;
+      final old = positions[result];
+      if (old == null ||
+          (old.status != MessageStatus.sendSuccess &&
+              message.status == MessageStatus.sendSuccess)) {
+        positions[result] = message;
+      }
+    }
+    return positions;
+  }
+
+  /// 旧版发起和新版等待记录共用相同的会话配对规则。
+  static String? _startKey(MessageInfo start, String viewerId) {
     final pending = fromMessage(start, viewerId);
-    final startKey = pending != null && pending.isStarted
+    return pending != null && pending.isStarted
         ? _recordAttemptKey(pending)
         : _legacyAttemptKey(start, viewerId);
-    return startKey == _recordAttemptKey(record);
   }
 
   /// 同场只展示一条，个人终态优先于发起状态，保留真实结果消息用于历史和操作。

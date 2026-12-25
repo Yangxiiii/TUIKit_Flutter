@@ -439,6 +439,16 @@ class _MessageListState extends State<MessageList>
   @override
   void didUpdateWidget(covariant MessageList oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // 更换会话或本机状态来源时，不让上一窗口的预览参与新消息排序。
+    if (oldWidget.config.callMessageDeviceState !=
+            widget.config.callMessageDeviceState ||
+        oldWidget.conversationID != widget.conversationID ||
+        (oldWidget.offlineMessages == null) !=
+            (widget.offlineMessages == null)) {
+      oldWidget.config.callMessageDeviceState?.removeListener(_rememberCall);
+      _callOrder = CallBubbleOrder();
+      _listenForCall();
+    }
     _groupCallAttributes?.bindDevice(widget.config.callMessageDeviceState);
     _repeatFilter.reset();
     // 宿主可按精确序号同步已读，打开的群聊同时跟随 SDK 会话快照。
@@ -562,15 +572,42 @@ class _MessageListState extends State<MessageList>
       }
     }
     _localWindow.reconcileRevocations(visible);
+    // 保存上传占位已归位、通话发起行尚未隐藏的顺序，供当前窗口恢复同场气泡。
+    late final List<MessageInfo> source;
+    final viewer = _viewerId;
     final rows = ChatMessageVisibility.visibleMessages(visible,
-        orderUploads: _uploadMessageOrder.apply, viewerId: _viewerId);
-    // 只合并实时单聊中同场的正式发起、接听与时长，不改变离线历史和搜索来源。
-    return widget.offlineMessages == null &&
-            widget.config.callMessageDeviceState != null &&
-            widget.conversationID.startsWith('c2c_')
-        ? CallingMessageDataProvider.directCallRows(rows)
-        : rows;
+        orderUploads: (items) => source = _uploadMessageOrder.apply(items),
+        viewerId: viewer);
+    if (widget.offlineMessages != null ||
+        widget.config.callMessageDeviceState == null) {
+      return rows;
+    }
+    return _callOrder.apply(
+        source, rows, viewer, _uploadMessageOrder.displayTimestamp);
   }
+
+  /// 振铃和接通可能在两次 IM 回包之间完成，按会话监听本机预览。
+  void _listenForCall() {
+    if (widget.offlineMessages != null ||
+        !widget.conversationID.startsWith('c2c_')) {
+      return;
+    }
+    widget.config.callMessageDeviceState?.addListener(_rememberCall);
+    _rememberCall();
+  }
+
+  /// 结束回调会清空预览，保留此前已确认的场次时间以便迟到的正式消息接管。
+  void _rememberCall() {
+    final call = widget.config.callMessageDeviceState?.value
+        .directPreviewFor(widget.conversationID.substring(4))
+        ?.call;
+    if (call != null) _callOrder.remember(call);
+  }
+
+  /// 时间条、连续头像及下一次振铃都按同一展示顺序计算。
+  int? _displayTimestamp(MessageInfo message) =>
+      _callOrder.displayTime(message) ??
+      _uploadMessageOrder.displayTimestamp(message);
 
   /// 缓存首帧可能早于 IM 资料，气泡归属与未读判断优先使用同一宿主账号。
   String get _viewerId =>
@@ -744,6 +781,9 @@ class _MessageListState extends State<MessageList>
 
   /// 当前窗口的上传占位顺序独立于 SDK 的发送完成顺序。
   final UploadMessageOrder _uploadMessageOrder = UploadMessageOrder();
+
+  /// 随当前会话释放，避免跨账号或会话复用通话位置。
+  CallBubbleOrder _callOrder = CallBubbleOrder();
 
   /// 与首次读取使用同一 SDK 管理器，销毁时从原实例注销。
   V2TIMMessageManager? _localMessageManager;
@@ -958,6 +998,7 @@ class _MessageListState extends State<MessageList>
   @override
   void initState() {
     super.initState();
+    _listenForCall();
     widget.pageInteractions?.addListener(_locationHighlight.onUserInteraction);
     _asrDisplayManager = AsrDisplayManager();
     _translationDisplayManager = TranslationDisplayManager();
@@ -1136,6 +1177,7 @@ class _MessageListState extends State<MessageList>
 
   @override
   void dispose() {
+    widget.config.callMessageDeviceState?.removeListener(_rememberCall);
     widget.groupMentionConversations?.removeListener(_syncGroupMentionRead);
     _mentionLifecycle?.dispose();
     _entryAnimation?.removeStatusListener(_onEntryStatus);
@@ -1811,6 +1853,7 @@ class _MessageListState extends State<MessageList>
             _isInitialLoad &&
             nextMessages.firstOrNull?.status == MessageStatus.sendSuccess;
     final followSelfSend = insertedAtHead > 0 &&
+        !_callOrder.isUpdate(nextMessages.first) &&
         !isSyncedSelfHistory &&
         !_isLoadingNewer &&
         _navigationState is _NavIdle &&
@@ -1870,7 +1913,8 @@ class _MessageListState extends State<MessageList>
           return;
         }
         // 只有当前账号能看到的通话气泡才有资格触发聊天窗口的已读处理。
-        if (CallingMessageDataProvider.isCallMessage(message) &&
+        final isCall = CallingMessageDataProvider.isCallMessage(message);
+        if (isCall &&
             CallingMessageDataProvider(message, context).excludeFromHistory) {
           return;
         }
@@ -1902,6 +1946,14 @@ class _MessageListState extends State<MessageList>
         // 先登记提及再判断能否清未读，避免本机的整组上报覆盖刚到的提及。
         if (!silentNotice && notice == null && sticky == null) {
           _clearUnreadCount();
+        }
+        // 最新窗口先更新列表再派发收信事件，同场替换和迟到的隐藏副本不触发新消息提示。
+        // 浏览未加载最新页的历史时，SDK 只发事件，不能据此判定消息已被合并。
+        if (isCall &&
+            (_callOrder.isUpdate(message) ||
+                (!_messageListStore.state.hasNewerMessages.value &&
+                    !_messages.any((row) => row.msgID == message.msgID)))) {
+          return;
         }
         if (!isLoading && isAtBottom) {
           _scrollToBottom();
@@ -2345,10 +2397,8 @@ class _MessageListState extends State<MessageList>
           _messages[olderIndex],
           message,
           context,
-          olderDisplayTimestamp:
-              _uploadMessageOrder.displayTimestamp(_messages[olderIndex]),
-          currentDisplayTimestamp:
-              _uploadMessageOrder.displayTimestamp(message),
+          olderDisplayTimestamp: _displayTimestamp(_messages[olderIndex]),
+          currentDisplayTimestamp: _displayTimestamp(message),
         );
     final topSpacing = olderIndex == _messages.length
         ? 0.0
@@ -2702,8 +2752,7 @@ class _MessageListState extends State<MessageList>
 
     // 列表索引从新到旧，振铃放在同秒或更早的消息之后；整页都更新时放在页首。
     final previousIndex = _messages.indexWhere((message) =>
-        (_uploadMessageOrder.displayTimestamp(message) ?? 0) <=
-        ringing.startedAtSeconds);
+        (_displayTimestamp(message) ?? 0) <= ringing.startedAtSeconds);
     final isBeforeWindow = previousIndex < 0;
 
     // 头像身份取实际发起人。临时消息只交给渲染，避免写入缓存、未读或正式消息操作。
@@ -4442,8 +4491,8 @@ class _MessageListState extends State<MessageList>
       return null;
     }
 
-    // 文件完成后沿用原气泡时间，避免分隔条随着 SDK 发送时刻跳动。
-    final timestamp = _uploadMessageOrder.displayTimestamp(message);
+    // 文件完成和通话结束后沿用原气泡时间，避免分隔条随着 SDK 发送时刻跳动。
+    final timestamp = _displayTimestamp(message);
     // 未知时间不占用分隔条的高度。
     if (timestamp == null || timestamp <= 0) return null;
     if (index == _messages.length - 1) {
@@ -4475,8 +4524,8 @@ class _MessageListState extends State<MessageList>
       return _getTimeString(timestamp);
     }
 
-    final timeInterval = _getIntervalSeconds(
-        timestamp, _uploadMessageOrder.displayTimestamp(prevMessage) ?? 0);
+    final timeInterval =
+        _getIntervalSeconds(timestamp, _displayTimestamp(prevMessage) ?? 0);
     if (timeInterval > _messageAggregationTime) {
       return _getTimeString(timestamp);
     }

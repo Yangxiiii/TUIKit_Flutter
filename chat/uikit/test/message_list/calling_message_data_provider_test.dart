@@ -4,11 +4,56 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/calling_message_data_provider.dart'
-    show CallProtocolType;
+    show CallBubbleOrder, CallProtocolType;
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
 
 void main() {
+  test('单聊同秒发起后收到文字，迟到的结束记录只接管本场位置', () {
+    MessageInfo signal(String id, String? call, int action, {bool end = false}) =>
+        MessageInfo(
+          msgID: id,
+          to: 'peer',
+          timestamp: end ? 100 : 10,
+          conversationType: ConversationType.c2c,
+          status: MessageStatus.sendSuccess,
+          messageType: MessageType.custom,
+          messagePayload: CustomMessagePayload(customData: jsonEncode({
+            'actionType': action,
+            if (call != null) 'inviteID': call,
+            'inviter': 'me',
+            'data': {
+              'businessID': 'rtc_call',
+              'call_type': 1,
+              if (end) 'call_end': 90,
+            },
+          })),
+        );
+    final text = MessageInfo(msgID: 'text', timestamp: 10);
+    final start = signal('start', 'first', 1);
+    final next = signal('redial', 'second', 1);
+    final legacy = signal('legacy', null, 1);
+    final order = CallBubbleOrder();
+    List<MessageInfo> show(List<MessageInfo> source) =>
+        order.apply(source, source, 'me', (row) => row.timestamp);
+
+    // 接听晚于挂断到达，取消、拒绝和超时也不能留下等待气泡。
+    final accepted = signal('accepted', 'first', 3);
+    final ended = signal('ended', 'first', 1, end: true);
+    expect(show([accepted, ended, next, text, start, legacy]),
+        [next, text, ended, legacy]);
+    expect(order.displayTime(ended), 10);
+    expect(ended.timestamp, 100);
+    for (final action in [2, 4, 5]) {
+      final result = signal('end-$action', 'first', action);
+      expect(show([result, next, text, start]), [next, text, result]);
+      expect(order.isUpdate(result), isTrue);
+    }
+    final missing = signal('unknown', null, 1, end: true);
+    expect(show([missing, text, legacy]), [missing, text, legacy]);
+    expect(order.isUpdate(missing), isFalse);
+  });
+
   testWidgets('双端接听和拒绝只覆盖同场被叫的气泡与摘要', (tester) async {
     late BuildContext context;
     await tester.pumpWidget(MaterialApp(home: Builder(builder: (value) {

@@ -237,8 +237,14 @@ void main() {
           expect(local, findsNothing);
           expect(find.text('已接听'), findsOneWidget);
           expect(find.text('发起通话'), findsNothing);
+          expect(tester.getRect(find.text('已接听')).bottom,
+              lessThan(row('history-32').top));
         }
-        // 正式时长可能早于本机结束回调，不能同时保留临时气泡。
+        // 模拟结束回调先到和正式时长先到，两个方向都不能丢失原位置。
+        if (video) {
+          device.value = const CallMessageDeviceState();
+          await tester.pumpAndSettle();
+        }
         sdk.messages.listener!.onRecvNewMessage(_Message(
           'history-35',
           timestampOverride: startedAt + 8,
@@ -366,6 +372,15 @@ void main() {
       device.value = const CallMessageDeviceState();
       await tester.pumpAndSettle();
       expect(bubble, findsNothing);
+      if (caller || video) {
+        // 正式时长接管原预览后仍夹在两条文字之间，不能移到聊天的最新端。
+        final duration = find.text('通话时长 00:08');
+        expect(duration, findsOneWidget);
+        final bounds = tester.getRect(duration);
+        expect(row('history-31').bottom, lessThan(bounds.top));
+        expect(bounds.bottom, lessThan(row('history-32').top));
+        expect(item('history-35'), findsOneWidget);
+      }
       await tester.pumpWidget(const SizedBox.shrink());
     });
   }
@@ -5967,6 +5982,65 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('new-22').hitTestable(), findsOneWidget);
     expect(find.text('1 条新消息'), findsNothing);
+  });
+
+  testWidgets('上翻时挂断在发起行更新，不跳回底部也不计入新消息提示', (tester) async {
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/history');
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    final device = ValueNotifier(const CallMessageDeviceState());
+    addTearDown(device.dispose);
+    MessageList.clearViewportSnapshots();
+    addTearDown(MessageList.clearViewportSnapshots);
+    _Message call(int seq, {bool ended = false}) => _Message('history-$seq',
+        custom: V2TimCustomElem(data: jsonEncode({
+          'actionType': 1,
+          'inviteID': 'same-call',
+          'inviter': 'history_visual',
+          'data': {
+            'businessID': 'rtc_call',
+            'call_type': 1,
+            if (ended) 'call_end': 5,
+          },
+        })));
+    sdk.messages.chronologicalHistory = [
+      for (var i = 1; i <= 18; i++) _Message('history-$i'),
+      call(19),
+      _Message('history-20'),
+    ];
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: Column(children: [
+        MessageList(
+          conversationID: 'c2c_history_visual',
+          config: ChatMessageListConfig(callMessageDeviceState: device),
+        )
+      ])),
+    ));
+    await tester.pumpAndSettle();
+    final list = find.byType(ScrollablePositionedList);
+    await tester.drag(list, const Offset(0, 80));
+    await tester.pumpAndSettle();
+    final controller =
+        tester.widget<ScrollablePositionedList>(list).itemScrollController!;
+    expect(controller.isAtLeadingEdge, isFalse);
+    final anchor = find.text('history-17');
+    final top = tester.getTopLeft(anchor).dy;
+
+    // 真实收信事件在列表更新之后到达，只有下一条普通文字应该增加提示。
+    sdk.messages.listener!.onRecvNewMessage(call(21, ended: true));
+    await tester.pumpAndSettle();
+    expect(find.text('通话时长 00:05'), findsOneWidget);
+    expect(tester.getTopLeft(anchor).dy, closeTo(top, .01));
+    expect(controller.isAtLeadingEdge, isFalse);
+    expect(find.text('1 条新消息'), findsNothing);
+    sdk.messages.listener!.onRecvNewMessage(call(22));
+    await tester.pumpAndSettle();
+    expect(find.text('1 条新消息'), findsNothing);
+    expect(find.text('通话时长 00:05'), findsOneWidget);
+    sdk.messages.listener!.onRecvNewMessage(_Message('history-23'));
+    await tester.pumpAndSettle();
+    expect(find.text('1 条新消息'), findsOneWidget);
   });
 
   testWidgets('长会话滚离最新位置后收到新消息保留数量提示', (tester) async {
