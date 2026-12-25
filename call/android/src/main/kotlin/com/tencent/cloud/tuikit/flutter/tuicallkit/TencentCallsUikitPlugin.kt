@@ -337,8 +337,12 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
     result.success(keyguardManager?.isKeyguardLocked ?: false)
   }
 
+  /** 先转发已有的初始化事件，再为荣耀准备独立的来电类别，避免必须接到首通电话才能设置横幅。 */
   private fun imSDKInitSuccess() {
     TUICore.notifyEvent(TUIConstants.TUILogin.EVENT_IMSDK_INIT_STATE_CHANGED, TUIConstants.TUILogin.EVENT_SUB_KEY_INIT_SUCCESS, null)
+    if (Build.MANUFACTURER.equals("HONOR", ignoreCase = true)) {
+      NotificationView.getInstance(appContext).prepareHonorChannel()
+    }
   }
 
   companion object {

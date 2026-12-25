@@ -19,6 +19,7 @@ internal class IncomingCallNotificationContent(private val context: Context) {
     fun bind(
         notification: NotificationCompat.Builder,
         brand: String,
+        manufacturer: String?,
         display: IncomingCallDisplay,
         callerName: CharSequence,
         avatar: Bitmap?,
@@ -27,8 +28,10 @@ internal class IncomingCallNotificationContent(private val context: Context) {
         accept: PendingIntent,
     ) {
         val content = render(display, callerName, avatar, open, decline, accept)
-        // OPPO 顶部横幅不补绘主叫头像。单独渲染，避免同时隐藏通知栏收起和展开时的头像。
-        val headsUp = if (avatar != null && brand.equals("OPPO", ignoreCase = true)) {
+        // 老荣耀可能沿用华为系统。仅新荣耀和 OPPO 单独绘制无头像的顶部横幅，通知栏仍保留头像。
+        val hideAvatar = brand.equals("OPPO", ignoreCase = true) ||
+            manufacturer.equals("HONOR", ignoreCase = true)
+        val headsUp = if (avatar != null && hideAvatar) {
             render(display, callerName, null, open, decline, accept)
         } else {
             content

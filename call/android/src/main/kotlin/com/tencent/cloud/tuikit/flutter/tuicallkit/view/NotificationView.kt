@@ -467,6 +467,20 @@ internal class NotificationView private constructor(private val context: Context
             PendingIntent.getActivity(context, 0, it, PendingIntent.FLAG_IMMUTABLE)
         }
 
+    /** 新荣耀首次登录后提前提供来电设置入口。已创建的渠道完全沿用用户的选择。 */
+    fun prepareHonorChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            !Build.MANUFACTURER.equals("HONOR", ignoreCase = true)
+        ) return
+        try {
+            if (manager?.getNotificationChannel(CHANNEL_ID) == null) createChannel()
+        } catch (_: RuntimeException) {
+            // 系统通知服务暂不可用时，让首次真实来电沿用原有创建流程。
+            traceIncoming("荣耀来电渠道暂不可用")
+        }
+    }
+
+    /** 登录时的准备和首次真实来电共用同一渠道配置，不代发来电。 */
     private fun createChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val channel = NotificationChannel(
@@ -534,7 +548,9 @@ internal class NotificationView private constructor(private val context: Context
         try {
             val notification = builder()
                 .setStyle(NotificationCompat.DecoratedCustomViewStyle())
-            notificationContent.bind(notification, Build.BRAND, display, callerName, call.avatar, open, decline, accept)
+            notificationContent.bind(
+                notification, Build.BRAND, Build.MANUFACTURER, display, callerName, call.avatar, open, decline, accept,
+            )
             if (fullScreen != null) notification.setFullScreenIntent(fullScreen, true)
             manager?.notify(NOTIFICATION_ID, notification.build())
             traceIncoming("原生提交自定义通知")

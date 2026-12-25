@@ -20,7 +20,7 @@ import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 
-/** 核对提交给通知构建器的三个自定义布局及其操作，防止头像回填串到 OPPO 横幅。 */
+/** 核对三个自定义布局及其操作，避免头像回填到新荣耀或 OPPO 顶部横幅。 */
 class IncomingCallNotificationContentTest {
     private val context = mock(Context::class.java)
     private val open = mock(PendingIntent::class.java)
@@ -42,14 +42,16 @@ class IncomingCallNotificationContentTest {
     }
 
     @Test
-    fun oppoKeepsHeadsUpAvatarHiddenAfterCallerLoads() {
+    fun oppoAndNewHonorKeepHeadsUpAvatarHiddenAfterCallerLoads() {
         for (kind in LockedCallKind.entries) {
             for (video in listOf(false, true)) {
                 val display = IncomingCallDisplay(
                     "主叫", "", video, kind != LockedCallKind.SINGLE, "来电邀请", emptyList(), 0, kind,
                 )
-                checkViews("OPPO", display, null, separateBanner = false)
-                checkViews("OPPO", display, avatar, separateBanner = true)
+                for (brand in listOf("OPPO", "HONOR", "Honor")) {
+                    checkViews(brand, display, null, separateBanner = false)
+                    checkViews(brand, display, avatar, separateBanner = true)
+                }
             }
         }
     }
@@ -60,13 +62,17 @@ class IncomingCallNotificationContentTest {
         for (brand in listOf("vivo", "OnePlus", "realme", "Xiaomi", "Google")) {
             checkViews(brand, display, avatar, separateBanner = false)
         }
+        checkViews("HONOR", display, avatar, separateBanner = false, manufacturer = "HUAWEI")
     }
 
     /** 在首发和头像回填时分别验证各位置的头像、邀请文案及同场点击目标。 */
-    private fun checkViews(brand: String, display: IncomingCallDisplay, photo: Bitmap?, separateBanner: Boolean) {
+    private fun checkViews(
+        brand: String, display: IncomingCallDisplay, photo: Bitmap?, separateBanner: Boolean,
+        manufacturer: String = brand,
+    ) {
         val notification = mock(NotificationCompat.Builder::class.java)
         mockConstruction(RemoteViews::class.java).use { views ->
-            content.bind(notification, brand, display, display.name, photo, open, decline, accept)
+            content.bind(notification, brand, manufacturer, display, display.name, photo, open, decline, accept)
 
             // 通知栏始终保留收到的头像，横幅按品牌选择是否共用同一份布局。
             assertEquals(if (separateBanner) 2 else 1, views.constructed().size)
