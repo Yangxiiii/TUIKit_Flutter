@@ -775,7 +775,7 @@ class _MessageBubbleState extends State<MessageBubble> {
             (widget.message.messageType == MessageType.tips &&
                 widget.config.onGroupInfoOperatorTap == null) ||
             isFile ||
-            type == MessageType.audio ||
+            (type == MessageType.audio && !widget.isInMergedDetailView) ||
             type == MessageType.merged ||
             customContent != null ||
             notification != null ||

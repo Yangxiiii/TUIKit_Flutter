@@ -52,22 +52,47 @@ final class VoiceMessageMedia {
         .firstOrNull;
   }
 
-  /// 优先复用有效本地文件；下载失败时刷新地址核实资源，不把6009一律当作过期。
-  Future<String> load() async {
+  /// 优先复用有效本地文件。合并记录只能从包内子消息取得音源，不能查找外层同 ID 消息。
+  Future<String> load({bool mergedRecord = false}) async {
     if (!_sameAccount) throw const VoiceMediaFailure();
     final cached = _localPath();
     if (cached != null) return cached;
-    if (message.msgID.isEmpty) throw const VoiceMediaFailure();
-    final result = await _actions.downloadMedia();
+    if (message.msgID.isEmpty) {
+      if (mergedRecord) return _recordUrl();
+      throw const VoiceMediaFailure();
+    }
+    final CompletionHandler result;
+    try {
+      result = await _actions.downloadMedia();
+    } catch (_) {
+      // 部分历史记录没有可下载的原始消息，保留子消息自带的签名地址。
+      if (mergedRecord && _sameAccount) return _recordUrl();
+      rethrow;
+    }
     if (!_sameAccount) throw const VoiceMediaFailure();
     final downloaded = _localPath();
     if (result.isSuccess && downloaded != null) return downloaded;
+    if (mergedRecord) return _recordUrl();
     // 腾讯6009同时涵盖网络失败和文件过期，只有资源地址的明确响应才能关闭重试入口。
     final missing = (result.isSuccess ||
             result.errorCode == 6009 ||
             result.errorCode == 6010) &&
         await _resourceMissing();
     throw VoiceMediaFailure(expired: missing);
+  }
+
+  /// 仅向原生播放器传递完整的网络地址，缺失或无效时允许再次点击重试。
+  String _recordUrl() {
+    final payload = message.messagePayload;
+    final url =
+        payload is AudioMessagePayload ? payload.audioURL?.trim() ?? '' : '';
+    final uri = Uri.tryParse(url);
+    if (uri == null ||
+        !{'http', 'https'}.contains(uri.scheme) ||
+        uri.host.isEmpty) {
+      throw const VoiceMediaFailure();
+    }
+    return url;
   }
 
   /// 空文件不是可播放缓存，仍需走SDK下载或资源核实。

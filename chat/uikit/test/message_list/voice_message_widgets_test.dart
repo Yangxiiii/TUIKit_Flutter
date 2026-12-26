@@ -1,7 +1,12 @@
+import 'dart:io';
+
 import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
+import 'package:flutter/foundation.dart'
+    show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart' show SemanticsAction;
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tencent_chat_uikit/src/message_list/message_list_config.dart';
@@ -53,7 +58,131 @@ final class _ReceiptActions extends Fake implements MessageActionStore {
       CompletionHandler();
 }
 
+/// 模拟平台播放回调，验证实际点击交给原生的音源和控制指令。
+List<MethodCall> _recordPlayback() {
+  const methods = MethodChannel('tencent_chat_uikit/audio_player');
+  const events = MethodChannel('tencent_chat_uikit/audio_player_events');
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  final calls = <MethodCall>[];
+  messenger.setMockMethodCallHandler(events, (_) async => null);
+  messenger.setMockMethodCallHandler(methods, (call) async {
+    if (call.method == 'getCurrentPosition') return 100;
+    calls.add(call);
+    final type = switch (call.method) {
+      'play' => 'onPlay',
+      'pause' => 'onPause',
+      'resume' => 'onResume',
+      _ => null,
+    };
+    if (type != null) {
+      await messenger.handlePlatformMessage(
+          events.name,
+          const StandardMethodCodec().encodeSuccessEnvelope({'type': type}),
+          null);
+    }
+    return null;
+  });
+  return calls;
+}
+
 void main() {
+  testWidgets('合并预览支持暂停、续播、切换、退出停止且不清除来源未播放标记', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final calls = _recordPlayback();
+    final dir = Directory.systemTemp.createTempSync('record-voice-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final file = File('${dir.path}/voice.m4a')..writeAsStringSync('AAC');
+    final local = _voice(2, conversation: ConversationType.group);
+    (local.messagePayload as AudioMessagePayload).audioPath = file.path;
+    const url = 'https://example.org/voice.m4a?signature=123';
+    final remote = _voice(3, conversation: ConversationType.unknown)
+      ..msgID = '';
+    (remote.messagePayload as AudioMessagePayload).audioURL = url;
+    // 共享播放器的串行队列跨气泡存活，在同一个测试时钟下依次验证各平台。
+    final original = debugDefaultTargetPlatformOverride;
+    try {
+      for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
+        debugDefaultTargetPlatformOverride = platform;
+        for (final readOnly in [true, false]) {
+          calls.clear();
+          await tester.pumpWidget(_host(MergedMessageDetailPage.preview(
+            messages: [local, remote],
+            title: '合并会话记录',
+            config: ChatMessageListConfig(previewOnly: readOnly),
+            messageListStore:
+                MessageListStore.create(conversationID: 'group_g'),
+          )));
+          await tester.pumpAndSettle();
+          for (final label in ['2″', '2″', '2″', '3″']) {
+            await tester.tap(find.text(label));
+            await tester.pump();
+            // 取消旧音源的事件订阅需要让平台消息队列先完成交接。
+            if (label == '3″') {
+              await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+            }
+            await tester.pumpAndSettle();
+          }
+          await tester.pumpWidget(const SizedBox());
+          await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+          await tester.pump();
+          expect(calls.map((c) => c.method),
+              ['play', 'pause', 'resume', 'stop', 'play', 'stop'],
+              reason: '$platform 只读=$readOnly');
+          expect(calls.first.arguments['filePath'], file.path);
+          expect(calls[4].arguments['filePath'], url);
+        }
+      }
+    } finally {
+      debugDefaultTargetPlatformOverride = original;
+    }
+
+    // 带入来源会话的标记管理器，确认播放成功后仍保留未播放状态。
+    calls.clear();
+    final state = AsrDisplayManager();
+    addTearDown(state.dispose);
+    await tester.pumpWidget(_host(SoundMessageWidget(
+        message: local,
+        isSelf: false,
+        maxWidth: 390,
+        config: const ChatMessageListConfig(),
+        isInMergedDetailView: true,
+        asrDisplayManager: state)));
+    await tester.tap(find.text('2″'));
+    await tester.pump();
+    expect(calls.first.method, 'play');
+    expect(state.wasPlayed('voice'), isFalse);
+    // 原会话后续确认资源过期，不能禁用记录中的独立音源。
+    state.setExpired('voice');
+    await tester.pump();
+    expect(find.text('已过期'), findsNothing);
+    await tester.tap(find.text('2″'));
+    await tester.pump();
+    expect(calls.last.method, 'pause');
+    await tester.pumpWidget(const SizedBox());
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await tester.pump();
+    expect(state.isExpired('voice'), isTrue);
+  });
+
+  testWidgets('普通只读聊天仍拦截语音点击', (tester) async {
+    final calls = _recordPlayback();
+    await tester.pumpWidget(_host(MessageItem(
+      message: _voice(2),
+      conversationID: 'c2c_peer',
+      isGroup: false,
+      maxWidth: 358,
+      messageListStore: MessageListStore.create(conversationID: 'c2c_peer'),
+      isHighlighted: false,
+      config: const ChatMessageListConfig(previewOnly: true),
+    )));
+    expect(find.text('2″'), findsOneWidget);
+    expect(find.text('2″').hitTestable(), findsNothing);
+    await tester.tapAt(tester.getCenter(find.text('2″')));
+    await tester.pump();
+    expect(calls, isEmpty);
+  });
+
   testWidgets('已读回执中的语音预览使用秒数，缺少载荷时保留标签', (tester) async {
     final store = MessageListStore.create(conversationID: 'group_g');
     for (final seconds in [60, 0, null]) {

@@ -83,7 +83,11 @@ class SoundMessageWidget extends StatefulWidget {
 /// 下载只驱动局部忙碌态，播放与暂停位置由AudioPlayer保持唯一事实来源。
 class _SoundMessageWidgetState extends State<SoundMessageWidget>
     with MessageStatusMixin, WidgetsBindingObserver {
-  late AudioPlayer _audioPlayer;
+  /// 记录中最后点选的播放器，切换时让旧下载失效，原生播放仍由 AudioPlayer 串行调度。
+  static AudioPlayer? _selectedRecordPlayer;
+
+  /// 当前气泡独占的播放位置和事件监听，销毁时只释放自己的音源。
+  late final AudioPlayer _audioPlayer;
   final _fallbackGuard = ActionGuard();
 
   /// 仅驱动加载图标，实际重复操作由ActionGuard保护。
@@ -108,15 +112,26 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
   bool get _isPlaying => _audioPlayer.isPlaying;
   Duration get _currentPosition =>
       Duration(milliseconds: _audioPlayer.getCurrentPosition());
+
+  /// 合并记录使用自己的音源，原会话中同 ID 资源的过期状态不适用。
   bool get _expired =>
-      widget.asrDisplayManager?.isExpired(widget.message.msgID) ??
-      _localExpired;
+      !widget.isInMergedDetailView &&
+      (widget.asrDisplayManager?.isExpired(widget.message.msgID) ??
+          _localExpired);
   bool get _played =>
       widget.asrDisplayManager?.wasPlayed(widget.message.msgID) ?? _localPlayed;
   ActionGuard get _guard =>
       MessageActionsScope.maybeOf(context)?.actionGuard ?? _fallbackGuard;
-  Object get _requestScope =>
-      widget.asrDisplayManager ?? widget.messageListStore ?? this;
+
+  /// 包内子消息可能没有 ID 或与原会话重复，每个记录气泡单独防重。
+  Object get _requestScope => widget.isInMergedDetailView
+      ? this
+      : widget.asrDisplayManager ?? widget.messageListStore ?? this;
+
+  /// 切换记录或进入后台后，迟到的下载不能抢回播放或弹出错误。
+  bool get _isSelected =>
+      !widget.isInMergedDetailView ||
+      identical(_selectedRecordPlayer, _audioPlayer);
 
   @override
   void initState() {
@@ -132,7 +147,7 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
         if (mounted && !widget.isSelf) _markPlayed();
       },
       failure: (_) {
-        if (mounted) {
+        if (mounted && _isSelected) {
           setState(() {});
           Toast.error(context, '语音播放失败，请重试');
         }
@@ -171,6 +186,8 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
 
   /// 原生已经开始播放或资源明确过期后才清除红点，元数据写入不覆盖ASR缓存。
   void _markPlayed() {
+    // 预览只读取音源，不能修改来源会话同 ID 语音的红点或本地标记。
+    if (widget.isInMergedDetailView) return;
     if (widget.asrDisplayManager case final AsrDisplayManager manager) {
       manager.markPlayed(widget.message.msgID);
     } else {
@@ -186,12 +203,18 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) {
+      if (identical(_selectedRecordPlayer, _audioPlayer)) {
+        _selectedRecordPlayer = null;
+      }
       unawaited(_audioPlayer.pause().catchError((Object _) {}));
     }
   }
 
   @override
   void dispose() {
+    if (identical(_selectedRecordPlayer, _audioPlayer)) {
+      _selectedRecordPlayer = null;
+    }
     widget.asrDisplayManager?.removeListener(_refreshVoiceState);
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_audioPlayer.dispose().catchError((Object _) {}));
@@ -484,13 +507,31 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
           setState(() {});
           return;
         }
-        setState(() => _isDownloading = true);
         try {
+          // 记录内按点选顺序切换，暂停和续播直接使用已装载音源。
+          if (widget.isInMergedDetailView) {
+            final previous = _selectedRecordPlayer;
+            _selectedRecordPlayer = _audioPlayer;
+            if (previous != null && previous != _audioPlayer) {
+              await previous.stop();
+              if (!mounted ||
+                  !_isSelected ||
+                  LoginStore.shared.loginState.loginUserInfo?.userID !=
+                      userId) {
+                return;
+              }
+            }
+            if (_audioPlayer.isPlaying) return await _audioPlayer.pause();
+            if (_audioPlayer.isPaused) return await _audioPlayer.resume();
+          }
+          setState(() => _isDownloading = true);
           final path = await _guard.singleFlight<String>(
               ('chat.voice.download', _requestScope, widget.message.msgID),
-              () => VoiceMessageMedia(widget.message).load());
+              () => VoiceMessageMedia(widget.message)
+                  .load(mergedRecord: widget.isInMergedDetailView));
           // 下载完成后再次核对账号，避免旧会话在账号切换的下一帧启动播放。
           if (!mounted ||
+              !_isSelected ||
               LoginStore.shared.loginState.loginUserInfo?.userID != userId) {
             return;
           }
@@ -500,7 +541,7 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
             await _audioPlayer.play(path);
           }
         } on VoiceMediaFailure catch (error) {
-          if (!mounted) return;
+          if (!mounted || !_isSelected) return;
           if (error.expired) {
             if (widget.asrDisplayManager case final AsrDisplayManager manager) {
               manager.setExpired(widget.message.msgID);
@@ -511,7 +552,7 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
           }
           Toast.error(context, error.expired ? '语音已过期' : '语音播放失败，请重试');
         } catch (_) {
-          if (mounted) Toast.error(context, '语音播放失败，请重试');
+          if (mounted && _isSelected) Toast.error(context, '语音播放失败，请重试');
         } finally {
           if (mounted) setState(() => _isDownloading = false);
         }

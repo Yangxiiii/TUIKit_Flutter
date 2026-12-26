@@ -9,12 +9,21 @@ import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_message_online_url.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_sound_elem.dart';
 
+/// 模拟 SDK 下载结果以及成功后写回本地路径的行为。
 class _Actions implements MessageActionStore {
+  /// 实际调用次数，用于核对缓存命中和重试。
   int calls = 0;
+
+  /// 默认模拟网络失败。
   int code = 6009;
+
+  /// 模拟本次下载修改载荷或抛出异常。
+  void Function()? onDownload;
+
   @override
   Future<CompletionHandler> downloadMedia({MediaQuality? quality}) async {
     calls++;
+    onDownload?.call();
     return CompletionHandler()..errorCode = code;
   }
 
@@ -120,6 +129,57 @@ void main() {
         throwsA(isA<VoiceMediaFailure>()
             .having((e) => e.expired, 'expired', false)));
     expect(actions.calls, 1);
+  });
+
+  test('合并记录优先使用 SDK 下载文件，再次播放命中缓存', () async {
+    final directory = Directory.systemTemp.createTempSync('record-voice-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final file = File('${directory.path}/audio.m4a')..writeAsStringSync('AAC');
+    final voice = message();
+    final payload = voice.messagePayload as AudioMessagePayload;
+    payload.audioURL = 'https://example.org/audio.m4a';
+    final actions = _Actions()
+      ..code = 0
+      ..onDownload = () => payload.audioPath = file.path;
+    final media = VoiceMessageMedia(voice, actions: actions, sdk: _Sdk());
+    expect(await media.load(mergedRecord: true), file.path);
+    expect(await media.load(mergedRecord: true), file.path);
+    expect(actions.calls, 1);
+  });
+
+  test('合并记录下载失败或缺少路径时用包内地址，普通消息仍按原规则处理', () async {
+    final voice = message();
+    const url = 'https://example.org/voice.m4a?a=1%2F2&b=xyz';
+    (voice.messagePayload as AudioMessagePayload).audioURL = url;
+    final sdk = _Sdk();
+    final actions = _Actions();
+    final media = VoiceMessageMedia(voice, actions: actions, sdk: sdk);
+    expect(await media.load(mergedRecord: true), url);
+    actions.code = 0;
+    expect(await media.load(mergedRecord: true), url);
+    actions.onDownload = () => throw const SocketException('断网');
+    expect(await media.load(mergedRecord: true), url);
+    expect(sdk.urlReads, 0);
+    await expectLater(media.load(), throwsA(isA<SocketException>()));
+    expect(actions.calls, 4);
+  });
+
+  test('无 ID 的合并语音拒绝无效地址，更新地址后可重试', () async {
+    final voice = message()..msgID = '';
+    final payload = voice.messagePayload as AudioMessagePayload;
+    final actions = _Actions();
+    final media = VoiceMessageMedia(voice, actions: actions, sdk: _Sdk());
+    for (final url in [null, '', 'file:///tmp/a', 'https:///a']) {
+      payload.audioURL = url;
+      await expectLater(
+          media.load(mergedRecord: true),
+          throwsA(
+              isA<VoiceMediaFailure>().having((e) => e.expired, '过期', false)));
+    }
+    payload.audioURL = 'https://example.org/a';
+    expect(await media.load(mergedRecord: true), payload.audioURL);
+    await expectLater(media.load(), throwsA(isA<VoiceMediaFailure>()));
+    expect(actions.calls, 0);
   });
 
   test('6009必须核实404或410，权限与暂时网络失败仍可重试', () async {
