@@ -531,6 +531,7 @@ class _MessageBubbleState extends State<MessageBubble> {
         bodyContainsReactions = true;
         messageWidget = TextMessageWidget(
           message: widget.message,
+          conversationId: widget.conversationID,
           isSelf: widget.isSelf,
           maxWidth: widget.maxWidth,
           config: widget.config,

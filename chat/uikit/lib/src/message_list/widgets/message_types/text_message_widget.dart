@@ -29,6 +29,9 @@ class TextMessageWidget extends StatefulWidget {
   /// 当前正文及发送状态的数据来源。
   final MessageInfo message;
 
+  /// 记录正文复制时的来源会话，非聊天展示入口可省略。
+  final String conversationId;
+
   /// 仅决定己方与对方气泡颜色，不推断已读状态。
   final bool isSelf;
 
@@ -68,6 +71,7 @@ class TextMessageWidget extends StatefulWidget {
   const TextMessageWidget({
     super.key,
     required this.message,
+    this.conversationId = '',
     required this.isSelf,
     required this.maxWidth,
     required this.config,
@@ -286,6 +290,8 @@ class _TextMessageWidgetState extends State<TextMessageWidget>
         supportsMessageTextSelection(platform)) {
       body = MessageTextSelection(
         key: ValueKey((widget.message.msgID, text)),
+        source: text,
+        conversationId: widget.conversationId,
         onOpenMenu: menu,
         child: body,
       );

@@ -13,6 +13,16 @@ import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.d
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('可见选区按原文位置补齐嵌套格式和链接，未选中的标记及文字不带出', () {
+    const source = '🙂**甲~乙丙~丁**和[官网](https://example.org) ~~删除~~';
+    expect(selectedMessageMarkdown(source, 3, '乙丙丁和官'),
+        '**~乙丙~丁**和[官](https://example.org)');
+    expect(selectedMessageMarkdown(source, 10, '删'), '~~删~~');
+    expect(selectedMessageMarkdown('**重复** *重复*', 3, '重复'), '*重复*');
+    expect(selectedMessageMarkdown('**粗体**', 0, '不同'), '不同');
+    expect(selectedMessageMarkdown('未闭合**文字', 3, '**文字'), '**文字');
+  });
+
   test('复制图文只写可见文字，保留原文、媒体顺序及封面', () async {
     final source = RichContentMessage(const [
       RichTextBlock('**文字** [官网](https://example.com)'),

@@ -122,24 +122,28 @@ class _RichMessageTextSelectionState extends State<RichMessageTextSelection>
   /// 复制调度前快照附件和可见文字，使关闭面板后仍能读取这次选区。
   Future<void> Function()? _readCopy() {
     if (!mounted) return null;
-    final parts = _selection.selectedBlocks;
+    final parts = _selection.selectedBlocks(widget.content);
     if (parts.isEmpty) return null;
     final text = parts.map((part) => part.text).join('\n');
-    if (!parts.any((part) => part.attachment != null)) {
+    if (parts.every((part) => switch (part.block) {
+          null => true,
+          RichTextBlock(:final text) => text == part.text,
+          _ => false,
+        })) {
       return () => copySelectedMessageText(context, text);
     }
-    // 整条复制保留源 Markdown，局部复制只把可见文字和所选原附件写入草稿。
-    final selection = _selection.getSelection();
-    final allSelected = selection != null &&
-        selection.startOffset == 0 &&
-        selection.endOffset == _selection.contentLength;
-    final content = allSelected
-        ? widget.content
-        : RichContentMessage([
-            for (final part in parts)
-              part.attachment ?? RichTextBlock(escapeMarkdown(part.text)),
-          ]);
-    final copied = CopiedChatMessage.fromRichSelection(content, text);
+    // 输入框直接拼接草稿块，相邻文字块之间要显式保留气泡中的分行。
+    final blocks = <RichContentBlock>[];
+    for (final part in parts) {
+      final block = part.block ?? RichTextBlock(escapeMarkdown(part.text));
+      if (block is RichTextBlock && blocks.lastOrNull is RichTextBlock) {
+        blocks.add(RichTextBlock('\n${block.text}'));
+      } else {
+        blocks.add(block);
+      }
+    }
+    final copied =
+        CopiedChatMessage.fromRichSelection(RichContentMessage(blocks), text);
     final conversationId = widget.conversationId;
     return () => copySelectedMessageText(context, text,
         content: copied, conversationId: conversationId);
@@ -431,16 +435,38 @@ class _RichMessageSelectionDelegate extends StaticSelectionContainerDelegate {
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  /// 按 Flutter 排序后的选区读出文字与原附件，重复媒体仍按每次出现分别处理。
-  List<({String text, RichContentBlock? attachment})> get selectedBlocks => [
-        for (final selectable in selectables)
-          if (selectable.getSelectedContent() case final selected?
-              when selected.plainText.isNotEmpty)
-            (
-              text: selected.plainText,
-              attachment: selectable is RenderRichMessageAttachment
-                  ? selectable.block
-                  : null,
-            ),
-      ];
+  /// 每个文字块和附件各登记一次，按原位置读取选区，重复内容互不影响。
+  List<({String text, RichContentBlock? block})> selectedBlocks(
+      RichContentMessage content) {
+    final parts = <({String text, RichContentBlock? block})>[];
+    for (final (index, selectable) in selectables.indexed) {
+      final text = selectable.getSelectedContent()?.plainText;
+      if (text == null || text.isEmpty) continue;
+      if (selectable is RenderRichMessageAttachment) {
+        parts.add((text: text, block: selectable.block));
+        continue;
+      }
+
+      // 文字块尚未全部登记时不推测原文归属，避免带出未选中的段落。
+      final source = selectables.length == content.blocks.length
+          ? content.blocks[index]
+          : null;
+      final range = selectable.getSelection();
+      RichTextBlock? block;
+      if (source is RichTextBlock && range != null) {
+        final start = range.startOffset < range.endOffset
+            ? range.startOffset
+            : range.endOffset;
+        // 整块保留原始换行和链接，标题随正文粘贴，不占用目标草稿的标题栏。
+        final full = (range.endOffset - range.startOffset).abs() ==
+            selectable.contentLength;
+        final markdown = full
+            ? source.text
+            : selectedMessageMarkdown(source.text, start, text);
+        if (full || markdown != text) block = RichTextBlock(markdown);
+      }
+      parts.add((text: text, block: block));
+    }
+    return parts;
+  }
 }

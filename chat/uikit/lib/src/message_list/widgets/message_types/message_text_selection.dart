@@ -16,6 +16,7 @@ import '../../../message_input/message_clipboard.dart';
 import '../../../message_input/src/chat_special_text_span_builder.dart';
 import '../../../third_party/extended_text/extended_text.dart';
 import '../../../third_party/extended_text/src/extended/rendering/paragraph.dart';
+import '../../utils/rich_content_message.dart';
 import '../message_actions_scope.dart';
 
 /// 读取实时选区的复制操作，滑动收起菜单时通知气泡保留本次选区。
@@ -164,8 +165,16 @@ class MessageTextSelection extends StatefulWidget {
   const MessageTextSelection({
     super.key,
     required this.onOpenMenu,
+    required this.source,
+    required this.conversationId,
     required this.child,
   });
+
+  /// 原始消息正文，包含气泡绘制时隐藏的格式标记。
+  final String source;
+
+  /// 留给聊天剪贴板校验的来源会话。
+  final String conversationId;
 
   /// 长按全选正文，滑动收起面板后仍可调整选区。
   final MessageSelectionMenu onOpenMenu;
@@ -267,12 +276,24 @@ class _MessageTextSelectionState extends State<MessageTextSelection>
   /// 先读取正文快照，关闭面板或工具条后仍可写入这次选择的内容。
   Future<void> Function()? _readCopy() {
     final range = _range;
-    final text = mounted && range != null
-        ? _selectedMessageText(_paragraph.text, range)
-        : null;
-    return text == null || text.isEmpty
-        ? null
-        : () => copySelectedMessageText(context, text);
+    if (!mounted || range == null) return null;
+    final paragraph = _paragraph.text;
+    final text = _selectedMessageText(paragraph, range);
+    if (text.isEmpty) return null;
+
+    // 段落中的表情只占一个位置，隐藏标签和回执不计入可见正文偏移。
+    final prefix = _selectedMessageText(
+        paragraph, TextSelection(baseOffset: 0, extentOffset: range.start));
+    final source = selectedMessageMarkdown(widget.source, prefix.length, text);
+    if (source == text) {
+      final preview = EmojiManager.previewText(text);
+      return () => copySelectedMessageText(context, preview);
+    }
+    final content = CopiedChatMessage.fromRichSelection(
+        RichContentMessage([RichTextBlock(source)]), text);
+    final conversation = widget.conversationId;
+    return () => copySelectedMessageText(context, text,
+        content: content, conversationId: conversation);
   }
 
   /// 选中正文的全部可复制字形，尾部展示标签和卡片不计入选区终点。
@@ -537,7 +558,7 @@ void showMessageSelectionToolbar({
   );
 }
 
-/// 选中文字写入纯文本，包含附件时同时保存聊天内可还原的片段。
+/// 系统只接收可见文字，带格式或附件的选区同时保存聊天内可还原的片段。
 Future<void> copySelectedMessageText(BuildContext context, String text,
     {CopiedChatMessage? content, String conversationId = ''}) async {
   try {
@@ -628,7 +649,7 @@ class _MessageSelectionHighlight extends CustomPainter {
       rects != oldDelegate.rects || color != oldDelegate.color;
 }
 
-/// 按排版使用的 UTF-16 范围提取可复制字符，行内组件替换为可读文字。
+/// 按排版使用的 UTF-16 范围提取正文，行内表情保留原令牌。
 String _selectedMessageText(InlineSpan text, TextSelection range) {
   final result = StringBuffer();
   var offset = 0;
@@ -640,8 +661,8 @@ String _selectedMessageText(InlineSpan text, TextSelection range) {
     if (offset <= range.start || span is ChatDisplayOnlySpan) return true;
     if (before >= range.end) return false;
     if (span is ExtendedWidgetSpan) {
-      final emoji = EmojiManager.getEmoji(span.actualText);
-      result.write(emoji == null ? span.actualText : '[${emoji.label}]');
+      // 先用原令牌计算选区，写入系统剪贴板时才转换为表情名称。
+      result.write(span.actualText);
     } else if (span is TextSpan) {
       final start = (range.start - before).clamp(0, visible.length);
       final end = (range.end - before).clamp(0, visible.length);

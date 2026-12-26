@@ -13,6 +13,73 @@ import 'mention/mention_info.dart';
 import 'message_input_config.dart';
 import 'rich_content_draft.dart';
 
+/// 将气泡可见文字的 UTF-16 区间映射回原文，复用编辑器的格式边界补齐规则。
+/// 显示名称或历史排版与原文不一致时，只复制用户实际选中的文字。
+String selectedMessageMarkdown(String source, int start, String visible) {
+  if (visible.isEmpty ||
+      start < 0 ||
+      !richContentMarkdownStartPattern.hasMatch(source)) {
+    return visible;
+  }
+  final end = start + visible.length;
+  var position = 0;
+  int? first;
+  int? last;
+  final selected = StringBuffer();
+
+  // 只记录选区首尾的原文位置，不能按字符串查找，否则同名片段会串用格式。
+  void append(int from, int to) {
+    final length = to - from;
+    final left = (start - position).clamp(0, length);
+    final right = (end - position).clamp(0, length);
+    if (left < right) {
+      first ??= from + left;
+      last = from + right;
+      selected.write(source.substring(from + left, from + right));
+    }
+    position += length;
+  }
+
+  // 嵌套样式和链接只计算正文，代码块内的标记按字面量计数。
+  void visit(int from, int to) {
+    var cursor = from;
+    while (cursor < to && position < end) {
+      final open = source.indexOf(richContentMarkdownStartPattern, cursor);
+      if (open < 0 || open >= to) {
+        append(cursor, to);
+        return;
+      }
+      append(cursor, open);
+      final format = parseRichContentMarkdownFormatAt(source, open);
+      final match = format == null
+          ? richContentMarkdownPattern.matchAsPrefix(source, open)
+          : null;
+      final close = format?.closeEnd ?? match?.end;
+      if (close == null || close > to) {
+        append(open, open + 1);
+        cursor = open + 1;
+        continue;
+      }
+      if (format != null) {
+        visit(format.contentStart, format.contentEnd);
+      } else if (match?.group(10) case final label?) {
+        visit(open + 1, open + 1 + label.length);
+      } else if (match?.group(13) != null) {
+        append(open + 3, close - 3);
+      } else {
+        append(open, close);
+      }
+      cursor = close;
+    }
+  }
+
+  visit(0, source.length);
+  if (first == null || last == null || selected.toString() != visible) {
+    return visible;
+  }
+  return splitRichContentMarkdownSelection(source, first!, last!).selected;
+}
+
 /// 将聊天消息拆成系统可见的纯文本与应用内可还原的草稿。
 final class CopiedChatMessage {
   /// 系统剪贴板和其他应用读取的可见文字。

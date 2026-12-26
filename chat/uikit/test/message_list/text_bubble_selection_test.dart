@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui' as ui;
 
+import 'package:app_ui/app_ui.dart';
 import 'package:flutter/cupertino.dart'
     show cupertinoTextSelectionHandleControls;
 import 'package:flutter/gestures.dart';
@@ -18,6 +19,7 @@ import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/rich_m
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/rich_message_text_selection.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text/src/extended/rendering/paragraph.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text/src/extended/widgets/rich_text.dart';
+import 'package:tencent_chat_uikit/src/third_party/extended_text_field/extended_text_field.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 
 void main() {
@@ -383,10 +385,157 @@ void main() {
   }
 
   const text = '前缀甲乙**丙丁**后缀\n第二行结束';
+  testWidgets('纯文字富文本全选与局部复制保留格式，重复正文按实际选区恢复', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    const channel = MethodChannel('tencent_chat_uikit');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    String? token;
+    String? preview;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'writeMessageClipboard') {
+        preview = call.arguments['text'] as String;
+        token = call.arguments['token'] as String;
+        return null;
+      }
+      return token;
+    });
+    // 工具条通过系统通道查询是否有文字，实际内容仍由聊天通道验证条目后读取。
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      return call.method == 'Clipboard.hasStrings'
+          ? {'value': preview != null}
+          : null;
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(channel, null);
+      messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+    });
+    const source = '相同 **相同加粗** 和 ~下划~ ~~删除~~ *斜体*';
+    const conversation = 'c2c_formatted';
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+          body: Builder(
+              builder: (context) => MessageActionsScope(
+                    config: null,
+                    onMessagesChanged: (_) {},
+                    showActions: _showMenu(context),
+                    showSelectionActions: _showSelectionMenu(context),
+                    child: Center(
+                        child: MessageBubble(
+                      message: MessageInfo(
+                        msgID: 'formatted',
+                        conversationType: ConversationType.c2c,
+                        messageType: MessageType.custom,
+                        messagePayload: CustomMessagePayload(
+                          customData:
+                              const RichContentMessage([RichTextBlock(source)])
+                                  .toCustomData(),
+                        ),
+                        status: MessageStatus.sendSuccess,
+                      ),
+                      conversationID: conversation,
+                      isSelf: false,
+                      maxWidth: 500,
+                      messageListStore: null,
+                      config: const ChatMessageListConfig(isSupportCopy: true),
+                    )),
+                  ))),
+    ));
+    await tester.pumpAndSettle();
+    final paragraph = tester.renderObject<RenderParagraph>(
+        find.byWidgetPredicate(
+            (w) => w is RichText && w.text.toPlainText().contains('相同加粗')));
+    final base = paragraph.text.toPlainText().indexOf('相同加粗');
+    final box = paragraph
+        .getBoxesForSelection(
+            TextSelection(baseOffset: base, extentOffset: base + 2))
+        .first
+        .toRect();
+    final start = paragraph.localToGlobal(box.centerLeft + const Offset(1, 0));
+    final end = paragraph.localToGlobal(box.centerRight - const Offset(1, 0));
+
+    // 从第二处同名文字拖选，不应误取第一处的无格式片段。
+    final hold = await tester.startGesture(start);
+    await tester.pump(kLongPressTimeout + const Duration(milliseconds: 20));
+    await hold.moveTo(end);
+    await hold.up();
+    await tester.pumpAndSettle();
+    await tester.tap(find.bySemanticsIdentifier('tim.message.action.copy'));
+    await tester.pumpAndSettle();
+    expect(preview, '相同');
+    expect(await _pastedText(conversation), '**相同**');
+
+    // 系统工具条也应使用同一份原文，但系统预览不暴露格式标记。
+    await tester.longPressAt(start);
+    await tester.pumpAndSettle();
+    await tester
+        .tap(find.bySemanticsIdentifier('tim.message.selectionToolbar.copy'));
+    await tester.pumpAndSettle();
+    expect(preview, '相同 相同加粗 和 下划 删除 斜体');
+    expect(await _pastedText(conversation), source);
+
+    // 在另一会话用系统键盘粘贴，再展开编辑器通过菜单粘贴同一条消息。
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpWidget(MaterialApp(
+      theme: AppThemeFactory.create(
+          const AppNormalColorScheme(), Brightness.light),
+      home: const Scaffold(
+          body: Column(children: [
+        Spacer(),
+        MessageInput(
+          conversationID: 'group_target',
+          conversationDisplayName: '目标会话',
+          sdkAvailable: false,
+          connectionUnavailable: true,
+          offlineAccountId: 'fixture',
+        ),
+      ])),
+    ));
+    await tester.tap(find.text('发送给 目标会话'));
+    await tester.pump();
+    tester.testTextInput.enterText(preview!);
+    await tester.pumpAndSettle();
+    final normal = tester.widget<ExtendedTextField>(
+        find.byKey(const Key('message_input_text_field')));
+    expect(normal.controller!.text, source);
+    await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+    await tester.pumpAndSettle();
+    final body = find.byKey(const Key('rich_content_text_1'));
+    await tester.tap(body);
+    await tester.pump();
+    final controller = tester.widget<ExtendedTextField>(body).controller!;
+    final editor = tester.state<ExtendedEditableTextState>(
+      find.descendant(of: body, matching: find.byType(ExtendedEditableText)),
+    );
+    editor.requestKeyboard();
+    await tester.pump();
+    controller.selection =
+        TextSelection.collapsed(offset: controller.text.length);
+    editor.clipboardStatus.value = ClipboardStatus.pasteable;
+    await tester.pump();
+    expect(editor.showToolbar(), isTrue);
+    await tester.pumpAndSettle();
+    await tester.tap(find.bySemanticsIdentifier('tim.input.clipboard.paste'));
+    await tester.pumpAndSettle();
+    expect(controller.text, '$source$source');
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, variant: mobilePlatforms);
+
   for (final type in [ConversationType.c2c, ConversationType.group]) {
     testWidgets('${type.name} 长按拖动跨行选字，复制后仍可长按打开消息菜单', (tester) async {
       SharedPreferences.setMockInitialValues({});
       String? copied;
+      const channel = MethodChannel('tencent_chat_uikit');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      String? token;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'writeMessageClipboard') {
+          copied = call.arguments['text'] as String;
+          token = call.arguments['token'] as String;
+          return null;
+        }
+        return token;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
         SystemChannels.platform,
         (call) async {
@@ -496,6 +645,7 @@ void main() {
       await tester.tap(copy);
       await tester.pumpAndSettle();
       expect(copied, '缀甲乙丙丁后缀\n第二');
+      expect(await _pastedText(conversation), '缀甲乙**丙丁**后缀\n第二');
       expect(tester.getRect(bubble), originalBounds);
       expect(copy, findsNothing);
 
@@ -514,6 +664,7 @@ void main() {
       await tester.tap(menuCopy);
       await tester.pumpAndSettle();
       expect(copied, '前缀甲乙丙丁后缀\n第二行结束');
+      expect(await _pastedText(conversation), text);
       expect(highlight, findsNothing);
     }, variant: mobilePlatforms);
 
@@ -651,6 +802,11 @@ void main() {
         await tester.tap(copy);
         await tester.pumpAndSettle();
         expect(copied, '重点\n附件.pdf\n结尾');
+        final partial = await MessageClipboard.read(conversation);
+        final fragment = partial!.message.richDraft!.toMessage()!.blocks;
+        expect((fragment.first as RichTextBlock).text, '**重点**');
+        expect((fragment[1] as RichFileBlock).name, '附件.pdf');
+        expect((fragment.last as RichTextBlock).text, '结尾');
 
         final hold = await tester.startGesture(start);
         await tester.pump(kLongPressTimeout + const Duration(milliseconds: 20));
@@ -724,6 +880,17 @@ void main() {
       }, variant: mobilePlatforms);
     }
   }
+}
+
+/// 按聊天输入框的两种粘贴来源检查正文，避免只校验系统预览。
+Future<String?> _pastedText(String conversation) async {
+  final entry = await MessageClipboard.read(conversation);
+  if (entry == null) return null;
+  expect(entry.sameConversation, isTrue);
+  final message = entry.message;
+  return message.richDraft == null
+      ? message.text
+      : (message.richDraft!.toMessage()!.blocks.single as RichTextBlock).text;
 }
 
 ShowMessageActions _showMenu(BuildContext context) =>
