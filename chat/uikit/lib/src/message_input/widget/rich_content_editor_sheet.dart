@@ -3,6 +3,7 @@ import '../rich_content_album_picker.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui show ParagraphBuilder;
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
@@ -1829,8 +1830,8 @@ final class RichContentAttachmentSpanBuilder
   /// 当前屏幕的物理像素倍率，必须为正数；按显示尺寸计算媒体解码上限。
   final double devicePixelRatio;
 
-  /// 本次构建中带预览的附件令牌结束偏移，用于合并连续附件的间隔。
-  Set<int> _attachmentEnds = {};
+  /// 按令牌结束偏移记录预览类型，用于合并附件间隔并区分图片和文件。
+  Map<int, RichContentAttachmentType> _attachmentEnds = {};
 
   RichContentAttachmentSpanBuilder({
     this.videoPlayIcon,
@@ -1868,7 +1869,7 @@ final class RichContentAttachmentSpanBuilder
               if (attachments[int.parse(match.group(1)!)] case final block?
                   when block.attachment.isInlineMedia ||
                       block.isInlineFilePreview)
-                match.end,
+                match.end: block.attachment.type,
           };
     final source = super.build(data, textStyle: textStyle, onTap: onTap);
     if (_attachmentEnds.isEmpty) return source;
@@ -1876,11 +1877,22 @@ final class RichContentAttachmentSpanBuilder
     var afterAttachment = false;
     for (final span in source.children ?? const <InlineSpan>[]) {
       final isAttachment = span is ExtendedWidgetSpan &&
-          _attachmentEnds.contains(span.textRange.end);
+          _attachmentEnds.containsKey(span.textRange.end);
       // 附件行按封面或卡片和边距计算高度，避免叠加正文行距。
       if (isAttachment) {
-        children
-            .add(TextSpan(style: const TextStyle(height: 1), children: [span]));
+        final range = span.textRange;
+        // 只有图文混排行需要调整基线，独占行、视频和文件仍按外框底部排版。
+        final sample =
+            _attachmentEnds[range.end] == RichContentAttachmentType.image
+                ? _adjacentText(data, range)
+                : null;
+        children.add(TextSpan(style: const TextStyle(height: 1), children: [
+          if (sample != null)
+            _InlineEditorImageSpan(
+                span, TextSpan(text: sample, style: source.style))
+          else
+            span,
+        ]));
       } else if (afterAttachment &&
           span is TextSpan &&
           span.children == null &&
@@ -1911,6 +1923,23 @@ final class RichContentAttachmentSpanBuilder
         children: children);
   }
 
+  /// 优先取图片后输入的字来匹配实际字体，跳过换行和相邻附件的令牌边界。
+  String? _adjacentText(String data, TextRange range) {
+    final after = RuneIterator.at(data, range.end);
+    if (after.moveNext() &&
+        after.currentAsString != '\n' &&
+        after.currentAsString != richContentAttachmentTokenStart) {
+      return after.currentAsString;
+    }
+    final before = RuneIterator.at(data, range.start);
+    if (before.movePrevious() &&
+        before.currentAsString != '\n' &&
+        before.currentAsString != richContentAttachmentTokenEnd) {
+      return before.currentAsString;
+    }
+    return null;
+  }
+
   @override
   SpecialText? createSpecialText(
     String flag, {
@@ -1928,7 +1957,7 @@ final class RichContentAttachmentSpanBuilder
         devicePixelRatio: devicePixelRatio,
         start: index!,
         margin: EdgeInsets.only(
-          top: _attachmentEnds.contains(index - 1)
+          top: _attachmentEnds.containsKey(index - 1)
               ? 0
               : _editorImageVerticalMargin,
           bottom: _editorImageVerticalMargin,
@@ -1942,6 +1971,60 @@ final class RichContentAttachmentSpanBuilder
       onTap: onTap,
       index: index,
     );
+  }
+}
+
+/// 保留图片控件和原文偏移，只为同行正文提供图片可见底边对应的基线。
+final class _InlineEditorImageSpan extends ExtendedWidgetSpan {
+  /// 展开和收起时的正文字号、字体和行距可能不同，按当前输入框的样式测量。
+  final TextSpan _sample;
+
+  _InlineEditorImageSpan(ExtendedWidgetSpan image, this._sample)
+      : super(
+          child: image.child,
+          actualText: image.actualText,
+          start: image.textRange.start,
+          alignment: PlaceholderAlignment.baseline,
+          baseline: TextBaseline.alphabetic,
+        );
+
+  @override
+  void build(
+    ui.ParagraphBuilder builder, {
+    TextScaler textScaler = TextScaler.noScaling,
+    List<PlaceholderDimensions>? dimensions,
+  }) {
+    final size = dimensions![builder.placeholderCount].size;
+    // 选区和光标仍按完整占位尺寸计算，底部留白不参与正文对齐。
+    widgetSpanSize.size = size;
+    final painter = TextPainter(
+      text: _sample,
+      textDirection: TextDirection.ltr,
+      textScaler: textScaler,
+    )..layout();
+    try {
+      // 取文字框底边到基线的距离，避免把主题行距也算进字形高度。
+      final boxes = painter.getBoxesForSelection(
+        TextSelection(baseOffset: 0, extentOffset: _sample.text!.length),
+      );
+      final descent = boxes.isEmpty
+          ? 0.0
+          : boxes.first.bottom -
+              painter.computeDistanceToActualBaseline(TextBaseline.alphabetic);
+      // 行内控件连同内边距一起按字号缩放，非线性缩放也应使用正文的字号。
+      final fontSize = _sample.style?.fontSize ?? kDefaultFontSize;
+      final scale = fontSize == 0 ? 0.0 : textScaler.scale(fontSize) / fontSize;
+      builder.addPlaceholder(
+        size.width,
+        size.height,
+        alignment,
+        baseline: baseline,
+        baselineOffset: math.max(
+            0, size.height - _editorImageVerticalMargin * scale - descent),
+      );
+    } finally {
+      painter.dispose();
+    }
   }
 }
 

@@ -2433,12 +2433,22 @@ void main() {
     expect(inputScrollable.position.pixels, greaterThan(0));
     expect(tester.getCenter(expandButton), buttonCenter);
 
+    // 在收起态删除图片后的换行，核对普通输入框与再次展开后的同一行。
+    normalInput.controller!.value = const TextEditingValue(
+      text: '前\n$token后',
+      selection: TextSelection.collapsed(offset: 6),
+    );
+    await tester.pump();
+    _expectTextAtImageBottom(tester, inputField);
     await tester.tap(find.byKey(const Key('open_rich_content_editor')));
     await tester.pump();
-    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
     expect(
         find.byKey(const Key('rich_content_inline_image_2')), findsOneWidget);
-  });
+    _expectTextAtImageBottom(tester, _richBodyFields());
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
 
   testWidgets('覆盖层按普通输入框、编辑器、共享工具条的顺序绘制', (tester) async {
     await tester.pumpWidget(
@@ -2774,13 +2784,16 @@ void main() {
     expect(bodyScrollable.position.pixels, 0);
     final fieldRect = tester.getRect(field);
     expect(imageRect.top, greaterThanOrEqualTo(fieldRect.top));
-    // 后续继续覆盖旧草稿的行内媒体兼容性，新插入的独占行规则已在前面验证。
+    // 与旧草稿一样在图片右侧继续输入，文字对齐可见底边，图片保持原位。
+    final standaloneRect = imageRect;
     input.controller!.value = const TextEditingValue(
       text: '前\n$token后',
       selection: TextSelection.collapsed(offset: 5),
     );
     await tester.pump();
     imageRect = tester.getRect(imageFinder);
+    expect(imageRect, standaloneRect);
+    _expectTextAtImageBottom(tester, field);
     await tester.tapAt(Offset(imageRect.right + 4, imageRect.center.dy));
     await tester.pump();
     expect(input.focusNode!.hasFocus, isTrue);
@@ -2836,6 +2849,7 @@ void main() {
       selection: TextSelection.collapsed(offset: wrappedText.length),
     );
     await tester.pump();
+    _expectTextAtImageBottom(tester, field);
     expect(
         globalCaretRect().top, greaterThan(tester.getRect(imageFinder).bottom));
     expect(globalCaretRect().height,
@@ -2870,6 +2884,20 @@ void main() {
     );
     await tester.pump();
     expect(input.controller!.text, '前\n$token新增后');
+    _expectTextAtImageBottom(tester, field);
+
+    // 放大系统字体后再将文字移到图片左侧，图文顺序不应影响对齐。
+    tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pump();
+    _expectTextAtImageBottom(tester, field);
+    input.controller!.value = const TextEditingValue(
+      text: '前\n文字$token',
+      selection: TextSelection.collapsed(offset: 4),
+    );
+    await tester.pump();
+    _expectTextAtImageBottom(tester, field);
+    tester.platformDispatcher.clearTextScaleFactorTestValue();
 
     final longText = List.filled(30, '滚动正文').join('\n');
     input.controller!.value = TextEditingValue(
@@ -2899,7 +2927,9 @@ void main() {
     expect(input.controller!.text, '前\n后');
 
     expect(await editorKey.currentState!.insertProcessedMedia(media), isFalse);
-  });
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
 
   testWidgets('持久化图片草稿通过本地路径恢复渲染', (tester) async {
     late Directory directory;
@@ -3413,6 +3443,26 @@ Iterable<TextSpan> _flattenTextSpans(InlineSpan span) sync* {
   for (final child in span.children ?? const <InlineSpan>[]) {
     yield* _flattenTextSpans(child);
   }
+}
+
+/// 图片渲染后只占一位，两种图文顺序的第 4 位均为与图片相邻的文字。
+void _expectTextAtImageBottom(WidgetTester tester, Finder field) {
+  final editable = tester
+      .state<ExtendedEditableTextState>(
+        find.descendant(of: field, matching: find.byType(ExtendedEditableText)),
+      )
+      .renderEditable;
+  final box = editable
+      .getBoxesForSelection(const TextSelection(baseOffset: 3, extentOffset: 4))
+      .single;
+  final bottom = editable.localToGlobal(Offset(box.left, box.bottom)).dy;
+  final image = tester.getRect(find.descendant(
+    of: field,
+    matching: find.byKey(const Key('rich_content_inline_image_2')),
+  ));
+  // 文字选框已包含滚动偏移，行内图片只在绘制阶段应用该偏移。
+  final paintedBottom = image.bottom - editable.offset.pixels;
+  expect(bottom - paintedBottom, closeTo(0, 1));
 }
 
 Iterable<InlineSpan> _flattenInlineSpans(InlineSpan span) sync* {
