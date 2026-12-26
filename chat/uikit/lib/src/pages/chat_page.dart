@@ -1413,13 +1413,6 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
                 key: ValueKey((_editingMessage!.msgID, _editRevision)),
                 text: draft.text,
                 cloudCustomData: draft.cloudCustomData,
-                mentionPicker:
-                    widget.conversation.type == ConversationType.group &&
-                            widget.messageInputConfig.enableMention &&
-                            !widget.sendMuted &&
-                            !widget.messageListConfig.previewOnly
-                        ? widget.messageInputConfig.mentionPicker
-                        : null,
                 onCancel: _cancelEditing,
                 onSave: _saveEdit,
                 onBounds: (bounds) {

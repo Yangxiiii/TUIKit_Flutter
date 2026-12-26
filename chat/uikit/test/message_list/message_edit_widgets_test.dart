@@ -208,8 +208,8 @@ void main() {
   group('编辑工具栏', () {
     late String? saved;
     late List<Map<String, Object>> items;
-    const platforms =
-        TargetPlatformVariant({TargetPlatform.iOS, TargetPlatform.android});
+    const platforms = TargetPlatformVariant(
+        {TargetPlatform.iOS, TargetPlatform.android, TargetPlatform.ohos});
 
     // 与实际编辑框使用相同语义节点，覆盖点击以及保存回调之间的整个过程。
     Future<void> tap(WidgetTester tester, String action) async {
@@ -217,11 +217,9 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    /// 用选人结果替代真实成员请求，保留编辑和保存逻辑。
+    /// 从原文和云端扩展恢复编辑区，记录保存时的正文与提及。
     Future<TextEditingController> open(WidgetTester tester,
-        {String text = '测试消息',
-        String? cloud,
-        ChatMentionPicker? picker}) async {
+        {String text = '测试消息', String? cloud}) async {
       saved = null;
       items = [];
       await tester.pumpWidget(_host(Align(
@@ -230,7 +228,6 @@ void main() {
           key: UniqueKey(),
           text: text,
           cloudCustomData: cloud,
-          mentionPicker: picker,
           onCancel: () {},
           onBounds: (_) {},
           onSave: (value, mentions) async {
@@ -264,30 +261,40 @@ void main() {
       }, variant: platforms);
     }
 
-    testWidgets('全选后提及替换数字并保留组合格式，局部选择只替换选区', (tester) async {
-      Future<List<MentionInfo>> pick(BuildContext _) async =>
-          [MentionInfo(userID: '42', displayName: '小明', startIndex: 0)];
-      final input = await open(tester, text: '123123123', picker: pick);
-      input.selection = const TextSelection(baseOffset: 0, extentOffset: 9);
-      await tester.pump();
-      for (final action in ['Format', 'Bold', 'Italic', 'Strike']) {
-        await tap(tester, action);
-      }
-      const formatted = '***~~123123123~~***';
-      expect(input.text, formatted);
-      await tap(tester, 'Mention');
-      await tap(tester, 'Save');
-      expect(input.text, '***~~@小明 ~~***');
-      expect(saved, input.text);
-      expect(items.single['start'], '***~~'.length);
-      expect(items.single['length'], '@小明'.length);
-      expect(items.single['userID'], '42');
+    testWidgets('编辑框收起和展开时均无喇叭和提及按钮，输入框和工具栏不留空位', (tester) async {
+      await open(tester);
+      Finder button(String name) =>
+          find.bySemanticsIdentifier('tim.message.edit$name');
 
-      final partial = await open(tester, text: '123123123', picker: pick);
-      partial.selection = const TextSelection(baseOffset: 0, extentOffset: 3);
+      void checkLayout() {
+        expect(button('Voice'), findsNothing);
+        expect(button('Mention'), findsNothing);
+        expect(find.byIcon(AppIcons.voice1), findsNothing);
+        expect(find.byIcon(AppIcons.a), findsNothing);
+        final composer = tester.getRect(find.byType(MessageEditComposer));
+        final field = tester.getRect(find.byType(ExtendedTextField));
+        expect(field.left, composer.left + 8);
+        expect(field.right, composer.right - 8);
+        expect(tester.getRect(button('Format')).left,
+            tester.getRect(button('Emoji')).right);
+        expect(button('Cancel'), findsOneWidget);
+        expect(button('Save'), findsOneWidget);
+      }
+
+      checkLayout();
+      await tap(tester, 'Expand');
+      checkLayout();
+      await tap(tester, 'Expand');
+      checkLayout();
+    }, variant: platforms);
+
+    testWidgets('手动输入的 @ 和昵称按普通文本保存', (tester) async {
+      await open(tester);
+      tester.testTextInput.enterText('测试消息@小明 ');
       await tester.pump();
-      await tap(tester, 'Mention');
-      expect(partial.text, '@小明 123123');
+      await tap(tester, 'Save');
+      expect(saved, '测试消息@小明 ');
+      expect(items, isEmpty);
     }, variant: platforms);
 
     testWidgets('光标开启粗体后输入，关闭后不影响新文字', (tester) async {
@@ -304,15 +311,24 @@ void main() {
       expect(saved, '测试消息**甲**乙');
     }, variant: platforms);
 
-    testWidgets('选人取消保留正文，混排提及在保存和再次编辑后仍绑定同一人', (tester) async {
-      var calls = 0;
+    testWidgets('原消息已有提及在修改格式、保存和再次编辑后仍绑定同一人', (tester) async {
       final input = await open(tester,
-          picker: (_) async => ++calls == 1
-              ? null
-              : [MentionInfo(userID: '42', displayName: '小明', startIndex: 0)]);
-      await tap(tester, 'Mention');
-      expect(input.text, '测试消息');
-      await tap(tester, 'Mention');
+          text: '测试消息@小明 ',
+          cloud: jsonEncode({
+            'messageMentions': {
+              'version': 1,
+              'items': [
+                {
+                  'kind': 'user',
+                  'userID': '42',
+                  'displayName': '小明',
+                  'blockIndex': 0,
+                  'start': 4,
+                  'length': 3
+                }
+              ]
+            }
+          }));
       expect(input.text, '测试消息@小明 ');
       input.selection = const TextSelection(baseOffset: 0, extentOffset: 2);
       await tester.pump();
