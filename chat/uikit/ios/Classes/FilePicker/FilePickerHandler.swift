@@ -28,6 +28,8 @@ class FilePickerHandler: NSObject, QLPreviewControllerDataSource {
         }
         FilePicker.shared.onFilePicked = { [weak self] filePaths in
             guard let self = self, let result = self.pendingResult else { return }
+            // 在本次回调内固定裁减标记，正常选择仍向 Flutter 返回原列表。
+            let truncated = FilePicker.shared.didTruncateSelection
             
             self.logger.info("Files picked: \(filePaths.count)")
             
@@ -46,7 +48,11 @@ class FilePickerHandler: NSObject, QLPreviewControllerDataSource {
             }
             
             DispatchQueue.main.async {
-                result(resultData)
+                if truncated {
+                    result(["files": resultData, "truncated": true] as [String: Any])
+                } else {
+                    result(resultData)
+                }
                 self.pendingResult = nil
             }
         }
@@ -76,6 +82,7 @@ class FilePickerHandler: NSObject, QLPreviewControllerDataSource {
         }
     }
     
+    /// 只为明确要求保留前几项的调用启用部分导入，兼容旧版 Flutter 请求。
     private func pickFiles(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         logger.info("pickFiles called")
         
@@ -86,6 +93,7 @@ class FilePickerHandler: NSObject, QLPreviewControllerDataSource {
         }
         
         let maxCount = args["maxCount"] as? Int ?? 1
+        let keepFirst = args["keepFirstOnOverflow"] as? Bool ?? false
         let allowedTypes = args["allowedMimeTypes"] as? [String] ?? []
         
         logger.info("maxCount: \(maxCount), allowedTypes: \(allowedTypes)")
@@ -103,7 +111,8 @@ class FilePickerHandler: NSObject, QLPreviewControllerDataSource {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.logger.info("Calling FilePicker.shared.pickFiles")
-            let config = FilePickerConfig(maxCount: maxCount, allowedTypes: allowedTypes)
+            var config = FilePickerConfig(maxCount: maxCount, allowedTypes: allowedTypes)
+            config.keepFirstOnOverflow = keepFirst
             FilePicker.shared.pickFiles(config: config)
         }
     }

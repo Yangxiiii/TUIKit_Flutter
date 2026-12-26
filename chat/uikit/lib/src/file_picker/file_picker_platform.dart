@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart';
 import 'file_picker.dart' show PickerResult;
 
@@ -14,25 +15,33 @@ class FilePickerPlatform {
   /// HarmonyOS 检测。`Platform.isOhos` 只存在于 Flutter-OH SDK 中，所以我们通过比较 OS 字符串来保持在标准 Flutter 下可编译。
   static bool get _isOhos => Platform.operatingSystem == 'ohos';
 
-  /// 请求系统文档选择器；鸿蒙按调用方约定决定是否推迟沙盒复制。
-  static Future<List<PickerResult>> pickFiles({
+  /// 同时返回可用文件和超限标记，区分恰好选满与原生已裁减的结果。
+  static Future<({List<PickerResult> files, bool truncated})> pickFiles({
     int maxCount = 1,
     List<String> allowedMimeTypes = const [],
     bool deferSandboxCopy = false,
+    bool keepFirstOnOverflow = false,
   }) async {
     try {
       final result = await _methodChannel.invokeMethod('pickFiles', {
         'maxCount': maxCount,
         'allowedMimeTypes': allowedMimeTypes,
         if (deferSandboxCopy) 'deferSandboxCopy': true,
+        if (keepFirstOnOverflow) 'keepFirstOnOverflow': true,
       });
 
-      if (result == null || result is! List) {
-        return [];
+      // 仅原生实际裁减时返回带标记的对象，旧版和鸿蒙仍直接返回列表。
+      final truncated = result is Map && result['truncated'] == true;
+      final Object? items = truncated ? result['files'] : result;
+      if (items is! List) {
+        return (files: <PickerResult>[], truncated: false);
       }
 
       final List<PickerResult> pickerResults = [];
-      for (final item in result) {
+      // 旧通道可能交回全部文件，超出名额的条目不参与解析与校验。
+      final overflow = items.length > maxCount;
+      final retained = keepFirstOnOverflow ? items.take(maxCount) : items;
+      for (final item in retained) {
         if (item is Map) {
           pickerResults.add(PickerResult(
             filePath: item['filePath'] as String? ?? '',
@@ -43,9 +52,9 @@ class FilePickerPlatform {
         }
       }
 
-      return pickerResults;
+      return (files: pickerResults, truncated: truncated || overflow);
     } catch (e) {
-      print('FilePickerPlatform.pickFiles error: $e');
+      debugPrint('FilePickerPlatform.pickFiles error: $e');
       rethrow;
     }
   }
@@ -73,7 +82,7 @@ class FilePickerPlatform {
       });
       return result ?? false;
     } catch (e) {
-      print('FilePickerPlatform.openFile error: $e');
+      debugPrint('FilePickerPlatform.openFile error: $e');
       return false;
     }
   }

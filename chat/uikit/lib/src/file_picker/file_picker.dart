@@ -26,7 +26,7 @@ class PickerResult {
   }
 }
 
-/// 为不同业务入口指定原生文件多选上限，不在平台侧截断结果。
+/// 为不同业务入口指定系统文件多选上限及超限处理方式。
 class FilePickerConfig {
   /// 为空时沿用SDK默认九项，独立文件发送由宿主显式指定十项。
   final int? maxCount;
@@ -37,17 +37,23 @@ class FilePickerConfig {
   /// 普通文件发送超量时用短时提示，富文本等其他入口默认保留确认弹窗。
   final bool showLimitToast;
 
+  /// 仅供回填后还需用户确认发送的入口使用，默认超限时整批拒绝。
+  final bool keepFirstOnOverflow;
+
   FilePickerConfig({
     this.maxCount,
     this.deferSandboxCopy = false,
     this.showLimitToast = false,
+    this.keepFirstOnOverflow = false,
   });
 }
 
 /// 通过系统文档选择器获取文件授权，并使用平台能力打开本地文件。
 class FilePicker {
+  /// 未指定数量时沿用富文本附件的九项上限。
   static const int maxFileCount = 9;
 
+  /// 供现有调用方复用的选择器实例，不保存跨请求的选择结果。
   static final FilePicker instance = FilePicker._internal();
 
   FilePicker._internal();
@@ -58,21 +64,25 @@ class FilePicker {
   /// HarmonyOS 检测。`Platform.isOhos` 仅存在于 Flutter-OH SDK 中，所以我们比较操作系统字符串，以保证在标准 Flutter 下可编译
   static bool get _isOhos => Platform.operatingSystem == 'ohos';
 
-  /// 返回系统选择的全部文件；超量整体拒绝，取消则不改变业务选择。
+  /// 普通选择页允许按系统顺序保留前几项，取消或导入失败不替换已有选择。
   static Future<List<PickerResult>> pickFiles({
     required BuildContext context,
     FilePickerConfig? config,
   }) async {
     final maxCount = config?.maxCount ?? maxFileCount;
+    final keepFirst = config?.keepFirstOnOverflow ?? false;
+    List<PickerResult> retained = const [];
     try {
       // 系统文档选择器按所选资源授予访问权，不能用照片权限阻挡普通文件选择。
       final results = await FilePickerPlatform.pickFiles(
         maxCount: maxCount,
         deferSandboxCopy: config?.deferSandboxCopy ?? false,
+        keepFirstOnOverflow: keepFirst,
       );
-      if (results.length <= maxCount) return results;
+      if (!results.truncated) return results.files;
+      if (keepFirst) retained = results.files;
     } catch (e) {
-      // 安卓在复制前拒绝整批文件，其他读取错误仍使用原有失败提示。
+      // 旧安卓通道只返回超限错误，不能在没有文件授权时构造选择结果。
       if (e is! PlatformException || e.code != 'FILE_LIMIT_EXCEEDED') {
         if (context.mounted) {
           AppToast.show(AppLocalization.of(context).appFileChooseFailed,
@@ -82,16 +92,20 @@ class FilePicker {
       }
     }
 
-    // 原生超限和旧平台返回过长列表使用同一反馈，均不覆盖已有选择。
-    if (context.mounted) {
-      final message = AppLocalization.of(context).maxCountFile(maxCount);
+    // 超限只反馈一次，富文本仍需用户关闭提示框后重新选择。
+    if (context.mounted && ModalRoute.of(context)?.isCurrent != false) {
+      final local = AppLocalization.of(context);
+      final message = local.maxCountFile(maxCount);
       if (config?.showLimitToast == true) {
-        AppToast.show(message, context: context);
+        final tip = keepFirst && local.locale.languageCode == 'zh'
+            ? '已达上限，$message'
+            : message;
+        AppToast.show(tip, context: context);
       } else {
         _showErrorDialog(context, message);
       }
     }
-    return [];
+    return retained;
   }
 
   /// 将鸿蒙选择器返回的授权文档复制到 SDK 可读的独立沙盒文件。

@@ -49,7 +49,7 @@ class FilePickerBridgeActivity : ComponentActivity() {
         val launcher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             val data = result.data
             if (result.resultCode == RESULT_OK && data != null) {
-                handleSelection(data, config.maxCount)
+                handleSelection(data, config)
             } else {
                 complete { it.onCanceled() }
             }
@@ -87,20 +87,22 @@ class FilePickerBridgeActivity : ComponentActivity() {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
 
-    /** 按原始条目数判断超限，禁止过滤不可读文件后误收部分结果。 */
-    private fun handleSelection(data: Intent, maxCount: Int) {
+    /** 按系统原始顺序确定保留范围，超出名额的文档不读取也不复制。 */
+    private fun handleSelection(data: Intent, config: FilePickerConfig) {
         val clip = data.clipData
         val count = clip?.itemCount ?: if (data.data != null) 1 else 0
-        if (count > maxCount) {
-            complete { it.onLimitExceeded() }
-            return
-        }
         if (count == 0) {
             complete { it.onCanceled() }
             return
         }
+        val truncated = count > config.maxCount
+        if (config.maxCount <= 0 || (truncated && !config.keepFirstOnOverflow)) {
+            complete { it.onLimitExceeded() }
+            return
+        }
+        // 保留范围内缺少授权时整批失败，不能用后续文件替补。
         val uris = if (clip != null) {
-            List(count) { clip.getItemAt(it).uri }
+            List(minOf(count, config.maxCount)) { clip.getItemAt(it).uri }
         } else {
             listOf(data.data)
         }
@@ -108,11 +110,11 @@ class FilePickerBridgeActivity : ComponentActivity() {
             complete { it.onReadFailed() }
             return
         }
-        copySelection(uris.requireNoNulls())
+        copySelection(uris.requireNoNulls(), truncated)
     }
 
     /** 依次查询、复制以保持选择顺序，主线程只负责交付结果和结束中转页。 */
-    private fun copySelection(uris: List<Uri>) {
+    private fun copySelection(uris: List<Uri>, truncated: Boolean) {
         copying = true
         lifecycleScope.launch(Dispatchers.IO) {
             val files = mutableListOf<FilePickerResult>()
@@ -127,7 +129,7 @@ class FilePickerBridgeActivity : ComponentActivity() {
                 withContext(Dispatchers.Main.immediate) {
                     if (!isFinishing && !isDestroyed) {
                         complete {
-                            it.onPicked(files)
+                            it.onPicked(files, truncated)
                             delivered = true
                         }
                     }

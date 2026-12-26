@@ -63,12 +63,13 @@ class FilePickerHandler(
 
         val config = FilePickerConfig(
             allowedMimeTypes = allowedMimeTypes,
-            maxCount = maxCount
+            maxCount = maxCount,
+            keepFirstOnOverflow = call.argument<Boolean>("keepFirstOnOverflow") == true
         )
 
         // 中转页可能同步报告启动失败，因此先保留通道结果，再启动选择器。
         FilePicker.pickFiles(activity, config, object : FilePickerListener {
-            override fun onPicked(result: List<FilePickerResult>) {
+            override fun onPicked(result: List<FilePickerResult>, truncated: Boolean) {
                 val resultData = result.map { file ->
                     mapOf(
                         "filePath" to file.filePath,
@@ -77,7 +78,12 @@ class FilePickerHandler(
                         "extension" to file.extension
                     )
                 }
-                pendingResult?.success(resultData)
+                // 只有明确允许保留的超量请求才使用新回包，其他请求沿用列表。
+                if (truncated) {
+                    pendingResult?.success(mapOf("files" to resultData, "truncated" to true))
+                } else {
+                    pendingResult?.success(resultData)
+                }
                 pendingResult = null
             }
 
