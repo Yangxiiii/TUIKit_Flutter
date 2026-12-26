@@ -102,6 +102,9 @@ export 'src/message_list/utils/conversation_notice.dart'
     show ConversationNotice;
 export 'src/message_list/widgets/message_types/oa_sticker_view.dart';
 export 'src/message_list/widgets/message_types/image_message_widget.dart';
+// 系统分享仅复用文件信息外观，下载、打开和消息状态仍由消息列表管理。
+export 'src/message_list/widgets/message_types/file_message_widget.dart'
+    show ChatFileCard;
 export 'src/message_list/widgets/message_types/system_message_widget.dart'
     show chatSystemMessageTextStyle;
 
