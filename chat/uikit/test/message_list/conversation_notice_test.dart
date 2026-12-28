@@ -1,7 +1,12 @@
 import 'dart:convert';
 
 import 'package:app_ui/app_ui.dart'
-    show AppColorBuildContext, AppThemeFactory, AppUserAvatarScope;
+    show
+        AppColorBuildContext,
+        AppDarkColorScheme,
+        AppNormalColorScheme,
+        AppThemeFactory,
+        AppUserAvatarScope;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -1107,7 +1112,10 @@ void main() {
         MessageUtil.groupInfoNotice(mixed, context)?.text, '张三 将群名称修改为 “产品群”');
   });
 
-  testWidgets('聊天展示欢迎语，会话摘要按加入者身份显示入群状态', (tester) async {
+  final welcomeThemes =
+      ValueVariant<Brightness>({Brightness.light, Brightness.dark});
+  testWidgets('欢迎语群名与正文同色且不可点击，会话摘要按加入者身份显示入群状态', (tester) async {
+    final brightness = welcomeThemes.currentValue!;
     final message = _custom(
       'welcome',
       _encode('group.welcome', {
@@ -1120,6 +1128,11 @@ void main() {
     const welcomeText = '欢迎加入 再遇欢大厅 群组';
     var selections = 0;
     await tester.pumpWidget(MaterialApp(
+      theme: ThemeData(brightness: brightness, extensions: [
+        brightness == Brightness.dark
+            ? const AppDarkColorScheme()
+            : const AppNormalColorScheme(),
+      ]),
       home: Scaffold(
         body: Column(
           children: [
@@ -1171,7 +1184,10 @@ void main() {
     expect(paragraph.style!.fontSize, 12);
     expect(paragraph.style!.fontWeight, FontWeight.w400);
     expect(spans.map((span) => span.text), ['欢迎加入 ', '再遇欢大厅', ' 群组']);
-    expect(spans[1].style!.color, colors.chatMention);
+    expect(
+      spans[1].style?.color ?? paragraph.style!.color,
+      colors.textSecondary,
+    );
     expect(spans[1].recognizer, isNull);
     expect(find.byType(SystemMessageWidget), findsNothing);
     for (final (accountId, summary) in [
@@ -1198,7 +1214,7 @@ void main() {
     );
     await tester.tap(welcome, warnIfMissed: false);
     expect(selections, 0);
-  });
+  }, variant: welcomeThemes);
 
   testWidgets('群名称提示的操作人可打开名片', (tester) async {
     final rename = MessageInfo(

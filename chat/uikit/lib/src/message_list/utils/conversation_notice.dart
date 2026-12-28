@@ -142,7 +142,7 @@ final class ConversationNotice {
       ? (_data['member'] as Map)['userId'] as String
       : null;
 
-  /// 聊天正文使用事件中的群名快照，并在欢迎行内强调群名。
+  /// 聊天欢迎语保留入群时的群名快照和两侧空格。
   ({String prefix, String groupName, String suffix})? get groupWelcomeParts {
     if (type != _groupWelcome) return null;
     return (

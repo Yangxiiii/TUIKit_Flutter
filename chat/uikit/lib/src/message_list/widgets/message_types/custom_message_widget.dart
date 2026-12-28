@@ -206,20 +206,16 @@ class CustomMessageWidget extends StatelessWidget {
           onPersonTap: config.onPhoneViewPersonTap,
         );
       }
-      // 欢迎语随聊天列表居中排版，群名仅用主题色强调。
+      // 群名没有点击入口，沿用欢迎语的系统提示文字色。
       final welcome = notice.groupWelcomeParts;
       if (welcome != null) {
-        final colors = app.AppColorBuildContext(context).appColors;
         return Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
           child: Center(
             child: Text.rich(
               TextSpan(children: [
                 TextSpan(text: welcome.prefix),
-                TextSpan(
-                  text: welcome.groupName,
-                  style: TextStyle(color: colors.chatMention),
-                ),
+                TextSpan(text: welcome.groupName),
                 TextSpan(text: welcome.suffix),
               ]),
               textAlign: TextAlign.center,
