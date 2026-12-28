@@ -1,6 +1,7 @@
 import '../conversation_list/conversation_preview.dart';
 import '../conversation_list/rich_content_preview.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
 import 'package:tencent_cloud_chat_sdk/enum/message_status.dart' as sdk_status;
 import 'mention/message_mentions.dart';
 import 'mention/mention_text_editing_controller.dart';
@@ -417,6 +418,9 @@ class MessageInputState extends State<MessageInput>
   /// 持有本输入实例的成功通知订阅；销毁时只取消自身，不清空全局通知。
   StreamSubscription<MessageSendEventData>? _localSendSubscription;
 
+  /// 原生提及由本次发送的最终回包登记。弱关联只过滤同一对象的广播，不影响失败重发。
+  static final _directMentionReceipts = Expando<bool>();
+
   // Quote reply state
   //
   // 引用回复状态
@@ -449,7 +453,8 @@ class MessageInputState extends State<MessageInput>
         final message = event.message;
         if (mounted &&
             event.conversationID == widget.conversationID &&
-            message is MessageInfo) {
+            message is MessageInfo &&
+            _directMentionReceipts[message] != true) {
           widget.onLocalMessageSent?.call(message);
         }
       },
@@ -2544,19 +2549,22 @@ class MessageInputState extends State<MessageInput>
   /// 以已校验定位选择发送通道，业务代发永远不回落到 SDK 再发一次。
   Future<CompletionHandler> _sendMentionMessage(MessageInfo message,
       SendMessageOption option, List<Map<String, Object>> mentions) async {
+    // 本机凭据绑定提交时的账号和会话。网络回包可能晚于输入框销毁或会话切换。
+    final onSent = widget.onLocalMessageSent;
     final payload = message.messagePayload;
     if (payload is CustomMessagePayload) {
       final sender = widget.config.richMentionSender;
       if (sender != null) {
         final conversation = widget.conversationID;
         final sent = await sender(payload, mentions, option.quotedMessage);
+        // 代发服务已用群、序号和发送键确认真实消息，页面是否可见只影响列表更新。
+        onSent?.call(sent);
         if (mounted && widget.conversationID == conversation) {
           // 真实消息 ID 由 SDK 提供，同一 ID 已实时回流时列表会去重。
           notificationCenter.post(
             MessageSendNotifyKey.messageSendBegin,
             MessageSendEventData(conversationID: conversation, message: sent),
           );
-          widget.onLocalMessageSent?.call(sent);
         }
         return CompletionHandler();
       }
@@ -2618,8 +2626,62 @@ class MessageInputState extends State<MessageInput>
     message.needReadReceipt = option.needReadReceipt;
     message.offlinePushInfo = option.offlinePushInfo;
     final input = _messageInputStore as MessageInputStoreImpl;
+    if (onSent != null) _directMentionReceipts[message] = true;
+    final result =
+        // ignore: invalid_use_of_internal_member
+        await input.sendMessageInternal(message, quotedRawMessage: quoted);
+    if (result.isSuccess &&
+        onSent != null &&
+        LoginStore.shared.loginState.loginUserInfo?.userID == account) {
+      final receipt = _mentionReceipt(message, raw, account, conversation);
+      if (receipt != null) onSent(receipt);
+    }
+    return result;
+  }
+
+  /// 仅从本次成功发送取得正式标识，不修改列表持有的对象，也不将创建时的临时标识用于撤回。
+  MessageInfo? _mentionReceipt(MessageInfo message, V2TimMessage created,
+      String account, String conversation) {
+    final group = ChatUtil.getGroupID(conversation);
+    if (group.isEmpty ||
+        message.to != group ||
+        message.from.userID != account ||
+        !message.isSentBySelf ||
+        message.status != MessageStatus.sendSuccess) {
+      return null;
+    }
+    // AtomicX 把同步标识写入界面消息，成功回包则替换内部原始消息。无回包时仅用同步标识。
     // ignore: invalid_use_of_internal_member
-    return input.sendMessageInternal(message, quotedRawMessage: quoted);
+    final delivered = message.rawMessage;
+    final confirmed = delivered != null && !identical(delivered, created);
+    if (confirmed &&
+        (delivered.groupID != null && delivered.groupID != group ||
+            delivered.sender != null && delivered.sender != account ||
+            delivered.isSelf == false ||
+            delivered.hasRiskContent == true ||
+            delivered.status != null &&
+                delivered.status !=
+                    sdk_status.MessageStatus.V2TIM_MSG_STATUS_SEND_SUCC)) {
+      return null;
+    }
+    final id = [if (confirmed) delivered.msgID, message.msgID]
+        .whereType<String>()
+        .where((id) =>
+            id.trim().isNotEmpty && !id.startsWith(V2TimMessage.createIDPrefix))
+        .firstOrNull;
+    if (id == null) return null;
+    if (id == message.msgID) return message;
+    // 只交付本机凭据所需字段，原文和提及位置仍由撤回前的 SDK 查询提供。
+    return MessageInfo(
+      msgID: id,
+      from: message.from,
+      to: group,
+      isSentBySelf: true,
+      conversationType: ConversationType.group,
+      status: MessageStatus.sendSuccess,
+      messageType: message.messageType,
+      atUserList: message.atUserList,
+    );
   }
 
   /// 固定点击发送时的提及、引用、回执和推送，后台上传不能读取输入框后续状态。

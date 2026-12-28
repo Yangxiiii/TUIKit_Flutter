@@ -35,6 +35,7 @@ import 'package:tencent_cloud_chat_sdk/models/v2_tim_callback.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_conversation.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_conversation_result.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
+import 'package:tencent_cloud_chat_sdk/models/v2_tim_group_at_info.dart';
 import 'package:tencent_cloud_chat_sdk/enum/offlinePushInfo.dart' as sdk_model;
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_msg_create_info_result.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_value_callback.dart';
@@ -106,6 +107,8 @@ void main() {
   Future<void> mount(WidgetTester tester,
           {RichContentAttachmentUploader? uploader,
           ChatMessageReplyConfig? replyConfig,
+          ValueChanged<MessageInfo>? onLocalMessageSent,
+          ChatRichMentionSender? richMentionSender,
           ChatMentionPicker? mentionPicker,
           ChatFileSelector? fileSelector,
           ChatFileIconBuilder? fileIconBuilder,
@@ -133,11 +136,13 @@ void main() {
                 fileIconBuilder: fileIconBuilder,
                 sendMuted: sendMuted,
                 replyConfig: replyConfig,
+                onLocalMessageSent: onLocalMessageSent,
                 config: ChatMessageInputConfig(
                     actionGuard: actionGuard ?? ActionGuard(),
                     onWindowShake: onWindowShake,
                     isShowVideoCall: onWindowShake != null ? true : null,
                     mentionPicker: mentionPicker,
+                    richMentionSender: richMentionSender,
                     fileSelector: fileSelector,
                     mediaSender: mediaSender,
                     imageStickerPack: imageStickerPack,
@@ -964,6 +969,128 @@ void main() {
     expect(tester.widget<ExtendedTextField>(body).controller?.text, '第一行\n');
     expect(sdk.messages.textMessages, ['你好']);
   }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
+
+  for (final (scenario, leave, sync, delivered, group, code, expected) in [
+    ('仅最终回包有标识', false, null, 'confirmed', 'test', 0, 'confirmed'),
+    ('退出会话后才成功', true, null, 'confirmed', 'test', 0, 'confirmed'),
+    ('同步标识和回包一致', false, 'same', 'same', 'test', 0, 'same'),
+    ('全体提及只有同步标识', false, 'sync', null, 'test', 0, 'sync'),
+    ('仅有临时标识', false, '${V2TimMessage.createIDPrefix}1', null, 'test', 0, null),
+    ('回包群不符', false, 'wrong', 'wrong', 'other', 0, null),
+    ('发送失败', true, 'failed', null, 'test', 1, null),
+  ]) {
+    testWidgets('群提及撤回凭据按正式标识登记一次，$scenario', (tester) async {
+      final store = LoginStore.shared;
+      final previous = store.loginState.loginUserInfo;
+      await store.setSelfInfo(userInfo: UserProfile(userID: 'sender'));
+      addTearDown(() async {
+        await store.setSelfInfo(userInfo: previous ?? UserProfile(userID: ''));
+      });
+      final sent = <MessageInfo>[];
+      await mount(tester,
+          conversationID: 'group_test', onLocalMessageSent: sent.add);
+      sdk.conversations.completeDraft('');
+      await tester.pump();
+      final input = tester.state<MessageInputState>(find.byType(MessageInput));
+      final all = sync == 'sync';
+      final target = all ? V2TimGroupAtInfo.AT_ALL_TAG : 'member';
+      input.insertMention(userID: target, displayName: all ? '所有人' : '小张');
+      await tester.pump();
+      // 创建消息的临时标识不能用于撤回。正式标识可能仅随最终回包返回。
+      sdk.messages.mentionDraft = V2TimMessage.fromJson({
+        'elem_type': 1,
+        'message_msg_id': sync ?? '${V2TimMessage.createIDPrefix}1',
+        'message_risk_type_identified': 0,
+      });
+      if (Theme.of(tester.element(find.byType(MessageInput))).platform ==
+          TargetPlatform.iOS) {
+        await tester.tap(find.byKey(const Key('message_input_text_field')));
+        await tester.pump();
+        await tester.testTextInput.receiveAction(TextInputAction.send);
+      } else {
+        sendButton(tester).onPressed!();
+      }
+      await tester.pump();
+      expect(sdk.messages.groupIDs, ['test']);
+      if (sync != null) sdk.messages.publishNextMessageId();
+      expect(sent, isEmpty);
+      if (leave) await tester.pumpWidget(const SizedBox.shrink());
+      sdk.messages.pending.single.complete(V2TimValueCallback<V2TimMessage>(
+        code: code,
+        desc: '',
+        data: delivered == null
+            ? null
+            : V2TimMessage.fromJson({
+                'elem_type': 1,
+                'message_msg_id': delivered,
+                'message_risk_type_identified': 0,
+                'message_sender': 'sender',
+                'message_conv_type': 2,
+                'message_conv_id': group,
+                'message_status': 2,
+                'message_is_from_self': true,
+                'message_cloud_custom_str':
+                    sdk.messages.mentionDraft!.cloudCustomData,
+              }),
+      ));
+      await tester.pump();
+      if (expected == null) {
+        expect(sent, isEmpty);
+      } else {
+        expect(sent.single.msgID, expected);
+        expect(sent.single.from.userID, 'sender');
+        expect(sent.single.to, 'test');
+        expect(sent.single.status, MessageStatus.sendSuccess);
+        expect(sent.single.atUserList, [target]);
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 1));
+    },
+        variant: const TargetPlatformVariant(
+            {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
+  }
+
+  testWidgets('富文本提及退出会话后回查成功仍登记，重发时保留被提及的成员', (tester) async {
+    final sent = <MessageInfo>[];
+    final confirmed = Completer<MessageInfo>();
+    final members = <Object?>[];
+    await mount(tester,
+        conversationID: 'group_test',
+        onLocalMessageSent: sent.add, richMentionSender: (_, mentions, __) {
+      members.addAll(mentions.map((item) => item['userID']));
+      return confirmed.future;
+    });
+    sdk.conversations.completeDraft('');
+    await tester.pump();
+    final input = tester.state<MessageInputState>(find.byType(MessageInput));
+    input.restoreRecalledDraft(ChatMessageRecallDraft(
+      richContent: const RichContentMessage([
+        RichTextBlock('**标题**\n\n@小张 请确认', title: true),
+      ]).toCustomData(),
+      cloudCustomData: '''
+{"messageMentions":{"version":1,"items":[
+{"kind":"user","userID":"zhang","displayName":"小张","blockIndex":0,"start":8,"length":3}]}}
+''',
+    ));
+    await tester.pump();
+    sendButton(tester).onPressed!();
+    await tester.pump();
+    expect(members, ['zhang']);
+    expect(sent, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    final message = MessageInfo(
+      msgID: 'rich',
+      isSentBySelf: true,
+      from: MessageSenderInfo(userID: 'sender'),
+      conversationType: ConversationType.group,
+      to: 'test',
+      messageType: MessageType.custom,
+      status: MessageStatus.sendSuccess,
+    );
+    confirmed.complete(message);
+    await tester.pump();
+    expect(sent.single, same(message));
+  });
 
   testWidgets('群聊原生提及发送保留空格和目标成员', (tester) async {
     await mount(tester, conversationID: 'group_test');
@@ -3634,6 +3761,9 @@ final class _Messages implements V2TIMMessageManager {
   /// 捕获群聊原生提及创建时的正文和成员，无需登录 SDK。
   final mentionMessages = <({String text, List<String> targets})>[];
 
+  /// 设置后让原生提及继续走真实输入仓库和异步回执，其余用例仅检查创建参数。
+  V2TimMessage? mentionDraft;
+
   final faceMessages = <({int index, String data})>[];
   final forwardSources = <V2TimMessage>[];
   final filePaths = <String>[];
@@ -3672,6 +3802,13 @@ final class _Messages implements V2TIMMessageManager {
           text: call.namedArguments[#text] as String,
           targets: call.namedArguments[#atUserList] as List<String>,
         ));
+        if (mentionDraft != null) {
+          return Future.value(V2TimValueCallback<V2TimMsgCreateInfoResult>(
+            code: 0,
+            desc: '',
+            data: V2TimMsgCreateInfoResult(messageInfo: mentionDraft),
+          ));
+        }
         return Future.value(V2TimValueCallback<V2TimMsgCreateInfoResult>(
           code: 1,
           desc: '测试只观察提及创建参数',
