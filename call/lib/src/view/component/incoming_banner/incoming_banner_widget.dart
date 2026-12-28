@@ -36,42 +36,58 @@ class IncomingBannerWidget extends StatelessWidget {
       final inviter = CallStore.shared.state.allParticipants.value
           .where((p) => p.id == call.inviterId)
           .firstOrNull;
-      final name = AppUserAvatarScope.personName(
+      final groupId = call.chatGroupId.isNotEmpty
+          ? call.chatGroupId
+          : group?.callId == call.callId
+          ? group?.groupId
+          : null;
+      return AppUserAvatarScope.withGroupNames(
         context,
-        call.inviterId,
-        nickname: inviter?.name,
-        groupId: call.chatGroupId,
-      );
-      return IncomingBannerContent(
-        userId: call.inviterId,
-        name: name,
-        avatarUrl: inviter?.avatarURL,
-        video: call.mediaType == CallMediaType.video,
-        multi:
-            call.chatGroupId.isNotEmpty ||
-            call.inviteeIds.length > 1 ||
-            (group != null && !group.ended && group.callId == call.callId),
-        onShowCalling: () {
-          if (isCurrent()) onShowCalling?.call();
-        },
-        onReject: () async {
-          if (!isCurrent()) return;
-          final rejected = await CallManager.instance.reject();
-          // SDK 可能先清空旧通话；迟到结果只能关闭旧场次或已清空的浮层。
-          final currentId = CallStore.shared.state.activeCall.value.callId;
-          if (rejected &&
-              context.mounted &&
-              epoch == CallManager.instance.sessionEpoch &&
-              (currentId.isEmpty || currentId == call.callId)) {
-            onCloseAll?.call();
-          }
-        },
-        onAccept: () async {
-          if (!isCurrent()) return;
-          if (await CallManager.instance.accept() && isCurrent()) {
-            onShowCalling?.call();
-          }
-        },
+        groupId,
+        Builder(
+          builder: (context) {
+            final name = AppUserAvatarScope.personName(
+              context,
+              call.inviterId,
+              nickname: inviter?.name,
+              groupId: groupId,
+            );
+            return IncomingBannerContent(
+              userId: call.inviterId,
+              name: name,
+              avatarUrl: inviter?.avatarURL,
+              video: call.mediaType == CallMediaType.video,
+              multi:
+                  call.chatGroupId.isNotEmpty ||
+                  call.inviteeIds.length > 1 ||
+                  (group != null &&
+                      !group.ended &&
+                      group.callId == call.callId),
+              onShowCalling: () {
+                if (isCurrent()) onShowCalling?.call();
+              },
+              onReject: () async {
+                if (!isCurrent()) return;
+                final rejected = await CallManager.instance.reject();
+                // SDK 可能先清空旧通话；迟到结果只能关闭旧场次或已清空的浮层。
+                final currentId =
+                    CallStore.shared.state.activeCall.value.callId;
+                if (rejected &&
+                    context.mounted &&
+                    epoch == CallManager.instance.sessionEpoch &&
+                    (currentId.isEmpty || currentId == call.callId)) {
+                  onCloseAll?.call();
+                }
+              },
+              onAccept: () async {
+                if (!isCurrent()) return;
+                if (await CallManager.instance.accept() && isCurrent()) {
+                  onShowCalling?.call();
+                }
+              },
+            );
+          },
+        ),
       );
     },
   );

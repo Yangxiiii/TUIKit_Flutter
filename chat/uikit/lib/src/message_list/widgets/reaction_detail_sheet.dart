@@ -80,15 +80,19 @@ class ReactionDetailSheet extends StatefulWidget {
             initialChildSize: 0.4,
             minChildSize: 0.3,
             maxChildSize: 0.8,
-            builder: (context, scrollController) => ReactionDetailSheet(
-              reactionList: reactionList,
-              groupId: groupId,
-              currentUserID: currentUserID,
-              onFetchUsers: onFetchUsers,
-              onRemoveReaction: onRemoveReaction,
-              scrollController: scrollController,
-              allowRemove: allowRemove,
-            ),
+            builder: (context, scrollController) =>
+                AppUserAvatarScope.withGroupNames(
+                    context,
+                    groupId,
+                    ReactionDetailSheet(
+                      reactionList: reactionList,
+                      groupId: groupId,
+                      currentUserID: currentUserID,
+                      onFetchUsers: onFetchUsers,
+                      onRemoveReaction: onRemoveReaction,
+                      scrollController: scrollController,
+                      allowRemove: allowRemove,
+                    )),
           ),
         ),
       ),

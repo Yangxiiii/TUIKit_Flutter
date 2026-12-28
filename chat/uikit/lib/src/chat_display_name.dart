@@ -110,7 +110,9 @@ String chatPersonDisplayName(
     final scope = AppUserAvatarScope.maybeOf(context);
     final person = scope?.personalProfile(userId);
     final member = group == null ? null : scope?.groupProfile(group, userId);
-    if (person?.realName == null &&
+    // 已知群模式时禁止用混合姓名快照覆盖单字段显示；缺少身份的旧记录仍保留原文。
+    if ((group == null || AppGroupNameScope.ofGroup(context, group) == null) &&
+        person?.realName == null &&
         person?.nickname == null &&
         member == null) {
       return snapshot;

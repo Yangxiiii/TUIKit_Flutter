@@ -118,7 +118,9 @@ class _CallGridWidgetState extends State<CallGridWidget> {
           id,
           nickname: nickname,
           fallback: fallback,
-          groupId: CallStore.shared.state.activeCall.value.chatGroupId,
+          groupId: CallStore.shared.state.activeCall.value.chatGroupId.isNotEmpty
+              ? CallStore.shared.state.activeCall.value.chatGroupId
+              : GlobalState.instance.groupCall.value?.groupId,
         ),
       );
   }

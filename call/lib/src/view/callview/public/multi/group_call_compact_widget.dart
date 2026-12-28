@@ -21,35 +21,50 @@ class GroupCallCompactWidget extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-        listenable: Listenable.merge([
-          CallStore.shared.state.activeCall,
-          CallStore.shared.state.selfInfo,
-          CallStore.shared.state.allParticipants,
-          GlobalState.instance.groupCall,
-        ]),
-        builder: (context, _) {
-          final result = GlobalState.instance.groupCall.value;
-          if (result case final timeout? when timeout.canRetry) {
-            return _buildTimeoutCard(context, timeout);
-          }
-          final state = CallStore.shared.state;
-          final call = state.activeCall.value;
-          final self = state.selfInfo.value;
-          final inviter = state.allParticipants.value
-              .where((member) => member.id == call.inviterId)
-              .firstOrNull;
-          final avatar = inviter ?? self;
-          return CallCompactAudioContent(
-              id: avatar.id,
-              name: avatar.name,
-              avatarUrl: avatar.avatarURL,
-              incoming: call.inviterId != self.id,
-              duration: self.status == CallParticipantStatus.accept
-                  ? call.duration
-                  : null,
-              onWaitingAction: () => _waitingAction(call.callId));
-        },
+    listenable: Listenable.merge([
+      CallStore.shared.state.activeCall,
+      CallStore.shared.state.selfInfo,
+      CallStore.shared.state.allParticipants,
+      GlobalState.instance.groupCall,
+    ]),
+    builder: (context, _) {
+      final result = GlobalState.instance.groupCall.value;
+      final groupId = CallStore.shared.state.activeCall.value.chatGroupId;
+      return AppUserAvatarScope.withGroupNames(
+        context,
+        groupId.isEmpty ? result?.groupId : groupId,
+        Builder(builder: (context) => _buildContent(context, result)),
       );
+    },
+  );
+
+  /// 小窗与宫格读取同一群规则，临时多人通话沿用原有快照。
+  Widget _buildContent(BuildContext context, GroupCallSnapshot? result) {
+    if (result case final timeout? when timeout.canRetry) {
+      return _buildTimeoutCard(context, timeout);
+    }
+    final state = CallStore.shared.state;
+    final call = state.activeCall.value;
+    final self = state.selfInfo.value;
+    final inviter = state.allParticipants.value
+        .where((member) => member.id == call.inviterId)
+        .firstOrNull;
+    final avatar = inviter ?? self;
+    return CallCompactAudioContent(
+      id: avatar.id,
+      name:
+          AppGroupNameScope.maybeOf(
+            context,
+          )?.resolve?.call(context, avatar.id, null, null, null) ??
+          avatar.name,
+      avatarUrl: avatar.avatarURL,
+      incoming: call.inviterId != self.id,
+      duration: self.status == CallParticipantStatus.accept
+          ? call.duration
+          : null,
+      onWaitingAction: () => _waitingAction(call.callId),
+    );
+  }
 
   /// 已结束的 SDK 通话不再显示等待动画、接听按钮或计时。
   Widget _buildTimeoutCard(BuildContext context, GroupCallSnapshot result) {

@@ -1022,7 +1022,13 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
           Overlay.wrap(
             child: CallPresentationTheme(
               builder: (context) => call != null
-                  ? _buildPresentation(context, call)
+                  ? AppUserAvatarScope.withGroupNames(
+                      context,
+                      call.groupId,
+                      Builder(
+                        builder: (context) => _buildPresentation(context, call),
+                      ),
+                    )
                   : OutgoingCallScene(preview: preview!),
             ),
           ),
@@ -1048,6 +1054,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
               name: AppUserAvatarScope.personName(
                 context,
                 call.peer.id,
+                groupId: call.groupId,
                 fallback: call.peer.name,
               ),
               avatarUrl: call.peer.avatarUrl,
@@ -1288,6 +1295,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
                           name: AppUserAvatarScope.personName(
                             context,
                             call.peer.id,
+                            groupId: call.groupId,
                             fallback: call.peer.name,
                           ),
                           avatarUrl: call.peer.avatarUrl,
@@ -1318,7 +1326,12 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
       children: [
         AppUserAvatar(
           userId: call.self.id,
-          name: call.self.name,
+          name: AppUserAvatarScope.personName(
+            context,
+            call.self.id,
+            groupId: call.groupId,
+            fallback: call.self.name,
+          ),
           url: call.self.avatarUrl,
           size: 36,
         ),

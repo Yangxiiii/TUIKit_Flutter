@@ -1,3 +1,4 @@
+import 'package:app_ui/app_ui.dart' show AppUserAvatarScope;
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
@@ -68,10 +69,17 @@ class _CallViewState extends State<CallView> {
                 activeCall.chatGroupId.isNotEmpty ||
                 activeCall.inviteeIds.length > 1) {
               controller.setLayoutTemplate(CallLayoutTemplate.grid);
-              final grid = CallGridWidget(
-                controller: controller,
-                enableAITranscriber: widget.enableAITranscriber,
-                isCurrentPresentation: widget.isCurrentPresentation,
+              final groupId = activeCall.chatGroupId.isNotEmpty
+                  ? activeCall.chatGroupId
+                  : groupCall?.groupId;
+              final grid = AppUserAvatarScope.withGroupNames(
+                context,
+                groupId,
+                CallGridWidget(
+                  controller: controller,
+                  enableAITranscriber: widget.enableAITranscriber,
+                  isCurrentPresentation: widget.isCurrentPresentation,
+                ),
               );
               // 原路由继续持有视频纹理；结束页只释放窗口方向，保留通话结果。
               if (defaultTargetPlatform == TargetPlatform.android) {
