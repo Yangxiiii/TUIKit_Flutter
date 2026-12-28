@@ -1888,6 +1888,8 @@ void main() {
           find.bySemanticsIdentifier('tim.message_input_toolbar.emoji');
       final toolbarSmile = find.descendant(
           of: toolbarEmoji, matching: find.byIcon(AppIcons.emoji));
+      final toolbarKeyboard = find.descendant(
+          of: toolbarEmoji, matching: find.byIcon(AppIcons.inputKeyboard));
       final defaultCategory =
           find.bySemanticsIdentifier('tim.emoji.category.default');
       final defaultCategoryImage =
@@ -1900,14 +1902,15 @@ void main() {
       final delete = find.bySemanticsIdentifier('tim.emoji.delete');
       expect(sticker, findsNothing);
       expect(delete, findsOneWidget);
-      expect(toolbarSmile, findsOneWidget);
+      expect(toolbarKeyboard, findsOneWidget);
+      expect(toolbarSmile, findsNothing);
       expect(
           tester.widget<Image>(defaultCategoryImage).image, defaultEmojiCover);
       await tester.tap(find.bySemanticsIdentifier(dynamicCatalog
           ? 'tim.emoji.category.23'
           : 'tim.emoji.category.image_stickers'));
       await tester.pumpAndSettle();
-      expect(toolbarSmile, findsOneWidget);
+      expect(toolbarKeyboard, findsOneWidget);
       expect(
           tester.widget<Image>(defaultCategoryImage).image, defaultEmojiCover);
       expect(find.text('生日快乐'), findsOneWidget);
@@ -1934,7 +1937,7 @@ void main() {
       sdk.messages.completeSend();
       await tester.pumpAndSettle();
       expect(sticker, findsOneWidget);
-      expect(toolbarSmile, findsOneWidget);
+      expect(toolbarKeyboard, findsOneWidget);
       expect(find.textContaining('保留引用'), findsOneWidget);
       final field = tester.widget<ExtendedTextField>(
           find.byKey(const Key('message_input_text_field')));
@@ -1945,7 +1948,7 @@ void main() {
           .tap(find.bySemanticsIdentifier('tim.emoji.quick.[ZDEmoji_Like]'));
       await tester.pumpAndSettle();
       expect(field.controller!.text, '保留草稿[ZDEmoji_Like]');
-      expect(toolbarSmile, findsOneWidget);
+      expect(toolbarKeyboard, findsOneWidget);
       await tester.tap(delete);
       await tester.pumpAndSettle();
       expect(field.controller!.text, '保留草稿');
@@ -1965,6 +1968,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(EmojiPicker), findsNothing);
       expect(toolbarSmile, findsOneWidget);
+      expect(toolbarKeyboard, findsNothing);
       expect(field.controller!.selection, selection);
       expect(field.focusNode!.hasFocus, isTrue);
       expect(
@@ -1974,7 +1978,12 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 1));
       expect(tester.takeException(), isNull);
-    });
+    },
+        variant: const TargetPlatformVariant({
+          TargetPlatform.android,
+          TargetPlatform.iOS,
+          TargetPlatform.ohos,
+        }));
   }
 
   testWidgets('媒体加载时收起或重开仍可完成预览，普通输入区删除占位后不被迟到结果复活', (tester) async {

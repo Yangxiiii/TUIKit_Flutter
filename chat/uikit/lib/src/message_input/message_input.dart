@@ -4064,9 +4064,8 @@ class MessageInputState extends State<MessageInput>
               !_isSendingText &&
               (richEditor?.canSend ?? _showSendButton)
           : _canSendInlineDraft,
-      // 带分类栏的普通聊天始终保留笑脸，提示和点击动作跟随当前面板切换。
-      showKeyboard: _isEmojiPanelVisible &&
-          (_isRichContentEditorOpen || widget.config.imageStickerPack == null),
+      // 图标与提示都指向下一步可切换的输入方式，切换表情分类不改变图标。
+      showKeyboard: _isEmojiPanelVisible,
       emojiTooltip: _isEmojiPanelVisible ? '显示键盘' : '表情',
       imageTooltip: _isRichContentEditorOpen ? '插入图片/视频' : atomicLocale.album,
       fileTooltip: _isRichContentEditorOpen ? '插入文件' : atomicLocale.file,
