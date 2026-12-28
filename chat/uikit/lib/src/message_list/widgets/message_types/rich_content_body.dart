@@ -10,6 +10,7 @@ final class RichContentBody extends StatelessWidget {
     required String semanticsPrefix,
     this.announcement,
     this.config = const ChatMessageListConfig(),
+    this.standaloneFileBuilder,
     this.standaloneMediaToolbar,
   })  : standalone = true,
         message = null,
@@ -48,6 +49,7 @@ final class RichContentBody extends StatelessWidget {
         _selectionOnly = selectionOnly,
         _loadLinkPreview = loadLinkPreview,
         _mediaRadius = mediaRadius,
+        standaloneFileBuilder = null,
         standaloneMediaToolbar = null,
         _standaloneSemantics = null;
 
@@ -75,6 +77,10 @@ final class RichContentBody extends StatelessWidget {
 
   /// 沿用宿主的缩略图、下载及提及处理。
   final MessageListConfigProtocol config;
+
+  /// 独立正文可按可用宽度自定义普通文件卡片，点击打开仍由正文处理。
+  final Widget Function(RichFileBlock file, double maxWidth)?
+      standaloneFileBuilder;
 
   /// 独立正文没有会话消息，由宿主按当前正文块接管媒体工具栏。
   final Widget? Function(BuildContext, ImageElement, int)?
@@ -570,7 +576,7 @@ final class RichContentBody extends StatelessWidget {
     );
   }
 
-  /// 独立公告没有聊天消息上下文，保留原有附件布局与打开方式。
+  /// 独立公告没有聊天消息上下文，文件卡片共用系统打开方式。
   Widget _buildAnnouncementFile(
     RichFileBlock file,
     Color foreground,
@@ -580,7 +586,18 @@ final class RichContentBody extends StatelessWidget {
       // 公告未接入会话文件服务，仍把已校验的远端地址交给系统处理。
       onTap: () =>
           launchUrl(Uri.parse(file.url), mode: LaunchMode.externalApplication),
-      child: Container(
+      child: standaloneFileBuilder?.call(file, _mediaWidth) ??
+          _defaultAnnouncementFile(file, foreground, colors),
+    );
+  }
+
+  /// 未指定卡片的独立正文沿用通用附件图标和双行文件名。
+  Widget _defaultAnnouncementFile(
+    RichFileBlock file,
+    Color foreground,
+    SemanticColorScheme colors,
+  ) =>
+      Container(
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
           color: isSelf
@@ -631,7 +648,5 @@ final class RichContentBody extends StatelessWidget {
             ),
           ],
         ),
-      ),
-    );
-  }
+      );
 }
