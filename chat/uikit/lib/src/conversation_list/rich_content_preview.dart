@@ -6,6 +6,7 @@ import 'package:markdown/markdown.dart' as md;
 import '../message_list/utils/rich_content_markdown_parser.dart';
 import '../message_list/utils/rich_content_message.dart';
 import '../message_list/utils/rich_content_markdown_span.dart';
+import 'conversation_preview.dart';
 
 /// 为一个会话行复用协议和 Markdown 解析结果，由当前主题及语言构建摘要。
 class RichContentConversationPreviewCache {
@@ -45,16 +46,21 @@ RichContentPreviewLabels richContentPreviewLabels(BuildContext context) {
 }
 
 /// 将有效富文本转为单行摘要，发送者由外层按场景决定是否展示。
-/// 会话行用 [plainText] 去掉 Markdown 排版，保留链接文字及媒体占位。
+/// 会话和搜索用 [plainText] 去掉 Markdown 排版，保留链接文字、文件名及待渲染的表情编码。
+/// 搜索用 [requireFile] 限定为带非视频附件的富文本，其他消息沿用原有摘要。
 TextSpan? richContentConversationPreview(
   BuildContext context,
   MessageInfo? message,
   TextStyle style, {
   RichContentConversationPreviewCache? cache,
   bool plainText = false,
+  bool requireFile = false,
 }) =>
     _richContentPreview(message, style,
-        context: context, cache: cache, plainText: plainText);
+        context: context,
+        cache: cache,
+        plainText: plainText,
+        requireFile: requireFile);
 
 /// 合并卡片只保存文字，沿用会话摘要的完整内容及顺序。
 String? richContentConversationSummary(
@@ -72,6 +78,7 @@ TextSpan? _richContentPreview(
   RichContentPreviewLabels? labels,
   RichContentConversationPreviewCache? cache,
   bool plainText = false,
+  bool requireFile = false,
 }) {
   final payload = message?.messagePayload;
   final source = message?.status != MessageStatus.revoked &&
@@ -84,6 +91,11 @@ TextSpan? _richContentPreview(
       ? cache._readContent(source)
       : (source == null ? null : RichContentMessage.tryParse(source));
   if (content == null) return null;
+  if (requireFile &&
+      !content.blocks.any((block) =>
+          block is RichFileBlock && !block.mimeType.startsWith('video/'))) {
+    return null;
+  }
 
   final mediaLabels = labels ??
       (context == null
@@ -104,10 +116,13 @@ TextSpan? _richContentPreview(
             ],
           ]),
         RichImageBlock() => TextSpan(text: mediaLabels.image),
-        RichFileBlock(:final mimeType) => TextSpan(
+        // 会话和搜索的纯文本摘要附加文件名，转发和推送仍沿用原来的占位。
+        RichFileBlock(:final mimeType, :final name) => TextSpan(
             text: mimeType.startsWith('video/')
                 ? mediaLabels.video
-                : mediaLabels.file,
+                : plainText
+                    ? fileConversationPreview(mediaLabels.file, name)
+                    : mediaLabels.file,
           ),
       },
     ],

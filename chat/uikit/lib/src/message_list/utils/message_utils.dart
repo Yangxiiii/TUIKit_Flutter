@@ -337,10 +337,10 @@ class MessageUtil {
     return '$operator ${localizations.groupInviteMethodChangedTo} $approvalDesc';
   }
 
-  /// 从消息内容生成会话摘要，合并转发只在调用方显式请求时展示标题。
+  /// 生成消息摘要。会话与搜索可展示文件名，引用栏等其他入口保留原有文案。
   static String getMessageAbstract(
       MessageInfo? messageInfo, BuildContext context,
-      {bool showMergedTitle = false}) {
+      {bool showMergedTitle = false, bool showFileName = false}) {
     if (messageInfo == null) return '';
     // 通话控制由专用接收链处理，不能变成会话摘要或通知正文。
     if (GroupCallControlMessage.isMessage(messageInfo)) return '';
@@ -371,7 +371,11 @@ class MessageUtil {
             localizations.messageTypeVoice, messageInfo.messagePayload);
 
       case MessageType.file:
-        return localizations.messageTypeFile;
+        final file = messageInfo.messagePayload;
+        return showFileName && file is FileMessagePayload
+            ? fileConversationPreview(
+                localizations.messageTypeFile, file.fileName)
+            : localizations.messageTypeFile;
 
       case MessageType.video:
         return localizations.messageTypeVideo;
@@ -420,8 +424,12 @@ class MessageUtil {
         if (event != null) return event.isControl ? '' : event.preview;
         final customInfo =
             ChatUtil.jsonData2Dictionary(customPayload.customData);
-        if (BigFileMessage.tryParse(customPayload.customData) != null) {
-          return localizations.messageTypeFile;
+        final bigFile = BigFileMessage.tryParse(customPayload.customData);
+        if (bigFile != null) {
+          return showFileName
+              ? fileConversationPreview(
+                  localizations.messageTypeFile, bigFile.name)
+              : localizations.messageTypeFile;
         }
         if (customInfo?['businessID'] == RichContentMessage.businessID) {
           final richContent =
@@ -439,6 +447,10 @@ class MessageUtil {
                 return localizations.messageTypeImage;
               }
               if (block is RichFileBlock) {
+                if (showFileName && !block.mimeType.startsWith('video/')) {
+                  return fileConversationPreview(
+                      localizations.messageTypeFile, block.name);
+                }
                 return block.name;
               }
             }

@@ -23,8 +23,24 @@ void main() {
             .toCustomData(),
       ),
     );
+    final file = MessageInfo(
+      messageType: MessageType.file,
+      messagePayload: FileMessagePayload(fileName: 'xxx.mp3'),
+    );
+    final big = MessageInfo(
+      messageType: MessageType.custom,
+      messagePayload: CustomMessagePayload(
+        customData: const BigFileMessage(
+          url: 'https://example.com/download',
+          name: '报告.pdf',
+          size: 12,
+        ).toCustomData(),
+      ),
+    );
     for (final (message, draft, mentions, label) in [
       (plain, null, false, '普通摘要'),
+      (file, null, false, '[文件]xxx.mp3'),
+      (big, null, false, '[文件]报告.pdf'),
       (rich, '草稿摘要', false, '草稿摘要'),
       (rich, null, true, '富文本摘要'),
     ]) {
@@ -223,7 +239,7 @@ void main() {
     expect(read(Colors.black), isNull);
   });
 
-  testWidgets('会话行只显示富文本可见文字，媒体显示占位且点击进入会话', (tester) async {
+  testWidgets('会话行显示富文本可见文字和文件名，图片视频保留占位且点击进入会话', (tester) async {
     const content = RichContentMessage([
       RichTextBlock(
           '**粗体** *斜体* ~下划线~ ~~删除~~ [链接](https://example.com) **~组合~** '
@@ -258,7 +274,7 @@ void main() {
     expect(
         preview.text.toPlainText(),
         '粗体 斜体 下划线 删除 链接 组合 https://example.com/a?q=1 引用 第一项 第二项 '
-        '[图片] 后续 [文件] [视频]');
+        '[图片] 后续 [文件]报告.pdf [视频]');
     expect(preview.maxLines, 1);
     expect(preview.overflow, TextOverflow.ellipsis);
     final span = _textSpans(preview.text).single;

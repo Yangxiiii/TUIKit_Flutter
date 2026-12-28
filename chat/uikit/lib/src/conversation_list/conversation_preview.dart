@@ -5,6 +5,10 @@ import 'package:atomic_x_core/atomicxcore.dart'
 String singleLineConversationPreview(String text) =>
     text.replaceAll(RegExp(r'\r\n|\r|\n'), ' ');
 
+/// 文件摘要直接拼接原始文件名，旧记录缺少名称时只显示本地化标签。
+String fileConversationPreview(String label, String? fileName) =>
+    '$label${singleLineConversationPreview(fileName ?? '').trim()}';
+
 /// 仅识别历史语音占位及其可选署名，调用方必须另行核对原消息类型。
 bool isVoicePreviewPlaceholder(String text) => const ['[语音]', '[Voice]'].any(
     (tag) => text == tag || text.endsWith('：$tag') || text.endsWith(': $tag'));
