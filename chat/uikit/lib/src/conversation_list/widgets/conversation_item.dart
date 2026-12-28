@@ -206,12 +206,8 @@ class _ConversationItemState extends State<ConversationItem> {
       if (!hasDraft) return _buildLastMessageSubtitle(context, colorsTheme);
       final draftPreview = richDraft?.plainTextPreview ??
           (RichContentDraft.isPersistedString(draft) ? '' : draft);
-      // 按摘要中实际出现的令牌查找名称，避免每个会话行遍历整份表情目录。
-      final localizedDraft = EmojiManager.createLocalizedStringFromEmojiCodes(
-          context, draftPreview);
-
-      // 草稿和末条消息共用换行规则，CRLF不会产生两个空格。
-      final singleLineDraft = singleLineConversationPreview(localizedDraft);
+      // 保留原始表情编码，手动输入的方括号名称仍按普通文字展示。
+      final singleLineDraft = singleLineConversationPreview(draftPreview);
 
       // 草稿复用精确未读计数，提及前缀由宿主布局决定。
       final unreadPrefix = _unreadPrefix();
@@ -245,12 +241,11 @@ class _ConversationItemState extends State<ConversationItem> {
                   color: colorsTheme.textColorError,
                 ),
               ),
-            TextSpan(
-              text: draftIndicator == null
-                  ? ' $singleLineDraft'
-                  : singleLineDraft,
-              style: style,
-            ),
+            if (draftIndicator == null) TextSpan(text: ' ', style: style),
+            if (EmojiManager.tokenPattern.hasMatch(singleLineDraft))
+              _previewSpan(singleLineDraft, style)
+            else
+              TextSpan(text: singleLineDraft, style: style),
           ],
         ),
       );
@@ -258,6 +253,12 @@ class _ConversationItemState extends State<ConversationItem> {
 
     return _buildLastMessageSubtitle(context, colorsTheme);
   }
+
+  /// 摘要使用气泡的表情资源和居中对齐方式，按摘要行高缩小图片。
+  TextSpan _previewSpan(String text, TextStyle style) => TextSpan(
+        style: style,
+        children: EmojiManager.buildInlineSpans(text),
+      );
 
   /// 显式前缀只扩展业务调用方，其他UIKit列表保持原有阈值和缩略格式。
   String _unreadPrefix() {
@@ -310,18 +311,23 @@ class _ConversationItemState extends State<ConversationItem> {
         ? _adminNoticeText(context, notice!)
         : null;
     final multipartPreview = notice?.multipartPreview;
-    String replaceText = richPreview ??
+    final body = richPreview ??
         messagePreview?.content ??
-        announcement?.preview ??
+        announcement?.inlinePreview ??
         multipartPreview ??
         groupInfo?.text ??
         adminNotice ??
-        EmojiManager.createLocalizedStringFromEmojiCodes(
-          context,
-          MessageUtil.getMessageAbstract(lastMessage, context),
-        );
-
-    replaceText = singleLineConversationPreview(replaceText);
+        MessageUtil.getMessageAbstract(lastMessage, context,
+            showFileName: true);
+    // 群公告只解析当前群的正文，宿主覆盖文案、文件名和撤回提示仍按文字展示。
+    final inlineEmoji = richPreview != null ||
+        (messagePreview == null &&
+            lastMessage?.status != MessageStatus.revoked &&
+            (announcement != null ||
+                lastMessage?.messageType == MessageType.text ||
+                lastMessage?.messageType == MessageType.face));
+    final replaceText = singleLineConversationPreview(
+        inlineEmoji ? body : EmojiManager.previewText(body));
     final unreadPrefix = _unreadPrefix();
     // 通知正文自带主体时省略 IM 投递账号，抖一抖只显示一次发送人的姓名。
     final omitSender = multipartPreview != null ||
@@ -364,25 +370,28 @@ class _ConversationItemState extends State<ConversationItem> {
         ? '$senderName：'
         : '';
 
-    // 只有内联提及需要独立着色，并与未读、发送者和正文一起省略。
+    // 提及、未读、发送者和图文正文共用一行，表情解析不涉及前缀。
     final showMentionPrefix = widget.showMentionPrefix && atPrefix.isNotEmpty;
-    if (showMentionPrefix) {
-      return RichText(
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        text: TextSpan(
+    final hasEmoji =
+        inlineEmoji && EmojiManager.tokenPattern.hasMatch(replaceText);
+    if (showMentionPrefix || hasEmoji) {
+      return Text.rich(
+        TextSpan(
           children: [
-            ..._mentionSpans(context, atPrefix.trimRight()),
+            if (showMentionPrefix)
+              ..._mentionSpans(context, atPrefix.trimRight()),
             if (unreadPrefix.isNotEmpty)
-              TextSpan(
-                text: unreadPrefix,
-                style: style,
-              ),
+              TextSpan(text: unreadPrefix, style: style),
             if (senderPrefix.isNotEmpty)
               TextSpan(text: senderPrefix, style: style),
-            TextSpan(text: replaceText, style: style),
+            if (hasEmoji)
+              _previewSpan(replaceText, style)
+            else
+              TextSpan(text: replaceText, style: style),
           ],
         ),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
       );
     }
 

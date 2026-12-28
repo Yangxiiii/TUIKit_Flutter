@@ -17,10 +17,10 @@ final class GroupAnnouncementMessage {
   /// 原始群 ID，用于校验卡片与会话的归属。
   final String groupId;
 
-  /// 群聊卡片保留可见正文中的表情编码，避免将手输的表情名称误转为图片。
+  /// 群聊卡片和会话行保留可见正文中的表情编码，避免将手输的表情名称误转为图片。
   final String cardText;
 
-  /// 置顶、搜索和会话列表使用替换为表情名称的纯文本摘要。
+  /// 搜索等纯文本场景使用替换为表情名称的摘要。
   final String summary;
 
   /// 撤回、删除、违规、跨群或不符合 v1 格式的消息回退到既有消息处理。
@@ -104,6 +104,9 @@ final class GroupAnnouncementMessage {
     return preview == null || preview.isEmpty ? null : preview;
   }
 
-  /// 为会话列表生成带公告标记的纯文本。
+  /// 会话行和聊天置顶横幅通过原始编码匹配已注册的表情图片。
+  String get inlinePreview => '[群公告]$cardText';
+
+  /// 纯文本出口沿用带公告标记和表情名称的摘要。
   String get preview => '[群公告]$summary';
 }

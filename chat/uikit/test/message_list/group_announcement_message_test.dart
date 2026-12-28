@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart' show SemanticsAction;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_actions_scope.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
@@ -50,12 +51,13 @@ void main() {
   tearDown(() =>
       EmojiManager.configure(assetPackage: 'feature_tim', emojis: const []));
 
-  test('公告摘要在提取可见正文或回退后转换已注册表情，保留未知编码和原始载荷', () {
+  test('群公告置顶保留表情编码，纯文本摘要使用名称，原始载荷不变', () {
     const source =
         '请查收[ZDEmoji_Like][ZDEmoji_Smile][ZDEmoji_Unknown][TUIEmoji_Smile]🙂';
     const expected = '请查收[点赞][微笑][ZDEmoji_Unknown][TUIEmoji_Smile]🙂';
     for (final fields in [
       {'summary': source},
+      {'content': '[{"type":"text","text":"$source","title":false}]'},
       {'content': '[{"type":"image"}]', 'summary': source},
       {'content': '<p><strong>$source</strong></p>'},
     ]) {
@@ -65,7 +67,8 @@ void main() {
         ..to = 'group-001';
       final card = GroupAnnouncementMessage.fromConversation(message, _group);
       expect(card?.summary, expected);
-      expect(ChatStickyPreview.fromMessage(message).text, '[群公告]$expected');
+      expect(card?.preview, '[群公告]$expected');
+      expect(ChatStickyPreview.fromMessage(message).text, '[群公告]$source');
       expect((message.messagePayload as CustomMessagePayload).customData, data);
     }
     expect(GroupAnnouncementMessage.formatSummary('[ZDEmoji_Smile]'), '[微笑]');
@@ -241,64 +244,100 @@ void main() {
     expect(opened?.announcementId, _id);
   });
 
-  testWidgets('会话首页显示发送者和单行群公告摘要', (tester) async {
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: ConversationItem(
-            conversation: ConversationInfo(
-              conversationID: _group,
-              type: ConversationType.group,
-              title: '项目群',
-              avatarURL: '',
-              lastMessage:
-                  _message(_wireWithContent({'summary': '开会[ZDEmoji_Smile]'})),
+  testWidgets('会话首页群公告保留发送者，单行显示连续表情和原样手输名称', (tester) async {
+    const source = '开会[ZDEmoji_Smile][ZDEmoji_Like][微笑][ZDEmoji_Unknown]🙂';
+    for (final fields in [
+      {'summary': source},
+      {'content': '[{"type":"text","text":"$source","title":false}]'},
+      {'content': '<p><strong>$source</strong></p>'},
+      {'content': '[{"type":"image"}]', 'summary': source},
+    ]) {
+      final message = _message(_wireWithContent(fields));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ConversationItem(
+              conversation: ConversationInfo(
+                conversationID: _group,
+                type: ConversationType.group,
+                title: '项目群',
+                avatarURL: '',
+                lastMessage: message,
+              ),
+              contentBuilder: (_, subtitle) =>
+                  SizedBox(width: 230, child: subtitle),
+              config: const ChatConversationActionConfig(),
             ),
-            contentBuilder: (_, subtitle) => subtitle,
-            config: const ChatConversationActionConfig(),
           ),
         ),
-      ),
-    );
-    final preview = find.text('发布者：[群公告]开会[微笑]');
-    expect(tester.widget<Text>(preview).maxLines, 1);
+      );
+      // 同一份公告只有会话行绘制图片，纯文字摘要继续保留表情名称。
+      final line = tester.widget<RichText>(find.byType(RichText));
+      expect(line.maxLines, 1);
+      expect(line.overflow, TextOverflow.ellipsis);
+      expect(line.text.toPlainText(),
+          '发布者：[群公告]开会\uFFFC\uFFFC[微笑][ZDEmoji_Unknown]🙂');
+      expect(
+        tester.widgetList<Image>(find.byType(Image)).map((e) => e.semanticLabel),
+        ['微笑', '点赞'],
+      );
+      expect(GroupAnnouncementMessage.fromConversation(message, _group)?.preview,
+          '[群公告]开会[微笑][点赞][微笑][ZDEmoji_Unknown]🙂');
+      expect(tester.takeException(), isNull);
+    }
   });
 
-  testWidgets('含表情的公告菜单保留本地删除，置灰复制和转发且无撤回入口', (tester) async {
-    Map<String, bool>? actions;
-    await tester.pumpWidget(
-      MaterialApp(
+  for (final (label, isSelf, online) in const [
+    ('自己发布', true, true),
+    ('他人发布', false, true),
+    ('离线历史', false, false),
+  ]) {
+    testWidgets('$label的群公告只允许单击查看详情，长按不打开菜单或详情', (tester) async {
+      var menus = 0;
+      final opened = <String>[];
+      // 即使会话允许删除、撤回和表情回复，群公告也不进入通用操作面板。
+      await tester.pumpWidget(MaterialApp(
         home: Scaffold(
           body: MessageActionsScope(
             config: null,
             onMessagesChanged: (_) {},
-            // 固定操作即使置灰也会出现在面板中，按回调是否存在判断可用性。
-            showActions: (message, anchor, row, items, react) => actions = {
-              for (final item in items)
-                if (item.id case final String id) id: item.onTap != null,
-            },
+            showActions: (_, __, ___, ____, _____) => menus++,
             child: MessageBubble(
               message:
                   _message(_wireWithContent({'summary': '开会[ZDEmoji_Like]'})),
               conversationID: _group,
-              isSelf: true,
+              isSelf: isSelf,
               maxWidth: 350,
-              messageListStore: MessageListStore.create(conversationID: _group),
-              config: const ChatMessageListConfig(
-                isSupportCopy: true,
-                isSupportRecall: true,
-                isSupportForward: true,
+              messageListStore: online
+                  ? MessageListStore.create(conversationID: _group)
+                  : null,
+              config: ChatMessageListConfig(
+                isSupportReaction: true,
                 isSupportDelete: true,
+                isSupportRecall: true,
+                onGroupAnnouncementTap: (_, card) =>
+                    opened.add(card.announcementId),
               ),
             ),
           ),
         ),
-      ),
-    );
-    await tester.longPress(find.text('开会\uFFFC', findRichText: true));
-    expect(actions, containsPair('delete', true));
-    expect(actions, containsPair('copy', false));
-    expect(actions, isNot(contains('recall')));
-    expect(actions, containsPair('forward', false));
-  });
+      ));
+      final bubble =
+          find.bySemanticsIdentifier('tim.chat.message.announcement-message');
+      final data = tester.getSemantics(bubble).getSemanticsData();
+      expect(data.hasAction(SemanticsAction.longPress), isFalse);
+
+      // 分别按住标题和含表情的摘要，松手也不能误触详情。
+      final title = find.text('群公告');
+      final summary = find.text('开会\uFFFC', findRichText: true);
+      await tester.longPress(title);
+      await tester.longPress(summary);
+      await tester.pumpAndSettle();
+      expect(menus, 0);
+      expect(opened, isEmpty);
+      await tester.tap(title);
+      await tester.tap(summary);
+      expect(opened, [_id, _id]);
+    });
+  }
 }

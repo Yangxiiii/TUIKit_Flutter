@@ -21,7 +21,7 @@ TextStyle richContentMarkdownStyle(TextStyle base, Iterable<String> markers) {
 }
 
 /// 正文与摘要共用的行内样式转换；传入摘要图片标签时压缩块布局和表情。
-/// 会话列表启用 [plainText] 时只保留正文字符和媒体占位，沿用摘要的基础样式。
+/// 会话和搜索启用 [plainText] 时保留表情编码，交给行组件统一处理高亮和图片。
 /// 链接识别器由聊天组件创建并释放，列表不传入以保留整行点击行为。
 /// 气泡传入链接色时只着色，外层显式格式继续继承。
 /// [emojiExtent] 指定气泡的行内表情边长，缺省时跟随所在文字字号。
@@ -45,10 +45,12 @@ TextSpan richContentMarkdownSpan(
     final mentioned =
         mentionSpan?.call(node.textContent, style, inheritedRecognizer);
     if (mentioned != null) return mentioned;
-    final text = compact
-        ? EmojiManager.previewText(
-            singleLineConversationPreview(node.textContent))
+    // 列表会先合并各段文字，此处提前生成图片会在转为纯文本时丢失表情。
+    final source = compact
+        ? singleLineConversationPreview(node.textContent)
         : node.textContent;
+    final text =
+        compact && !plainText ? EmojiManager.previewText(source) : source;
     final hasEmoji = !compact && EmojiManager.tokenPattern.hasMatch(text);
     return TextSpan(
         text: hasEmoji ? null : text,

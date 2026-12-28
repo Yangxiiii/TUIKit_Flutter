@@ -49,7 +49,7 @@ final class ChatStickyPreview {
   const ChatStickyPreview(
       {required this.text, this.imageUrl, this.isVideo = false});
 
-  /// 只用于横幅的一行摘要，原消息内容保持不变。
+  /// 横幅的一行摘要保留已注册表情的编码，由宿主渲染图片。
   final String text;
 
   /// 真实消息的缩略图或视频封面，不是设计截图。
@@ -65,7 +65,7 @@ final class ChatStickyPreview {
             message, 'group_${message.to}')
         : null;
     if (announcement != null) {
-      return ChatStickyPreview(text: announcement.preview);
+      return ChatStickyPreview(text: announcement.inlinePreview);
     }
     final payload = message.messagePayload;
     return switch (payload) {

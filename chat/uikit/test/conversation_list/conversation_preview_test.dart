@@ -333,13 +333,14 @@ void main() {
     expect(source, contains('\r\n'));
   });
 
-  testWidgets('会话摘要和草稿只转换已注册表情，保留未知及旧编码', (tester) async {
+  testWidgets('会话及两种草稿只渲染已注册的表情，保留手打名称、未知及旧编码', (tester) async {
     configureEmojiFixture();
     addTearDown(() {
       EmojiManager.configure(assetPackage: 'feature_tim', emojis: const []);
     });
-    const source = '[ZDEmoji_Smile]\r\n[ZDEmoji_Unknown][TUIEmoji_Smile]';
-    const expected = '[微笑] [ZDEmoji_Unknown][TUIEmoji_Smile]';
+    const source =
+        '好[ZDEmoji_Like][ZDEmoji_Smile]\r\n[点赞][ZDEmoji_Unknown][TUIEmoji_Smile]';
+    const expected = '好\uFFFC\uFFFC [点赞][ZDEmoji_Unknown][TUIEmoji_Smile]';
     for (final draft in [
       null,
       source,
@@ -366,9 +367,60 @@ void main() {
         of: find.byType(ConversationItem),
         matching: find.byType(RichText),
       );
-      expect(tester.widget<RichText>(subtitle).text.toPlainText(),
-          contains(expected));
+      final line = tester.widget<RichText>(subtitle);
+      expect(line.text.toPlainText(), contains(expected));
+      expect(line.maxLines, 1);
+      expect(line.overflow, TextOverflow.ellipsis);
+      final images = tester.widgetList<Image>(
+          find.descendant(of: subtitle, matching: find.byType(Image)));
+      expect(images.map((image) => image.semanticLabel), ['点赞', '微笑']);
+      expect(images.map((image) => image.height), everyElement(18));
+      expect(tester.takeException(), isNull);
     }
+  });
+
+  testWidgets('群摘要保留发送者和提及，普通表情用图片，纯文字推送仍用名称', (tester) async {
+    configureEmojiFixture();
+    addTearDown(() {
+      EmojiManager.configure(assetPackage: 'feature_tim', emojis: const []);
+    });
+    const rich = RichContentMessage([
+      RichTextBlock('**收到**[ZDEmoji_Like]'),
+      RichFileBlock('https://example.com/a.mp3', '示例.mp3', 12, 'audio/mpeg'),
+    ]);
+    final message = MessageInfo(
+      from: MessageSenderInfo(userID: 'sender'),
+      messageType: MessageType.custom,
+      messagePayload: CustomMessagePayload(customData: rich.toCustomData()),
+    );
+    // 同一消息分别走会话行和纯文本出口，图片只出现在可视行。
+    expect(richContentConversationSummary(message), '收到[点赞] [文件]');
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: ConversationItem(
+          conversation: ConversationInfo(
+            conversationID: 'group_team',
+            type: ConversationType.group,
+            lastMessage: message,
+            unreadCount: 1,
+            groupAtInfoList: [GroupAtInfo(msgSeq: 1, atType: GroupAtType.atMe)],
+          ),
+          groupSenderNameBuilder: (context, message) => '群昵称',
+          contentBuilder: (_, subtitle) =>
+              SizedBox(width: 230, child: subtitle),
+          config: const ChatConversationActionConfig(),
+        ),
+      ),
+    ));
+    final line = tester.widget<RichText>(find.byType(RichText));
+    expect(line.text.toPlainText(), contains('群昵称：收到\uFFFC [文件]示例.mp3'));
+    expect(
+        line.text.toPlainText(),
+        contains(
+            AppLocalization.of(tester.element(find.byType(ConversationItem)))
+                .conversationListAtMe));
+    expect(tester.widget<Image>(find.byType(Image)).semanticLabel, '点赞');
+    expect(tester.takeException(), isNull);
   });
 }
 
