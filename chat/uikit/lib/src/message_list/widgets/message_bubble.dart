@@ -668,7 +668,6 @@ class _MessageBubbleState extends State<MessageBubble> {
             maxWidth: widget.maxWidth,
             reactionFooter: cardReactionFooter,
             onOpen: onOpen == null ? null : () => onOpen(context, announcement),
-            onLongPress: _longPressCallback,
           );
           break;
         }
@@ -783,6 +782,8 @@ class _MessageBubbleState extends State<MessageBubble> {
       messageWidget = IgnorePointer(child: messageWidget);
     }
 
+    // 群公告只开放详情，引用外框和读屏操作也不能绕过卡片唤起菜单。
+    final bubbleLongPress = announcement == null ? _longPressCallback : null;
     // 引用与正文共享气泡背景，Web 回复使用单行快照，定位仍交给原列表。
     if (quoteInfo != null && quoteWidth != null) {
       final isGroup = widget.message.conversationType == ConversationType.group;
@@ -835,7 +836,7 @@ class _MessageBubbleState extends State<MessageBubble> {
                 widget.message.messageType == MessageType.text
             ? _messageKey
             : null,
-        onLongPress: _longPressCallback,
+        onLongPress: bubbleLongPress,
         child: bubbleContainer,
       );
     } else if (reactionBar != null &&
@@ -851,12 +852,12 @@ class _MessageBubbleState extends State<MessageBubble> {
       messageWidget = bodyBackground(content);
     }
 
-    // 原消息与记录预览使用不同命名空间，稳定标识保留正文与原有长按动作。
+    // 原消息与记录预览使用不同命名空间，读屏与触屏沿用相同的菜单权限。
     return Semantics(
       identifier: widget.message.msgID.isEmpty
           ? null
           : 'tim.${widget.isInMergedDetailView ? 'record' : 'chat'}.message.${Uri.encodeComponent(widget.message.msgID)}',
-      onLongPress: _longPressCallback,
+      onLongPress: bubbleLongPress,
       child: messageWidget,
     );
   }
@@ -969,9 +970,10 @@ class _MessageBubbleState extends State<MessageBubble> {
     VoidCallback? clearTextSelection,
     VoidCallback? keepTextSelection,
   ]) async {
-    // 打开前复核最新卡片策略；操作提示也不能进入普通消息菜单。
+    // 打开前复核最新卡片策略，避免复用消息行的旧回调给群公告或操作提示打开菜单。
     if (widget.config.previewOnly ||
         _menuPolicy?.hideMenu == true ||
+        _groupAnnouncement != null ||
         StickyMessageEvent.fromMessage(widget.message) != null ||
         ConversationNotice.fromMessage(widget.message) != null) {
       return;

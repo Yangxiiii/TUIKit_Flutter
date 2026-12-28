@@ -51,7 +51,6 @@ final class GroupAnnouncementMessageCard extends StatelessWidget {
     required this.summary,
     required this.maxWidth,
     required this.onOpen,
-    this.onLongPress,
     this.reactionFooter,
   });
 
@@ -63,9 +62,6 @@ final class GroupAnnouncementMessageCard extends StatelessWidget {
 
   /// 详情由当前群宿主打开，历史预览可只展示卡片。
   final VoidCallback? onOpen;
-
-  /// 保留原消息菜单中允许的其他操作。
-  final VoidCallback? onLongPress;
 
   /// 有回应时在公告摘要下方共用同一张卡片边框。
   final Widget? reactionFooter;
@@ -80,7 +76,6 @@ final class GroupAnnouncementMessageCard extends StatelessWidget {
     final footer = reactionFooter;
     final body = InkWell(
       onTap: onOpen,
-      onLongPress: onLongPress,
       child: Padding(
         padding: EdgeInsets.symmetric(horizontal: footer == null ? 12 : 14),
         child: Column(
@@ -133,7 +128,15 @@ final class GroupAnnouncementMessageCard extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           // 正文的详情点击与回应区的独立操作共用卡片边框。
-          children: [body, if (footer != null) footer],
+          children: [
+            // 单独识别并消耗长按，避免松手时触发详情，也不向读屏提供长按动作。
+            GestureDetector(
+              excludeFromSemantics: true,
+              onLongPress: onOpen == null ? null : () {},
+              child: body,
+            ),
+            if (footer != null) footer,
+          ],
         ),
       ),
     );
