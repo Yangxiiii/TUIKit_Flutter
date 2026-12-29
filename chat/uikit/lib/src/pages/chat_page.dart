@@ -128,7 +128,7 @@ class ChatPage extends AppBaseStatefulPage {
   /// 单聊回复沿用原引用输入、定位和消息窗口。
   final ChatMessageReplyConfig? messageReplyConfig;
 
-  /// 宿主提供单聊唯一置顶、横幅及状态变化；群聊不传此配置。
+  /// 宿主提供单聊和群聊的置顶横幅、操作及状态变化。
   final ChatMessageStickyConfig? messageStickyConfig;
 
   /// 固定在消息视口顶部的宿主提示，有置顶消息时排在置顶横幅上方。
@@ -1135,7 +1135,13 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
   }
 
   /// 普通聊天保持输入挂载以保留草稿，通知窗口仅复用消息列表与设置导航。
-  Widget _buildConversation(BuildContext pageContext) => GestureDetector(
+  Widget _buildConversation(
+    BuildContext pageContext, {
+    Widget? groupStatusBanner,
+    Widget? groupStickyBanner,
+    Widget? groupSelectBelow,
+  }) =>
+      GestureDetector(
         onTap: () {
           FocusScope.of(context).unfocus();
           _messageInputKey.currentState?.collapseAllPanels();
@@ -1147,6 +1153,9 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
               key: _selectionViewport,
               onNotification: _trackSelectionScroll,
               child: MessageList(
+                groupStatusBanner: groupStatusBanner,
+                groupStickyBanner: groupStickyBanner,
+                groupSelectBelow: groupSelectBelow,
                 floatingMessageAction: widget.floatingMessageActionBuilder
                     ?.call(context, (target) {
                   if (mounted) setState(() => _locateMessage = target);
@@ -1377,13 +1386,20 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
               child: banner,
             ),
           );
+    // 群通话的可见性由列表判断，置顶内容由宿主决定。用实际组件高度排列，空置顶不占行。
+    final isGroup = widget.conversation.type == ConversationType.group;
     final page = Stack(
       children: [
-        _buildConversation(context),
+        _buildConversation(
+          context,
+          groupStatusBanner: isGroup ? widget.topStatusBanner : null,
+          groupStickyBanner: isGroup ? stickyBanner : null,
+          groupSelectBelow: isGroup ? selectBelow : null,
+        ),
         // 聆听浮层保持原有全屏收起手势；编辑区随后绘制，优先接收编辑交互。
         const Positioned.fill(child: ListenPlaybackBar()),
-        // 顶部提示、置顶和快选依次排列，消息视口保持原高度。
-        if (widget.topStatusBanner case final banner?)
+        // 单聊保留原浮层层级和无网络提示时的全宽快选入口。
+        if (!isGroup && widget.topStatusBanner != null)
           Positioned(
             left: 8,
             right: 8,
@@ -1391,13 +1407,13 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                banner,
+                widget.topStatusBanner!,
                 if (stickyBanner != null) stickyBanner,
                 if (selectBelow != null) selectBelow,
               ],
             ),
           )
-        else ...[
+        else if (!isGroup) ...[
           if (selectBelow != null)
             Positioned(top: 0, left: 0, right: 0, child: selectBelow),
           if (stickyBanner != null)

@@ -181,6 +181,15 @@ class MessageList extends StatefulWidget {
   /// 普通聊天页传入自己的底色，例如深色主题的一级背景；嵌入列表默认沿用 UIKit 承载面。
   final Color? backgroundColor;
 
+  /// 群聊网络提示，始终排在通话和置顶之前。
+  final Widget? groupStatusBanner;
+
+  /// 宿主提供的群置顶摘要，可能在查询期间或取消置顶后收缩为零高度。
+  final Widget? groupStickyBanner;
+
+  /// 群多选的快选线，始终排在可见横幅之后。
+  final Widget? groupSelectBelow;
+
   /// 最新窗口先显示本机记录；显式定位和进程内浏览快照仍优先。
   final Future<List<MessageInfo>> Function()? localMessagesLoader;
 
@@ -290,6 +299,9 @@ class MessageList extends StatefulWidget {
 
   const MessageList({
     this.backgroundColor,
+    this.groupStatusBanner,
+    this.groupStickyBanner,
+    this.groupSelectBelow,
     this.initialSelection,
     this.localMessagesLoader,
     this.prepareEntryViewport = false,
@@ -826,6 +838,12 @@ class _MessageListState extends State<MessageList>
 
   /// 当前群的有效通话属性，是否占用顶部空间还需结合本人的邀请与登录状态。
   ({String groupId, GroupCallBannerData data})? _callStatus;
+
+  /// 置顶内容由宿主提供，不能用有无置顶配置推断实际高度。
+  final _groupStickyKey = GlobalKey();
+
+  /// 双横幅时仅增加随最早一条消息滚走的留白，短会话的原文也能完整显示。
+  double _groupStickyHeight = 0;
 
   static const int _messageAggregationTime = 300;
 
@@ -2688,14 +2706,22 @@ class _MessageListState extends State<MessageList>
                   previousParticipantId: _groupCallHistoryParticipant(
                       groupId, groupData, deviceState?.value));
           // 消息和未读入口仅为当前账号真正可见的横幅让出空间。
-          return _buildViewport(
-              colorsTheme,
-              replies,
-              mediaWindow,
-              banner?.visibleAccount == null ? null : banner,
-              _buildDirectCallPreview(directState?.value
-                  .directPreviewFor(widget.conversationID.substring(4))),
-              unreadDividerIndex: _findUnreadDividerIndex());
+          final visibleBanner = banner?.visibleAccount == null ? null : banner;
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              _buildViewport(
+                  colorsTheme,
+                  replies,
+                  mediaWindow,
+                  visibleBanner != null,
+                  _buildDirectCallPreview(directState?.value
+                      .directPreviewFor(widget.conversationID.substring(4))),
+                  unreadDividerIndex: _findUnreadDividerIndex()),
+              // 固定横幅不随编辑菜单避让而平移，也不改变消息列表的视口和分页锚点。
+              if (_buildTopOverlay(visibleBanner) case final top?) top,
+            ],
+          );
         },
       ),
     );
@@ -2822,7 +2848,7 @@ class _MessageListState extends State<MessageList>
     SemanticColorScheme colorsTheme,
     ChatMessageReplyView? replies,
     List<MessageInfo>? mediaWindow,
-    JoinInGroupCallWidget? banner,
+    bool hasCallBanner,
     ({Widget row, int index, bool before})? directRinging, {
     required int unreadDividerIndex,
   }) =>
@@ -2849,7 +2875,7 @@ class _MessageListState extends State<MessageList>
                       : ScrollablePositionedList.builder(
                           // 上下留白随消息滚动，避免导航和输入区旁出现固定的空白边。
                           padding: EdgeInsets.only(
-                            top: banner != null ? 70 : 16,
+                            top: hasCallBanner ? 70 + _extraBannerPadding : 16,
                             bottom: 8,
                           ),
                           reverse: true,
@@ -2893,42 +2919,83 @@ class _MessageListState extends State<MessageList>
                         ),
                 ),
               ),
-              if (banner != null)
-                Positioned(
-                  top: 8,
-                  left: 8,
-                  right: 8,
-                  // 只读时保留通话状态，禁止从横幅加入通话或点穿到下方消息。
-                  child: AbsorbPointer(
-                    absorbing: widget.config.previewOnly,
-                    child: banner,
-                  ),
-                ),
-              // Top-right unread messages tongue
-              //
-              // 右上角未读消息标签
-              if (widget.config.isSupportTongue &&
-                  _unreadTongueType == TongueType.unreadMessages)
-                Positioned(
-                  top: banner != null ? 78 : 16,
-                  right: 16,
-                  child: MessageTongueWidget(
-                    tongueState: TongueState(
-                      type: TongueType.unreadMessages,
-                      unreadCount: _unreadTongueCount,
-                      isLoading: _navigationState is _NavToUnread,
-                    ),
-                    onTap: _onUnreadTongueTap,
-                    backToLatestText: _atomicLocale.backToLatest,
-                    newMessageCountText: (count) =>
-                        _atomicLocale.newMessageCount(count),
-                  ),
-                ),
               if (_buildFloatingActions() case final actions?) actions,
             ],
           ),
         ),
       );
+
+  /// 有实际置顶内容时才追加横幅间距，单独通话仍按原有的顶部留白布局。
+  double get _extraBannerPadding =>
+      widget.groupStickyBanner == null || _groupStickyHeight == 0
+          ? 0
+          : 8 + _groupStickyHeight;
+
+  /// 未读入口跟随整组横幅的实际底边，避免被置顶摘要或网络提示挡住。
+  Widget? _buildTopOverlay(JoinInGroupCallWidget? banner) {
+    final sticky = widget.groupStickyBanner;
+    final showUnread = widget.config.isSupportTongue &&
+        _unreadTongueType == TongueType.unreadMessages;
+    if (banner == null &&
+        sticky == null &&
+        widget.groupStatusBanner == null &&
+        widget.groupSelectBelow == null &&
+        !showUnread) {
+      return null;
+    }
+    if (banner != null && sticky != null) {
+      // 置顶首查与通话通知可先后到达，帧末只读取仍挂载的当前内容。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final height = _groupStickyKey.currentContext?.size?.height ?? 0;
+        if (height != _groupStickyHeight) {
+          setState(() => _groupStickyHeight = height);
+        }
+      });
+    }
+    return Positioned(
+      top: 8,
+      left: 8,
+      right: 8,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // 网络提示的读屏和点击范围只限自身，不能与整页收起键盘的手势合并。
+          if (widget.groupStatusBanner case final status?)
+            Semantics(container: true, child: status),
+          if (banner != null) ...[
+            // 只读时保留通话状态，禁止从横幅加入通话或点穿到下方消息。
+            AbsorbPointer(absorbing: widget.config.previewOnly, child: banner),
+            const SizedBox(height: 8),
+          ],
+          if (sticky != null) KeyedSubtree(key: _groupStickyKey, child: sticky),
+          if (widget.groupSelectBelow case final selectBelow?) selectBelow,
+          if (showUnread)
+            Padding(
+              // 通话下方已有 8 像素间距，单独通话时补足到原有的 10 像素。
+              padding: EdgeInsets.only(
+                  top: banner != null && _extraBannerPadding == 0 ? 2 : 8,
+                  right: 8),
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: MessageTongueWidget(
+                  tongueState: TongueState(
+                    type: TongueType.unreadMessages,
+                    unreadCount: _unreadTongueCount,
+                    isLoading: _navigationState is _NavToUnread,
+                  ),
+                  onTap: _onUnreadTongueTap,
+                  backToLatestText: _atomicLocale.backToLatest,
+                  newMessageCountText: (count) =>
+                      _atomicLocale.newMessageCount(count),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 
   /// 独立入口与导航共用右下锚点，同时出现时在导航上方留出间距。
   Widget? _buildFloatingActions() {

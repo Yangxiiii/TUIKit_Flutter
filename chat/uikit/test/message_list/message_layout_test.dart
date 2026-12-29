@@ -4677,6 +4677,171 @@ void main() {
       variant: const TargetPlatformVariant(
           {TargetPlatform.ohos, TargetPlatform.iOS, TargetPlatform.android}));
 
+  testWidgets('群聊双横幅按通话和置顶上下排列，独立响应点击并随状态收起', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.view.physicalSize = const Size(320, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    MessageList.clearViewportSnapshots();
+    addTearDown(MessageList.clearViewportSnapshots);
+    // 通过本机受邀状态控制通话显隐，群属性和原生观察者均由测试替身接管。
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _BannerSdk();
+    sdk.messages.chronologicalHistory = [_Message('pinned', groupId: 'project')];
+    // 读取默认实例会初始化原生通话库，组件测试必须先装入与同组用例相同的替身。
+    TUICallEngine.instance = _BannerEngine();
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    await LoginStore.shared
+        .login(sdkAppID: 1, userID: 'guest', userSig: 'test');
+    addTearDown(LoginStore.shared.logout);
+    const incoming = CallMessageDeviceState(localGroupBanner: (
+      groupId: 'project',
+      callId: 'incoming',
+      accountId: 'guest',
+      callerId: 'other',
+      mediaType: CallMediaType.video,
+      joined: false,
+    ));
+    final device = ValueNotifier(const CallMessageDeviceState());
+    addTearDown(device.dispose);
+    final row = find.byType(MessageItem);
+    final call = find.byType(JoinInGroupCallWidget);
+    final join = find.text('立即加入');
+    final pin = find.widgetWithText(TextButton, '置顶摘要');
+
+    // 沿用宿主的置顶高度和无置顶时的零尺寸占位，点击摘要使用页面的真实定位入口。
+    Widget page({
+      bool pinned = true,
+      bool network = false,
+      bool readOnly = false,
+      int unread = 0,
+    }) =>
+        ProviderScope(
+          child: MaterialApp(
+            home: ChatPage(
+              conversation: ConversationInfo(
+                  conversationID: 'group_project',
+                  type: ConversationType.group,
+                  unreadCount: unread),
+              messageListConfig: ChatMessageListConfig(
+                callMessageDeviceState: device,
+                previewOnly: readOnly,
+                forwardHandler: (context, request) async => false,
+              ),
+              topStatusBanner: network
+                  ? const AppNetworkStatusBanner(
+                      mode: AppNetworkBannerMode.degraded,
+                      semanticsIdentifier: 'tim.chat.networkStatus',
+                      margin: EdgeInsets.fromLTRB(8, 0, 8, 8),
+                    )
+                  : null,
+              messageStickyConfig: ChatMessageStickyConfig(
+                pin: (_) async => null,
+                pinnedMessageIds: {if (pinned) 'pinned'},
+                onMessagesChanged: (_) {},
+                onMessagesDeleted: (_) {},
+                bannerBuilder: (_, locate) => pinned
+                    ? SizedBox(
+                        height: 68,
+                        child: TextButton(
+                          onPressed: () =>
+                              locate(tester.widget<MessageItem>(row).message),
+                          child: const Text('置顶摘要'),
+                        ),
+                      )
+                    : const SizedBox.shrink(),
+              ),
+            ),
+          ),
+        );
+
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    final originalTop = tester.getTopLeft(pin).dy;
+    final list = tester.state(find.byType(MessageList));
+    device.value = incoming;
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(call).dy, originalTop);
+    expect(tester.getTopLeft(pin).dy, tester.getBottomLeft(call).dy + 8);
+    // 只有一条消息时无法向下滚动，原文也要能在双横幅下方看到。
+    expect(tester.getTopLeft(row).dy,
+        greaterThanOrEqualTo(tester.getBottomLeft(pin).dy));
+    // 检查加入按钮的实际命中区域，不向原生层发送入会请求。
+    expect(join.hitTestable(), findsOneWidget);
+    await tester.tap(pin);
+    await tester.pumpAndSettle();
+    expect(tester.widget<MessageItem>(row).isHighlighted, isTrue);
+
+    // 网络提示出现时整组下移，去掉提示和任一横幅都不应重建消息列表或留下空行。
+    await tester.pumpWidget(page(network: true));
+    await tester.pumpAndSettle();
+    final network = find.bySemanticsIdentifier('tim.chat.networkStatus');
+    expect(tester.getBottomLeft(network).dy,
+        lessThanOrEqualTo(tester.getTopLeft(call).dy));
+    expect(tester.getTopLeft(pin).dy, tester.getBottomLeft(call).dy + 8);
+    // 只读群仍显示两条横幅，加入和定位都不能响应点击。
+    await tester.pumpWidget(page(readOnly: true));
+    await tester.pumpAndSettle();
+    expect(join, findsOneWidget);
+    expect(pin, findsOneWidget);
+    expect(join.hitTestable(), findsNothing);
+    expect(pin.hitTestable(), findsNothing);
+    await tester.pumpWidget(page(pinned: false));
+    await tester.pumpAndSettle();
+    expect(pin, findsNothing);
+    expect(tester.getTopLeft(call).dy, originalTop);
+    expect(join.hitTestable(), findsOneWidget);
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    device.value = const CallMessageDeviceState();
+    await tester.pumpAndSettle();
+    expect(call, findsNothing);
+    expect(tester.getTopLeft(pin).dy, originalTop);
+    expect(tester.state(find.byType(MessageList)), same(list));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpAndSettle();
+
+    // 未读消息超过一屏时，未读入口避开置顶；取消置顶后回到通话下方原位。
+    MessageList.clearViewportSnapshots();
+    sdk.messages
+      ..limitHistoryPages = true
+      ..chronologicalHistory = List.generate(
+        66,
+        (i) => _Message('group-message-${i + 1}',
+            groupId: 'project', timestampOverride: 1700000000 + i + 1),
+      );
+    device.value = incoming;
+    final unread = find.byWidgetPredicate((widget) =>
+        widget is MessageTongueWidget &&
+        widget.tongueState.type == TongueType.unreadMessages);
+    await tester.pumpWidget(page(unread: 66));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(unread).dy,
+        greaterThan(tester.getBottomLeft(pin).dy));
+    await tester.pumpWidget(page(unread: 66, pinned: false));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(unread).dy, tester.getBottomLeft(call).dy + 10);
+
+    // 多选沿用当前消息窗口，快选线仍需在两条可点击横幅下方。
+    await tester.pumpWidget(page(unread: 66));
+    await tester.pumpAndSettle();
+    await tester.longPress(find.text('group-message-66'));
+    await tester.pumpAndSettle();
+    await tester
+        .tap(find.bySemanticsIdentifier('tim.message.action.multiSelect'));
+    await tester.pumpAndSettle();
+    final selectBelow = find.text('选择以下消息');
+    expect(tester.getTopLeft(selectBelow).dy,
+        greaterThan(tester.getBottomLeft(pin).dy));
+    expect(selectBelow.hitTestable(), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 500));
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
+
   testWidgets('群属性缺失时用本机场次显示主叫和被叫横幅', (tester) async {
     final original = TencentImSDKPlugin.v2TIMManager;
     final sdk = _BannerSdk();
