@@ -7,14 +7,20 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
 import android.util.Rational
+import androidx.annotation.ChecksSdkIntAtLeast
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 
 /** 只为当前引擎的通话窗口配置系统画中画，设备不支持时保留普通后台通话。 */
-class PictureInPictureManager(binding: FlutterPlugin.FlutterPluginBinding) :
-    EventChannel.StreamHandler, MethodChannel.MethodCallHandler {
+class PictureInPictureManager internal constructor(
+    binding: FlutterPlugin.FlutterPluginBinding,
+    /** 系统版本决定是否支持画中画以及是否由系统接管桌面手势。 */
+    private val sdkInt: Int,
+) : EventChannel.StreamHandler, MethodChannel.MethodCallHandler {
+    constructor(binding: FlutterPlugin.FlutterPluginBinding) : this(binding, Build.VERSION.SDK_INT)
+
     private val channel = MethodChannel(binding.binaryMessenger, "atomic_x/pip")
     private val events = EventChannel(binding.binaryMessenger, "atomic_x_pip_events")
     private var eventSink: EventChannel.EventSink? = null
@@ -23,6 +29,8 @@ class PictureInPictureManager(binding: FlutterPlugin.FlutterPluginBinding) :
     private var activity: Activity? = null
     /** 来自 Flutter 的通话资格，不能由窗口恢复事件自行开启。 */
     private var enabled = false
+    /** 当前窗口接受配置后才可显式进入，失败时仍要保护通话免于随窗口退出。 */
+    private var configured = false
     /** 已通知的系统状态，重复回调不重复切路由。 */
     private var inPip = false
 
@@ -30,6 +38,10 @@ class PictureInPictureManager(binding: FlutterPlugin.FlutterPluginBinding) :
         channel.setMethodCallHandler(this)
         events.setStreamHandler(this)
     }
+
+    /** 所有窗口入口按同一个系统版本判断可用的画中画接口。 */
+    @ChecksSdkIntAtLeast(parameter = 0)
+    private fun atLeast(api: Int): Boolean = sdkInt >= api
 
     override fun onListen(arguments: Any?, sink: EventChannel.EventSink) {
         eventSink = sink
@@ -50,8 +62,11 @@ class PictureInPictureManager(binding: FlutterPlugin.FlutterPluginBinding) :
                 }
                 enabled = enable
                 val host = activity
+                // 独立保留返回资格，系统拒绝配置时也要允许通话安全退到后台。
+                configured = host != null && configure(host)
+                (host as? AtomicXPlugin.PipHost)?.onCallPipBackChanged(enabled)
                 // 配置变更期间先保存意图，宿主重新绑定后再同步系统状态。
-                result.success(host == null || configure(host))
+                result.success(host == null || configured)
             }
             "closePictureInPicture" -> result.success(closeIfPinned())
             else -> result.notImplemented()
@@ -60,9 +75,13 @@ class PictureInPictureManager(binding: FlutterPlugin.FlutterPluginBinding) :
 
     /** 重新绑定后同步系统实际状态，避免普通窗口收到旧窗口的恢复回调。 */
     fun updateActivity(host: Activity?) {
+        if (activity !== host) {
+            (activity as? AtomicXPlugin.PipHost)?.onCallPipBackChanged(false)
+        }
         activity = host
-        if (host != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            if (enabled) configure(host)
+        configured = enabled && host != null && configure(host)
+        (host as? AtomicXPlugin.PipHost)?.onCallPipBackChanged(enabled)
+        if (host != null && atLeast(Build.VERSION_CODES.O)) {
             onModeChanged(host, host.isInPictureInPictureMode)
         }
     }
@@ -73,11 +92,11 @@ class PictureInPictureManager(binding: FlutterPlugin.FlutterPluginBinding) :
     /** 窗口真正解绑时撤销自动进入，不能让后续非通话页面沿用配置。 */
     fun detachFromActivity() {
         val host = activity
-        if (enabled && host != null) {
+        if (enabled) {
             enabled = false
-            configure(host)
+            if (host != null) configure(host)
         }
-        activity = null
+        updateActivity(null)
         inPip = false
     }
 
@@ -89,11 +108,11 @@ class PictureInPictureManager(binding: FlutterPlugin.FlutterPluginBinding) :
         events.setStreamHandler(null)
     }
 
-    /** Android 12 起系统处理返回桌面的动画，旧系统仅在用户离开时发起。 */
+    /** Android 12 起保留系统对主页手势和切换应用的自动进入，返回键另行处理。 */
     private fun configure(host: Activity): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+        if (!atLeast(Build.VERSION_CODES.O) ||
             !host.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        if (!atLeast(Build.VERSION_CODES.S)) return true
         return try {
             host.setPictureInPictureParams(
                 PictureInPictureParams.Builder().setAspectRatio(Rational(9, 16))
@@ -106,19 +125,42 @@ class PictureInPictureManager(binding: FlutterPlugin.FlutterPluginBinding) :
         }
     }
 
+    /** 最后一次返回优先展示通话，系统拒绝时也消费返回，避免 Flutter 关闭主窗口。 */
+    fun onHostBack(host: Activity): Boolean {
+        if (host !== activity || !enabled) return false
+        // 已在切换或销毁中的窗口不能将新窗口推到后台。
+        if (host.isFinishing || host.isDestroyed || host.isChangingConfigurations) return true
+        if (atLeast(Build.VERSION_CODES.O) && host.isInPictureInPictureMode) return true
+        if (!enterPip(host)) {
+            try {
+                host.moveTaskToBack(false)
+            } catch (error: RuntimeException) {
+                Log.w("CallPip", "系统未接受通话退后台请求，保留主窗口", error)
+            }
+        }
+        return true
+    }
+
     /** 页面暂停也可能由系统弹窗或锁屏引起，只有用户主动离开才允许旧系统缩小。 */
     fun onHostLeaving(host: Activity) {
-        if (host !== activity || !enabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S || host.isFinishing || host.isDestroyed ||
-            host.isChangingConfigurations || host.isInPictureInPictureMode ||
-            host.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true ||
-            !host.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
-        try {
+        if (host !== activity || !enabled || !atLeast(Build.VERSION_CODES.O) ||
+            atLeast(Build.VERSION_CODES.S) || host.isFinishing || host.isDestroyed ||
+            host.isChangingConfigurations || host.isInPictureInPictureMode) return
+        enterPip(host)
+    }
+
+    /** 无系统支持、布局监听已撤销或设备锁定时，不把当前聊天窗口带到桌面。 */
+    private fun enterPip(host: Activity): Boolean {
+        if (!configured || eventSink == null || !atLeast(Build.VERSION_CODES.O) ||
+            host.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true) return false
+        // 请求成功后仍等待系统模式回调，避免提前替换页面或重复通知。
+        return try {
             host.enterPictureInPictureMode(
                 PictureInPictureParams.Builder().setAspectRatio(Rational(9, 16)).build()
             )
         } catch (error: RuntimeException) {
             Log.w("CallPip", "进入画中画失败，保留后台通话", error)
+            false
         }
     }
 
@@ -137,7 +179,7 @@ class PictureInPictureManager(binding: FlutterPlugin.FlutterPluginBinding) :
     /** 通话结束时只收起仍处于画中画的任务，不能把已恢复的前台页面推到后台。 */
     private fun closeIfPinned(): Boolean {
         val host = activity ?: return false
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !host.isInPictureInPictureMode) return false
+        if (!atLeast(Build.VERSION_CODES.O) || !host.isInPictureInPictureMode) return false
         return try {
             host.moveTaskToBack(false)
         } catch (error: RuntimeException) {

@@ -11,6 +11,12 @@ import io.trtc.tuikit.atomicx.imageuploader.AtomicImageUploaderPlugin
 
 /** 绑定当前引擎的设备、权限和画中画能力，窗口重建时交接原生回调。 */
 class AtomicXPlugin: FlutterPlugin, ActivityAware {
+  /** 通话宿主只调整返回分发，画中画资格仍由当前引擎的通话状态决定。 */
+  interface PipHost {
+    /** 窗口绑定或资格改变时同步，解绑后恢复宿主原先的返回行为。 */
+    fun onCallPipBackChanged(enabled: Boolean)
+  }
+
   companion object {
       private const val TAG = "AtomicXPlugin"
   }
@@ -42,6 +48,9 @@ class AtomicXPlugin: FlutterPlugin, ActivityAware {
     device?.dispose()
     device = null
   }
+
+  /** 主窗口没有可退页面时尝试进入画中画，返回真表示宿主应保留当前窗口。 */
+  fun onHostBack(host: Activity): Boolean = pipManager?.onHostBack(host) == true
 
   /** 转交主窗口的主动离开事件，旧版 Android 需要显式发起画中画。 */
   fun onHostLeaving(host: Activity) {
