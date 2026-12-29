@@ -1309,8 +1309,7 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
     if (!mounted || _isClosing || _buildDraft().remainingMediaCount == 0) {
       return null;
     }
-    return _insertAttachment(
-        richContentAlbumAttachment(media),
+    return _insertAttachment(richContentAlbumAttachment(media),
         status: RichContentAttachmentStatus.preparing);
   }
 
@@ -1615,10 +1614,26 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
     );
   }
 
+  /// 点击留白时沿用当前正文块的选区和待输入格式，焦点仍在时也要重新请求键盘。
+  void _showBodyKeyboard() {
+    if (_isClosing) return;
+    if (_showEmojiPanel) {
+      toggleEmojiPanel();
+      return;
+    }
+    final block =
+        _activeTextBlock ?? _blocks.whereType<_TextEditorBlock>().last;
+    _keyboardPanel!.showSystem(block.focusNode);
+    // 显示请求在帧末执行。同一输入框保留焦点时，点击留白本身不会触发重绘。
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
   /// 按草稿块顺序渲染正文与附件，正文焦点与标题使用同一键盘交接范围。
   Widget _buildBody(SemanticColorScheme colors) {
-    return ListView.builder(
+    final content = ListView.builder(
       key: const Key('rich_content_body'),
+      // 只有未命中输入框或附件的触点能传到底层，拖动仍由列表处理。
+      hitTestBehavior: HitTestBehavior.translucent,
       padding: const EdgeInsets.fromLTRB(
         16,
         _editorBodyTopPadding,
@@ -1713,6 +1728,23 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
           _AttachmentEditorBlock block => _buildAttachment(block.block, colors),
         };
       },
+    );
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        TextFieldTapRegion(
+          groupId: _keyboardFocusGroup,
+          child: Semantics(
+            identifier: 'tim.rich.body_keyboard',
+            label: '继续编辑正文',
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _showBodyKeyboard,
+            ),
+          ),
+        ),
+        content,
+      ],
     );
   }
 

@@ -667,6 +667,21 @@ void main() {
     expect(field.controller!.selection,
         const TextSelection(baseOffset: 3, extentOffset: 1));
     expect(key.currentState!.inlineSelection, selection);
+    // 文件卡片不唤起键盘，点击下方留白仍回到文件后的正文和原反向选区。
+    tester.testTextInput.hide();
+    await tester.tap(find.text('test.pdf'));
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isFalse);
+    await tester.tapAt(_bodyBlankPoint(tester));
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isTrue);
+    expect(field.focusNode!.hasPrimaryFocus, isTrue);
+    expect(key.currentState!.inlineSelection, selection);
+    tester.testTextInput.hide();
+    await tester.tap(find.byTooltip('删除附件'));
+    await tester.pumpAndSettle();
+    expect(find.text('test.pdf'), findsNothing);
+    expect(tester.testTextInput.isVisible, isFalse);
     expect(tester.takeException(), isNull);
   });
 
@@ -2226,7 +2241,11 @@ void main() {
           same(editorState));
       expect(field.focusNode!.hasFocus, isTrue);
     }
-    // 键盘再次弹出后，格式操作仍可点击且不能被编辑器遮挡。
+    // 收起后焦点可能仍在，先验证点击正文留白确实请求了键盘，再模拟高度恢复。
+    tester.testTextInput.hide();
+    await tester.tapAt(_bodyBlankPoint(tester));
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isTrue);
     tester.view.viewInsets = const FakeViewPadding(bottom: 300);
     await tester.pumpAndSettle();
     await tester.tap(
@@ -2583,6 +2602,105 @@ void main() {
     expect(find.byType(RichContentInputToolbar), findsOneWidget);
   });
 
+  testWidgets('点击正文留白可在键盘隐藏或输入连接关闭后恢复光标与格式', (tester) async {
+    final key = GlobalKey<RichContentEditorSheetState>();
+    await tester.pumpWidget(_testApp(const RichContentDraft(),
+        editorKey: key, onSend: (_) async => false));
+    await tester.pumpAndSettle();
+    final field = tester.widget<ExtendedTextField>(_richBodyFields());
+    field.controller!.value = const TextEditingValue(
+        text: '前后', selection: TextSelection.collapsed(offset: 1));
+    key.currentState!.toggleFormat('**');
+    await tester.pumpAndSettle();
+    final value = field.controller!.value;
+    final blank = _bodyBlankPoint(tester);
+
+    // 保留输入连接时，单纯重复请求焦点无法再次显示系统键盘。
+    tester.testTextInput.hide();
+    expect(field.focusNode!.hasFocus, isTrue);
+    await tester.tapAt(blank);
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isTrue);
+    expect(field.controller!.value, value);
+    expect(key.currentState!.activeFormats, contains('**'));
+
+    // 部分输入法收起时会断开连接，再次点击需要重新建立输入客户端。
+    tester.testTextInput.hide();
+    tester.testTextInput.closeConnection();
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isFalse);
+    tester.testTextInput.log.clear();
+    await tester.tapAt(blank);
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.log.map((call) => call.method),
+        containsAllInOrder(['TextInput.setClient', 'TextInput.show']));
+    expect(field.focusNode!.hasPrimaryFocus, isTrue);
+    expect(field.controller!.value, value);
+    expect(key.currentState!.activeFormats, contains('**'));
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
+
+  testWidgets('从标题和表情面板点击正文留白均回到原正文位置', (tester) async {
+    _configureEditorEmojis();
+    final key = GlobalKey<RichContentEditorSheetState>();
+    await tester.pumpWidget(_testApp(const RichContentDraft(),
+        editorKey: key, onSend: (_) async => false));
+    await tester.pumpAndSettle();
+    final action = find.bySemanticsIdentifier('tim.rich.body_keyboard');
+    expect(action, findsOneWidget);
+    expect(
+        tester
+            .getSemantics(action)
+            .getSemanticsData()
+            .hasAction(ui.SemanticsAction.tap),
+        isTrue);
+    final field = tester.widget<ExtendedTextField>(_richBodyFields());
+    const value = TextEditingValue(
+        text: '前后', selection: TextSelection.collapsed(offset: 1));
+    field.controller!.value = value;
+    await tester.tap(find.byKey(const Key('rich_content_title')));
+    await tester.pumpAndSettle();
+    expect(key.currentState!.isTitleFocused, isTrue);
+    tester.testTextInput.hide();
+    await tester.tapAt(_bodyBlankPoint(tester));
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isTrue);
+    expect(field.focusNode!.hasPrimaryFocus, isTrue);
+    expect(field.controller!.value, value);
+
+    await tester.tap(find.byTooltip('表情'));
+    await tester.pumpAndSettle();
+    expect(key.currentState!.showEmojiPanel, isTrue);
+    expect(tester.testTextInput.isVisible, isFalse);
+    await tester.tapAt(_bodyBlankPoint(tester));
+    await tester.pumpAndSettle();
+    expect(key.currentState!.showEmojiPanel, isFalse);
+    expect(tester.testTextInput.isVisible, isTrue);
+    expect(field.controller!.value, value);
+  });
+
+  testWidgets('长正文从侧边留白拖动只滚动列表，轻点才请求键盘', (tester) async {
+    final text = List.filled(60, '长正文').join('\n');
+    await tester.pumpWidget(_testApp(
+        RichContentDraft(blocks: [RichContentDraftTextBlock(1, text)]),
+        onSend: (_) async => false));
+    await tester.pumpAndSettle();
+    final body = find.byKey(const Key('rich_content_body'));
+    final scrollable = tester.state<ScrollableState>(
+        find.descendant(of: body, matching: find.byType(Scrollable)).first);
+    final margin = tester.getRect(body).centerLeft + const Offset(8, 0);
+    final before = scrollable.position.pixels;
+    tester.testTextInput.hide();
+    await tester.dragFrom(margin, Offset(0, before > 100 ? 100 : -100));
+    await tester.pumpAndSettle();
+    expect(scrollable.position.pixels, isNot(before));
+    expect(tester.testTextInput.isVisible, isFalse);
+    await tester.tapAt(margin);
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isTrue);
+  });
+
   testWidgets('外部工具条模式不在编辑器内重复构建工具条', (tester) async {
     await tester.pumpWidget(
       _testApp(
@@ -2680,6 +2798,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(transition().translation.dy, 0);
     expect(backdrop().opacity, 1);
+    // 只点击面板上方的遮罩，不能作为正文留白请求键盘。
+    tester.testTextInput.hide();
+    final mask = find.byKey(const Key('rich_content_editor_backdrop'));
+    await tester.tapAt(tester.getTopLeft(mask) + const Offset(20, 20));
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.isVisible, isFalse);
   });
 
   testWidgets('编辑器展示空态并可切换格式栏', (tester) async {
@@ -3668,12 +3792,20 @@ void _configureEditorEmojis() {
   ]);
 }
 
-/// 按实际语义节点定位表情操作，避免顶部常用项与网格图片重名。
+/// 取最后一个输入框下方的正文留白，避免误点到输入框自带的空行。
+Offset _bodyBlankPoint(WidgetTester tester) {
+  final body = tester.getRect(find.byKey(const Key('rich_content_body')));
+  final fieldBottom = tester.getBottomLeft(_richBodyFields().last).dy;
+  expect(fieldBottom, lessThan(body.bottom));
+  return Offset(body.center.dx, (fieldBottom + body.bottom) / 2);
+}
+
 /// 标题也使用 ExtendedTextField，正文断言只查正文列表。
 Finder _richBodyFields() => find.descendant(
       of: find.byKey(const Key('rich_content_body')),
       matching: find.byType(ExtendedTextField),
     );
 
+/// 按实际语义节点定位表情操作，避免顶部常用项与网格图片重名。
 Finder _emojiControl(String identifier) => find.byWidgetPredicate((widget) =>
     widget is Semantics && widget.properties.identifier == identifier);
