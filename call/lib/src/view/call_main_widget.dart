@@ -276,48 +276,35 @@ class _CallMainWidgetState extends State<CallMainWidget>
               onInvite: _openInviteUser);
         },
       );
+
   /// 活跃通话按平台处理权限，可重呼结果直接缩成应用内卡片。
   Future<void> _openFloatWindow({bool Function()? canContinue}) =>
       AppServiceLocator.get<ActionGuard>().singleFlight(
         'tim.call.minimize',
         () async {
-          if (canContinue?.call() == false) return;
+          // 按钮以点击时为准，返回手势沿用起手时已绑定的场次。
+          final isCurrent = canContinue ?? _minimizeGuard();
+          if (!isCurrent()) return;
           // 超时卡片只留在应用内，SDK 媒体已结束，无需系统悬浮权限。
-          final result = GlobalState.instance.groupCall.value;
-          if (result?.canRetry == true) {
-            if (mounted &&
-                (_currentPageType ?? CallPageType.calling) ==
-                    CallPageType.calling &&
-                widget.callbacks?.isCurrentPresentation?.call() == true) {
-              widget.callbacks?.onShowFloating?.call();
-            }
+          if (GlobalState.instance.groupCall.value?.canRetry == true) {
+            widget.callbacks?.onShowFloating?.call();
             return;
           }
-          final callId = CallStore.shared.state.activeCall.value.callId;
-          if (!_canMinimize(callId)) return;
           if (defaultTargetPlatform == TargetPlatform.android &&
               await Permission.check(PermissionType.systemAlertWindow) !=
                   PermissionStatus.granted) {
-            if (!_canMinimize(callId) || canContinue?.call() == false) return;
+            if (!isCurrent()) return;
             // 悬浮窗没有运行时弹窗；直接进入系统专用授权页并在返回时核对权限。
             const permission = PermissionType.systemAlertWindow;
             final status = (await Permission.request([permission]))[permission];
-            if (!mounted || !_canMinimize(callId) || canContinue?.call() == false) {
-              return;
-            }
+            if (!isCurrent()) return;
             if (status == PermissionStatus.permanentlyDenied) {
-              await _showFloatPermissionPrompt(
-                permission,
-                isCurrent: () =>
-                    _canMinimize(callId) && canContinue?.call() != false,
-              );
+              await _showFloatPermissionPrompt(permission, isCurrent: isCurrent);
             }
             if (status != PermissionStatus.granted) return;
           }
           // 设置页面停留期间，旧通话可能结束或被另一通电话替换。
-          if (_canMinimize(callId) && canContinue?.call() != false) {
-            widget.callbacks?.onShowFloating?.call();
-          }
+          if (isCurrent()) widget.callbacks?.onShowFloating?.call();
         },
       );
 
@@ -350,27 +337,59 @@ class _CallMainWidgetState extends State<CallMainWidget>
     }
   }
 
-  /// 返回取用手势开始时的场次，提交和权限回执均复核仍在可缩小的顶层。
-  VoidCallback? _prepareBackMinimize() {
+  /// 在点击或手势开始时记录原通话，供提交和权限回执复核。
+  bool Function() _minimizeGuard() {
     final epoch = CallManager.instance.sessionEpoch;
-    final callId = CallStore.shared.state.activeCall.value.callId;
+    final shown = CallStore.shared.state.activeCall.value;
     final result = GlobalState.instance.groupCall.value;
     final retryId = result?.canRetry == true ? result?.callId : null;
-    bool sameCall() {
+    // 单聊视频可在等待授权时接通。用主被叫识别这次邀请，允许 SDK 补齐标识。
+    final pendingPeer = shown.callId.isEmpty &&
+            shown.mediaType == CallMediaType.video &&
+            result == null &&
+            shown.chatGroupId.isEmpty
+        ? shown.inviteeIds.singleOrNull
+        : null;
+    return () {
       if (!mounted ||
           !GlobalState.instance.enableFloatWindow ||
-          epoch != CallManager.instance.sessionEpoch ||
-          widget.callbacks?.isCurrentPresentation?.call() != true) {
+          (_currentPageType ?? CallPageType.calling) != CallPageType.calling ||
+          epoch != CallManager.instance.sessionEpoch) {
         return false;
       }
+      // 结束或再次拨给同一人时，旧操作不能落到新浮层。
+      final sameOverlay = widget.callbacks?.isCurrentPresentation?.call() ?? false;
       final currentResult = GlobalState.instance.groupCall.value;
       if (retryId != null) {
-        return currentResult?.canRetry == true &&
+        return sameOverlay &&
+            currentResult?.canRetry == true &&
             currentResult?.callId == retryId;
       }
-      return currentResult?.ended != true && _canMinimize(callId);
-    }
+      final state = CallStore.shared.state;
+      final call = state.activeCall.value;
+      if (pendingPeer != null &&
+          (currentResult != null ||
+              call.chatGroupId.isNotEmpty ||
+              call.mediaType != shown.mediaType ||
+              call.inviterId != shown.inviterId ||
+              call.inviteeIds.singleOrNull != pendingPeer)) {
+        return false;
+      }
+      return currentResult?.ended != true &&
+          call.mediaType != null &&
+          matchesFloatingCall(
+            expectedId: shown.callId,
+            call: call,
+            self: state.selfInfo.value,
+            isGroup: currentResult != null,
+            isCurrentPresentation: sameOverlay,
+          );
+    };
+  }
 
+  /// 提交返回时还须确认全屏路由仍在顶层，优先关闭菜单和弹窗。
+  VoidCallback? _prepareBackMinimize() {
+    final sameCall = _minimizeGuard();
     if (!sameCall()) return null;
     bool stillExposed() =>
         sameCall() &&
@@ -382,22 +401,6 @@ class _CallMainWidgetState extends State<CallMainWidget>
         unawaited(_openFloatWindow(canContinue: stillExposed));
       }
     };
-  }
-
-  /// 只有仍在全屏展示的原通话可以响应最小化。
-  bool _canMinimize(String callId) {
-    if (!mounted) return false;
-    final state = CallStore.shared.state;
-    return (_currentPageType ?? CallPageType.calling) == CallPageType.calling &&
-        state.activeCall.value.mediaType != null &&
-        matchesFloatingCall(
-          expectedId: callId,
-          call: state.activeCall.value,
-          self: state.selfInfo.value,
-          isGroup: GlobalState.instance.groupCall.value != null,
-          isCurrentPresentation:
-              widget.callbacks?.isCurrentPresentation?.call() ?? false,
-        );
   }
 
   void _openInviteUser() {

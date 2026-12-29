@@ -23,7 +23,7 @@ void main() {
                   child: CallCompactAudioSurface(
                     child: Navigator(
                       onGenerateRoute: (_) => PageRouteBuilder<void>(
-                        pageBuilder: (_, __, ___) =>
+                        pageBuilder: (_, _, _) =>
                             const ColoredBox(color: Colors.black),
                       ),
                     ),
@@ -70,13 +70,50 @@ void main() {
     expect(matches(_Call('sdk-id'), current: false), isFalse);
     expect(matches(_Call('new-id'), expectedId: 'old-id'), isFalse);
     expect(matches(_Call('', inviterId: 'peer')), isFalse);
-    expect(matches(_Call('', mediaType: CallMediaType.video)), isFalse);
+    expect(matches(_Call('', mediaType: CallMediaType.video)), isTrue);
+  });
+
+  test('单聊视频缺少标识时核对主叫和对端，补齐标识并接通后仍能缩小', () {
+    bool matches({
+      String callId = '',
+      String caller = 'self',
+      List<String> peers = const ['peer'],
+      CallParticipantStatus status = CallParticipantStatus.waiting,
+      bool current = true,
+    }) =>
+        matchesFloatingCall(
+          expectedId: '',
+          call: _Call(
+            callId,
+            inviterId: caller,
+            inviteeIds: peers,
+            mediaType: CallMediaType.video,
+          ),
+          self: _Participant('self', status),
+          isCurrentPresentation: current,
+        );
+
+    expect(matches(current: false), isFalse);
+    expect(matches(caller: 'peer', peers: ['self']), isFalse);
+    expect(matches(peers: []), isFalse);
+    expect(matches(peers: ['  ']), isFalse);
+    expect(matches(peers: ['self']), isFalse);
+    expect(matches(status: CallParticipantStatus.none), isFalse);
+    expect(matches(status: CallParticipantStatus.accept), isFalse);
+    // 授权期间 SDK 补齐场次并接通后，仍可完成原来的缩小操作。
+    expect(
+      matches(callId: 'video', status: CallParticipantStatus.accept),
+      isTrue,
+    );
   });
 }
 
 class _Call extends Fake implements CallInfo {
-  _Call(this.callId,
-      {this.inviterId = 'caller', this.mediaType = CallMediaType.audio});
+  _Call(this.callId, {
+    this.inviterId = 'caller',
+    this.mediaType = CallMediaType.audio,
+    this.inviteeIds = const ['peer'],
+  });
 
   @override
   final String callId;
@@ -91,7 +128,7 @@ class _Call extends Fake implements CallInfo {
   String get chatGroupId => '';
 
   @override
-  List<String> get inviteeIds => const ['peer'];
+  final List<String> inviteeIds;
 }
 
 class _Participant extends Fake implements CallParticipantInfo {

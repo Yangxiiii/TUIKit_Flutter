@@ -7,7 +7,7 @@ import '../hint/timer_widget.dart';
 import '../participant/call_participant_pane.dart';
 import '../participant/call_video_view.dart';
 
-/// 浮窗操作只在原浮层有效；语音或多人主叫允许使用尚未分配标识的当前通话。
+/// 浮窗操作只在原浮层有效，主叫等待接听时可能尚未取得通话标识。
 bool matchesFloatingCall({
   required String expectedId,
   required CallInfo call,
@@ -19,14 +19,24 @@ bool matchesFloatingCall({
     return false;
   }
   if (expectedId.isNotEmpty) return call.callId == expectedId;
-  // SDK 可能在对方接听时才填充 callId，主叫在此之前也能收起或取消。
-  final group =
-      isGroup || call.chatGroupId.isNotEmpty || call.inviteeIds.length > 1;
-  return (group || call.mediaType == CallMediaType.audio) &&
-      call.mediaType != null &&
-      call.inviteeIds.isNotEmpty &&
-      self.id.isNotEmpty &&
-      call.inviterId == self.id;
+  // 标识缺失时只认本人发起的有效邀请，被叫仍须按实际场次匹配。
+  if (call.mediaType == null ||
+      call.inviteeIds.isEmpty ||
+      self.id.isEmpty ||
+      call.inviterId != self.id) {
+    return false;
+  }
+  if (isGroup ||
+      call.chatGroupId.isNotEmpty ||
+      call.inviteeIds.length > 1 ||
+      call.mediaType == CallMediaType.audio) {
+    return true;
+  }
+  // 单聊视频须有明确对端。授权期间若已接通，SDK 应已补齐本场标识。
+  final peer = call.inviteeIds.single.trim();
+  return peer.isNotEmpty &&
+      peer != self.id &&
+      (self.status == CallParticipantStatus.waiting || call.callId.isNotEmpty);
 }
 
 /// 应用内单聊悬浮窗，接通后固定两路画面的位置，音频展示头像和时长。

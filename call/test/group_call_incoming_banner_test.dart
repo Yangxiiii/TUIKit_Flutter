@@ -474,6 +474,8 @@ void main() {
 
   testWidgets('单聊语音和视频主叫先按受邀者取组织，通话 ID 补齐时沿用资料', (tester) async {
     TUICallEngine.instance = _Engine();
+    // 模拟发起单聊时清空多人快照，避免前一用例的群视频接管无标识等待页。
+    GlobalState.instance.clearGroupCall();
     final kit = TUICallKitImpl.instance;
     final state = CallStore.shared.state;
     final active = state.activeCall as ValueNotifier<CallInfo>;
@@ -727,14 +729,121 @@ void main() {
     }
   });
 
+  testWidgets('单聊视频主叫等待时点左上角缩小，标识补齐后可恢复同一场通话', (tester) async {
+    final (router, _, chat) = await _mountBackHost(tester);
+    final state = CallStore.shared.state;
+    await _showBackTestCall(tester, router, '', CallMediaType.video);
+    final minimize = find.bySemanticsIdentifier('call.minimize');
+    final restore = find.bySemanticsIdentifier('call.restore');
+    expect(minimize.hitTestable(), findsOneWidget);
+    await tester.tap(minimize);
+    await tester.pumpAndSettle();
+    expect(router.getCurrentPageRoute(), CallPageType.floating);
+    expect(restore.hitTestable(), findsOneWidget);
+    expect(chat.isCurrent, isTrue);
+
+    // 恢复后用平台返回再次缩小，两种入口都不依赖尚未下发的通话标识。
+    await tester.tap(restore);
+    await tester.pumpAndSettle();
+    expect(router.getCurrentPageRoute(), CallPageType.calling);
+    expect(state.activeCall.value.callId, isEmpty);
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      await tester.dragFrom(const Offset(5, 250), const Offset(650, 0));
+    } else {
+      expect(await _sendPredictiveBack(tester, 'startBackGesture'), isTrue);
+      await _sendPredictiveBack(tester, 'commitBackGesture');
+    }
+    await tester.pumpAndSettle();
+    expect(router.getCurrentPageRoute(), CallPageType.floating);
+
+    // 只推进场次标识，原生视频视图由移动设备验证。
+    (state.activeCall as ValueNotifier<CallInfo>).value =
+        _Call('', video: true, outgoing: true, id: 'same-video');
+    await tester.pumpAndSettle();
+    expect(restore.hitTestable(), findsOneWidget);
+    await tester.tap(restore);
+    await tester.pumpAndSettle();
+    expect(router.getCurrentPageRoute(), CallPageType.calling);
+    expect(minimize.hitTestable(), findsOneWidget);
+    await tester.tap(minimize);
+    await tester.pumpAndSettle();
+    expect(restore.hitTestable(), findsOneWidget);
+    expect(state.activeCall.value.callId, 'same-video');
+    expect(chat.isCurrent, isTrue);
+  }, variant: const TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}));
+
+  testWidgets('安卓单聊视频等待授权时只缩小补齐标识的原通话', (tester) async {
+    final (router, _, chat) = await _mountBackHost(tester);
+    final state = CallStore.shared.state;
+    final active = state.activeCall as ValueNotifier<CallInfo>;
+    await _showBackTestCall(tester, router, '', CallMediaType.video);
+    final waiting = active.value;
+    final minimize = find.bySemanticsIdentifier('call.minimize');
+    const permissions = MethodChannel('atomic_x/permission');
+    final requests = <Completer<Map<String, String>>>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      permissions,
+      (method) async {
+        if (method.method == 'checkPermissionStatus') {
+          return (method.arguments as Map)['permission'] == 'systemAlertWindow'
+              ? 'denied'
+              : 'granted';
+        }
+        final requested = (method.arguments as Map)['permissions'] as List;
+        if (!requested.contains('systemAlertWindow')) {
+          return {for (final item in requested) item: 'granted'};
+        }
+        final request = Completer<Map<String, String>>();
+        requests.add(request);
+        return request.future;
+      },
+    );
+
+    // 连点只发一次申请。对端已变化时，即使还没有新的场次标识也不能缩小。
+    await tester.tap(minimize);
+    await tester.tap(minimize);
+    await tester.pump();
+    expect(requests, hasLength(1));
+    active.value = FakeCallInfo(
+      mediaType: CallMediaType.video,
+      inviteeIds: ['another-peer'],
+    );
+    requests.last.complete({'systemAlertWindow': 'granted'});
+    await tester.pumpAndSettle();
+    expect(router.getCurrentPageRoute(), CallPageType.calling);
+
+    // 同一对端重拨时，旧的授权也不能操作新一轮呼叫。
+    active.value = waiting;
+    await tester.pumpAndSettle();
+    await tester.tap(minimize);
+    await tester.pump();
+    expect(requests, hasLength(2));
+    CallManager.instance.invalidateDevicePreparation();
+    requests.last.complete({'systemAlertWindow': 'granted'});
+    await tester.pumpAndSettle();
+    expect(router.getCurrentPageRoute(), CallPageType.calling);
+
+    // 授权期间收到原通话的标识，允许继续本次缩小。
+    await tester.tap(minimize);
+    await tester.pump();
+    expect(requests, hasLength(3));
+    active.value = _Call('', video: true, outgoing: true, id: 'same-video');
+    requests.last.complete({'systemAlertWindow': 'granted'});
+    await tester.pumpAndSettle();
+    expect(router.getCurrentPageRoute(), CallPageType.floating);
+    expect(find.bySemanticsIdentifier('call.restore').hitTestable(), findsOneWidget);
+    expect(chat.isCurrent, isTrue);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
   testWidgets('安卓视频尚不可缩小时，预测性返回只关闭音频菜单', (tester) async {
     final (router, host, hostPage) = await _mountBackHost(tester);
-    await _showBackTestCall(tester, router, '', CallMediaType.video);
+    await _showBackTestCall(tester, router, '', CallMediaType.video,
+        hasInvitees: false);
     final minimize = find.bySemanticsIdentifier('call.minimize');
     final calling = ModalRoute.of(tester.element(minimize))!;
     expect(hostPage.popDisposition, RoutePopDisposition.pop);
 
-    // 主叫视频还没有 SDK 场次 ID，音频菜单仍须先于底层页面处理返回。
+    // 受邀者尚未下发时无法确认对端，音频菜单仍须先于底层页面处理返回。
     await tester.longPress(find.bySemanticsIdentifier('call.speaker'));
     await tester.pumpAndSettle();
     expect(calling.willHandlePopInternally, isTrue);
@@ -1031,9 +1140,10 @@ void main() {
       }
     }
 
-    // 视频尚未获得场次 ID 时，底层聊天也不得与公共弹窗同时返回。
+    // 视频尚未获得场次和受邀者时，底层聊天也不得与公共弹窗同时返回。
     router.closeAllPage();
-    await _showBackTestCall(tester, router, '', CallMediaType.video);
+    await _showBackTestCall(tester, router, '', CallMediaType.video,
+        hasInvitees: false);
     unawaited(AppDialog.showAlert(
       title: '暂不可缩小时的公共弹窗',
       cancelText: '取消',
@@ -1972,13 +2082,16 @@ Future<void> _showBackTestCall(
   WidgetTester tester,
   CallPageRouter router,
   String id,
-  CallMediaType media,
-) async {
+  CallMediaType media, {
+  bool hasInvitees = true,
+}) async {
   final state = CallStore.shared.state;
-  (state.activeCall as ValueNotifier<CallInfo>).value = FakeCallInfo(
-    callId: id,
-    mediaType: media,
-    inviteeIds: ['peer'],
+  (state.activeCall as ValueNotifier<CallInfo>).value = _Call(
+    '',
+    id: id,
+    video: media == CallMediaType.video,
+    outgoing: true,
+    hasInvitees: hasInvitees,
   );
   (state.selfInfo as ValueNotifier<CallParticipantInfo>).value =
       FakeParticipant('self');
