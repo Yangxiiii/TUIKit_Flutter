@@ -50,7 +50,7 @@ class MessageActionSheet extends StatefulWidget {
   /// 浏览面板内容或展开更多表情时清理正文选区，面板继续处理当前操作。
   final VoidCallback? onSelectionExit;
 
-  /// 原发送时间加五分钟；菜单已打开时到期只禁用编辑，不移除该行。
+  /// 原发送时间加五分钟，达到截止时间时从菜单移除编辑入口。
   final DateTime? editExpiresAt;
 
   /// 原发送时间加两分钟；到期立即移除撤回行，提交时仍须重查SDK。
@@ -402,7 +402,7 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
   /// 当前菜单是否已越过撤回截止时间；为true时必须移除入口。
   bool _recallExpired = false;
 
-  /// 到期后保持菜单行可见并禁用点击，直到本次面板被销毁。
+  /// 首次打开和停留期间到期都隐藏编辑行，面板按剩余操作计算高度。
   bool _editExpired = false;
 
   /// 底部路由的位移动画不一定重建面板，需逐帧重测实际屏幕顶部。
@@ -423,16 +423,13 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
         });
       }
     }
-    final expiry = widget.editExpiresAt;
-    if (expiry != null) {
-      final remaining = expiry.difference(DateTime.now());
-      if (remaining.isNegative) {
-        _editExpired = true;
-      } else {
-        _expiryTimer = Timer(remaining, () {
-          if (mounted) {
-            setState(() => _editExpired = true);
-          }
+    // 与保存时的时限校验一致，恰好满五分钟也不能再显示编辑入口。
+    final editRemaining = widget.editExpiresAt?.difference(DateTime.now());
+    if (editRemaining != null) {
+      _editExpired = editRemaining <= Duration.zero;
+      if (!_editExpired) {
+        _expiryTimer = Timer(editRemaining, () {
+          if (mounted) setState(() => _editExpired = true);
         });
       }
     }
@@ -566,10 +563,10 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
     }
   }
 
-  /// 快捷卡片和分组行展示已有动作，回调缺失或编辑到期时禁用点击。
+  /// 快捷卡片和分组行共用点击处理，已展示的动作缺少回调时保持灰态。
   Widget _action(String id, String title, IconData icon, {bool quick = false}) {
     final colors = context.appColors;
-    final action = id == 'edit' && _editExpired ? null : _item(id)?.onTap;
+    final action = _item(id)?.onTap;
     final enabled = action != null;
     final foreground = enabled ? colors.textPrimary : colors.textTertiary;
     return Semantics(
@@ -696,10 +693,10 @@ class _MessageActionSheetState extends State<MessageActionSheet> {
             _action('voice-text', asr.title, asr.icon ?? AppIcons.format),
         ],
       [
-        // 撤回到期移除入口；编辑到期保留行，由动作组件禁用。
+        // 撤回和编辑各自到期后移除，编辑还需有可执行的回调才占用菜单行。
         if (_item('recall') != null && !_recallExpired)
           _action('recall', '撤回', AppIcons.recall1),
-        if (_item('edit') != null)
+        if (!_editExpired && _item('edit')?.onTap != null)
           _action('edit', '编辑消息', AppIcons.editMessage),
         if (_item('urgent') != null) _action('urgent', '加急', AppIcons.urgent),
         // 多选使用不带计数的复选列表字形。

@@ -5,7 +5,6 @@ import 'package:tencent_chat_uikit/src/message_input/widget/message_edit_limit_d
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart' show SemanticsAction;
-import 'package:tencent_chat_uikit/src/third_party/extended_text/extended_text.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text_field/extended_text_field.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -15,7 +14,6 @@ import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.d
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_action_sheet.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_actions_scope.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_overlay_avoider.dart';
-import 'package:tencent_chat_uikit/src/message_list/widgets/reaction_emoji_picker.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_tooltip.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/text_message_widget.dart';
 
@@ -35,6 +33,9 @@ class _MentionMessage extends Fake implements V2TimMessage {
 }
 
 void main() {
+  const platforms = TargetPlatformVariant(
+      {TargetPlatform.iOS, TargetPlatform.android, TargetPlatform.ohos});
+
   testWidgets('更多回应展示常用表情，网格上滑展开面板', (tester) async {
     SharedPreferences.setMockInitialValues({});
     EmojiManager.configure(emojis: [
@@ -208,8 +209,6 @@ void main() {
   group('编辑工具栏', () {
     late String? saved;
     late List<Map<String, Object>> items;
-    const platforms = TargetPlatformVariant(
-        {TargetPlatform.iOS, TargetPlatform.android, TargetPlatform.ohos});
 
     // 与实际编辑框使用相同语义节点，覆盖点击以及保存回调之间的整个过程。
     Future<void> tap(WidgetTester tester, String action) async {
@@ -893,24 +892,76 @@ void main() {
     expect(tester.widget<Semantics>(forward).properties.enabled, isTrue);
   }, variant: useActionSheet);
 
-  testWidgets('已打开菜单跨过编辑时限后保留编辑行并禁用提交', (tester) async {
+  for (final expired in [true, false]) {
+    testWidgets('长按时${expired ? '已超过编辑时限' : '缺少编辑回调'}，隐藏编辑消息并保留灰态复制',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      await tester.pumpWidget(_host(Align(
+        alignment: Alignment.bottomCenter,
+        child: MessageActionSheet(
+          items: [
+            MessageMenuItem(
+                id: 'edit', title: '编辑消息', onTap: expired ? () {} : null),
+            const MessageMenuItem(id: 'copy', title: '复制', onTap: null),
+          ],
+          editExpiresAt: expired
+              ? DateTime.now().subtract(const Duration(seconds: 1))
+              : null,
+          onClose: () {},
+          onBounds: (_) {},
+        ),
+      )));
+      expect(find.text('编辑消息'), findsNothing);
+      expect(
+          find.bySemanticsIdentifier('tim.message.action.edit'), findsNothing);
+      final copy = find.bySemanticsIdentifier('tim.message.action.copy');
+      expect(copy, findsOneWidget);
+      expect(
+          tester
+              .getSemantics(copy)
+              .getSemanticsData()
+              .hasAction(SemanticsAction.tap),
+          isFalse);
+    }, variant: platforms);
+  }
+
+  testWidgets('已打开菜单跨过编辑时限后移除编辑行，多选仍可用', (tester) async {
     SharedPreferences.setMockInitialValues({});
-    var edits = 0;
+    var selected = false;
     await tester.pumpWidget(_host(Align(
       alignment: Alignment.bottomCenter,
       child: MessageActionSheet(
           items: [
-            MessageMenuItem(id: 'edit', title: '编辑消息', onTap: () => edits++)
+            MessageMenuItem(id: 'edit', title: '编辑消息', onTap: () {}),
+            MessageMenuItem(
+                id: 'multiSelect', title: '多选', onTap: () => selected = true),
           ],
-          editExpiresAt: DateTime.now().add(const Duration(seconds: 1)),
+          editExpiresAt: DateTime.now().add(const Duration(seconds: 5)),
           onClose: () {},
           onBounds: (_) {}),
     )));
-    await tester.pump(const Duration(seconds: 2));
+    final edit = find.bySemanticsIdentifier('tim.message.action.edit');
+    final sheet = find.byType(MessageActionSheet);
     expect(find.text('编辑消息'), findsOneWidget);
-    await tester.tap(find.text('编辑消息'));
-    expect(edits, 0);
-  });
+    expect(edit, findsOneWidget);
+    expect(
+        tester
+            .getSemantics(edit)
+            .getSemanticsData()
+            .hasAction(SemanticsAction.tap),
+        isTrue);
+    final initialHeight = tester.getSize(sheet).height;
+
+    // 同组的多选留在原位，紧凑面板只收回一行的高度。
+    await tester.pump(const Duration(seconds: 5));
+    expect(find.text('编辑消息'), findsNothing);
+    expect(edit, findsNothing);
+    expect(tester.getSize(sheet).height, closeTo(initialHeight - 48, .01));
+    await tester
+        .tap(find.bySemanticsIdentifier('tim.message.action.multiSelect'));
+    expect(selected, isTrue);
+  }, variant: platforms);
+
   testWidgets('上限提示使用20次，确认只关闭提示路由', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
