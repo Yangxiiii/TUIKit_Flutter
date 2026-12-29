@@ -59,6 +59,24 @@ class MentionTextEditingController extends TextEditingController {
     }
   }
 
+  /// 只移除当前回复自动写入的完整提及，手动重新选择同一成员也不会被误删。
+  void removeReplyMention(Object token) {
+    final mention = _mentions
+        .where((item) => identical(item.replyToken, token))
+        .firstOrNull;
+    if (mention == null ||
+        !mention.matches(text) ||
+        !text.startsWith(mention.mentionText, mention.startIndex)) {
+      return;
+    }
+    // 原子替换同时移动后续提及的坐标，保留原有正文和附件。
+    insertClipboardText(
+        TextSelection(
+            baseOffset: mention.startIndex, extentOffset: mention.endIndex),
+        '',
+        const []);
+  }
+
   /// 草稿清空时同时释放全部提及身份。
   void clearMentions() {
     _mentions.clear();

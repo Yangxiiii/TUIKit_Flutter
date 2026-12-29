@@ -73,6 +73,9 @@ export 'message_input_config.dart';
 export '../conversation_list/conversation_push_preview.dart'
     show emojiPushDescription;
 
+/// 仅在有回复目标时识别发送或索引回写的上限错误，普通消息沿用原提示。
+bool isReplyLimitCode(int? code) => code == 8001 || code == 93000;
+
 /// 沿用原有推送和搜索字段的长度限制，调用方分别传入展示文案和原始正文。
 String _trimPushDescription(String text, {int maxLength = 50}) {
   final normalized = text.trim().replaceAll('\n', ' ').replaceAll('\r', ' ');
@@ -106,6 +109,18 @@ class MessageInput extends StatefulWidget {
   /// 与导航共享的宿主姓名及昵称；未提供时使用 SDK 会话标题。
   final String? conversationDisplayName;
 
+  /// 详情页固定回复原消息，独立于聊天页可取消的引用，不预填提及或接入会话草稿。
+  final MessageInfo? fixedReplyTarget;
+
+  /// 当前原消息已确认的直接回复数，批量发送还需计入正在提交的条数。
+  final int fixedReplyCount;
+
+  /// 详情页接收当前原消息的成功回执，普通聊天页仍负责登记本机撤回凭据。
+  final ValueChanged<MessageInfo>? onFixedReplySent;
+
+  /// 覆盖空闲、聚焦和展开正文的完整占位文案，不进入消息和离线推送。
+  final String? placeholder;
+
   /// 宿主配置的可见能力、附件上传器和统一操作守卫。
   final MessageInputConfigProtocol config;
 
@@ -133,7 +148,7 @@ class MessageInput extends StatefulWidget {
   /// 宿主确认当前成员被禁言，期间保留输入草稿并关闭全部底部发送入口。
   final bool sendMuted;
 
-  /// 单聊发送失败使用宿主回复提示；其他会话继续使用 SDK 通用提示。
+  /// 单聊和群聊的回复失败使用宿主提供的文案，普通发送沿用 SDK 提示。
   final ChatMessageReplyConfig? replyConfig;
 
   /// 仅当前输入流程的本机成功发送事件，用于宿主证明原发送设备。
@@ -149,6 +164,10 @@ class MessageInput extends StatefulWidget {
     super.key,
     required this.conversationID,
     this.conversationDisplayName,
+    this.fixedReplyTarget,
+    this.fixedReplyCount = 0,
+    this.onFixedReplySent,
+    this.placeholder,
     this.config = const ChatMessageInputConfig(),
     this.fileIconBuilder,
     this.readOnly = false,
@@ -175,6 +194,9 @@ class MessageInputState extends State<MessageInput>
   ///
   /// 群聊 ID 前缀。
   static const String _groupConversationIDPrefix = 'group_';
+
+  /// 原生文本提及一次最多提醒的不同成员数，自动预填与发送校验共用。
+  static const _mentionTargetLimit = 30;
 
   late MessageInputStore _messageInputStore;
 
@@ -388,10 +410,25 @@ class MessageInputState extends State<MessageInput>
   /// 原生提及由本次发送的最终回包登记。弱关联只过滤同一对象的广播，不影响失败重发。
   static final _directMentionReceipts = Expando<bool>();
 
-  // Quote reply state
-  //
-  // 引用回复状态
+  /// 当前引用的原消息，发送时按此对象判断回包是否仍属于本次回复。
   MessageInfo? _quotedMessage;
+
+  /// 尚未收到结果的详情发送占用回复名额，避免批量附件同时通过最后一个名额的校验。
+  int _pendingFixedReplies = 0;
+
+  /// 已成功但详情尚未刷新时仍占用名额，串行发送多张名片也不能复用最后一个名额。
+  int _unreflectedReplies = 0;
+
+  /// 普通窗口按会话显示提示，详情窗口始终由宿主按原消息作者生成提示。
+  String get _placeholder =>
+      widget.placeholder ??
+      '发送给 ${widget.conversationDisplayName ?? _conversationInfo?.title ?? widget.conversationID}';
+
+  /// 仅标识本次回复自动插入的提及，手动提及和历史草稿均不参与清理。
+  Object? _replyMentionToken;
+
+  /// 草稿尚未返回时暂存最后一次回复对象，避免自动输入覆盖用户上次保存的内容。
+  ({String userID, String displayName})? _pendingReplySender;
 
   @override
   void initState() {
@@ -404,10 +441,13 @@ class MessageInputState extends State<MessageInput>
       conversationID: widget.conversationID,
     );
     _albumPickerListener = _AlbumPickerMediaSendListenerImpl(this);
-    AlbumPickerMediaSendManager.shared.restorePlaceholders(
-      conversationID: widget.conversationID,
-      listener: _albumPickerListener,
-    );
+    // 相册导出按会话接回监听，详情页不能接管聊天页尚未完成的选择。
+    if (widget.fixedReplyTarget == null) {
+      AlbumPickerMediaSendManager.shared.restorePlaceholders(
+        conversationID: widget.conversationID,
+        listener: _albumPickerListener,
+      );
+    }
     _textEditingController.addListener(_onTextChanged);
     _textEditingFocusNode.addListener(_onFocusChanged);
     _titleFocusNode.addListener(_onTitleFocusChanged);
@@ -422,7 +462,13 @@ class MessageInputState extends State<MessageInput>
             event.conversationID == widget.conversationID &&
             message is MessageInfo &&
             _directMentionReceipts[message] != true) {
-          widget.onLocalMessageSent?.call(message);
+          final target = widget.fixedReplyTarget;
+          if (target == null) {
+            widget.onLocalMessageSent?.call(message);
+          } else if (message.quoteInfo?.msgID == target.msgID) {
+            // 同一会话下的聊天页也收到广播，详情页只刷新命中当前原文的回复。
+            widget.onFixedReplySent?.call(message);
+          }
         }
       },
     );
@@ -430,7 +476,9 @@ class MessageInputState extends State<MessageInput>
 
   /// 保留离线启动后已编辑的正文，SDK 草稿到达时不能覆盖它。
   void _connectDraftStore() {
-    if (_conversationListStore != null) return;
+    if (widget.fixedReplyTarget != null || _conversationListStore != null) {
+      return;
+    }
     final store = ConversationListStore.create();
     _conversationListStore = store;
     final conversationId = widget.conversationID;
@@ -734,13 +782,19 @@ class MessageInputState extends State<MessageInput>
     if (!widget.readOnly && widget.sdkAvailable && !oldWidget.sdkAvailable) {
       _connectDraftStore();
     }
+    // 详情刷新确认新回复后，释放本机尚未计入列表的名额。
+    final confirmed = widget.fixedReplyCount - oldWidget.fixedReplyCount;
+    if (confirmed > 0) {
+      _unreflectedReplies = math.max(0, _unreflectedReplies - confirmed);
+    }
     if (oldWidget.conversationID != widget.conversationID) {
       _recordingStarter?.cancel();
       _recordPointerHeld = false;
       _isWaitingToStartRecord = false;
       _voicePreviewKey.currentState?.cancel();
     }
-    if (oldWidget.conversationDisplayName != widget.conversationDisplayName) {
+    if (oldWidget.conversationDisplayName != widget.conversationDisplayName ||
+        oldWidget.placeholder != widget.placeholder) {
       // 资料异步返回时，已展开的富文本浮层也要使用与导航相同的名称。
       _refreshRichContentEditorLayout();
     }
@@ -860,24 +914,34 @@ class MessageInputState extends State<MessageInput>
 
   /// 将长按头像选中的成员插入群聊草稿，并保留发送所需的成员身份。
   void insertMention({required String userID, required String displayName}) {
-    if (!_isGroupChat ||
-        !widget.config.enableMention ||
-        widget.readOnly ||
-        widget.sendMuted ||
-        (widget.connectionUnavailable && widget.offlineAccountId == null) ||
-        _isRichContentEditorOpen ||
-        userID.isEmpty) {
-      return;
-    }
-    final currentUserID = LoginStore.shared.loginState.loginUserInfo?.userID;
-    if (userID == currentUserID) return;
+    if (!_canInsertMention(userID)) return;
+    _insertMember(userID, displayName);
+    _focusTextInput();
+  }
 
+  /// 头像和回复均只向当前可写群聊插入提及，不允许提及登录人。
+  bool _canInsertMention(String userID) =>
+      _isGroupChat &&
+      widget.config.enableMention &&
+      !widget.readOnly &&
+      !widget.sendMuted &&
+      (!widget.connectionUnavailable || widget.offlineAccountId != null) &&
+      !_isRichContentEditorOpen &&
+      userID.trim().isNotEmpty &&
+      userID != LoginStore.shared.loginState.loginUserInfo?.userID;
+
+  /// 在选区末端插入成员，不替换用户已选中的草稿，也不拆分既有提及。
+  void _insertMember(String userID, String displayName, {Object? replyToken}) {
     final selection = _textEditingController.selection;
     final cursor =
         selection.isValid ? selection.end : _textEditingController.text.length;
-    // 从选区末端插入以保留原草稿，避开已有提及的内部。
-    final offset =
-        _textEditingController.getMentionContaining(cursor)?.endIndex ?? cursor;
+    final existing = _textEditingController.getMentionContaining(cursor);
+    // 历史草稿最后一个提及可能没有分隔空格，改在它之前插入，避免越界或覆盖旧身份。
+    final offset = existing == null
+        ? cursor
+        : existing.endIndex <= _textEditingController.text.length
+            ? existing.endIndex
+            : existing.startIndex;
     _textEditingController.insertMentions(
       TextSelection.collapsed(offset: offset),
       [
@@ -885,9 +949,14 @@ class MessageInputState extends State<MessageInput>
           userID: userID,
           displayName: displayName.isEmpty ? userID : displayName,
           startIndex: 0,
+          replyToken: replyToken,
         ),
       ],
     );
+  }
+
+  /// 收起表情和更多面板后再聚焦正文，避免面板滞留在键盘下层。
+  void _focusTextInput() {
     setState(() {
       _inputMode = _InputMode.text;
       _showEmojiPanel = false;
@@ -896,32 +965,67 @@ class MessageInputState extends State<MessageInput>
     _textEditingFocusNode.requestFocus();
   }
 
-  /// Set a message to be quoted. Shows the quote preview bar and raises keyboard.
-  ///
-  /// 设置要引用的消息。显示引用预览栏并弹出键盘。
-  void setQuotedMessage(MessageInfo message) {
-    if (widget.sendMuted) return;
-    setState(() {
-      _quotedMessage = message;
-      _inputMode = _InputMode.text;
-      // Collapse the more / emoji panels so they don't stay layered under
-      // the keyboard and obscure the message list once the user enters
-      // quote-reply mode (TAPD bug 1020398462158964479).
-      //
-      // 收起更多/表情面板，以免在用户进入引用回复模式后被键盘覆盖并遮挡消息列表（TAPD bug 1020398462158964479）。
-      _showEmojiPanel = false;
-      _showMorePanel = false;
-    });
-    _textEditingFocusNode.requestFocus();
+  /// 显示引用并聚焦正文，仅对聊天页已确认在群的发送者预填提及。
+  void setQuotedMessage(MessageInfo message,
+      {({String userID, String displayName})? sender}) {
+    if (widget.fixedReplyTarget != null ||
+        widget.readOnly ||
+        widget.sendMuted ||
+        _isRichContentEditorOpen) {
+      return;
+    }
+    _removeReplyMention();
+    _quotedMessage = message;
+    _pendingReplySender = sender;
+    // 首次聚焦不应抢在草稿回填前推进编辑版本。
+    if (!_isLoadingDraft || _draftRevision != 0) _insertReplyMention();
+    _focusTextInput();
   }
 
-  /// Clear the quoted message.
-  ///
-  /// 清除引用消息。
-  void clearQuotedMessage() {
+  /// 按真实成员身份去重，已手动提及或达到原生提及上限时仍允许普通引用。
+  void _insertReplyMention() {
+    final sender = _pendingReplySender;
+    _pendingReplySender = null;
+    if (sender == null ||
+        sender.userID == MentionInfo.atAllUserID ||
+        !_canInsertMention(sender.userID)) {
+      return;
+    }
+    final controller = _textEditingController;
+    final targets = controller.mentionList
+        .where((member) => member.matches(controller.text))
+        .map((member) => member.userID)
+        .toSet();
+    if (targets.contains(sender.userID) ||
+        targets.length >= _mentionTargetLimit) {
+      return;
+    }
+    _replyMentionToken = Object();
+    _insertMember(sender.userID, sender.displayName,
+        replyToken: _replyMentionToken);
+  }
+
+  /// 取消或切换时只修改当前可见的编辑区，收起后由展开编辑器交回完整草稿。
+  void _removeReplyMention() {
+    final token = _replyMentionToken;
+    _replyMentionToken = null;
+    if (token == null) return;
+    if (_isRichContentEditorOpen) {
+      _richContentEditorKey.currentState?.removeReplyMention(token);
+    } else {
+      _textEditingController.removeReplyMention(token);
+    }
+  }
+
+  /// 用户取消或独立附件消耗引用时移除自动提及，正文提交则按发送快照清稿。
+  void clearQuotedMessage({bool submittedBody = false}) {
+    if (!submittedBody) _removeReplyMention();
     setState(() {
       _quotedMessage = null;
+      _pendingReplySender = null;
+      _replyMentionToken = null;
     });
+    _refreshRichContentEditorLayout();
   }
 
   /// 原文撤回后保留引用身份，清除正文和原生引用载荷后仍可发送回复。
@@ -1022,6 +1126,8 @@ class MessageInputState extends State<MessageInput>
       debugPrint('加载聊天草稿失败: $error');
     } finally {
       _isLoadingDraft = false;
+      // 读取失败也可继续回复，取消、换人或离页后不能补入上一次的提及。
+      if (mounted && _pendingReplySender != null) _insertReplyMention();
       // 加载期间的用户编辑暂未保存，读取结束后恢复原有防抖保存流程。
       if (mounted &&
           (_draftRevision != initialRevision || initialRevision > 0)) {
@@ -1052,7 +1158,11 @@ class MessageInputState extends State<MessageInput>
   ///
   /// 防抖保存草稿
   void _scheduleDraftSave() {
-    if (!widget.sdkAvailable || _isLoadingDraft) return;
+    if (_conversationListStore == null ||
+        !widget.sdkAvailable ||
+        _isLoadingDraft) {
+      return;
+    }
 
     _draftSaveTimer?.cancel();
     _draftSaveTimer = Timer(_draftSaveDelay, () {
@@ -1178,7 +1288,9 @@ class MessageInputState extends State<MessageInput>
 
   /// 使用应用通用提示浮层，引用回复沿用配置文案和胶囊样式。
   void _showTextLimitToast() {
-    final reply = _quotedMessage == null ? null : widget.replyConfig;
+    final reply = (widget.fixedReplyTarget ?? _quotedMessage) == null
+        ? null
+        : widget.replyConfig;
     AppToast.show(
       reply?.contentTooLongMessage ?? atomicLocale.messageTextLimitExceeded,
       semanticsIdentifier:
@@ -1533,13 +1645,10 @@ class MessageInputState extends State<MessageInput>
       final mentions = MessageMentions.encode(text, outgoing.mentions, 0);
       final messageInfo = _createTextOrFaceMessage(text)
         ..atUserList = MessageMentions.targets(mentions);
-      final draft = mentions.isEmpty ? null : _buildInlineRichContentDraft();
-
-      // 提及创建失败时保留原始输入及身份，普通消息沿用既有发送前清理。
-      if (mentions.isNotEmpty) {
-        final result = await _sendMessage(messageInfo, mentions: mentions);
-        if (result.isSuccess && draft != null)
-          _clearSentRichContentDraft(draft);
+      // 提及或详情回复失败时保留原始输入，普通聊天消息沿用发送前清理。
+      if (mentions.isNotEmpty || widget.fixedReplyTarget != null) {
+        final result = await _sendMessage(messageInfo,
+            mentions: mentions, submittedDraft: _buildInlineRichContentDraft());
         return result.isSuccess;
       }
       _textEditingController.clearMentions();
@@ -1570,15 +1679,19 @@ class MessageInputState extends State<MessageInput>
       await _richContentEditorKey.currentState?.send();
       return;
     }
-    if (!_inlineRichContentEnabled) {
-      await _handleTextSendMessagePayload();
-      return;
-    }
     // 标题和正文的候选词都提交后，才可发送完整草稿。
     final composing = _textEditingController.value.composing;
     final titleComposing = _titleController.value.composing;
     if ((composing.isValid && !composing.isCollapsed) ||
-        (titleComposing.isValid && !titleComposing.isCollapsed)) return;
+        (titleComposing.isValid && !titleComposing.isCollapsed)) {
+      return;
+    }
+    // 用户可能在首次草稿读取完成前就已输入并发送，提交前应包含当前回复对象。
+    _insertReplyMention();
+    if (!_inlineRichContentEnabled) {
+      await _handleTextSendMessagePayload();
+      return;
+    }
     await _sendRichContentDraft(_buildInlineRichContentDraft());
   }
 
@@ -1610,6 +1723,8 @@ class MessageInputState extends State<MessageInput>
   /// 在共享工具条上方展开富文本编辑器，并通知宿主同步调整消息列表。
   void _openRichContentEditor() {
     if (_isRichContentEditorOpen || _richContentEditorBuilder != null) return;
+    // 展开后由独立正文控制器接管，先把待插入的成员合入交接快照。
+    _insertReplyMention();
     // 捕获展开前的选区和面板状态；只有 iOS 系统键盘已显示时才交接原生输入连接。
     final keepEmoji = _showEmojiPanel;
     final keyboardHeight = _keyboardPanel?.height;
@@ -1661,6 +1776,7 @@ class MessageInputState extends State<MessageInput>
             conversationName: widget.conversationDisplayName ??
                 _conversationInfo?.title ??
                 widget.conversationID,
+            placeholder: widget.placeholder,
             initialDraft: initialDraft ??= _buildInlineRichContentDraft(),
             canUploadAttachments:
                 widget.config.richContentAttachmentUploader != null,
@@ -2021,16 +2137,15 @@ class MessageInputState extends State<MessageInput>
           message = _createRichContentMessage(content);
         }
         message.atUserList = MessageMentions.targets(mentions);
-        final result = await _sendMessage(message, mentions: mentions);
-        // 成功后仍以原草稿核对，避免过滤后的副本被误判为用户继续输入。
-        if (result.isSuccess) _clearSentRichContentDraft(draft);
+        final result = await _sendMessage(message,
+            mentions: mentions, submittedDraft: draft);
         return result.isSuccess;
       });
 
   /// 图文还没有远端附件地址时冻结本机草稿，只有手动重发才开始上传。
   bool _recordOfflineRichContent(
       RichContentDraft outgoing, RichContentDraft original) {
-    final quote = _quotedMessage;
+    final quote = widget.fixedReplyTarget ?? _quotedMessage;
     final option = _createSendOption(
       MessageInfo(messageType: MessageType.custom),
       quotedMessage: quote,
@@ -2058,8 +2173,9 @@ class MessageInputState extends State<MessageInput>
     });
     if (recorded) {
       _clearSentRichContentDraft(original);
-      if (quote != null && identical(_quotedMessage, quote))
-        clearQuotedMessage();
+      if (quote != null && identical(_quotedMessage, quote)) {
+        clearQuotedMessage(submittedBody: true);
+      }
     }
     return recorded;
   }
@@ -2103,10 +2219,13 @@ class MessageInputState extends State<MessageInput>
         ));
       }
     }
-    // 先让首条捕获当前引用，再释放输入区，避免下一次发送沿用同一引用。
+    // 纯媒体清空编辑区前整批校验，名额不足时保留原稿，用户可减少附件再发。
+    if (messages.length > 1 && !_canSubmitReplies(messages.length)) {
+      return false;
+    }
     unawaited(_sendPickedFiles(messages));
     _clearSentRichContentDraft(draft);
-    if (_quotedMessage != null) clearQuotedMessage();
+    if (_quotedMessage != null) clearQuotedMessage(submittedBody: true);
     return true;
   }
 
@@ -2206,11 +2325,14 @@ class MessageInputState extends State<MessageInput>
     final fallbackKinds = <ChatMediaKind>{};
     try {
       await AlbumPickerMediaSendManager.shared.pickAlbumMedia(
-        conversationID: albumConversation,
+        // 此标识只用于相册导出占位的接回，实际发送仍使用原会话。
+        conversationID: widget.fixedReplyTarget == null
+            ? albumConversation
+            : 'reply:${identityHashCode(this)}',
         listener: _albumPickerListener,
         config: config,
         theme: theme,
-        isOfflineAtConfirmation: () => _offlineSubmission,
+        isOfflineAtConfirmation: () => mounted && _offlineSubmission,
         onFileFallback: (kind) {
           // 同一批次合并图片和视频提示，避免并行上传时相互覆盖。
           if (!mounted ||
@@ -2354,11 +2476,13 @@ class MessageInputState extends State<MessageInput>
   /// 统一组装独立消息的引用和推送选项，再交给对应的发送通道。
   /// 自动发送录音可通过 onMessageCreated 在消息进入聊天列表时关闭浮层。
   /// 批量附件在取得发送名额前显示本地气泡。
+  /// submittedDraft 只在提交正文时提供，用于成功后核对原稿并保留用户的新输入。
   /// onAlbumFileFallback 仅用于相册首发，发送确认转为文件后提示当前聊天页。
   Future<CompletionHandler> _sendMessage(MessageInfo messageInfo,
       {MessageInfo? albumUploadPlaceholder,
       VoidCallback? onAlbumFileFallback,
       List<Map<String, Object>> mentions = const [],
+      RichContentDraft? submittedDraft,
       void Function(MessageInfo)? onMessageCreated,
       bool includeQuote = true,
       bool forwardOriginal = false,
@@ -2392,17 +2516,28 @@ class MessageInputState extends State<MessageInput>
 
     // 固定本次回复目标，用户在异步发送中选择另一条消息时保留新引用。
     final quotedMsg = retryOption == null
-        ? (includeQuote ? _quotedMessage : null)
+        ? widget.fixedReplyTarget ?? (includeQuote ? _quotedMessage : null)
         : retryOption.quotedMessage;
-    if (quotedMsg != null) {
-      messageInfo.quoteInfo = MessageQuoteInfo(
-        msgID: quotedMsg.msgID,
-        timestamp: quotedMsg.timestamp ?? 0,
-        sequence: quotedMsg.sequence ?? 0,
-        sender: quotedMsg.from,
-        messageType: quotedMsg.messageType,
-        messagePayload: quotedMsg.messagePayload,
-      );
+    final replyToken = _replyMentionToken;
+
+    // 切换到同一成员的另一条消息时，正文可能完全相同，旧回包不能清掉新回复。
+    void finishSubmission() {
+      if (!mounted ||
+          retryOption != null ||
+          (widget.fixedReplyTarget == null &&
+              !identical(_quotedMessage, quotedMsg)) ||
+          !identical(_replyMentionToken, replyToken)) {
+        return;
+      }
+      if (submittedDraft != null) _clearSentRichContentDraft(submittedDraft);
+      if (quotedMsg != null && widget.fixedReplyTarget == null) {
+        clearQuotedMessage(submittedBody: submittedDraft != null);
+      }
+    }
+
+    // 历史附件对象仍由原消息列表持有，仅给将要投递的副本加引用。
+    if (quotedMsg != null && !forwardOriginal) {
+      messageInfo.quoteInfo = _quoteInfo(quotedMsg);
     }
 
     final option =
@@ -2425,9 +2560,7 @@ class MessageInputState extends State<MessageInput>
             (mentions.isNotEmpty && messageInfo.msgID.isNotEmpty);
       }, onRecorded: onMessageCreated);
       if (recorded) {
-        if (quotedMsg != null && identical(_quotedMessage, quotedMsg)) {
-          clearQuotedMessage();
-        }
+        finishSubmission();
         // 返回本机已接收提交，仅用于消耗原输入，不发布 SDK 发送成功通知。
         return CompletionHandler();
       }
@@ -2438,16 +2571,15 @@ class MessageInputState extends State<MessageInput>
     Future<CompletionHandler> sendMention() =>
         _sendMentionMessage(messageInfo, option, mentions);
 
-    // 历史附件由 SDK 转发原消息；各发送通道共用失败反馈。
-    final CompletionHandler result;
-    if (!forwardOriginal && mentions.isNotEmpty && _isGroupChat) {
-      result = await (quotedMsg == null
-          ? sendMention()
-          : widget.replyConfig?.sendMentionReply
-                  ?.call(quotedMsg.msgID, sendMention) ??
-              sendMention());
-    } else {
-      result = await sendChatMedia(
+    // 排队任务可以晚于输入框销毁才开始，保留本次提交的宿主回调。
+    final bindReply = widget.replyConfig?.sendMentionReply;
+    Future<CompletionHandler> dispatch() {
+      if (!forwardOriginal && mentions.isNotEmpty && _isGroupChat) {
+        return quotedMsg == null
+            ? sendMention()
+            : bindReply?.call(quotedMsg.msgID, sendMention) ?? sendMention();
+      }
+      return sendChatMedia(
         message: messageInfo,
         conversationID: conversation,
         sender: widget.config.mediaSender,
@@ -2457,12 +2589,16 @@ class MessageInputState extends State<MessageInput>
             ? QueuedMediaMessage(messageInfo, option: option)
             : null,
         forward: forwardOriginal
-            ? () => _forwardPickedFile(
-                  messageInfo,
-                  option,
-                  input: input as MessageInputStoreImpl,
-                  conversation: conversation,
-                )
+            ? () {
+                Future<CompletionHandler> forward() =>
+                    _forwardPickedFile(messageInfo, option,
+                        input: input as MessageInputStoreImpl,
+                        conversation: conversation);
+                // 历史原件绕过媒体上传器，需要在真正发送副本时单独绑定回复。
+                return quotedMsg == null
+                    ? forward()
+                    : bindReply?.call(quotedMsg.msgID, forward) ?? forward();
+              }
             : null,
         canStart: showQueuedMedia ||
                 retryOption != null ||
@@ -2483,8 +2619,18 @@ class MessageInputState extends State<MessageInput>
         option: option,
       );
     }
+
+    final result = await _submitReply(dispatch, albumUploadPlaceholder);
+    // 资格校验已展示具体原因，不再用通用发送失败覆盖上限提示。
+    if (result == null) return CompletionHandler()..errorCode = -1;
     if (!result.isSuccess) {
-      // 聊天页从失败事件统一展示超时提示，首发和重发都只弹一次。
+      // 详情路由在前台时，下层聊天页不会处理这次发送超时。
+      if (mounted &&
+          widget.fixedReplyTarget != null &&
+          ChatSendTimeout.contains(result.errorCode)) {
+        AppToast.show(ChatSendTimeout.description(context, result.errorCode),
+            semanticsIdentifier: 'tim.message.sendTimeout', context: context);
+      }
       if (mounted && !ChatSendTimeout.contains(result.errorCode)) {
         final failure = quotedMsg == null
             ? null
@@ -2496,6 +2642,7 @@ class MessageInputState extends State<MessageInput>
               semanticsIdentifier: 'tim.reply.error');
           if (retryOption == null &&
               failure.reset &&
+              identical(_replyMentionToken, replyToken) &&
               identical(_quotedMessage, quotedMsg)) {
             _textEditingController.clear();
             _clearDraft();
@@ -2503,21 +2650,70 @@ class MessageInputState extends State<MessageInput>
           }
         }
       }
-    } else if (mounted &&
-        retryOption == null &&
-        quotedMsg != null &&
-        identical(_quotedMessage, quotedMsg)) {
-      clearQuotedMessage();
+    } else {
+      finishSubmission();
     }
 
     return result;
   }
 
+  /// 宿主按发送前已占用的数量校验，因此整批提交只需先核对最后一条的名额。
+  bool _canSubmitReplies(int count) {
+    final target = widget.fixedReplyTarget;
+    if (target == null) return true;
+    final occupied =
+        widget.fixedReplyCount + _pendingFixedReplies + _unreflectedReplies;
+    return widget.replyConfig
+            ?.canStart(context, target, occupied + count - 1) ??
+        true;
+  }
+
+  /// 固定回复按每条独立消息申请名额，最终是否可发仍由宿主临发送时核对原文。
+  Future<CompletionHandler?> _submitReply(
+      Future<CompletionHandler> Function() send,
+      [MessageInfo? placeholder]) async {
+    if (widget.fixedReplyTarget == null) return send();
+    final before = widget.fixedReplyCount;
+    if (!_canSubmitReplies(1)) {
+      if (placeholder != null) _removePlaceholderMessage(placeholder);
+      return null;
+    }
+    _pendingFixedReplies++;
+    try {
+      final result = await send();
+      // 本机确认和云端摘要的到达顺序不固定，已反映到计数的回包无需重复占位。
+      if (result.isSuccess && mounted && widget.fixedReplyCount == before) {
+        _unreflectedReplies++;
+      }
+      return result;
+    } finally {
+      _pendingFixedReplies--;
+    }
+  }
+
+  /// 详情发送历史附件和名片时只修改投递对象，沿用相同的本地引用格式。
+  MessageQuoteInfo _quoteInfo(MessageInfo source) => MessageQuoteInfo(
+        msgID: source.msgID,
+        timestamp: source.timestamp ?? 0,
+        sequence: source.sequence ?? 0,
+        sender: source.from,
+        messageType: source.messageType,
+        messagePayload: source.messagePayload,
+      );
+
   /// 以已校验定位选择发送通道，业务代发永远不回落到 SDK 再发一次。
   Future<CompletionHandler> _sendMentionMessage(MessageInfo message,
       SendMessageOption option, List<Map<String, Object>> mentions) async {
     // 本机凭据绑定提交时的账号和会话。网络回包可能晚于输入框销毁或会话切换。
-    final onSent = widget.onLocalMessageSent;
+    final record = widget.onLocalMessageSent;
+    final refresh = widget.onFixedReplySent;
+    // 原生提及和富文本代发均按真实回包登记，避免用创建中的临时标识刷新详情。
+    void delivered(MessageInfo sent) {
+      record?.call(sent);
+      if (mounted) refresh?.call(sent);
+    }
+
+    final onSent = record == null && refresh == null ? null : delivered;
     final payload = message.messagePayload;
     if (payload is CustomMessagePayload) {
       final sender = widget.config.richMentionSender;
@@ -2537,7 +2733,8 @@ class MessageInputState extends State<MessageInput>
       }
       return CompletionHandler()..errorCode = -1;
     }
-    if (payload is! TextMessagePayload || message.atUserList.length > 30) {
+    if (payload is! TextMessagePayload ||
+        message.atUserList.length > _mentionTargetLimit) {
       return CompletionHandler()..errorCode = -1;
     }
     final conversation = widget.conversationID;
@@ -2745,9 +2942,12 @@ class MessageInputState extends State<MessageInput>
     final selfUserId = loginUserInfo?.userID ?? '';
     final selfName = loginUserInfo?.nickname ?? selfUserId;
 
+    // 详情不读会话草稿，群推送标题仍使用来源会话名称。
     final chatName = (_conversationInfo?.title?.isNotEmpty ?? false)
         ? _conversationInfo?.title
-        : null;
+        : widget.fixedReplyTarget == null
+            ? null
+            : widget.conversationDisplayName;
 
     final senderNickName = isGroup ? (chatName ?? groupId) : selfName;
 
@@ -2883,7 +3083,7 @@ class MessageInputState extends State<MessageInput>
         debugPrint('聊天附件发送异常: $error');
         return CompletionHandler()..errorCode = -1;
       }));
-      // 整批只有第一条手机附件继承发送时的引用。
+      // 聊天窗口的临时引用只给第一条手机附件，详情固定目标对整批生效。
       if (!forwardOriginal) includeQuote = false;
     }
     await Future.wait(pending);
@@ -2933,6 +3133,8 @@ class MessageInputState extends State<MessageInput>
       );
       // ignore: invalid_use_of_internal_member
       outgoing.rawMessage = forward;
+      final target = option.quotedMessage;
+      if (target != null) outgoing.quoteInfo = _quoteInfo(target);
       // ignore: invalid_use_of_internal_member
       return await input.sendMessageInternal(outgoing);
     } on Object {
@@ -2940,6 +3142,9 @@ class MessageInputState extends State<MessageInput>
       return CompletionHandler()..errorCode = -1;
     }
   }
+
+  /// 回复详情不能发起通话，语音消息录制和普通聊天中的临时引用仍沿用宿主配置。
+  bool get _allowCallActions => widget.fixedReplyTarget == null;
 
   /// 宿主可接管群通话，其他会话保留已有媒体选择流程。
   Future<void> _selectCallType() =>
@@ -3207,7 +3412,25 @@ class MessageInputState extends State<MessageInput>
     _recordOverlayEntry = null;
   }
 
-  /// 发送完整录音并返回SDK结果；自动发送可在聊天列表收到消息后关闭浮层。
+  /// 录音和转文字共用失败处理。提交时固定回复状态，防止回包时引用已切换。
+  Future<bool> _sendVoiceMessage(MessageInfo message, String failureText,
+      {List<Map<String, Object>> mentions = const [],
+      VoidCallback? onQueued}) async {
+    final replying = widget.replyConfig != null &&
+        (widget.fixedReplyTarget ?? _quotedMessage) != null;
+    final result = await _sendMessage(message,
+        mentions: mentions,
+        onMessageCreated: onQueued == null ? null : (_) => onQueued());
+    // 输入区已经展示回复上限，语音的通用失败提示不能覆盖它。
+    if (mounted &&
+        !result.isSuccess &&
+        !(replying && isReplyLimitCode(result.errorCode))) {
+      Toast.error(context, failureText);
+    }
+    return result.isSuccess;
+  }
+
+  /// 发送完整录音并返回 SDK 结果，自动发送可在聊天列表收到消息后关闭浮层。
   Future<bool> _onAudioRecorderFinished(RecordInfo recordInfo,
       {VoidCallback? onQueued}) async {
     if (recordInfo.errorCode != AudioRecordResultCode.success &&
@@ -3225,10 +3448,8 @@ class MessageInputState extends State<MessageInput>
     );
 
     try {
-      final result = await _sendMessage(messageInfo,
-          onMessageCreated: onQueued == null ? null : (_) => onQueued());
-      if (!result.isSuccess && mounted) Toast.error(context, '语音消息发送失败');
-      return result.isSuccess;
+      return await _sendVoiceMessage(messageInfo, '语音消息发送失败',
+          onQueued: onQueued);
     } catch (_) {
       if (mounted) Toast.error(context, '语音消息发送失败');
       return false;
@@ -3254,9 +3475,7 @@ class MessageInputState extends State<MessageInput>
     return _runTextSend(() async {
       final messageInfo = _createTextOrFaceMessage(trimmed)
         ..atUserList = MessageMentions.targets(encoded);
-      final result = await _sendMessage(messageInfo, mentions: encoded);
-      if (!result.isSuccess && mounted) Toast.error(context, '发送失败，请重试');
-      return result.isSuccess;
+      return _sendVoiceMessage(messageInfo, '发送失败，请重试', mentions: encoded);
     });
   }
 
@@ -3431,7 +3650,7 @@ class MessageInputState extends State<MessageInput>
     }
   }
 
-  /// 在同一原会话内送出卡片，绕开引用和草稿编辑状态。
+  /// 卡片不消耗聊天窗口的临时引用，详情页的卡片仍是对原消息的直接回复。
   Future<bool> _sendMoreCustomMessage(
     MessageInfo message,
     String conversation,
@@ -3496,9 +3715,17 @@ class MessageInputState extends State<MessageInput>
     message.needReadReceipt = widget.config.enableReadReceipt;
     message.offlinePushInfo = _createOfflinePushInfo(message);
     final input = _messageInputStore as MessageInputStoreImpl;
-    // ignore: invalid_use_of_internal_member
-    final result = await input.sendMessageInternal(message);
-    return result.isSuccess;
+    final target = widget.fixedReplyTarget;
+    if (target != null) message.quoteInfo = _quoteInfo(target);
+    // 名片持有独立的原生消息和重试标识，不能经过普通发送流程重新创建。
+    Future<CompletionHandler> send() =>
+        // ignore: invalid_use_of_internal_member
+        input.sendMessageInternal(message);
+    final bindReply = widget.replyConfig?.sendMentionReply;
+    final result = await _submitReply(() => target == null
+        ? send()
+        : bindReply?.call(target.msgID, send) ?? send());
+    return result?.isSuccess == true;
   }
 
   /// 宿主提供整屏内容时直接展示，其余会话沿用默认更多面板。
@@ -3565,7 +3792,7 @@ class MessageInputState extends State<MessageInput>
       );
     }
 
-    if (widget.config.isShowVideoCall) {
+    if (_allowCallActions && widget.config.isShowVideoCall) {
       items.add(
         _MorePanelItem(
           icon: 'chat_assets/icon/video_call_action.svg',
@@ -3574,7 +3801,7 @@ class MessageInputState extends State<MessageInput>
         ),
       );
     }
-    if (widget.config.isShowAudioCall) {
+    if (_allowCallActions && widget.config.isShowAudioCall) {
       items.add(
         _MorePanelItem(
           icon: 'chat_assets/icon/audio_call_action.svg',
@@ -3935,7 +4162,7 @@ class MessageInputState extends State<MessageInput>
           ? _canSubmitRichContentDraft(_buildInlineRichContentDraft())
           : _showSendButton);
 
-  /// 回复只在普通输入区内增加引用块，输入工具和当前草稿继续复用。
+  /// 回复复用普通输入区的正文与工具，在输入行内附加引用块。
   Widget _buildInputWidget(SemanticColorScheme colorsTheme) {
     final reply = _quotedMessage;
     return Container(
@@ -4048,11 +4275,11 @@ class MessageInputState extends State<MessageInput>
                   ? () => _insertPlainText('@')
                   : () => unawaited(
                       _pickInlineMentions(widget.config.mentionPicker!)),
-      onVideo: _isRichContentEditorOpen
-          ? null
-          : widget.config.isShowVideoCall
-              ? _selectCallType
-              : null,
+      onVideo: !_isRichContentEditorOpen &&
+              _allowCallActions &&
+              widget.config.isShowVideoCall
+          ? _selectCallType
+          : null,
       onImage: _isRichContentEditorOpen || widget.config.isShowAlbum
           ? _onPickAlbum
           : null,
@@ -4062,12 +4289,15 @@ class MessageInputState extends State<MessageInput>
           : null,
       // 展开编辑器与普通输入共用工具栏，独立消息不进入编辑器。
       onWindowShake: !_isRichContentEditorOpen &&
+              widget.fixedReplyTarget == null &&
               !_isGroupChat &&
               widget.config.onWindowShake != null
           ? _sendWindowShake
           : null,
       moreOpen: _showMorePanel,
+      // 详情页固定回复原消息。普通聊天临时引用时仍可打开会话的更多面板。
       onMore: !_isRichContentEditorOpen &&
+              widget.fixedReplyTarget == null &&
               widget.config.isShowMore &&
               widget.config.morePanelBuilder != null
           ? _toggleMorePanel
@@ -4171,7 +4401,7 @@ class MessageInputState extends State<MessageInput>
         ),
       );
 
-  /// 展开和折叠时复用同一引用块，关闭动作只移除待发送的引用。
+  /// 展开和折叠时复用同一引用块，用户关闭时一并撤销本次自动添加的提及。
   Widget _buildQuoteBlock(MessageInfo reply) => Padding(
         padding: const EdgeInsets.fromLTRB(8, 6, 8, 0),
         child: QuotePreviewBar(
@@ -4386,7 +4616,7 @@ class MessageInputState extends State<MessageInput>
             children: [
               Expanded(
                 child: Text(
-                  '发送给 ${widget.conversationDisplayName ?? _conversationInfo?.title ?? widget.conversationID}',
+                  _placeholder,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: FontScheme.caption1Regular.copyWith(
@@ -4431,8 +4661,7 @@ class MessageInputState extends State<MessageInput>
       imageLoadingPlaceholder: widget.config.imageLoadingPlaceholder,
       videoLoadingPlaceholder: widget.config.videoLoadingPlaceholder,
       colorsTheme: colorsTheme,
-      hintText:
-          '发送给 ${widget.conversationDisplayName ?? _conversationInfo?.title ?? widget.conversationID}',
+      hintText: _placeholder,
       onKeyboardSend: _usesSystemKeyboardSend ? _sendFromInlineKeyboard : null,
       onExpand: _openRichContentEditor,
       onTap: () => _onInlineFieldTap(_textEditingFocusNode),
@@ -4871,6 +5100,13 @@ class _AlbumPickerMediaSendListenerImpl
       {MessageInfo? albumUploadPlaceholder,
       VoidCallback? onFileFallback,
       bool submittedOffline = false}) {
+    // 详情已退出时，导出回调不能读取销毁的输入框或把附件转交给普通聊天。
+    if (!_state.mounted) {
+      if (albumUploadPlaceholder != null) {
+        _state._removePlaceholderMessage(albumUploadPlaceholder);
+      }
+      return;
+    }
     _state
         ._sendMessage(
       messageInfo,
@@ -4889,7 +5125,7 @@ class _AlbumPickerMediaSendListenerImpl
 
   @override
   void onSendPlaceholderMessage(MessageInfo placeholder) {
-    _state._sendPlaceholderMessage(placeholder);
+    if (_state.mounted) _state._sendPlaceholderMessage(placeholder);
   }
 
   @override

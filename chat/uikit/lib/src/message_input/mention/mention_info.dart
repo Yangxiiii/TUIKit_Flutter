@@ -9,6 +9,9 @@ class MentionInfo {
   /// 插入时的名称快照，不含 @ 和末尾分隔空格。
   final String displayName;
 
+  /// 仅自动插入的提及携带本轮回复标记，随编辑区交接保留，不参与草稿序列化和发送。
+  final Object? replyToken;
+
   /// 相对当前文字块的 UTF-16 起点，编辑时随正文移动。
   int startIndex;
 
@@ -16,6 +19,7 @@ class MentionInfo {
     required this.userID,
     required this.displayName,
     required this.startIndex,
+    this.replyToken,
   });
 
   bool get isAtAll => userID == atAllUserID;
@@ -40,6 +44,7 @@ class MentionInfo {
       userID: userID ?? this.userID,
       displayName: displayName ?? this.displayName,
       startIndex: startIndex ?? this.startIndex,
+      replyToken: replyToken,
     );
   }
 

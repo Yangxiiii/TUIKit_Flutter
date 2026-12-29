@@ -21,6 +21,7 @@ import 'package:tencent_chat_uikit/src/third_party/extended_text_field/extended_
 import 'package:tencent_chat_uikit/src/message_input/rich_content_draft.dart';
 import 'package:tencent_chat_uikit/src/message_input/message_clipboard.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/rich_content_editor_sheet.dart';
+import 'package:tencent_chat_uikit/src/message_input/widget/voice_record_preview.dart';
 import 'package:tencent_chat_uikit/src/message_input/utils/image_size_reader.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/message_resender.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
@@ -107,14 +108,20 @@ void main() {
   Future<void> mount(WidgetTester tester,
           {RichContentAttachmentUploader? uploader,
           ChatMessageReplyConfig? replyConfig,
+          MessageInfo? fixedReplyTarget,
+          int fixedReplyCount = 0,
+          ValueChanged<MessageInfo>? onFixedReplySent,
+          String? placeholder,
           ValueChanged<MessageInfo>? onLocalMessageSent,
           ChatRichMentionSender? richMentionSender,
           ChatMentionPicker? mentionPicker,
+          ChatMorePanelBuilder? morePanelBuilder,
           ChatFileSelector? fileSelector,
           ChatFileIconBuilder? fileIconBuilder,
           ChatMediaSender? mediaSender,
           ChatImageStickerPack? imageStickerPack,
           Future<void> Function()? onWindowShake,
+          bool enableCalls = false,
           ActionGuard? actionGuard,
           String conversationID = 'c2c_test',
           Widget? message,
@@ -136,12 +143,18 @@ void main() {
                 fileIconBuilder: fileIconBuilder,
                 sendMuted: sendMuted,
                 replyConfig: replyConfig,
+                fixedReplyTarget: fixedReplyTarget,
+                fixedReplyCount: fixedReplyCount,
+                onFixedReplySent: onFixedReplySent,
+                placeholder: placeholder,
                 onLocalMessageSent: onLocalMessageSent,
                 config: ChatMessageInputConfig(
                     actionGuard: actionGuard ?? ActionGuard(),
                     onWindowShake: onWindowShake,
-                    isShowVideoCall: onWindowShake != null ? true : null,
+                    isShowVideoCall: enableCalls || onWindowShake != null,
+                    isShowAudioCall: enableCalls,
                     mentionPicker: mentionPicker,
+                    morePanelBuilder: morePanelBuilder,
                     richMentionSender: richMentionSender,
                     fileSelector: fileSelector,
                     mediaSender: mediaSender,
@@ -704,15 +717,24 @@ void main() {
           if (resizedCover != null) {
             resizedCover.completeError(StateError('封面已过期'));
             await tester.pump();
-            // 等待新尺寸的首帧完成，避免测试退出时仍有解码回调。
+          }
+          if (!deleteDuringMetadata) {
+            // 展开编辑器或更新尺寸会重新解码首帧。等待当前编辑区真正绘制后再释放图片缓存。
+            final visibleFrame = find.descendant(
+              of: video,
+              matching: find.byWidgetPredicate(
+                  (widget) => widget is RawImage && widget.image != null),
+            );
             for (var attempt = 0;
-                attempt < 50 && frame.evaluate().isEmpty;
+                attempt < 50 &&
+                    (visibleFrame.evaluate().isEmpty ||
+                        cache.pendingImageCount > 0);
                 attempt++) {
               await tester.runAsync(
                   () => Future<void>.delayed(const Duration(milliseconds: 10)));
               await tester.pump();
             }
-            expect(frame, findsOneWidget);
+            expect(visibleFrame, findsOneWidget);
           }
         }
         if (sendDuringMetadata) {
@@ -1092,6 +1114,582 @@ void main() {
     expect(sent.single, same(message));
   });
 
+  group('回复详情固定原消息', () {
+    const hint = '发给张三（小张）';
+    final field = find.byKey(const Key('message_input_text_field'));
+    Finder cancel() => find.bySemanticsIdentifier('tim.reply.cancel');
+
+    MessageInfo originalMessage({bool group = true}) => MessageInfo(
+          msgID: 'original',
+          timestamp: 12345,
+          conversationType:
+              group ? ConversationType.group : ConversationType.c2c,
+          from: MessageSenderInfo(userID: 'zhang', nickname: '小张'),
+          to: group ? 'test' : 'zhang',
+          status: MessageStatus.sendSuccess,
+          messageType: MessageType.text,
+          messagePayload: TextMessagePayload(text: '详情原文'),
+        );
+
+    for (final detail in [false, true]) {
+      testWidgets('${detail ? '回复详情隐藏' : '普通聊天和长按回复保留'}加号入口', (tester) async {
+        // 使用同一个群名片面板，确保入口是否显示只取决于当前页面的回复方式。
+        await mount(tester,
+            conversationID: 'group_test',
+            fixedReplyTarget: detail ? originalMessage() : null,
+            replyConfig: ChatMessageReplyConfig(
+              project: (_, __) => (quotes: {}, replies: {}),
+              openDetails: (_, __, ___, ____) {},
+              sendError: (_) => (message: '发送失败', reset: false),
+              canStart: (_, __, ___) => true,
+              contentTooLongMessage: '回复内容超长',
+            ),
+            morePanelBuilder: (_, __, ___) => const Text('个人名片'));
+        if (!detail) sdk.conversations.completeDraft('');
+        await tester.pumpAndSettle();
+        final more =
+            find.bySemanticsIdentifier('tim.message_input_toolbar.more');
+        for (final action in ['emoji', 'mention', 'album', 'file']) {
+          expect(
+              find.bySemanticsIdentifier('tim.message_input_toolbar.$action'),
+              findsOneWidget);
+        }
+        if (detail) {
+          expect(more, findsNothing);
+          await tester.tap(find.bySemanticsIdentifier('tim.input.text'));
+          await tester.pumpAndSettle();
+          expect(more, findsNothing);
+          expect(find.byIcon(AppIcons.circleAdd), findsNothing);
+          return;
+        }
+
+        // 普通聊天临时引用消息后，仍能点击加号打开原会话的名片面板。
+        expect(more.hitTestable(), findsOneWidget);
+        final state =
+            tester.state<MessageInputState>(find.byType(MessageInput));
+        state.setQuotedMessage(originalMessage());
+        await tester.pumpAndSettle();
+        expect(cancel(), findsOneWidget);
+        await tester.tap(more);
+        await tester.pumpAndSettle();
+        expect(find.text('个人名片'), findsOneWidget);
+      },
+          variant: const TargetPlatformVariant({
+            TargetPlatform.android,
+            TargetPlatform.iOS,
+            TargetPlatform.ohos
+          }));
+
+      testWidgets('${detail ? '回复详情隐藏' : '普通聊天保留'}通话入口，仍可按住说话', (tester) async {
+        // 两个页面使用相同的通话配置，只有详情绑定固定回复目标。
+        await mount(tester,
+            conversationID: 'c2c_zhang',
+            fixedReplyTarget: detail ? originalMessage(group: false) : null,
+            enableCalls: true);
+        if (!detail) sdk.conversations.completeDraft('');
+        await tester.pumpAndSettle();
+        expect(find.bySemanticsIdentifier('tim.message_input_toolbar.call'),
+            detail ? findsNothing : findsOneWidget);
+
+        await tester.tap(find.byTooltip('切换语音输入'));
+        await tester.pump();
+        expect(find.bySemanticsIdentifier('chat.voice.hold'), findsOneWidget);
+      });
+    }
+
+    testWidgets('空闲、聚焦和展开只显示作者提示，不自动提及或读写会话草稿', (tester) async {
+      await mount(tester,
+          conversationID: 'group_test',
+          fixedReplyTarget: originalMessage(),
+          placeholder: hint);
+      await tester.pumpAndSettle();
+      // 会话草稿读取会创建等待中的 SDK 请求，详情打开后不应发起该请求。
+      expect(sdk.conversations._pending, isNull);
+      expect(find.text(hint), findsOneWidget);
+      expect(find.textContaining('详情原文'), findsNothing);
+      expect(cancel(), findsNothing);
+      await tester.tap(find.bySemanticsIdentifier('tim.input.text'));
+      await tester.pumpAndSettle();
+      final inline = tester.widget<ExtendedTextField>(field);
+      final body = inline.controller! as MentionTextEditingController;
+      expect(inline.decoration?.hintText, hint);
+      expect(body.text, isEmpty);
+      expect(body.mentionList, isEmpty);
+      expect(cancel(), findsNothing);
+
+      // 展开编辑器使用独立输入控件，正文提示也不能回退成群名。
+      await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+      await tester.pumpAndSettle();
+      final rich = tester.widget<ExtendedTextField>(
+          find.byKey(const Key('rich_content_text_1')));
+      expect(rich.decoration?.hintText, hint);
+      expect(rich.controller!.text, isEmpty);
+      expect(cancel(), findsNothing);
+      rich.controller!.text = '详情里的未发内容';
+      await tester.pump();
+      await tester.tap(find.byTooltip('收起富文本编辑器'));
+      await tester.pumpAndSettle();
+      expect(body.text, '详情里的未发内容');
+
+      // 防抖保存和离页补存都不能覆盖普通聊天页的原草稿。
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(sdk.conversations.saved, isEmpty);
+    });
+
+    for (final group in [false, true]) {
+      testWidgets('${group ? '群聊' : '单聊'}连续发送始终引用原文，提示不进入消息', (tester) async {
+        final source = originalMessage(group: group);
+        final submitted = <ChatMediaSendRequest>[];
+        await mount(tester,
+            conversationID: group ? 'group_test' : 'c2c_zhang',
+            fixedReplyTarget: source,
+            placeholder: hint, mediaSender: (request) async {
+          submitted.add(request);
+          return CompletionHandler();
+        });
+        await tester.tap(find.bySemanticsIdentifier('tim.input.text'));
+        await tester.pumpAndSettle();
+
+        // 两次输入均从空正文开始，首条成功不应消耗详情的回复目标。
+        for (final text in ['收到', '再确认一下']) {
+          final controller =
+              tester.widget<ExtendedTextField>(field).controller!;
+          expect(controller.text, isEmpty);
+          tester.testTextInput.enterText(text);
+          await tester.pump();
+          if (Theme.of(tester.element(field)).platform == TargetPlatform.iOS) {
+            await tester.testTextInput.receiveAction(TextInputAction.send);
+          } else {
+            sendButton(tester).onPressed!();
+          }
+          await tester.pumpAndSettle();
+          expect((submitted.last.payload as TextSendMessagePayload).text, text);
+          expect(submitted.last.option.quotedMessage?.msgID, source.msgID);
+          expect(submitted.last.message.quoteInfo?.timestamp, source.timestamp);
+          expect(submitted.last.message.atUserList, isEmpty);
+          expect(controller.text, isEmpty);
+          expect(cancel(), findsNothing);
+        }
+        expect(submitted, hasLength(2));
+        await tester.pumpWidget(const SizedBox.shrink());
+        // 等待鸿蒙键盘位移动画的延迟回调结束。
+        await tester.pump(const Duration(seconds: 1));
+        expect(sdk.conversations.saved, isEmpty);
+      },
+          variant: const TargetPlatformVariant({
+            TargetPlatform.android,
+            TargetPlatform.iOS,
+            TargetPlatform.ohos
+          }));
+    }
+
+    testWidgets('手动提及仅提醒选中成员，创建失败后重试仍引用原消息', (tester) async {
+      final sources = <String>[];
+      final source = originalMessage();
+      await mount(tester,
+          conversationID: 'group_test',
+          fixedReplyTarget: source,
+          placeholder: hint,
+          mentionPicker: (_) async =>
+              [MentionInfo(userID: 'wang', displayName: '小王', startIndex: 0)],
+          replyConfig: ChatMessageReplyConfig(
+            project: (_, __) => (quotes: {}, replies: {}),
+            openDetails: (_, __, ___, ____) {},
+            sendError: (_) => (message: '发送失败', reset: false),
+            canStart: (_, __, ___) => true,
+            contentTooLongMessage: '回复内容超长',
+            sendMentionReply: (id, send) {
+              sources.add(id);
+              return send();
+            },
+          ));
+      await tester.tap(find.byTooltip('提及成员'));
+      await tester.pumpAndSettle();
+      final body = tester.widget<ExtendedTextField>(field).controller!;
+      expect(body.text, '@小王 ');
+      await enter(tester, '@小王 请确认');
+
+      // 测试 SDK 默认拒绝创建提及，保留手动提及便于在同一页面重试。
+      for (var attempt = 1; attempt <= 2; attempt++) {
+        sendButton(tester).onPressed!();
+        await tester.pump(const Duration(seconds: 1));
+        expect(sources, List.filled(attempt, source.msgID));
+        expect(sdk.messages.mentionMessages, hasLength(attempt));
+        expect(sdk.messages.mentionMessages.last.targets, ['wang']);
+        expect(sdk.messages.mentionMessages.last.text, '@小王 请确认');
+        expect(body.text, '@小王 请确认');
+        expect(cancel(), findsNothing);
+      }
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('只剩一个回复名额时历史文件占用名额，成功后只刷新本条且不改原件', (tester) async {
+      final source = originalMessage(group: false);
+      final file = MessageInfo(
+        msgID: 'file',
+        status: MessageStatus.sendSuccess,
+        messageType: MessageType.file,
+        messagePayload: FileMessagePayload(fileName: '历史文件.pdf'),
+      );
+      // ignore: invalid_use_of_internal_member
+      file.rawMessage = _Message('file');
+      final confirmed = <MessageInfo>[];
+      final bound = <String>[];
+      final checks = <int>[];
+      await mount(tester,
+          fixedReplyTarget: source,
+          fixedReplyCount: 9,
+          onFixedReplySent: confirmed.add,
+          placeholder: hint,
+          replyConfig: ChatMessageReplyConfig(
+            project: (_, __) => (quotes: {}, replies: {}),
+            openDetails: (_, __, ___, ____) {},
+            sendError: (_) => (message: '发送失败', reset: false),
+            canStart: (_, __, count) {
+              checks.add(count);
+              return count < 10;
+            },
+            contentTooLongMessage: '回复内容超长',
+            sendMentionReply: (id, send) {
+              bound.add(id);
+              return send();
+            },
+          ),
+          fileSelector: (_) async => [
+                file,
+                MessageInfo(
+                  messageType: MessageType.file,
+                  messagePayload: FileMessagePayload(
+                      filePath: '/待发.pdf', fileName: '待发.pdf'),
+                ),
+              ]);
+      await tester
+          .tap(find.bySemanticsIdentifier('tim.message_input_toolbar.file'));
+      await tester.pump();
+      await tester.pump(Duration.zero);
+      expect(checks, [9, 10]);
+      expect(sdk.messages.sentIds, ['forward_file']);
+      expect(bound, [source.msgID]);
+      expect(file.quoteInfo, isNull);
+      // 输入仓库发布创建事件时尚未确认送达，不能先计入成功回复。
+      sdk.messages.publishNextMessageId();
+      await tester.pump();
+      expect(confirmed, isEmpty);
+      sdk.messages.completeSend();
+      await tester.pumpAndSettle();
+      expect(confirmed.single.msgID, 'forward_file');
+      expect(confirmed.single.quoteInfo?.msgID, source.msgID);
+      // 详情刷新返回前连续选择，也不能再次使用已经成功提交的名额。
+      await tester.pump(const Duration(seconds: 1));
+      await tester
+          .tap(find.bySemanticsIdentifier('tim.message_input_toolbar.file'));
+      await tester.pumpAndSettle();
+      expect(checks, [9, 10, 10, 10]);
+      expect(sdk.messages.sentIds, ['forward_file']);
+      expect(sdk.conversations.saved, isEmpty);
+    });
+
+    testWidgets('批量选择手机文件时每条都引用原文，保留未发正文', (tester) async {
+      final source = originalMessage();
+      final submitted = <ChatMediaSendRequest>[];
+      await mount(tester,
+          conversationID: 'group_test',
+          fixedReplyTarget: source,
+          placeholder: hint,
+          fileSelector: (_) async => [
+                for (final name in ['第一份.pdf', '第二份.pdf'])
+                  MessageInfo(
+                    messageType: MessageType.file,
+                    messagePayload:
+                        FileMessagePayload(filePath: '/$name', fileName: name),
+                  ),
+              ],
+          mediaSender: (request) async {
+            submitted.add(request);
+            return CompletionHandler();
+          });
+      await tester.tap(find.bySemanticsIdentifier('tim.input.text'));
+      await tester.pumpAndSettle();
+      await enter(tester, '待补充说明');
+      await tester
+          .tap(find.bySemanticsIdentifier('tim.message_input_toolbar.file'));
+      // 附件在占位气泡派发后才进入发送队列。
+      await tester.pump();
+      await tester.pump(Duration.zero);
+      expect(submitted, hasLength(2));
+      for (final request in submitted) {
+        expect(request.option.quotedMessage?.msgID, source.msgID);
+        expect(request.message.quoteInfo?.msgID, source.msgID);
+      }
+      expect(tester.widget<ExtendedTextField>(field).controller!.text, '待补充说明');
+      expect(sdk.conversations.saved, isEmpty);
+    });
+  });
+
+  group('群聊回复自动提及', () {
+    const zhang = (userID: 'zhang', displayName: '小张');
+    const other = (userID: 'other', displayName: '小张');
+    Finder cancel() => find.bySemanticsIdentifier('tim.reply.cancel');
+    final input = find.byKey(const Key('message_input_text_field'));
+    final sources = <String>[];
+    final config = ChatMessageReplyConfig(
+      project: (_, __) => (quotes: {}, replies: {}),
+      openDetails: (_, __, ___, ____) {},
+      sendError: (_) => (message: '发送失败', reset: false),
+      canStart: (_, __, ___) => true,
+      contentTooLongMessage: '回复内容超长',
+      sendMentionReply: (id, send) {
+        sources.add(id);
+        return send();
+      },
+    );
+    setUp(sources.clear);
+
+    MessageInfo source(String id) => MessageInfo(
+          msgID: 'source-$id',
+          conversationType: ConversationType.group,
+          from: MessageSenderInfo(userID: id, nickname: '小张'),
+          messageType: MessageType.text,
+          messagePayload: TextMessagePayload(text: '原文'),
+        );
+
+    MentionTextEditingController body(WidgetTester tester) =>
+        tester.widget<ExtendedTextField>(input).controller!
+            as MentionTextEditingController;
+
+    testWidgets('草稿迟到时只补入最终对象，取消后还原原稿', (tester) async {
+      await mount(tester, conversationID: 'group_test', replyConfig: config);
+      final state = tester.state<MessageInputState>(find.byType(MessageInput));
+      state.setQuotedMessage(source('zhang'), sender: zhang);
+      state.setQuotedMessage(source('other'), sender: other);
+      sdk.conversations.completeDraft('原稿');
+      await tester.pumpAndSettle();
+      final controller = body(tester);
+      expect(controller.text, '原稿@小张 ');
+      expect(controller.mentionList.single.userID, 'other');
+      expect(controller.selection.extentOffset, controller.text.length);
+      await tester.tap(cancel());
+      await tester.pump();
+      expect(controller.text, '原稿');
+      expect(controller.mentionList, isEmpty);
+    });
+
+    testWidgets('切换同名成员只替换自动提及，保留选区正文和手动提及', (tester) async {
+      await mount(tester,
+          conversationID: 'group_test',
+          replyConfig: config,
+          mentionPicker: (_) async => throw StateError('回复不应弹出选人'));
+      sdk.conversations.completeDraft('前后');
+      await tester.pumpAndSettle();
+      final state = tester.state<MessageInputState>(find.byType(MessageInput));
+      final controller = body(tester);
+      controller.selection =
+          const TextSelection(baseOffset: 1, extentOffset: 0);
+      state.setQuotedMessage(source('zhang'), sender: zhang);
+      state.setQuotedMessage(source('zhang'), sender: zhang);
+      expect(controller.text, '前@小张 后');
+      expect(controller.selection.extentOffset, 5);
+      state.insertMention(userID: 'wang', displayName: '小王');
+      state.setQuotedMessage(source('other'), sender: other);
+      await tester.pump();
+      expect(controller.text, '前@小张 @小王 后');
+      expect(controller.mentionList.map((m) => m.userID), ['other', 'wang']);
+      // 用户已有的同人提及可以直接复用，取消引用不能将它一起删掉。
+      state.setQuotedMessage(source('wang'),
+          sender: (userID: 'wang', displayName: '新昵称'));
+      await tester.pump();
+      await tester.tap(cancel());
+      await tester.pump();
+      expect(controller.text, '前@小王 后');
+      expect(controller.mentionList.single.userID, 'wang');
+      expect(controller.mentionList.single.startIndex, 1);
+    });
+
+    testWidgets('手动退格删除后可仅引用，重新手动提及同一人后取消仍保留', (tester) async {
+      await mount(tester, conversationID: 'group_test', replyConfig: config);
+      sdk.conversations.completeDraft('');
+      await tester.pump();
+      final state = tester.state<MessageInputState>(find.byType(MessageInput));
+      state.setQuotedMessage(source('zhang'), sender: zhang);
+      await tester.pump();
+      final controller = body(tester);
+      await enter(tester, '@小张');
+      expect(controller.text, isEmpty);
+      expect(controller.mentionList, isEmpty);
+      expect(cancel(), findsOneWidget);
+      state.insertMention(userID: 'zhang', displayName: '小张');
+      await tester.pump();
+      await tester.tap(cancel());
+      await tester.pump();
+      expect(controller.text, '@小张 ');
+      expect(controller.mentionList.single.userID, 'zhang');
+    });
+
+    testWidgets('旧草稿末尾缺少提及空格时保留已有身份且不越界', (tester) async {
+      await mount(tester, conversationID: 'group_test', replyConfig: config);
+      final state = tester.state<MessageInputState>(find.byType(MessageInput));
+      state.setQuotedMessage(source('zhang'), sender: zhang);
+      sdk.conversations.completeDraft(RichContentDraft(blocks: [
+        RichContentDraftTextBlock(1, '@小王', mentions: [
+          MentionInfo(userID: 'wang', displayName: '小王', startIndex: 0),
+        ]),
+      ]).toPersistedString());
+      await tester.pumpAndSettle();
+      expect(body(tester).text, '@小张 @小王');
+      expect(body(tester).mentionList.map((m) => m.userID), ['zhang', 'wang']);
+      await tester.tap(cancel());
+      await tester.pump();
+      expect(body(tester).text, '@小王');
+      expect(body(tester).mentionList.single.startIndex, 0);
+    });
+
+    testWidgets('已有三十个不同提及仍可引用且不自动追加', (tester) async {
+      await mount(tester, conversationID: 'group_test', replyConfig: config);
+      sdk.conversations.completeDraft('');
+      await tester.pump();
+      final state = tester.state<MessageInputState>(find.byType(MessageInput));
+      for (var i = 0; i < 30; i++) {
+        state.insertMention(userID: 'member-$i', displayName: '成员$i');
+      }
+      state.setQuotedMessage(source('zhang'), sender: zhang);
+      await tester.pump();
+      expect(body(tester).mentionList, hasLength(30));
+      expect(body(tester).text, isNot(contains('@小张')));
+      expect(cancel(), findsOneWidget);
+    });
+
+    testWidgets('草稿未返回就取消回复时不补入提及', (tester) async {
+      await mount(tester, conversationID: 'group_test', replyConfig: config);
+      final state = tester.state<MessageInputState>(find.byType(MessageInput));
+      state.setQuotedMessage(source('zhang'), sender: zhang);
+      await tester.pump();
+      await tester.tap(cancel());
+      sdk.conversations.completeDraft('原稿');
+      await tester.pumpAndSettle();
+      expect(body(tester).text, '原稿');
+      expect(body(tester).mentionList, isEmpty);
+    });
+
+    testWidgets('草稿返回前展开后取消仅移除自动提及，收起保留新输入', (tester) async {
+      await mount(tester, conversationID: 'group_test', replyConfig: config);
+      final state = tester.state<MessageInputState>(find.byType(MessageInput));
+      state.setQuotedMessage(source('zhang'), sender: zhang);
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+      await tester.pumpAndSettle();
+      sdk.conversations.completeDraft('');
+      await tester.pump();
+      final editor = find.byType(RichContentEditorSheet);
+      final field = tester.widget<ExtendedTextField>(find.descendant(
+          of: editor, matching: find.byKey(const Key('rich_content_text_1'))));
+      final rich = field.controller! as MentionTextEditingController;
+      expect(rich.mentionList.single.userID, 'zhang');
+      rich.text = '@小张 已收到';
+      await tester.pump();
+      await tester.tap(find.descendant(of: editor, matching: cancel()));
+      await tester.pumpAndSettle();
+      expect(rich.text, '已收到');
+      expect(rich.mentionList, isEmpty);
+      expect(cancel(), findsNothing);
+      await tester.tap(find.byTooltip('收起富文本编辑器'));
+      await tester.pumpAndSettle();
+      expect(body(tester).text, '已收到');
+      expect(body(tester).mentionList, isEmpty);
+    });
+
+    testWidgets('独立文件发送消耗引用后仅移除自动提及', (tester) async {
+      await mount(tester,
+          conversationID: 'group_test',
+          replyConfig: config,
+          fileSelector: (_) async => [
+                MessageInfo(
+                  messageType: MessageType.file,
+                  messagePayload: FileMessagePayload(
+                      filePath: '/test.pdf', fileName: 'test.pdf'),
+                )
+              ]);
+      sdk.conversations.completeDraft('原稿');
+      await tester.pump();
+      final state = tester.state<MessageInputState>(find.byType(MessageInput));
+      state.setQuotedMessage(source('zhang'), sender: zhang);
+      await tester.pump();
+      expect(body(tester).text, '原稿@小张 ');
+      await tester
+          .tap(find.bySemanticsIdentifier('tim.message_input_toolbar.file'));
+      await tester.pump();
+      await tester.pump(Duration.zero);
+      sdk.messages.completeSend();
+      await tester.pumpAndSettle();
+      expect(cancel(), findsNothing);
+      expect(body(tester).text, '原稿');
+      expect(body(tester).mentionList, isEmpty);
+    });
+
+    for (final switchReply in [false, true]) {
+      testWidgets('富文本回复回包后${switchReply ? '保留新选择的同人回复' : '清空已发送内容'}',
+          (tester) async {
+        final confirmed = Completer<MessageInfo>();
+        final sourceMessage = source('zhang');
+        await mount(tester, conversationID: 'group_test', replyConfig: config,
+            richMentionSender: (_, mentions, quote) {
+          expect(quote, same(sourceMessage));
+          expect(mentions.single['userID'], 'zhang');
+          return confirmed.future;
+        });
+        sdk.conversations.completeDraft(const RichContentDraft(
+          title: '通知',
+          blocks: [RichContentDraftTextBlock(1, '收到')],
+        ).toPersistedString());
+        await tester.pump();
+        final state =
+            tester.state<MessageInputState>(find.byType(MessageInput));
+        state.setQuotedMessage(sourceMessage, sender: zhang);
+        await tester.pump();
+        sendButton(tester).onPressed!();
+        await tester.pump();
+        expect(sources, ['source-zhang']);
+        // 即使重新点选同一条消息，前一次回包也只能清理它自己的回复。
+        if (switchReply) state.setQuotedMessage(sourceMessage, sender: zhang);
+        confirmed.complete(MessageInfo(msgID: 'sent'));
+        await tester.pumpAndSettle();
+        expect(body(tester).text, switchReply ? '收到@小张 ' : '');
+        expect(body(tester).mentionList, hasLength(switchReply ? 1 : 0));
+        expect(cancel(), switchReply ? findsOneWidget : findsNothing);
+      });
+    }
+
+    testWidgets('原生文字发送绑定原消息，创建失败后保留引用和成员供重试', (tester) async {
+      await mount(tester, conversationID: 'group_test', replyConfig: config);
+      sdk.conversations.completeDraft('');
+      await tester.pump();
+      final state = tester.state<MessageInputState>(find.byType(MessageInput));
+      state.setQuotedMessage(source('zhang'), sender: zhang);
+      await tester.pump();
+      await enter(tester, '@小张 收到');
+      // 测试 SDK 在创建阶段返回失败，每次重试都应携带同一引用和唯一提醒目标。
+      for (var attempt = 1; attempt <= 2; attempt++) {
+        if (Theme.of(tester.element(input)).platform == TargetPlatform.iOS) {
+          await tester.testTextInput.receiveAction(TextInputAction.send);
+        } else {
+          sendButton(tester).onPressed!();
+        }
+        await tester.pump(const Duration(seconds: 1));
+        expect(sources, List.filled(attempt, 'source-zhang'));
+        expect(sdk.messages.mentionMessages, hasLength(attempt));
+        expect(sdk.messages.mentionMessages.last.targets, ['zhang']);
+        expect(sdk.messages.mentionMessages.last.text, '@小张 收到');
+        expect(body(tester).mentionList.single.userID, 'zhang');
+        expect(cancel(), findsOneWidget);
+      }
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+        variant: const TargetPlatformVariant(
+            {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
+  });
+
   testWidgets('群聊原生提及发送保留空格和目标成员', (tester) async {
     await mount(tester, conversationID: 'group_test');
     sdk.conversations.completeDraft('');
@@ -1257,6 +1855,54 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
   }
+
+  testWidgets('原音与语音转文字的通用失败提示不会覆盖回复上限', (tester) async {
+    var code = 8001;
+    await mount(tester,
+        voicePreview: true,
+        fixedReplyTarget: MessageInfo(
+          msgID: 'original',
+          messageType: MessageType.text,
+          messagePayload: TextMessagePayload(text: '原文'),
+        ),
+        replyConfig: ChatMessageReplyConfig(
+          project: (_, __) => (quotes: {}, replies: {}),
+          openDetails: (_, __, ___, ____) {},
+          sendError: (error) => (
+            message: isReplyLimitCode(error) ? '该消息的回复内容已达上限' : '回复失败',
+            reset: false,
+          ),
+          canStart: (_, __, ___) => true,
+          contentTooLongMessage: '输入内容过长',
+        ),
+        mediaSender: (_) async => CompletionHandler()..errorCode = code);
+    await tester.pumpAndSettle();
+    // 只打开输入区的录音预览浮层，直接验证发送回调，不启动麦克风。
+    final portals = tester.widgetList<OverlayPortal>(find.descendant(
+        of: find.byType(MessageInput), matching: find.byType(OverlayPortal)));
+    portals
+        .firstWhere((portal) => portal.child is IgnorePointer)
+        .controller
+        .show();
+    await tester.pumpAndSettle();
+    final preview =
+        tester.widget<VoiceRecordPreview>(find.byType(VoiceRecordPreview));
+    final audio = RecordInfo(duration: 1, path: '/test/voice.m4a');
+    expect(await preview.onSendAudio(audio), isFalse);
+    await tester.pumpAndSettle();
+    expect(find.text('该消息的回复内容已达上限'), findsOneWidget);
+    AppToast.clear('tim.reply.error');
+    await tester.pump();
+    code = 93000;
+    expect(await preview.onSendText('转换后的文字', []), isFalse);
+    await tester.pumpAndSettle();
+    expect(find.text('该消息的回复内容已达上限'), findsOneWidget);
+    code = -1;
+    expect(await preview.onSendAudio(audio), isFalse);
+    await tester.pumpAndSettle();
+    expect(find.text('语音消息发送失败'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets('权限等待期间松手或离开后，不补启动原生采音', (tester) async {
     // 共享硬件队列属于同一应用会话，两个场景在同一测试Zone中逐次释放。
@@ -1904,11 +2550,12 @@ void main() {
       sdk.messages.completeSend();
       await tester.pumpAndSettle();
       expect(find.byType(EmojiPicker), findsNothing);
-    }, variant: const TargetPlatformVariant({
-      TargetPlatform.android,
-      TargetPlatform.iOS,
-      TargetPlatform.ohos,
-    }));
+    },
+        variant: const TargetPlatformVariant({
+          TargetPlatform.android,
+          TargetPlatform.iOS,
+          TargetPlatform.ohos,
+        }));
   }
 
   testWidgets('跨端表情重发使用原始消息身份，不创建第二条消息', (tester) async {

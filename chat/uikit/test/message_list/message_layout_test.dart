@@ -20,7 +20,9 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_action_sheet.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_actions_scope.dart';
+import 'package:tencent_chat_uikit/src/message_input/mention/mention_text_editing_controller.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/message_edit_composer.dart';
+import 'package:tencent_chat_uikit/src/message_input/widget/quote_preview_bar.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/rich_content_editor_sheet.dart';
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/cupertino.dart' show CupertinoActivityIndicator;
@@ -5151,6 +5153,70 @@ void main() {
     expect(tester.getRect(bubble), clipped);
     expect(await bubbleBottomPixel(), isNot(fullBubblePixel));
   });
+
+  for (final (scenario, group, self, member) in [
+    ('群内他人自动提及', true, false, true),
+    ('已退群成员仅引用', true, false, false),
+    ('本人群消息仅引用', true, true, true),
+    ('单聊仅引用', false, false, true),
+  ]) {
+    testWidgets('长按回复后聚焦输入框，$scenario', (tester) async {
+      // 只有群聊中仍在群内的其他成员允许触发提醒。
+      SharedPreferences.setMockInitialValues({});
+      final original = TencentImSDKPlugin.v2TIMManager;
+      final sdk = _Sdk('/layout');
+      sdk.messages.chronologicalHistory = [
+        _Message('third',
+            groupId: group ? 'visual' : null,
+            sender: 'member',
+            isSelfOverride: self),
+      ];
+      TencentImSDKPlugin.v2TIMManager = sdk;
+      addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+      MessageList.clearViewportSnapshots();
+      addTearDown(MessageList.clearViewportSnapshots);
+      await tester.pumpWidget(ProviderScope(
+        child: MaterialApp(
+          home: ChatPage(
+            conversation: ConversationInfo(
+                conversationID: group ? 'group_visual' : 'c2c_visual',
+                type: group ? ConversationType.group : ConversationType.c2c),
+            messageListConfig: ChatMessageListConfig(
+              groupSenderNameBuilder: (_, __) => '小张',
+              canMentionGroupAvatar: (_, id) => member && id == 'member',
+            ),
+            messageReplyConfig: ChatMessageReplyConfig(
+              project: (_, __) => (quotes: {}, replies: {}),
+              openDetails: (_, __, ___, ____) {},
+              sendError: (_) => (message: '', reset: false),
+              canStart: (_, __, ___) => true,
+              contentTooLongMessage: '',
+            ),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+
+      // 通过气泡菜单进入回复，覆盖消息列表到输入框之间的身份传递。
+      await tester
+          .longPress(find.bySemanticsIdentifier('tim.chat.message.third'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsIdentifier('tim.message.action.reply'));
+      await tester.pumpAndSettle();
+
+      final quote =
+          tester.widget<QuotePreviewBar>(find.byType(QuotePreviewBar));
+      expect(quote.quotedMessage.msgID, 'third');
+      final field = tester.widget<ExtendedTextField>(
+          find.byKey(const Key('message_input_text_field')));
+      expect(field.focusNode!.hasFocus, isTrue);
+      final input = field.controller! as MentionTextEditingController;
+      final shouldMention = group && !self && member;
+      expect(input.text, shouldMention ? '@小张 ' : '');
+      expect(input.mentionList.map((mention) => mention.userID),
+          [if (shouldMention) 'member']);
+    });
+  }
 
   testWidgets('长按菜单按气泡边缘避让，气泡下方的回复计数不额外抬高列表', (tester) async {
     tester.view.physicalSize = const Size(390, 844);

@@ -489,6 +489,9 @@ final class RichContentEditorSheet extends StatefulWidget {
   /// 当前会话名称，用于正文空态提示。
   final String conversationName;
 
+  /// 详情页提供完整的正文提示，仅首段为空时显示。
+  final String? placeholder;
+
   /// 上次收起时保存的富文本草稿。
   final RichContentDraft initialDraft;
 
@@ -565,6 +568,7 @@ final class RichContentEditorSheet extends StatefulWidget {
   const RichContentEditorSheet({
     super.key,
     required this.conversationName,
+    this.placeholder,
     required this.initialDraft,
     required this.onSend,
     this.mentionPicker,
@@ -661,6 +665,13 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
 
   /// 外部共享工具条和底部面板共同读取的表情键盘状态。
   bool get showEmojiPanel => _showEmojiPanel;
+
+  /// 展开时以各正文块为准，取消引用后由正文监听器把最新草稿同步回输入栏。
+  void removeReplyMention(Object token) {
+    for (final block in _blocks.whereType<_TextEditorBlock>()) {
+      block.controller.removeReplyMention(token);
+    }
+  }
 
   /// 当前正文选区在普通输入扁平原文中的偏移，失效选区交给宿主按末尾回填。
   TextSelection? get inlineSelection {
@@ -1700,8 +1711,10 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
                     // 正文只由外层列表滚动，避免图片撑高后内外滚动手势互相抢占。
                     scrollPhysics: const NeverScrollableScrollPhysics(),
                     decoration: InputDecoration(
-                      hintText:
-                          index == 0 ? '发送给 ${widget.conversationName}' : null,
+                      hintText: index == 0
+                          ? widget.placeholder ??
+                              '发送给 ${widget.conversationName}'
+                          : null,
                       hintStyle: TextStyle(color: colors.textColorTertiary),
                       border: InputBorder.none,
                       focusedBorder: InputBorder.none,

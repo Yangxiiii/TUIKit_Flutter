@@ -1134,6 +1134,30 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
     ];
   }
 
+  /// 群回复沿用头像长按的展示身份和在群校验，避免把通话上报者当成发起人。
+  ({String userID, String displayName})? _replySender(MessageInfo message) {
+    if (widget.conversation.type != ConversationType.group ||
+        widget.offlineMessages != null ||
+        widget.historySelection != null ||
+        _editingMessage != null) {
+      return null;
+    }
+    final sender = MessageUtil.avatarSender(message, context);
+    final id = sender.userId;
+    final config = widget.messageListConfig;
+    // 历史消息中的署名不能证明成员仍在本群，资格未确认时仅保留引用。
+    if (sender.isSelf ||
+        id.trim().isEmpty ||
+        !(config.canMentionGroupAvatar?.call(context, id) ??
+            config.avatarMentionMemberIds.contains(id))) {
+      return null;
+    }
+    final name = config.groupSenderNameBuilder?.call(context, message) ??
+        config.groupSenderName?.call(message) ??
+        chatSenderDisplayName(context, message);
+    return (userID: id, displayName: name);
+  }
+
   /// 普通聊天保持输入挂载以保留草稿，通知窗口仅复用消息列表与设置导航。
   Widget _buildConversation(
     BuildContext pageContext, {
@@ -1228,7 +1252,8 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
                     ? _onCallMessageClick
                     : null,
                 onQuoteMessage: (MessageInfo message) {
-                  _messageInputKey.currentState?.setQuotedMessage(message);
+                  _messageInputKey.currentState?.setQuotedMessage(message,
+                      sender: _replySender(message));
                 },
                 onMultiSelectStateChanged: (state) {
                   if (state?.isActive == true &&
