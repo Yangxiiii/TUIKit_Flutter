@@ -4,7 +4,7 @@ import { CallMediaType, CallParticipantStatus, CallStore } from '@tencentcloud/a
 import { Logger } from '../common/utils/Logger';
 import { AppStateObserver } from '../feature/AppStateObserver';
 import { CallStatusObserver } from '../feature/CallStatusObserver';
-import { ViewState } from '../state/ViewState';
+import { CallRoute, ViewState } from '../state/ViewState';
 import { CallPipSource } from './CallPipContent';
 
 /** 还原和停止分开通知，只有用户还原才需要展开应用内小窗。 */
@@ -59,8 +59,9 @@ class PipManagerImpl {
     };
   }
 
-  /** 只使用本机 SDK 事实，单聊语音不因对端错误上报摄像头而启用画中画。 */
+  /** 本机已挂断时即使 SDK 仍显示接通，也不能在回到前台时重建画中画。 */
   private eligibleCall(): string {
+    if (ViewState().router === CallRoute.none) return '';
     const state = CallStore.shared().state;
     const call = state.activeCall;
     if (!call.callId || state.selfInfo.status !== CallParticipantStatus.accept ||

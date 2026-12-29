@@ -453,7 +453,7 @@ class TUICallKitImpl implements TUICallKit {
     );
   }
 
-  /// 唯一对端离场且 SDK 已确认补充挂断时，释放仍停留在旧场次的界面和前台服务。
+  /// 唯一对端离场后补挂，若本机结束事件尚未撤页则释放原场次界面和前台服务。
   Future<void> _finishCallIfPeerLeft(String userId) async {
     if (await CallManager.instance.endIfPeerLeft(userId)) {
       _closePage();
@@ -636,12 +636,27 @@ class TUICallKitImpl implements TUICallKit {
     );
   }
 
+  /// 离场后立即允许下一轮加入，前一轮尚未返回的占线结果不再提示。
+  int _endedCallRevision = 0;
+
+  /// 记录本轮是否请求过转写，通话中途关闭开关也需要收尾。
+  bool _transcriberRequested = false;
+
   /// 共享 Store 的场次回调，负责界面路由、设备准备及结束后的展示清理。
   late CallEventListener callEventListener = CallEventListener(
     onCallStarted: (callId, mediaType) async {
+      // 发起或加入失败也会收到开始通知，已退出或换场时不得再次启动设备和转写。
+      final active = CallStore.shared.state.activeCall;
+      if (active.value.mediaType == null ||
+          (callId.isNotEmpty && callId != active.value.callId)) {
+        return;
+      }
+      final epoch = CallManager.instance.sessionEpoch;
       pageRouter.prepareVisibleWaitingMedia();
       await CallManager.instance.prepareConnectedCallDevices(callId);
+      if (epoch != CallManager.instance.sessionEpoch) return;
       if (GlobalState.instance.enableAITranscriber) {
+        _transcriberRequested = true;
         aiTranscriberConfigManager.start();
       }
     },
@@ -723,6 +738,7 @@ class TUICallKitImpl implements TUICallKit {
           KeyMetrics.instance.countUV(EventId.received);
         },
     onCallEnded: (callId, mediaType, reason, userId) {
+      _endedCallRevision++;
       // SDK 调用监听器后才清空 Store。先使 Android 旧场次失效，避免清理期间再触发展示。
       if (_androidCallIdentity(callId) case final identity?) {
         fcmDataSyncHandler.endCall(identity);
@@ -784,7 +800,11 @@ class TUICallKitImpl implements TUICallKit {
           appLogger.error('通话结束补充关闭麦克风失败', error: error, stackTrace: stack);
         }),
       );
-      aiTranscriberConfigManager.reset(preserveSettings: false);
+      // 未启用转写时避免在离场期间首次创建组件并为下一场绑定额外的房间监听。
+      if (_transcriberRequested || GlobalState.instance.enableAITranscriber) {
+        _transcriberRequested = false;
+        aiTranscriberConfigManager.reset(preserveSettings: false);
+      }
       if (session.value?.callId == callId) _acceptedCallAttempt.value = null;
       groupCallAttendance.finish(callId, reason: reason);
       session.end(
@@ -949,7 +969,7 @@ class TUICallKitImpl implements TUICallKit {
     _groupControlLifecycle = GroupControlLifecycle(
       confirmDeviceOpen: pageRouter.confirmGroupDeviceOpen,
     );
-    CallManager.instance.bindPageManager(pageRouter);
+    CallManager.instance.bindPageManager(pageRouter, listener: callEventListener);
     _subscribeState();
   }
 
@@ -1268,8 +1288,9 @@ class TUICallKitImpl implements TUICallKit {
         confirmedDeparture: confirmedDeparture,
       );
     }
+    final revision = _endedCallRevision;
     return AppServiceLocator.get<ActionGuard>().singleFlight(
-      'tim.call.join',
+      ('tim.call.join', revision),
       () async {
         final account = LoginStore.shared.loginState.loginUserInfo?.userID;
         final state = CallStore.shared.state;
@@ -1351,12 +1372,16 @@ class TUICallKitImpl implements TUICallKit {
           return;
         }
         final handler = await CallManager.instance.join(callId, canJoin: canJoin);
-        if (handler.errorCode == 0 || handler.errorCode == -1101) return;
+        // 引擎可先接通再回传加入结果，期间本人已经离场时不能误报忙线。
+        if (revision != _endedCallRevision ||
+            handler.errorCode == 0 || handler.errorCode == -1101) {
+          return;
+        }
         // 加入拒绝可能先于跨端结束事件，后者已经确认时只保留它展示的提示。
         if (!blockedByRemote()) {
           await Future<void>.delayed(_joinResultGracePeriod);
         }
-        if (!canJoin() || blockedByRemote()) return;
+        if (revision != _endedCallRevision || !canJoin() || blockedByRemote()) return;
         AppServiceLocator.maybeGet<AppLogger>()?.warning(
           '加入群通话失败（${handler.errorCode}）',
         );
@@ -1662,6 +1687,11 @@ class TUICallKitImpl implements TUICallKit {
     final call = state.activeCall.value;
     final account = login.loginUserInfo?.userID;
     final media = call.mediaType;
+    // 挂断时静音的引擎可能被下一通复用，仅本人再次接通才恢复播放。
+    if (media != null && self.id == account &&
+        self.status == CallParticipantStatus.accept) {
+      CallManager.instance.restoreRemotePlayback();
+    }
     // 群属性要等参会名单同步，振铃期从同账号的本机 SDK 状态提供最早的横幅。
     _callMessageDeviceTracker.setLocalGroupBanner(
       account != null &&

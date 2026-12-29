@@ -47,7 +47,10 @@ function fixture() {
       CallParticipantStatus: { accept: 'accept' }, CallMediaType: { video: 'video', audio: 'audio' },
     },
     Logger: { Logger: { warn() {} } },
-    ViewState: { ViewState: () => ({ temporaryMulti: options.multi }) },
+    ViewState: {
+      CallRoute: { none: 'none' },
+      ViewState: () => ({ temporaryMulti: options.multi, router: options.closed ? 'none' : 'full' }),
+    },
     CallStatusObserver: { CallStatusObserver: () => ({
       addListener(cb) { changed = cb; return () => { changed = undefined; }; },
     }) },
@@ -89,6 +92,19 @@ test('鸿蒙仅接通后启用，单聊语音除外，群聊和临时多人语�
     await f.resume();
     assert.deepEqual(f.actions, ['视频', '群聊', '临时多人'].includes(mode) ? [true] : []);
   }
+});
+
+test('鸿蒙本机挂断后即使 SDK 仍显示接通，回到前台也不能重建旧画中画', async () => {
+  const f = fixture();
+  await f.accept();
+  f.options.closed = true;
+  await f.manager.destroy();
+  await f.resume();
+  assert.equal(f.controllers.length, 1);
+  f.state.activeCall.callId = 'next';
+  f.options.closed = false;
+  await f.accept();
+  assert.equal(f.controllers.length, 2);
 });
 
 test('鸿蒙锁屏接听不抢窗口，拒绝后保留通话，回到前台可重新准备', async () => {

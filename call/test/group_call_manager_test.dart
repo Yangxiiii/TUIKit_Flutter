@@ -102,7 +102,7 @@ void main() {
       };
     });
 
-    test('服务端结束后等待 SDK 清理原场次，免发重复挂断', () async {
+    test('服务端结束与本机挂断并行，无需等待 SDK 清理原场次', () async {
       endOnServer = () async {
         scheduleMicrotask(() {
           store.state.activeCall.value = FakeCallInfo();
@@ -112,7 +112,19 @@ void main() {
 
       expect(await manager.hangup(), isTrue);
       expect(endRequests, [('group', 'old-call')]);
-      expect(store.hangups, 0);
+      expect(store.hangups, 1);
+    });
+
+    test('群结束请求无回包也立即挂断，个人记录仍可获取真实确认', () async {
+      final server = Completer<bool>();
+      endOnServer = () => server.future;
+      final leaving = manager.hangup();
+      expect(store.hangups, 1);
+      final confirmation = manager.takeGroupEndConfirmation('old-call');
+      expect(await leaving, isTrue);
+      expect(manager.takeGroupEndConfirmation('old-call'), isNull);
+      server.complete(false);
+      expect(await confirmation, isFalse);
     });
 
     test('群里仍有人接通时只退出本机', () async {
@@ -351,10 +363,23 @@ void main() {
       expect(await manager.reject(), isTrue);
       store.state.selfInfo.value =
           FakeParticipant('self', status: CallParticipantStatus.accept);
+      expect(store.hangups, 0);
       late.complete(CompletionHandler());
       expect(await accepting, isFalse);
       await Future<void>.delayed(Duration.zero);
       expect(store.hangups, 1);
+    });
+
+    test('接通分发期间已换场，旧拒接不能补挂下一通', () async {
+      expect(await manager.reject(), isTrue);
+      store.state.selfInfo.value =
+          FakeParticipant('self', status: CallParticipantStatus.accept);
+      store.state.activeCall.value = FakeCallInfo(
+        callId: 'next',
+        mediaType: CallMediaType.video,
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(store.hangups, 0);
     });
 
     testWidgets('拒接超时可重试，过期成功不会作为本次结果', (tester) async {
@@ -1483,7 +1508,7 @@ void main() {
   });
 
   for (final groupId in ['group', '']) {
-    testWidgets('${groupId.isEmpty ? '临时多人' : '群通话'}交接超时仍正常挂断且不提示主持交接',
+    testWidgets('${groupId.isEmpty ? '临时多人' : '群通话'}交接与 SDK 均无回包时本机立即挂断',
         (tester) async {
       await tester.pumpWidget(MaterialApp(
         builder: (_, child) => AppToast.host(child!),
@@ -1496,61 +1521,71 @@ void main() {
           inviteeIds: ['peer', 'other']);
       store.state.selfInfo.value =
           FakeParticipant('self', status: CallParticipantStatus.accept);
-      final transfer = Completer<GroupControlResult>();
-      GlobalState.instance.groupControlController =
-          _LeaveControl(transfer.future);
+      final control = _LeaveControl();
+      GlobalState.instance.groupControlController = control;
+      final signal = Completer<CompletionHandler>();
+      store.operation = () => signal.future;
 
-      // 保留交接等待和挂断进度，部分成员未确认时仍以本机 SDK 回包为准。
       final leaving = manager.hangup();
-      await tester.pump(const Duration(milliseconds: 250));
-      expect(find.text('正在挂断…'), findsOneWidget);
-      expect(store.hangups, 0);
-      transfer.complete(GroupControlResult({
-        'peer': const GroupControlOutcome(GroupControlStatus.success),
-        'other': const GroupControlOutcome(GroupControlStatus.timeout),
-      }));
+      final duplicate = manager.hangup();
+      expect(control.transfers, 1);
+      expect(store.hangups, 1);
       await tester.pump();
       expect(await leaving, isTrue);
-      expect(store.hangups, 1);
+      expect(await duplicate, isTrue);
       await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('正在挂断…'), findsNothing);
       expect(find.textContaining('主持'), findsNothing);
-      await tester.pumpAndSettle(const Duration(seconds: 3));
+
+      // 新场次开始后，旧挂断失败也不能恢复旧页面或提示用户重试。
+      store.state.activeCall.value = FakeCallInfo(callId: 'new');
+      manager.invalidateDevicePreparation();
+      signal.completeError(StateError('网络断开'));
+      await tester.pump(const Duration(seconds: 15));
+      expect(find.textContaining('挂断失败'), findsNothing);
+      expect(store.state.activeCall.value.callId, 'new');
+      expect(await manager.hangup(), isTrue);
+      expect(store.hangups, 2);
+      expect(control.transfers, 1);
     });
   }
 
-  test('等待主持交接期间进入新场次，旧挂断不能结束新通话', () async {
-    final transfer = Completer<GroupControlResult>();
-    GlobalState.instance.groupControlController =
-        _LeaveControl(transfer.future);
-    store.state.activeCall.value = FakeCallInfo(callId: 'old');
-    final leaving = manager.hangup();
-    store.state.activeCall.value = FakeCallInfo(callId: 'new');
-    manager.invalidateDevicePreparation();
-    transfer.complete(GroupControlResult(
-        {'other': const GroupControlOutcome(GroupControlStatus.success)}));
-    expect(await leaving, isFalse);
-    expect(store.hangups, 0);
-    GlobalState.instance.groupControlController = null;
-    expect(await manager.hangup(), isTrue);
-    expect(store.hangups, 1);
-  });
+  for (final throws in [true, false]) {
+    test('交接和设备异常时仍完成本机挂断，SDK 同步抛错：$throws', () async {
+      final control = _LeaveControl(fail: true);
+      GlobalState.instance.groupControlController = control;
+      store.state.activeCall.value = FakeCallInfo(callId: 'old');
+      var closes = 0;
+      manager = CallManager.testing(
+        store: store,
+        accountId: () => account,
+        suspendGroupDevices: () {
+          closes++;
+          throw StateError('设备关闭异常');
+        },
+      );
+      store.operation = () {
+        if (throws) throw StateError('信令异常');
+        return Future.value(CompletionHandler()..errorCode = -1);
+      };
+      expect(await manager.hangup(), isTrue);
+      expect(control.transfers, 1);
+      expect(closes, 1);
+      expect(store.hangups, 1);
+    });
+  }
 
-  test('到期结束不等待正在进行的主持交接，SDK结束使旧交接失效', () async {
-    final transfer = Completer<GroupControlResult>();
-    GlobalState.instance.groupControlController =
-        _LeaveControl(transfer.future);
+  test('到期结束不发主持交接，保留原有 SDK 结果', () async {
+    final control = _LeaveControl();
+    GlobalState.instance.groupControlController = control;
     store.state.activeCall.value = FakeCallInfo(callId: 'old');
-    final manual = manager.hangup();
     store.operation = () async {
       manager.invalidateDevicePreparation();
       return CompletionHandler();
     };
     expect(await manager.hangup(transferHost: false), isTrue);
     expect(store.hangups, 1);
-    transfer.complete(GroupControlResult(
-        {'other': const GroupControlOutcome(GroupControlStatus.timeout)}));
-    expect(await manual, isFalse);
-    expect(store.hangups, 1);
+    expect(control.transfers, 0);
   });
 
   for (final inviter in ['self', '']) {
@@ -2174,10 +2209,16 @@ void main() {
   });
 }
 
-/// 延迟主持交接的替身，只用于验证挂断等待之后仍会核对当前场次。
+/// 只记录交接投递，模拟没有确认或投递失败的主持人。
 class _LeaveControl extends Fake implements GroupControlController {
-  _LeaveControl(this.transfer);
-  final Future<GroupControlResult> transfer;
+  _LeaveControl({this.fail = false});
+
+  /// 模拟本地投递直接抛错。
+  final bool fail;
+
+  /// 同场连点也只能提交一次交接。
+  int transfers = 0;
+
   @override
   GroupControlState get value => GroupControlState(
       callId: 'old',
@@ -2193,5 +2234,8 @@ class _LeaveControl extends Fake implements GroupControlController {
       microphoneOn: false,
       cameraOn: false);
   @override
-  Future<GroupControlResult> prepareLeave() => transfer;
+  void prepareImmediateLeave() {
+    transfers++;
+    if (fail) throw StateError('会控投递失败');
+  }
 }

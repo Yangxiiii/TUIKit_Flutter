@@ -249,6 +249,17 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
     methodChannel.invokeMethod<void>('setCallScreenOn', enabled).ignore();
   }
 
+  /// 按发送顺序切换远端播放。旧插件缺少该方法或未回包时，挂断和下一场通话仍能继续。
+  @override
+  void setRemoteCallMuted(bool muted) {
+    if (kIsWeb ||
+        (defaultTargetPlatform != TargetPlatform.android &&
+            defaultTargetPlatform != TargetPlatform.iOS)) {
+      return;
+    }
+    methodChannel.invokeMethod<void>('setRemoteCallMuted', muted).ignore();
+  }
+
   /// 系统接听回调等待挂断处理结束，iOS 收到回执后才释放后台执行时间。
   Future<Object?> _handleNativeCall(MethodCall call) async {
     switch (call.method) {

@@ -327,12 +327,6 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
   /** 把 Flutter 通话参数交给原生 CallKit，群归属必须在第一次呼叫时设置。 */
   private calls(call: MethodCall, context: common.UIAbilityContext, result: MethodResult): void {
     const userIds = call.argument('userIds') as string[];
-    const state = CallStore.shared().state;
-    // 向 Flutter 返回与其他平台一致的忙碌码，由宿主展示全局提示。
-    if (state.activeCall.callId.length > 0 && state.selfInfo.status !== CallParticipantStatus.none) {
-      result.error('-1203', '当前正在通话中，无法发起新通话', null);
-      return;
-    }
     const mediaType = call.argument('mediaType') === 'video'
       ? CallMediaType.video
       : CallMediaType.audio;
@@ -355,6 +349,11 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
     TUICallKit.createInstance(context).calls(userIds, mediaType, params)
       .then((): void => result.success(null))
       .catch((error: BusinessError): void => {
+        // 本机占用由通话实例统一判断，旧场次挂断后仍须交由 SDK 尝试新呼叫。
+        if (error.code === undefined && error.message === '当前正在通话中') {
+          result.error('-1203', '当前正在通话中，无法发起新通话', null);
+          return;
+        }
         // 服务端账号占用码 101008 也要传给 Flutter，原生错误消息缺失时仍能提示。
         result.error(this.isAccountBusy(error.code) ? `${error.code}` : 'CALL_FAILED', error.message, null);
       });

@@ -10,7 +10,7 @@ import {
 import { Permission } from '../../common/utils/Permission';
 import { Logger } from '../../common/utils/Logger';
 import { TimerUtil } from '../../common/utils/TimerUtil';
-import { isWaitingCallForeground, prepareWaitingCallMedia } from '../../common/utils/WaitingCallMedia';
+import { isWaitingCallForeground, openCallDevice, prepareWaitingCallMedia } from '../../common/utils/WaitingCallMedia';
 import { CallingBellFeature } from '../../feature/CallingBellFeature';
 import { CallingVibratorFeature } from '../../feature/CallingVibratorFeature';
 import { CallStatusObserver } from '../../feature/CallStatusObserver';
@@ -27,8 +27,8 @@ export class FlutterCallPresentation {
   private static readonly unansweredDurationMs: number = 10000;
   /** 只在接通后的两秒内修复迟到的摄像头状态。 */
   private static readonly cameraHandoffDurationMs: number = 2000;
-  /** 页面会话序号只随通话开始和结束变化，SDK 更新信令 ID 时沿用原序号。 */
-  private presentationSequence: number = 0;
+  /** 宿主重建后也不复用已经挂断的展示序号，SDK 更新信令标识时沿用原序号。 */
+  private static presentationSequence: number = 0;
   private presentationId: string = '';
   /** 权限、设备或信令未返回前，结束和再次接听都会使旧动作失效。 */
   private answerRevision: number = 0;
@@ -122,7 +122,7 @@ export class FlutterCallPresentation {
     this.unanswered = null;
     if (this.presentationId.length === 0) {
       // 原生路由在结束时清空；同一通话的横幅与全屏沿用同一页面会话。
-      this.presentationId = (++this.presentationSequence).toString();
+      this.presentationId = (++FlutterCallPresentation.presentationSequence).toString();
       this.observedSdkCallId = call.callId;
     }
     // 弱网提示由共享 Flutter 操作区展示，停止原生 Toast 防止重复提示。
@@ -201,15 +201,8 @@ export class FlutterCallPresentation {
     if (self.status === CallParticipantStatus.accept && this.declinedCallId.length > 0 &&
       this.declinedCallId === call.callId) {
       this.declinedCallId = '';
-      const id = this.presentationId;
-      void this.action(id, 'end').catch((error: Error): void => {
-        if (this.isCurrent(id)) {
-          Logger.warn('接通后补挂失败', error);
-          const message = new Map<string, Object>();
-          message.set('message', '挂断失败，请重试');
-          this.channel.invokeMethod('harmonyToast', message);
-        }
-      });
+      CallEndedFlag().hangup();
+      return null;
     }
     // 原生回退模式下，SDK 补齐早期缺失的媒体类型后仍须交还窗口。
     if (this.usesNativeVideoWindow(ViewState().router, call.mediaType)) {
@@ -509,14 +502,16 @@ export class FlutterCallPresentation {
         const revision = ++this.answerRevision;
         const reject = store.state.selfInfo.status === CallParticipantStatus.waiting &&
           store.state.activeCall.inviterId !== store.state.selfInfo.id;
-        this.declinedCallId = reject ? store.state.activeCall.callId : '';
-        CallEndedFlag().markSelfEnded();
-        if (reject) {
-          CallingBellFeature.shared().stopAll();
-          CallingVibratorFeature.shared().stop();
+        if (!reject) {
+          CallEndedFlag().hangup();
+          break;
         }
+        this.declinedCallId = store.state.activeCall.callId;
+        CallEndedFlag().markSelfEnded();
+        CallingBellFeature.shared().stopAll();
+        CallingVibratorFeature.shared().stop();
         try {
-          await this.waitForSignal(reject ? store.reject() : store.hangup());
+          await this.waitForSignal(store.reject());
         } catch (error) {
           if (!this.isCurrent(presentationId) || revision !== this.answerRevision) return;
           CallEndedFlag().clear();
@@ -601,10 +596,7 @@ export class FlutterCallPresentation {
       const allowed = camera ? await Permission.requestCameraInCall(this.context) :
         await Permission.hasPermission(this.context, CallMediaType.audio);
       if (!allowed || (waiting && !await isWaitingCallForeground(this.context)) || !sameStage()) return;
-      if (camera) await devices.openLocalCamera(ViewState().isFrontCamera);
-      else await devices.openLocalMicrophone();
-      // 只回收空闲时落地的旧采集，新通话中的设备由新场次管理。
-      if (state.selfInfo.status === CallParticipantStatus.none) close();
+      await openCallDevice(camera);
     } else if (!enabled) {
       close();
     }
@@ -690,14 +682,10 @@ export class FlutterCallPresentation {
     const devices = DeviceStore.shared();
     const on = (camera ? devices.state.cameraStatus : devices.state.microphoneStatus) === DeviceStatus.on;
     if (enabled === on) return true;
-    if (camera) {
-      if (enabled) {
-        await devices.openLocalCamera(ViewState().isFrontCamera);
-      } else {
-        devices.closeLocalCamera();
-      }
-    } else if (enabled) {
-      await devices.openLocalMicrophone();
+    if (enabled) {
+      await openCallDevice(camera);
+    } else if (camera) {
+      devices.closeLocalCamera();
     } else {
       devices.closeLocalMicrophone();
     }
@@ -764,8 +752,7 @@ export class FlutterCallPresentation {
     const current = (): boolean => this.isCurrent(id) && ViewState().router === CallRoute.fullView &&
       store.state.selfInfo.status === CallParticipantStatus.waiting && store.state.selfInfo.id === account &&
       store.state.activeCall.inviterId === inviter && (callId.length === 0 || store.state.activeCall.callId === callId);
-    const operation = prepareWaitingCallMedia(this.context, mediaType, ViewState().isFrontCamera, current,
-      (): boolean => store.state.selfInfo.status === CallParticipantStatus.none);
+    const operation = prepareWaitingCallMedia(this.context, mediaType, current);
     this.waitingMedia = operation;
     void operation.then((prepared: boolean): void => {
       if (this.waitingMedia !== operation) return;
@@ -797,11 +784,11 @@ export class FlutterCallPresentation {
       const devices = DeviceStore.shared();
       if (!this.audioOutputSelected) this.setDefaultAudioRoute(mediaType);
       if (this.selectedWaitingDevices.get('microphone') !== false && devices.state.microphoneStatus !== DeviceStatus.on) {
-        await devices.openLocalMicrophone();
+        await openCallDevice(false);
       }
       if (mediaType === CallMediaType.video && this.selectedWaitingDevices.get('camera') !== false &&
         !this.connectedCameraSelected && this.isCurrent(presentationId) && devices.state.cameraStatus !== DeviceStatus.on) {
-        await devices.openLocalCamera(ViewState().isFrontCamera);
+        await openCallDevice(true);
       }
     } catch (error) {
       Logger.warn('Flutter call media setup failed', error);
@@ -827,8 +814,7 @@ export class FlutterCallPresentation {
       if (!current() || cameraOn()) return false;
 
       // 重新确认本机采集后由既有视频节点绑定纹理，不修改当前邀请媒体类型。
-      await devices.openLocalCamera(ViewState().isFrontCamera);
-      if (store.state.selfInfo.status === CallParticipantStatus.none) devices.closeLocalCamera();
+      await openCallDevice(true);
       return true;
     } catch (error) {
       Logger.warn('语音接通后复核摄像头失败', error);

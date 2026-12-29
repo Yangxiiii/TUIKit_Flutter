@@ -12,6 +12,7 @@ import { CallConstants } from '../../../../common/CallConstants';
 import { Constants } from '../../../../common/Constants';
 import { Logger } from '../../../../common/utils/Logger';
 import { Permission } from '../../../../common/utils/Permission';
+import { openCallDevice } from '../../../../common/utils/WaitingCallMedia';
 import { CallEndedFlag } from '../../../../state/CallEndedFlag';
 import { ViewState } from '../../../../state/ViewState';
 import { CallingBellFeature } from '../../../../feature/CallingBellFeature';
@@ -304,10 +305,7 @@ export struct MultiCallControlsView {
       bgColor: CallConstants.Color_HangupRed,
       imageSize: this.expanded ? BTN_LARGE : BTN_SMALL,
       onTap: (): void => {
-        CallEndedFlag().markSelfEnded();
-        void CallStore.shared().hangup().catch((e: Object): void => {
-          Logger.warn('hangup failed', e);
-        });
+        CallEndedFlag().hangup();
       },
     });
   }
@@ -330,7 +328,7 @@ export struct MultiCallControlsView {
         if (this.deviceState.microphoneStatus === DeviceStatus.on) {
           DeviceStore.shared().closeLocalMicrophone();
         } else {
-          void DeviceStore.shared().openLocalMicrophone();
+          void openCallDevice(false).catch((error: Object): void => Logger.warn('开启麦克风失败', error));
         }
       },
     });
@@ -395,8 +393,11 @@ export struct MultiCallControlsView {
           Logger.error('MultiCallControlsView: getContext failed', e);
           return;
         }
+        const callId = CallStore.shared().state.activeCall.callId;
         Permission.requestCameraInCall(context)
           .then((granted: boolean): void => {
+            // 授权弹窗返回时原通话可能已挂断，旧窗口不能为下一通开启镜头。
+            if (!this.active || CallStore.shared().state.activeCall.callId !== callId) return;
             if (!granted) {
               Logger.warn('MultiCallControlsView: camera permission denied');
               if (this.active) {
@@ -405,7 +406,7 @@ export struct MultiCallControlsView {
               }
               return;
             }
-            DeviceStore.shared().openLocalCamera(ViewState().isFrontCamera).catch((err: Object): void => {
+            openCallDevice(true).catch((err: Object): void => {
               Logger.warn('MultiCallControlsView: openLocalCamera failed', err);
             });
           })

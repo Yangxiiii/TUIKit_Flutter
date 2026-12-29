@@ -348,6 +348,11 @@ test('菜单切换系统输出，通话结束后恢复原有音频会话', async
     '../../common/utils/Permission': { Permission: { hasPermission: async () => true } },
     '../../state/ViewState': { CallRoute: { none: 0, fullView: 1 }, ViewState: () => ({ router: 1 }) },
   };
+  const media = {};
+  const sourceMedia = fs.readFileSync(path.join(__dirname, '../ohos/src/main/ets/common/utils/WaitingCallMedia.ets'), 'utf8');
+  vm.runInNewContext(ts.transpile(sourceMedia, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }),
+    { exports: media, require: name => modules[name] ?? {} });
+  modules['../../common/utils/WaitingCallMedia'] = media;
   const exports = {};
   const js = ts.transpile(source, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 });
   vm.runInNewContext(js, { exports, require: (name) => modules[name] ?? {} });

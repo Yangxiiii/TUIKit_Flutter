@@ -12,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tencent_calls_uikit/src/bridge/bootloader/bootloader.dart';
 import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
 import 'package:tencent_calls_uikit/src/feature/calling_bell_feature.dart';
+import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
 import 'package:tencent_calls_uikit/src/manager/call_page_router.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
@@ -33,6 +34,118 @@ import 'support/call_fakes.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  testWidgets('主叫尚无通话标识时取消，信令报错也立即空闲且不重复提交', (tester) async {
+    await AppServiceLocator.registerOrReplace(ActionGuard());
+    const channel = MethodChannel('tencent_calls_uikit');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final muted = <bool>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'setRemoteCallMuted') muted.add(call.arguments as bool);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final (kit, engine, _) = await _startCallee(
+      CallMediaType.audio,
+      status: CallParticipantStatus.waiting,
+    );
+    final state = CallStore.shared.state;
+    final active = state.activeCall as ValueNotifier<CallInfo>;
+    active.value = _IncomingCall(CallMediaType.audio, outgoing: true);
+    final messages = StreamController<String>(sync: true);
+    final native = CallEngineNative.forTesting(messages.stream);
+    final observer = _MultiDeviceCallEngine.storeObserver!;
+    await native.addObserver(observer);
+    addTearDown(() async {
+      await native.removeObserver(observer);
+      await messages.close();
+    });
+    engine.hangupReply = Future.value(
+      TUIActionCallback(code: TUIError.errFailed, message: null),
+    );
+    // 旧的加入结果晚于本人离场时应直接释放本次请求，不能保留忙线提示的等待期。
+    var released = false;
+    final joining = kit.join('other-call').then((_) => released = true);
+    final leaving = CallManager.instance.hangup();
+    expect(muted, [true]);
+    expect(active.value.mediaType, isNull);
+    expect(state.selfInfo.value.status, CallParticipantStatus.none);
+    expect(await leaving, isTrue);
+    await tester.idle();
+    expect(released, isTrue);
+    await joining;
+    await tester.pump(const Duration(seconds: 15));
+    expect(await CallManager.instance.hangup(), isTrue);
+    expect(engine.operations.where((op) => op == 'hangup'), hasLength(1));
+    await kit.logoutCallOnly();
+  });
+
+  for (final media in CallMediaType.values) {
+    testWidgets('挂断无回包即撤页并释放通话状态，迟到成功不影响下一通（$media）',
+        (tester) async {
+      await AppServiceLocator.registerOrReplace(ActionGuard());
+      const channel = MethodChannel('tencent_calls_uikit');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final muted = <bool>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'setRemoteCallMuted') muted.add(call.arguments as bool);
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final (kit, engine, _) = await _startCallee(media);
+      final state = CallStore.shared.state;
+      final active = state.activeCall as ValueNotifier<CallInfo>;
+      final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+      final reply = Completer<TUIActionCallback>();
+      engine.hangupReply = reply.future;
+
+      // 测试进程没有原生房间和通话计时器，跳过离房步骤，复用 Store 相同的通知和重置逻辑。
+      final messages = StreamController<String>(sync: true);
+      final native = CallEngineNative.forTesting(messages.stream);
+      final store = _MultiDeviceCallEngine.storeObserver!;
+      final observer = TUICallObserver(
+        onCallEnd: (id, type, reason, user, seconds, info) =>
+            store.onCallNotConnected!(id, type, reason, user, info),
+      );
+      await native.addObserver(observer);
+      addTearDown(() async {
+        await native.removeObserver(observer);
+        await messages.close();
+      });
+      await tester.pumpWidget(MaterialApp(
+        navigatorObservers: [Bootloader.instance],
+        home: const Scaffold(body: Text('聊天')),
+      ));
+      kit.pageRouter.showCallingPage();
+      expect(kit.pageRouter.getCurrentPageRoute(), isNot(CallPageType.none));
+      muted.clear();
+      final leaving = CallManager.instance.hangup();
+      expect(active.value.mediaType, isNull);
+      expect(self.value.status, CallParticipantStatus.none);
+      expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.none);
+      expect(engine.operations, containsAll(['hangup', 'closeMicrophone', 'closeCamera']));
+      expect(await leaving, isTrue);
+      expect(await CallManager.instance.hangup(), isTrue);
+      expect(engine.operations.where((op) => op == 'hangup'), hasLength(1));
+      expect(muted, [true]);
+      await tester.pump();
+      expect(find.byType(CallView), findsNothing);
+
+      // 引擎复用时恢复声音，旧信令的成功不能清掉更新后的场次。
+      active.value = _OutgoingGroupCall('next', '', ['peer'], mediaType: media);
+      self.value = _Callee(CallParticipantStatus.accept);
+      expect(muted, [true, false]);
+      reply.complete(TUIActionCallback(code: TUIError.success, message: null));
+      // 清空回包微任务即可验证状态，桌面测试进程无法挂载移动端视频纹理。
+      await tester.idle();
+      expect(active.value.callId, 'next');
+      expect(self.value.status, CallParticipantStatus.accept);
+      await kit.logoutCallOnly();
+    }, variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+    }));
+  }
 
   for (final media in CallMediaType.values) {
     testWidgets(
@@ -909,6 +1022,9 @@ final class _MultiDeviceCallEngine extends Fake implements TUICallEngine {
   /// 可模拟挂断或拒接超时，也可返回任意 SDK 错误码。
   Future<TUIActionCallback>? hangupReply;
 
+  /// 共享 Store 在进程内仅注册一次，测试每次重新连接到独立的消息流。
+  static TUICallObserver? storeObserver;
+
   /// 保留 UIKit 注册的观察者，模拟独立于 Store 快照的引擎回调。
   TUICallObserver? lastObserver;
 
@@ -920,6 +1036,9 @@ final class _MultiDeviceCallEngine extends Fake implements TUICallEngine {
 
   @override
   Future<void> addObserver(TUICallObserver observer) async {
+    if (observer.onCallEnd != null && observer.onCallNotConnected != null) {
+      storeObserver ??= observer;
+    }
     lastObserver = observer;
     operations.add('addObserver');
   }

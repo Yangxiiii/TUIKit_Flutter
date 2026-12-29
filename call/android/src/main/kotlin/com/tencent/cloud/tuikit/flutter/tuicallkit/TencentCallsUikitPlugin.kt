@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.WindowManager
+import com.tencent.cloud.tuikit.engine.call.TUICallEngine
 import com.tencent.cloud.tuikit.flutter.tuicallkit.view.IncomingCallDisplay
 import com.tencent.cloud.tuikit.flutter.tuicallkit.view.LockedCallActions
 import com.tencent.cloud.tuikit.flutter.tuicallkit.view.LockedCallControlState
@@ -150,6 +151,16 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
       "setCallScreenOn" -> {
         callScreenOnRequested = call.arguments == true
         updateCallScreen(callScreenOnRequested)
+        result.success(null)
+      }
+      "setRemoteCallMuted" -> {
+        // 只切换通话引擎的远端流，缺少布尔值时保留当前播放状态。
+        val muted = call.arguments as? Boolean
+        if (muted != null) {
+          val cloud = TUICallEngine.createInstance(appContext).getTRTCCloudInstance()
+          cloud?.muteAllRemoteAudio(muted)
+          cloud?.muteAllRemoteVideoStreams(muted)
+        }
         result.success(null)
       }
       "getCallAudioOutputs", "selectCallAudioOutput", "releaseCallAudioOutput" -> callAudioOutput.handle(call, result)

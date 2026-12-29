@@ -1,10 +1,10 @@
 import {
-  CallParticipantInfo, CallParticipantStatus, CallStore, DeviceState, DeviceStatus,
+  CallParticipantInfo, CallParticipantStatus, CallStore, DeviceState, DeviceStatus, DeviceStore,
 } from '@tencentcloud/atomicxcore';
 import { CallVideoManager } from '@tencentcloud/atomicxcore/src/main/ets/impl/view/call/CallVideoManager';
 import { EngineBridge } from '@tencentcloud/atomicxcore/src/main/ets/engine/EngineBridge';
 import { Logger } from '../../common/utils/Logger';
-import { ViewState } from '../../state/ViewState';
+import { CallRoute, ViewState } from '../../state/ViewState';
 
 /** 将单路视频绘到可合成的纹理，供前台通话和系统画中画分别绑定。 */
 @Component
@@ -35,6 +35,7 @@ export struct HarmonyCallTexture {
 
   /** 原生节点就绪后才绑定 SDK 视频，保留用户当前选择的镜头方向。 */
   private bindVideo(): void {
+    if (ViewState().router === CallRoute.none) return;
     const state = CallStore.shared().state;
     if (this.expectedCallId && (state.activeCall.callId !== this.expectedCallId ||
       state.selfInfo.status !== CallParticipantStatus.accept)) return;
@@ -48,7 +49,10 @@ export struct HarmonyCallTexture {
       void EngineBridge.call('DeviceModule.openLocalCamera', JSON.stringify({
         isFront: ViewState().isFrontCamera,
         view: this.viewName,
-      })).catch((error: Object): void => {
+      })).then((): void => {
+        // 纹理绑定也会开启摄像头，迟到回包只能在尚无新通话时收回设备。
+        if (ViewState().router === CallRoute.none) DeviceStore.shared().closeLocalCamera();
+      }).catch((error: Object): void => {
         Logger.warn('Call video texture local bind failed', error);
       });
     } else {

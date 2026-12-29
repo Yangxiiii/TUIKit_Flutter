@@ -109,4 +109,7 @@ abstract class TUICallKitPlatform extends PlatformInterface {
 
   /// 前台通话申请常亮，结束或退到后台时只释放通话申请的常亮。
   void setCallScreenOn(bool enabled) {}
+
+  /// 挂断时传 true 停止本机播放远端音视频，下一场传 false 恢复，不改系统音量。
+  void setRemoteCallMuted(bool muted) {}
 }

@@ -43,6 +43,7 @@ import { TUICallKitLocalize } from '../../../../common/Localized';
 import { CallConstants } from '../../../../common/CallConstants';
 import { Constants } from '../../../../common/Constants';
 import { Logger } from '../../../../common/utils/Logger';
+import { openCallDevice } from '../../../../common/utils/WaitingCallMedia';
 import { CallEndedFlag } from '../../../../state/CallEndedFlag';
 import { ViewState } from '../../../../state/ViewState';
 import { CallingBellFeature } from '../../../../feature/CallingBellFeature';
@@ -305,10 +306,7 @@ export struct SingleCallControlsView {
       bgColor: CallConstants.Color_HangupRed,
       imageSize: BTN_LARGE,
       onTap: (): void => {
-        CallEndedFlag().markSelfEnded();
-        void CallStore.shared().hangup().catch((e: Object): void => {
-          Logger.warn('hangup failed', e);
-        });
+        CallEndedFlag().hangup();
       },
     });
   }
@@ -329,7 +327,7 @@ export struct SingleCallControlsView {
         if (this.deviceState.microphoneStatus === DeviceStatus.on) {
           DeviceStore.shared().closeLocalMicrophone();
         } else {
-          void DeviceStore.shared().openLocalMicrophone();
+          void openCallDevice(false).catch((error: Object): void => Logger.warn('开启麦克风失败', error));
         }
       },
     });
@@ -351,7 +349,7 @@ export struct SingleCallControlsView {
         if (this.deviceState.cameraStatus === DeviceStatus.on) {
           DeviceStore.shared().closeLocalCamera();
         } else {
-          void DeviceStore.shared().openLocalCamera(ViewState().isFrontCamera);
+          void openCallDevice(true).catch((error: Object): void => Logger.warn('开启摄像头失败', error));
         }
       },
     });

@@ -87,6 +87,9 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
 
   /// 路由变化递增代次，过期请求结果不能恢复已结束通话。
   int _generation = 0;
+
+  /// 屏蔽本机已撤下的原生展示，允许同一群通话以新的展示序号再次邀请。
+  String? _locallyEndedId;
   bool _reading = false;
 
   /// 当前通话内的展示形态与拖动偏移，由 Flutter 本地管理。
@@ -256,6 +259,14 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
         return;
       }
       final next = _HarmonyCallSnapshotCodec.fromMap(data, _call?.group);
+      // 前台恢复和迟到的展示事件可能读到尚未退出的 SDK 快照。
+      if (next.id == _locallyEndedId) {
+        if (_call == null) {
+          _poll?.cancel();
+          _poll = null;
+        }
+        return;
+      }
       // 同一展示首次补齐 SDK 通话 ID 时保留预约；真正换场才收尾旧录制。
       final previous = _call;
       if (previous != null &&
@@ -330,7 +341,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
   }
 
   /// 用原生快照的 SDK 通话 ID 收尾，迟到的开始回包仍沿用已锁定的时间。
-  void _finishRecording(_HarmonyCallSnapshot? call, {bool callEnded = true}) {
+  void _finishRecording(_HarmonyCallSnapshot? call) {
     if (call == null || call.group == null) return;
     final generation = _generation;
     unawaited(
@@ -338,17 +349,13 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
           .end(
             call.sdkCallId,
             reservationKey: call.recordingReservationKey,
-            callEnded: callEnded,
           )
           .catchError((Object error, StackTrace stack) {
             appLogger.error('通话结束保存云端录制片段失败', error: error, stackTrace: stack);
             if (mounted &&
-                (generation == _generation || (!callEnded && _call == null)) &&
+                generation == _generation &&
                 (_call == null || _call?.id == call.id)) {
-              AppToast.show(
-                callEnded ? '通话已结束，录制保存失败' : '结束录制失败',
-                context: context,
-              );
+              AppToast.show('通话已结束，录制保存失败', context: context);
             }
           }),
     );
@@ -610,21 +617,24 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
     final id = call.id;
     if (action == 'accept' && _pending.contains('$id:end')) return;
     if (!_pending.add('$id:$action')) return;
-    // 等待真实快照确认接通或结束，按钮先回应该次操作。
+    // 主叫取消和已接通挂断立即离场，停录、原生信令和迟到错误均不能阻塞界面。
+    if (action == 'end' && !call.unanswered && (!call.incoming || call.accepted)) {
+      _locallyEndedId = id;
+      _clearCall();
+      _pending.remove('$id:$action');
+      unawaited(_hangUpLocally(id));
+      return;
+    }
+    // 接听和来电拒接仍等待原生确认，失败时保留原来的重试入口。
     final signal = action == 'accept' || action == 'end';
     if (signal && !call.unanswered) {
       AppToast.show(
-        action == 'accept' ? '正在接听…' :
-            call.incoming && !call.accepted ? '正在拒接…' : '正在挂断…',
+        action == 'accept' ? '正在接听…' : '正在拒接…',
         context: context,
         semanticsIdentifier: 'call.signal',
       );
     }
     try {
-      // 主叫提交挂断时用当前快照停录，原生挂断及场次回读无需等待停录结果。
-      if (action == 'end' && call.accepted && _isRecordingInitiator(call)) {
-        _finishRecording(call, callEnded: false);
-      }
       final request = _sendPresentationAction(id, action);
       // 原生信令有独立上限，平台通道丢失回执时也要归还本轮按钮。
       if (signal) {
@@ -643,7 +653,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
         // 只有仍在原通话时才报告设备操作失败，展示随后回读实际状态。
         final message = switch (action) {
           'accept' when _call?.accepted == false => '接听失败，请重试',
-          'end' => call.incoming && !call.accepted ? '拒接失败，请重试' : '挂断失败，请重试',
+          'end' when call.incoming && !call.accepted => '拒接失败，请重试',
           'speaker' => '暂时无法切换音频输出',
           'camera' => '摄像头切换失败，请重试',
           'microphone' => '麦克风切换失败，请重试',
@@ -662,6 +672,19 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
       _pending.remove('$id:$action');
     }
     if (mounted) await _read();
+  }
+
+  /// 仅提交一次结束操作，平台通道超时或异常时不重放动作，也不再读取已撤下的页面。
+  Future<void> _hangUpLocally(String id) async {
+    try {
+      await _sendPresentationAction(
+        id,
+        'end',
+      ).timeout(const Duration(seconds: 24));
+    } catch (error) {
+      // 宿主可能已经卸载，不依赖宿主日志服务，也不记录对端信息。
+      debugPrint('鸿蒙本机挂断后原生通道未确认，错误类型为 ${error.runtimeType}');
+    }
   }
 
   /// 原生操作携带展示场次，避免迟到的设备选择作用于下一通电话。

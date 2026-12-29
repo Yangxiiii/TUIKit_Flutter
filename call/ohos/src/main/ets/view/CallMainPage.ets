@@ -9,7 +9,7 @@ import { ViewStateClass, CallRoute } from '../state/ViewState';
 import { PipManager, PipState } from '../manager/PipManager';
 import { Logger } from '../common/utils/Logger';
 import { Permission } from '../common/utils/Permission';
-import { prepareWaitingCallMedia } from '../common/utils/WaitingCallMedia';
+import { openCallDevice, prepareWaitingCallMedia } from '../common/utils/WaitingCallMedia';
 
 /** 原生回退页面负责权限和首次媒体准备，镜头方向由当前通话共享。 */
 @Component
@@ -117,9 +117,8 @@ export struct CallMainPage {
     if (this.callState_selfInfo.status === CallParticipantStatus.waiting) {
       // 原生窗口与 Flutter 全屏共用前台校验，横幅和画中画不启动新采集。
       DeviceStore.shared().setAudioRoute(mediaType === CallMediaType.video ? AudioRoute.speakerphone : AudioRoute.earpiece);
-      void prepareWaitingCallMedia(context, mediaType, this.viewState.isFrontCamera,
-        (): boolean => isCurrent() && state.selfInfo.status === CallParticipantStatus.waiting,
-        (): boolean => state.selfInfo.status === CallParticipantStatus.none);
+      void prepareWaitingCallMedia(context, mediaType,
+        (): boolean => isCurrent() && state.selfInfo.status === CallParticipantStatus.waiting);
       return;
     }
 
@@ -134,12 +133,12 @@ export struct CallMainPage {
           mediaType === CallMediaType.video ? AudioRoute.speakerphone : AudioRoute.earpiece,
         );
 
-        DeviceStore.shared().openLocalMicrophone().catch((err: Object): void => {
+        openCallDevice(false).catch((err: Object): void => {
           Logger.warn('CallMainPage: openLocalMicrophone failed', err);
         });
 
         if (mediaType === CallMediaType.video) {
-          DeviceStore.shared().openLocalCamera(this.viewState.isFrontCamera).catch((err: Object): void => {
+          openCallDevice(true).catch((err: Object): void => {
             Logger.warn('CallMainPage: openLocalCamera failed', err);
           });
         }

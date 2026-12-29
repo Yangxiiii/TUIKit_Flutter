@@ -1392,6 +1392,68 @@ void main() {
     expect(actions, hasLength(2));
   });
 
+  testWidgets('鸿蒙本机挂断不等回包，旧快照和迟到错误不能覆盖同场新邀请', (tester) async {
+    const channel = MethodChannel('tencent_calls_uikit/harmony_presentation');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final ended = Completer<void>();
+    final snapshot = <String, Object?>{
+      'id': 'first',
+      'callId': 'same',
+      'accepted': true,
+      'duration': 12,
+      'self': {'id': 'self', 'name': '本人', 'avatar': ''},
+      'peer': {'id': 'peer', 'name': '对端', 'avatar': ''},
+    };
+    final actions = <Object?>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method != 'harmonyPresentationAction') return snapshot;
+      actions.add(call.arguments);
+      await ended.future;
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: HarmonyCallOverlay(child: Scaffold(body: Text('聊天页'))),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    Future<void> nativeChanged() async {
+      await messenger.handlePlatformMessage(
+        channel.name,
+        const StandardMethodCodec().encodeMethodCall(
+          const MethodCall('harmonyPresentationChanged', true),
+        ),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await tester.tap(find.bySemanticsIdentifier('call.end'));
+    await tester.pump();
+    expect(find.byType(CallScene), findsNothing);
+    expect(find.text('正在挂断…'), findsNothing);
+    expect(find.text('聊天页'), findsOneWidget);
+    expect(actions, [
+      {'id': 'first', 'action': 'end'},
+    ]);
+    await nativeChanged();
+    expect(find.byType(CallScene), findsNothing);
+
+    snapshot['id'] = 'second';
+    snapshot['accepted'] = false;
+    snapshot['incoming'] = true;
+    snapshot['banner'] = true;
+    await nativeChanged();
+    expect(find.byType(IncomingBannerContent), findsOneWidget);
+    ended.completeError(PlatformException(code: 'HANGUP_FAILED'));
+    await tester.pumpAndSettle();
+    expect(find.byType(IncomingBannerContent), findsOneWidget);
+    expect(find.text('挂断失败，请重试'), findsNothing);
+    expect(actions, hasLength(1));
+  });
+
   testWidgets('鸿蒙语音设备和结束按钮发送原通话操作，空快照清除残留页面', (tester) async {
     const channel = MethodChannel('tencent_calls_uikit/harmony_presentation');
     final messenger = tester.binding.defaultBinaryMessenger;

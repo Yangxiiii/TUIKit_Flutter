@@ -1,18 +1,19 @@
-// Process-wide flag for "the local user just hung up / rejected".
-//
-// Workaround for the HarmonyOS engine sometimes reporting the *peer* id as
-// `onCallEnded(userId:)` even when we ended the call ourselves — which would
-// otherwise misclassify a self-end as a remote-end and fire the wrong
-// "the other party hung up" toast. View buttons set the flag *before*
-// invoking hangup/reject; `TUICallKitImpl.handleCallEnded` consumes it.
-//
-// 全局标志，表示“本地用户刚挂断/拒接”。
-//
-// 解决 HarmonyOS 引擎有时会把 *对方* 的 id 报告为 `onCallEnded(userId:)` 的问题，即使是我们自己挂断 ——
-// 否则会把自己挂断误判为对方挂断，并触发错误的“对方已挂断”提示。界面按钮在调用挂断/拒接之前先设置这个标志；`TUICallKitImpl.handleCallEnded` 会处理它。
-
+/** 统一转交原生和 Flutter 的挂断操作，并区分主动结束与对方挂断。 */
 class CallEndedFlagImpl {
+  /** 拒接等仍等待原生回调的操作只消费一次标记，防止 SDK 误报对端账号时提示对方挂断。 */
   private flag: boolean = false;
+  /** 由通话实例注册，控件无需反向依赖持有窗口的通话实例。 */
+  private localHangup: (() => void) | null = null;
+
+  /** 在安装通话监听前设置共用的本机挂断入口。 */
+  bindHangup(action: () => void): void {
+    this.localHangup = action;
+  }
+
+  /** 仅用于取消呼出或离开通话，待接来电仍由拒接入口确认。 */
+  hangup(): void {
+    this.localHangup?.();
+  }
 
   markSelfEnded(): void {
     this.flag = true;

@@ -1,6 +1,7 @@
 import Flutter
 import UIKit
 import RTCRoomEngine
+import TXLiteAVSDK_Professional
 import AVFoundation
 import AVKit
 import ImSDK_Plus
@@ -113,6 +114,14 @@ public class TencentCallsUikitPlugin: NSObject, FlutterPlugin, VoIPDataSyncHandl
             result(nil)
         case "setCallScreenOn":
             setCallScreenOn(call.arguments as? Bool == true)
+            result(nil)
+        case "setRemoteCallMuted":
+            // 只切换通话引擎的远端流，缺少布尔值时保留当前播放状态。
+            if let muted = call.arguments as? Bool {
+                let cloud = TUICallEngine.createInstance().getTRTCCloudInstance()
+                cloud.muteAllRemoteAudio(muted)
+                cloud.muteAllRemoteVideoStreams(muted)
+            }
             result(nil)
         case "getCallAudioOutputs":
             result(audioOutput.snapshot())

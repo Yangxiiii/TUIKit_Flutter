@@ -329,7 +329,7 @@ for (const [scene, chatGroupId, inviteeIds] of [
         this.state.cameraStatus = 0;
       },
     };
-    const { FlutterCallPresentation } = load('components/plugin/FlutterCallPresentation.ets', {
+    const modules = {
       atomicxcore: {
         CallStore: { shared: () => ({ state }) },
         DeviceStore: { shared: () => devices },
@@ -342,7 +342,9 @@ for (const [scene, chatGroupId, inviteeIds] of [
         operations.push('检查权限');
         return granted;
       } } },
-    });
+    };
+    modules.WaitingCallMedia = load('common/utils/WaitingCallMedia.ets', modules);
+    const { FlutterCallPresentation } = load('components/plugin/FlutterCallPresentation.ets', modules);
     const presentation = new FlutterCallPresentation({}, {}, false);
     presentation.presentationId = 'audio-view';
     const camera = enabled => presentation.groupDevice('audio-view', 'audio-call', 'camera', enabled);
@@ -441,6 +443,11 @@ function fixture({ acceptUpdatesStatus = true, onAccept, onJoin, authorize = asy
     return new Promise((resolve, reject) => { acknowledge = resolve; fail = reject; });
   };
   const view = { router: 'none', clearPeerOrganization() {} };
+  const devices = {
+    state: { outputVolume: 63 },
+    setOutputVolume(volume) { this.state.outputVolume = volume; ops.push(['volume', volume]); },
+    closeLocalMicrophone: () => ops.push('micOff'), closeLocalCamera: () => ops.push('cameraOff'),
+  };
   const store = { state, addListener: listener => { callListener = listener; },
     join: onJoin,
     accept: async () => {
@@ -479,12 +486,11 @@ function fixture({ acceptUpdatesStatus = true, onAccept, onJoin, authorize = asy
     atomicxcore: {
       CallStore: { shared: () => store }, LoginStore: { shared: () => login },
       CallParams: class {},
-      DeviceStore: { shared: () => ({
-        closeLocalMicrophone: () => ops.push('micOff'), closeLocalCamera: () => ops.push('cameraOff'),
-      }) },
+      DeviceStore: { shared: () => devices },
+      DeviceStatus: { on: 1 },
       CallMediaType: { audio: 0, video: 1 },
       CallParticipantStatus: { none: 0, waiting: 1, accept: 2 }, LoginEvent: { KICKED_OFFLINE: 0 }, LoginStatus: { UNLOGIN: 0 }, CallDirection: { missed: 1 },
-      CallEndReason: { unknown: 0, hangup: 1, noResponse: 3, offline: 4, lineBusy: 5, otherDeviceAccepted: 7 }, CallEventListener: class {
+      CallEndReason: { unknown: 0, hangup: 1, noResponse: 3, offline: 4, lineBusy: 5, canceled: 6, otherDeviceAccepted: 7 }, CallEventListener: class {
         constructor(start, receive, end) { Object.assign(this, { start, receive, end }); }
       },
     },
@@ -532,6 +538,14 @@ function fixture({ acceptUpdatesStatus = true, onAccept, onJoin, authorize = asy
   plugin.onAttachedToAbility({ getAbility: () => ({ context: {} }) });
   const firstKick = onLoginEvent;
   return { state, view, ops, bells, sessions, unanswered, status: onCallStatus, call: callListener, kick: () => firstKick(0),
+    devices, store, hangup: () => modules.CallEndedFlag.CallEndedFlag().hangup(),
+    presentation() {
+      modules.WaitingCallMedia = load('common/utils/WaitingCallMedia.ets', modules);
+      const { FlutterCallPresentation } = load('components/plugin/FlutterCallPresentation.ets', modules);
+      const overlay = new FlutterCallPresentation({}, {}, false);
+      overlay.presentationId = 'first';
+      return overlay;
+    },
     ack: () => acknowledge(), fail: () => fail(new Error('失效账号')),
     attach: () => kit.attach({}), detach: () => kit.detach(),
     submit: (ids, params, onCalls) => {
@@ -561,6 +575,204 @@ function fixture({ acceptUpdatesStatus = true, onAccept, onJoin, authorize = asy
     logout: () => new Promise((success, error) => plugin.onMethodCall({ method: 'harmonyLogout' }, { success, error })),
   };
 }
+
+test('鸿蒙主动挂断无需回包，关闭采集与窗口，迟到错误和结束通知不影响下一通', async () => {
+  const f = fixture();
+  const events = [];
+  f.listenToChatStatus((_, id, status) => events.push([id, status]));
+  f.state.activeCall.chatGroupId = 'group';
+  f.call.receive('old', 1, '{}');
+  const overlay = f.presentation();
+  const signal = overlay.action('first', 'end');
+  assert.deepEqual(f.ops, ['hangup', ['volume', 0], 'micOff', 'cameraOff', 'close']);
+  assert.equal(f.view.router, 'none');
+  assert.equal(f.sessions.at(-1), '停止');
+  assert.equal(f.devices.state.outputVolume, 0);
+  await signal;
+  f.hangup();
+  f.status(2);
+  f.call.start('old', 1);
+  f.call.receive('old', 1, '{}');
+  assert.equal(f.view.router, 'none');
+  assert.equal(events.at(-1)[1], 'ended');
+  assert.equal(f.ops.length, 5);
+
+  f.state.activeCall.callId = 'next';
+  f.state.selfInfo.status = 1;
+  f.call.receive('next', 1, '{}');
+  assert.equal(f.devices.state.outputVolume, 63);
+  f.fail();
+  await new Promise(resolve => setImmediate(resolve));
+  f.call.end('old', 1, 1, 'peer');
+  assert.equal(f.view.router, 'banner');
+  assert.deepEqual(f.ops.slice(5), [['volume', 63]]);
+  assert.equal(events.filter(([id, status]) => id === 'old' && status === 'groupResult').length, 1);
+  f.call.end('next', 1, 1, 'peer');
+});
+
+test('鸿蒙挂断无回包时可立即重拨，SDK 拒绝照常返回，旧通话不复活', async () => {
+  for (const status of [1, 2]) {
+    const f = fixture();
+    f.state.selfInfo.status = status;
+    f.state.activeCall.inviterId = 'self';
+    f.call.start('old', 1);
+    f.hangup();
+    const args = { userIds: ['peer'], mediaType: 'video' };
+    let attempts = 0;
+    const busy = await f.start(args, async () => {
+      attempts++;
+      f.call.start('old', 1);
+      throw Object.assign(new Error('服务端忙线'), { code: 101008 });
+    });
+    assert.deepEqual(busy, { code: '101008', message: '服务端忙线' });
+    assert.equal(f.view.router, 'none');
+    assert.equal(f.devices.state.outputVolume, 0);
+    assert.equal(f.state.selfInfo.status, status);
+    await f.start(args, async () => {
+      attempts++;
+      f.state.activeCall.callId = 'new';
+      f.state.selfInfo.status = 1;
+      f.call.start('new', 1);
+    });
+    assert.equal(attempts, 2);
+    assert.equal(f.view.router, 'full');
+    assert.equal(f.devices.state.outputVolume, 63);
+    f.fail();
+    f.call.end('old', 1, 1, 'peer');
+    assert.equal(f.view.router, 'full');
+    f.call.end('new', 1, 1, 'self');
+  }
+});
+
+test('鸿蒙主动重入仍向 SDK 提交，不凭挂断前的接通状态恢复页面', async t => {
+  let attempts = 0;
+  const f = fixture({ onJoin: async id => {
+    assert.equal(id, 'old');
+    assert.equal(f.view.router, 'none');
+    if (++attempts === 1) throw Object.assign(new Error('服务端忙线'), { code: -1204 });
+  } });
+  t.after(() => f.newLogin());
+  f.state.activeCall.chatGroupId = 'group';
+  f.call.receive('old', 1, '{}');
+  f.hangup();
+  const args = { callId: 'old', mediaType: 'video' };
+  await f.join({ ...args, activeParticipantAccount: 'self' });
+  assert.equal(attempts, 0);
+  assert.equal(f.ops.at(-1), '当前账号已在通话中');
+  await assert.rejects(f.join(args), code => code === '-1204');
+  assert.equal(f.view.router, 'none');
+  assert.equal(f.devices.state.outputVolume, 0);
+  await f.join(args);
+  assert.equal(attempts, 2);
+  assert.equal(f.view.router, 'full');
+  assert.equal(f.devices.state.outputVolume, 63);
+  f.fail();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.view.router, 'full');
+});
+
+test('鸿蒙本机挂断后，新来电、重邀及重新登录仍保留占用校验', async () => {
+  for (const scene of ['新场次', '同场重邀', '重登', '授权期间来电']) {
+    const incoming = () => {
+      f.state.activeCall.callId = scene === '同场重邀' ? 'old' : 'new';
+      f.state.selfInfo.status = 1;
+      f.call.receive(f.state.activeCall.callId, 1, '{}');
+    };
+    const f = fixture({ authorize: async () => {
+      if (scene === '授权期间来电') incoming();
+      return true;
+    } });
+    f.call.receive('old', 1, '{}');
+    f.hangup();
+    if (scene === '重登') f.newLogin();
+    else if (scene !== '授权期间来电') incoming();
+    let called = false;
+    const result = await f.start({ userIds: ['peer'] }, async () => { called = true; });
+    assert.equal(called, false);
+    assert.equal(result.code, scene === '授权期间来电' ? 'CALL_FAILED' : '-1203');
+    assert.equal(f.view.router, scene === '重登' ? 'none' : 'banner');
+    f.ack();
+  }
+});
+
+test('鸿蒙取消呼出时信令和麦克风同步报错仍会关闭镜头和页面，同场可再次受邀', () => {
+  const f = fixture();
+  f.state.activeCall.inviterId = 'self';
+  f.state.selfInfo.status = 1;
+  f.call.start('old', 0);
+  f.store.hangup = () => { throw new Error('信令失败'); };
+  f.devices.closeLocalMicrophone = () => { throw new Error('设备失败'); };
+  f.hangup();
+  assert.deepEqual(f.ops, [['volume', 0], 'cameraOff', 'close']);
+  assert.equal(f.view.router, 'none');
+  f.state.activeCall.inviterId = 'peer';
+  f.call.receive('old', 0, '{}');
+  assert.equal(f.view.router, 'banner');
+  assert.equal(f.devices.state.outputVolume, 63);
+});
+
+test('鸿蒙群主叫取消呼出，挂断信令未确认也只结算一条本人的取消记录', async () => {
+  const f = fixture();
+  f.state.selfInfo.status = 0;
+  Object.assign(f.state.activeCall, { callId: '', inviterId: 'self', chatGroupId: 'group', inviteeIds: ['peer'] });
+  const results = [];
+  f.listenToChatStatus((_, id, status, data, details) => {
+    if (status === 'groupResult') results.push([id, details.get('user'), details.get('reason')]);
+  });
+  await f.submit(['peer'], { chatGroupId: 'group' }, async () => {
+    f.state.activeCall.callId = 'cancelled';
+    f.state.selfInfo.status = 1;
+    f.call.start('cancelled', 1);
+  });
+  f.hangup();
+  assert.deepEqual(results, [['cancelled', 'self', 6]]);
+  f.ack();
+  f.call.end('cancelled', 1, 1, 'peer');
+  assert.equal(results.length, 1);
+});
+
+test('鸿蒙取消尚未取得场次的呼出，迟到回包和正式场次不能恢复通话', async () => {
+  const f = fixture();
+  f.state.selfInfo.status = 0;
+  f.state.activeCall.callId = '';
+  f.state.activeCall.inviterId = 'self';
+  const events = [];
+  f.listenToChatStatus((_, id, status) => events.push(status));
+  await f.submit(['peer'], {}, async () => {
+    f.state.selfInfo.status = 1;
+    f.call.start('', 1);
+    f.hangup();
+    f.state.activeCall.callId = 'assigned';
+    f.call.start('assigned', 1);
+    f.status(1);
+  });
+  assert.equal(f.view.router, 'none');
+  assert.deepEqual(f.bells, ['拨号']);
+  assert.equal(events.includes('directRinging'), false);
+  f.ack();
+});
+
+test('鸿蒙设备开启晚于挂断时补关，下一通正在使用时不关闭新设备', async () => {
+  for (const next of [false, true]) {
+    const f = fixture();
+    f.state.activeCall.chatGroupId = 'group';
+    f.call.start('old', 1);
+    let opened;
+    f.devices.openLocalCamera = () => new Promise(resolve => { opened = resolve; });
+    const overlay = f.presentation();
+    const operation = overlay.groupDevice('first', 'old', 'camera', true);
+    await new Promise(resolve => setImmediate(resolve));
+    f.hangup();
+    if (next) {
+      f.state.activeCall.callId = 'next';
+      f.call.start('next', 1);
+    }
+    opened();
+    assert.equal(await operation, false);
+    assert.equal(f.ops.filter(op => op === 'cameraOff').length, next ? 1 : 2);
+    f.ack();
+  }
+});
 
 test('鸿蒙准备页权限通道只申请所选媒体的设备权限', async () => {
   const f = fixture();

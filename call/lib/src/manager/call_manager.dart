@@ -77,8 +77,9 @@ class CallManager {
       return;
     }
     await Future.wait([
-      TUICallEngine.instance.closeMicrophone(),
-      TUICallEngine.instance.closeCamera(),
+      // 单项同步抛错时仍须提交另一项关闭。
+      Future<void>.sync(() => TUICallEngine.instance.closeMicrophone()),
+      Future<void>.sync(() => TUICallEngine.instance.closeCamera()),
     ]);
   }
 
@@ -231,7 +232,14 @@ class CallManager {
       if (_storeOverride == null) {
         CallEngineNative.discardCallActions(rejectionOnly: true);
       }
-      unawaited(hangup());
+      // 接通通知还会写入成员名单并通知其他观察者，等本轮同步分发完成后再清空原场次。
+      scheduleMicrotask(() {
+        if (epoch == _deviceEpoch && account == _accountId &&
+            state.activeCall.value.callId == callId &&
+            state.selfInfo.value.status == CallParticipantStatus.accept) {
+          unawaited(hangup());
+        }
+      });
     }
     _endAfterAnswer = check;
     _store.state.selfInfo.addListener(check);
@@ -380,7 +388,6 @@ class CallManager {
     _answerRevision++;
     AppToast.clear('call.answering');
     AppToast.clear('call.rejecting');
-    AppToast.clear('call.ending');
     if (_storeOverride == null) CallEngineNative.discardCallActions();
     _deviceEpoch++;
     _stopAndroidRouteWatch();
@@ -457,8 +464,16 @@ class CallManager {
     }
   }
 
-  void bindPageManager(CallPageRouter pageManager) {
+  /// 引擎观察者未就绪时仍由当前通话组件撤销页面、锁屏入口和前台服务。
+  CallEventListener? _localEndListener;
+
+  /// 仅在主动结束时暂时静音，复用原生引擎的下一通接通后恢复订阅。
+  bool _remoteCallMuted = false;
+
+  /// 路由与结束监听属于同一个组件实例，重新初始化时一起替换。
+  void bindPageManager(CallPageRouter pageManager, {CallEventListener? listener}) {
     _pageManager = pageManager;
+    _localEndListener = listener;
   }
 
   Future<CompletionHandler> setSelfInfo(UserProfile userInfo) {
@@ -1347,11 +1362,117 @@ class CallManager {
         (current.callId == callId || current.mediaType == null);
   }
 
-  /// 普通离开先交接，发起人提交挂断时并行结束录制；到期直接释放媒体。
-  Future<bool> hangup({bool transferHost = true}) =>
+  /// 本人确认离开后立即结束本机场次；到期和系统电话沿用独立的自动结束流程。
+  Future<bool> hangup({bool transferHost = true}) {
+    if (!transferHost) return _endAutomatically();
+    return AppServiceLocator.get<ActionGuard>().singleFlight(
+      _endActionKey('tim.call.end'),
+      () async {
+        final state = _store.state;
+        final call = state.activeCall.value;
+        final self = state.selfInfo.value;
+        final callId = call.callId;
+        // 离场同步清空状态后，同帧残留的按钮事件不能再次向引擎提交挂断。
+        if (callId.isEmpty && call.mediaType == null &&
+            self.status == CallParticipantStatus.none) {
+          return true;
+        }
+        final account = _accountId;
+        final epoch = _deviceEpoch;
+        final connected = self.status == CallParticipantStatus.accept;
+        _answerRevision++;
+        _clearEndIntent();
+
+        // 仍持有本场名单时投递交接、登记解散请求，交接与服务端裁决都不阻塞本人。
+        _leaveStep('主持交接', () {
+          final controller = groupControl;
+          if (controller != null && controller.value.callId == callId &&
+              controller.value.canManage) {
+            controller.prepareImmediateLeave();
+          }
+        });
+        _leaveStep('群通话结束请求', () => _endGroupIfLastConnected(account, callId));
+        if (account != _accountId || epoch != _deviceEpoch ||
+            callId != state.activeCall.value.callId) {
+          return account == _accountId && state.activeCall.value.mediaType == null;
+        }
+
+        // Store.hangup 的迟到成功会无条件清空当时的场次；直接提交引擎，回包只作诊断。
+        _leaveStep('挂断信令', _submitHangup);
+        _leaveStep('关闭本机采集', _suspendGroupDevices);
+        if (_storeOverride == null) {
+          // 取消呼出和对端接听可能交叉，本机尚未收到接通事件时也要停收远端流。
+          _remoteCallMuted = true;
+          _leaveStep('停止远端播放',
+              () => TUICallKitPlatform.instance.setRemoteCallMuted(true));
+          _leaveStep('本机离场通知', () {
+            CallEngineNative.finishLocalCall(
+              callId: callId,
+              userId: account,
+              groupId: call.chatGroupId,
+              video: call.mediaType == CallMediaType.video,
+              caller: call.inviterId == account,
+              connected: connected,
+              duration: call.duration.toInt(),
+            );
+          });
+          // 正常派发会同步更新设备代次。只收到其他观察者通知时补走同一结束流程。
+          if (epoch == _deviceEpoch && account == _accountId &&
+              (state.activeCall.value.callId == callId ||
+                  state.activeCall.value.mediaType == null)) {
+            _leaveStep('本机页面清理', () {
+              _localEndListener?.onCallEnded?.call(
+                callId,
+                call.mediaType ?? CallMediaType.audio,
+                connected ? CallEndReason.hangup : CallEndReason.canceled,
+                account,
+              );
+            });
+          }
+        }
+        // 尚未绑定组件时也要收尾预约和录制，正常结束监听已经接管的场次不再重复处理。
+        if (epoch == _deviceEpoch && account == _accountId) {
+          final session = GlobalState.instance.groupCallSession;
+          finishGroupRecording(callId, reservationKey: session.recordingReservationKey);
+        }
+        return true;
+      },
+    );
+  }
+
+  /// 下一通已接通后再恢复远端音视频，旧信令超时或失败不会改变播放状态。
+  void restoreRemotePlayback() {
+    if (!_remoteCallMuted) return;
+    _remoteCallMuted = false;
+    _leaveStep('恢复远端播放',
+        () => TUICallKitPlatform.instance.setRemoteCallMuted(false));
+  }
+
+  /// 每项都立即启动，隔离同步异常和异步失败，日志不写入通话标识或成员资料。
+  void _leaveStep(String name, FutureOr<void> Function() action) {
+    unawaited(Future<void>.sync(action).catchError((Object error) {
+      AppServiceLocator.maybeGet<AppLogger>()
+          ?.warning('通话$name失败（${error.runtimeType}）');
+    }));
+  }
+
+  /// 主动挂断只发一次，离场后不再根据返回值重试或回写共享通话状态。
+  Future<void> _submitHangup() async {
+    if (_storeOverride != null) {
+      await _store.hangup();
+      return;
+    }
+    final result = await TUICallEngine.instance.hangup();
+    if (result.code != TUIError.success && result.message != '通话状态已更新') {
+      AppServiceLocator.maybeGet<AppLogger>()
+          ?.warning('本机已挂断，信令未确认（${result.code}）');
+    }
+  }
+
+  /// 自动到期会按实际结果决定是否重试，不能阻塞用户主动离开。
+  Future<bool> _endAutomatically() =>
       AppServiceLocator.get<ActionGuard>().singleFlight(
-          _endActionKey(transferHost ? 'tim.call.end' : 'tim.call.deadline.end'),
-          () async {
+          _endActionKey('tim.call.deadline.end'), () async {
         final account = _accountId;
         final epoch = _deviceEpoch;
         final state = _store.state;
@@ -1362,54 +1483,18 @@ class CallManager {
             callId == state.activeCall.value.callId;
         _answerRevision++;
         _clearEndIntent();
-        if (transferHost && state.selfInfo.value.status == CallParticipantStatus.accept) {
-          AppToast.show('正在挂断…', semanticsIdentifier: 'call.ending');
-        }
         final reservationKey =
             GlobalState.instance.groupCallSession.recordingReservationKey;
-        final controller = groupControl;
-        if (!transferHost) {
-          // 到期使用独立守卫，不能被正在等待 ACK 的普通离开流程阻塞。
-          // 并行安全关闭只是补充，原生关闭失败仍必须继续请求 SDK hangup 释放资源。
-          unawaited(_suspendGroupDevices()
-              .catchError((Object error, StackTrace stack) {
-            appLogger.error('通话到期关闭本端设备失败', error: error, stackTrace: stack);
-          }));
-        } else if (controller?.value.canManage == true) {
-          // 保留其余成员的会控同步，交接回执不决定本人是否成功离开。
-          await controller!.prepareLeave();
-        }
-        // 交接可能等待网络；期间结束、换账号或新来电时不得挂断新的场次。
+        _leaveStep('关闭本机采集', _suspendGroupDevices);
         if (!isSameCall()) return false;
-        if (transferHost) {
-          await _endGroupIfLastConnected(account, callId);
-          if (!isSameCall()) {
-            // 原生结束事件可能在 HTTP 回包前到达，已结束的原场次无需再次挂断。
-            return account == _accountId &&
-                state.activeCall.value.mediaType == null;
-          }
-        }
-        // 录制归原发起人，主持交接不转移录制；挂断不等待停录回包。
-        if (transferHost &&
-            GlobalState.instance.groupCallRecording.isInitiator(
-              callId,
-              account,
-              _store.state.activeCall.value.inviterId,
-            )) {
-          finishGroupRecording(callId, callEnded: false);
-        }
-        // 主持交接未确认不能困住用户，SDK 挂断始终优先释放本端媒体。
-        if (kDebugMode) debugPrint('OA 已提交 SDK 挂断');
         final success = await _waitForResponse(() async {
           final result = await _store.hangup();
-          if (kDebugMode) debugPrint('OA 收到 SDK 挂断结果 ${result.errorCode}');
           if (!isSameCall()) {
             return result.errorCode == 0 ||
                 (account == _accountId && state.selfInfo.value.status == CallParticipantStatus.none);
           }
           return _checkResult(result);
         }, current: isSameCall, failure: '挂断失败，请重试');
-        // SDK 回包可能先清空通话快照，仍使用挂断前的场次标识收尾。
         if (success && account == _accountId && epoch == _deviceEpoch) {
           finishGroupRecording(callId, reservationKey: reservationKey);
         }
@@ -1417,7 +1502,7 @@ class CallManager {
       });
 
   /// 本机只筛选还有待接邀请的真实群通话，是否结束由腾讯实时名单裁决。
-  Future<void> _endGroupIfLastConnected(String account, String callId) async {
+  void _endGroupIfLastConnected(String account, String callId) {
     final end = onEndGroupCallIfLastConnected;
     final state = _store.state;
     final groupId = state.activeCall.value.chatGroupId;
@@ -1449,30 +1534,12 @@ class CallManager {
       callId: callId,
       confirmation: confirmation,
     );
-    if (await confirmation && account == _accountId) {
-      await _waitForGroupCallRelease(callId);
-    } else if (_groupEndRequest?.confirmation == confirmation) {
-      _groupEndRequest = null;
-    }
-  }
-
-  /// 服务端可能先返回，短暂等待 SDK 清理原场次；超时后原挂断流程兜底。
-  Future<void> _waitForGroupCallRelease(String callId) async {
-    final active = _store.state.activeCall;
-    if (active.value.callId != callId) return;
-    final released = Completer<void>();
-    void check() {
-      if (active.value.callId != callId && !released.isCompleted) {
-        released.complete();
+    // 记录组件会在本机离场时取走本次确认；没有消费者时才在请求完成后释放。
+    unawaited(confirmation.then((_) {
+      if (_groupEndRequest?.confirmation == confirmation) {
+        _groupEndRequest = null;
       }
-    }
-
-    active.addListener(check);
-    try {
-      await released.future.timeout(const Duration(seconds: 1), onTimeout: () {});
-    } finally {
-      active.removeListener(check);
-    }
+    }));
   }
 
   /// 接通事件可从全屏或浮窗发起预约录制，失败提示只归仍存续的原场次。

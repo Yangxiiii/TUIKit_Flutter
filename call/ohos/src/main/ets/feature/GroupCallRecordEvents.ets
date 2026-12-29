@@ -89,7 +89,7 @@ export class GroupCallRecordEvents {
     }
   }
 
-  /** 只有原生结束回调能结算本人结果，窗口撤下、重复及迟到的旧场次均不能重复结算。 */
+  /** 本人主动挂断或原生结束回调结算一次，重复及迟到的旧场次均不能重复结算。 */
   end(callId: string, reason: CallEndReason, userId: string): void {
     if (!callId || this.account !== LoginStore.shared().state.loginUserInfo?.userID) return;
     const bind = this.bindPendingOutgoing;
