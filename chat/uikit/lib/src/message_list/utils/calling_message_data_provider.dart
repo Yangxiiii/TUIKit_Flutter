@@ -543,17 +543,30 @@ class CallingMessageDataProvider {
     return content;
   }
 
-  /// 单聊摘要保留媒体类型，并与气泡共用实时接通状态。
+  /// 通用消息摘要沿用原有格式，群通话只返回状态，避免改变搜索等入口的文案。
   String conversationPreview(
+      [String? acceptedAttempt, CallMessageDeviceState? deviceState]) {
+    if (participantType == CallParticipantType.group) {
+      return contentForAcceptedAttempt(acceptedAttempt,
+          deviceState: deviceState);
+    }
+    return conversationListPreview(acceptedAttempt, deviceState);
+  }
+
+  /// 会话列表在实时状态或本人通话时长前标注音视频类型，空状态不单独显示标签。
+  String conversationListPreview(
       [String? acceptedAttempt, CallMessageDeviceState? deviceState]) {
     final text =
         contentForAcceptedAttempt(acceptedAttempt, deviceState: deviceState);
-    if (text.isEmpty || participantType != CallParticipantType.c2c) return text;
+    // 未识别的历史信令沿用原文，不能按默认媒体类型补成语音通话。
+    if (text.isEmpty || participantType == CallParticipantType.unknown) {
+      return text;
+    }
     return directConversationPreview(atomicLocale, text,
         video: streamMediaType == CallStreamMediaType.video);
   }
 
-  /// 单聊状态摘要始终保留原媒体类型，供实时和历史消息共用。
+  /// 实时振铃和历史通话共用同一套本地化类型前缀。
   static String directConversationPreview(AppLocalizedText locale, String text,
       {required bool video}) {
     final label = locale.resolve(

@@ -337,10 +337,12 @@ class MessageUtil {
     return '$operator ${localizations.groupInviteMethodChangedTo} $approvalDesc';
   }
 
-  /// 生成消息摘要。会话与搜索可展示文件名，引用栏等其他入口保留原有文案。
+  /// 按展示入口生成消息摘要，文件名和群通话类型默认隐藏，保留引用栏等入口的原有文案。
   static String getMessageAbstract(
       MessageInfo? messageInfo, BuildContext context,
-      {bool showMergedTitle = false, bool showFileName = false}) {
+      {bool showMergedTitle = false,
+      bool showFileName = false,
+      bool showGroupCallType = false}) {
     if (messageInfo == null) return '';
     // 通话控制由专用接收链处理，不能变成会话摘要或通知正文。
     if (GroupCallControlMessage.isMessage(messageInfo)) return '';
@@ -416,9 +418,13 @@ class MessageUtil {
         final announcement = OaAnnouncementMessage.fromMessage(messageInfo);
         if (announcement != null) return announcement.preview;
 
-        CallingMessageDataProvider provider =
-            CallingMessageDataProvider(messageInfo, context);
-        if (provider.isCallingSignal) return provider.conversationPreview();
+        final provider = CallingMessageDataProvider(messageInfo, context);
+        if (provider.isCallingSignal) {
+          // 聊天记录复用会话列表的类型和本人状态，避免从发送者描述推断音视频类型。
+          return showGroupCallType
+              ? provider.conversationListPreview()
+              : provider.conversationPreview();
+        }
 
         final event = StickyMessageEvent.fromMessage(messageInfo);
         if (event != null) return event.isControl ? '' : event.preview;
