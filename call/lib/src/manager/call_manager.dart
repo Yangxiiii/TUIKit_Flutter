@@ -1153,6 +1153,10 @@ class CallManager {
     // 系统会话先确认信令，再等系统音频激活，单聊才能启动采集。
     final epoch = _deviceEpoch;
     if (usesSystemAudio) _systemAudioCallId = callId;
+    // 只在准备完成、确实要提交本机接听时参与单聊归属判断。权限弹窗期间他端仍可正常接听。
+    if (_storeOverride == null && !_groupPolicyRequired) {
+      CallEngineNative.startDirectAnswer(callId);
+    }
     final result = await _store.accept();
     // 挂断意图优先于迟到的接听成功，不能恢复媒体或再次展开界面。
     if (epoch != _deviceEpoch || account != _accountId ||
