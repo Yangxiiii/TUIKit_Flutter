@@ -17,13 +17,16 @@ import io.trtc.tuikit.albumpickercore.api.AlbumMediaModel
 import io.trtc.tuikit.albumpickercore.api.CompressQuality
 import io.trtc.tuikit.albumpickercore.api.ImageEditView
 
-/// 承载腾讯相册界面，协调图片编辑色板、录像入口及确认时的原件导出。
+/// 承载腾讯相册界面，协调图片编辑色板、录像预览时长及确认时的原件导出。
 class AlbumPickerHostActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "AlbumPickerHostActivity"
         /** 仅在同一个应用内查找聊天录像组件，Atomic X 可继续独立使用。 */
         private const val ACTION_CAPTURE_ALBUM_VIDEO = "io.trtc.tuikit.action.CAPTURE_ALBUM_VIDEO"
+        /** 应用内录像页成功交接文件时可附带的毫秒时长，旧版回包不含此项。 */
+        private const val EXTRA_DURATION_MS = "io.trtc.tuikit.extra.ALBUM_VIDEO_DURATION_MS"
+        /** 仅供当前相册的确认与导出回调使用，宿主销毁时解除绑定。 */
         var currentInstance: AlbumPickerHostActivity? = null
     }
 
@@ -81,6 +84,17 @@ class AlbumPickerHostActivity : AppCompatActivity() {
             }
         }
         super.startActivityForResult(intent, requestCode, options)
+    }
+
+    /// 在相册接收成片后补齐预览时长，保留取消、拍照和旧版录像的原有结果处理。
+    @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        // 相册 SDK 在结果分发期间同步追加新录像并打开预览，必须先让它建立选集。
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK || data == null) return
+        val uri = data.data ?: return
+        val durationMs = data.getIntExtra(EXTRA_DURATION_MS, 0)
+        if (durationMs > 0) pickerStore()?.restoreCapturedVideoDuration(uri, durationMs)
     }
 
     /** 透传其他网格操作，继续由 SDK 负责相机选项和拍摄结果交付。 */
@@ -179,4 +193,21 @@ class AlbumPickerHostActivity : AppCompatActivity() {
         }
         AlbumPickerHandler.cleanup()
     }
+}
+
+/// 相册 SDK 在导出前未填入录像时长。只修正本次回传且仍在预览的选中视频。
+internal fun AlbumPickerStore.restoreCapturedVideoDuration(uri: Uri, durationMs: Int) {
+    val video = state.currentPreviewMedia.value ?: return
+    if (durationMs <= 0 || video.uri != uri || video.type != AlbumPickerMediaType.VIDEO || video.duration > 0) return
+    val selected = state.selectedMedias.value
+    val index = selected.indexOfFirst { it.media == video }
+    if (index < 0) return
+
+    // 缩略条观察选集，翻页使用预览列表。原地改字段不会触发状态通知，需保留顺序并替换同一条目。
+    val updated = video.copy(duration = durationMs)
+    val items = selected.toMutableList()
+    items[index] = selected[index].copy(media = updated)
+    updateSelectedMedias(items)
+    updateCurrentPreviewMedia(updated)
+    updatePreviewMedias(state.previewMedias.value.map { if (it == video) updated else it })
 }

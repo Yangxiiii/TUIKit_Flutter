@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Application
 import android.content.ContentResolver
 import android.content.Intent
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
@@ -26,7 +27,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/// 打开聊天已有的应用内录像预览，用户确认后将成片交回发起请求的相册。
+/// 打开应用内录像预览，用户确认后将成片和实际时长交回发起请求的相册。
 class AlbumVideoCaptureActivity : ComponentActivity() {
     /** 透明中转页自行申请录音权限，进入录像预览之前撤下说明。 */
     private val notice = AndroidPermissionNotice()
@@ -69,8 +70,13 @@ class AlbumVideoCaptureActivity : ComponentActivity() {
         }
 
         // 结果只有在完整写入后返回，相册可立刻使用预分配的地址读取视频和封面。
-        output.result.observe(this) { copied ->
-            if (copied) setResult(RESULT_OK, Intent().setData(destination))
+        output.result.observe(this) { durationMs ->
+            if (durationMs != null) {
+                val result = Intent().setData(destination)
+                // 旧版相册只消费地址，读取失败时仍按原流程交付可播放的成片。
+                if (durationMs > 0) result.putExtra(EXTRA_DURATION_MS, durationMs)
+                setResult(RESULT_OK, result)
+            }
             finish()
         }
         if (savedInstanceState == null) {
@@ -108,6 +114,9 @@ class AlbumVideoCaptureActivity : ComponentActivity() {
     }
 
     private companion object {
+        /** 与相册宿主约定的成片时长，单位为毫秒，仅在已知时返回。 */
+        const val EXTRA_DURATION_MS = "io.trtc.tuikit.extra.ALBUM_VIDEO_DURATION_MS"
+
         /** 用于区分复制期间的界面重建和不会恢复内存任务的进程重启。 */
         const val STATE_COPYING = "albumVideoCopying"
     }
@@ -115,8 +124,8 @@ class AlbumVideoCaptureActivity : ComponentActivity() {
 
 /// 在后台交接已确认的成片，界面重建时继续使用同一次写入和结果。
 internal class AlbumVideoOutput(application: Application) : AndroidViewModel(application) {
-    /** 此次交接的终态，只在写入完成或清理失败文件后发布。 */
-    val result = MutableLiveData<Boolean>()
+    /** 写入结束后发布成片毫秒数，0 表示时长未知，null 表示文件交接失败。 */
+    val result = MutableLiveData<Int?>()
 
     /** 每个相册录像请求仅消费一次确认回调。 */
     var copyStarted = false
@@ -138,16 +147,35 @@ internal class AlbumVideoOutput(application: Application) : AndroidViewModel(app
                         }
                     }
                     check(bytes > 0)
-                    true
+                    // 成片已封装完成，在删除原文件前读取时长，避免相册预览等待导出。
+                    readAlbumVideoDurationMs(path)
                 } catch (error: Exception) {
                     Log.w("AlbumVideoCapture", "写入相册录像失败", error)
                     runCatching { resolver.delete(destination, null, null) }
-                    false
+                    null
                 } finally {
                     // 原录像只供录制页预览，确认后由相册缓存接管成片。
                     source.delete()
                 }
             }
         }
+    }
+}
+
+/// 在复制成片的后台线程读取实际时长。设备无法解析时保留相册导出阶段的补读机会。
+internal fun readAlbumVideoDurationMs(path: String): Int {
+    return try {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(path)
+            // 相册模型以 Int 保存毫秒，缺失、越界或非正值均视为未知。
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toIntOrNull()?.takeIf { it > 0 } ?: 0
+        } finally {
+            // 个别设备释放解码资源会抛出异常，不应影响文件交接。
+            runCatching { retriever.release() }
+        }
+    } catch (_: Exception) {
+        0
     }
 }
