@@ -22,6 +22,9 @@ class SoundMessageWidget extends StatefulWidget {
   /// 己方语音不展示未播放红点及接收方转换提示。
   final bool isSelf;
 
+  /// 宿主固定气泡位置时指定左右侧。未指定时跟随消息列表布局，不改变收发身份。
+  final bool? isRightAligned;
+
   /// 宿主消息行可用逻辑宽度，供旧气泡与大字体布局约束。
   final double maxWidth;
 
@@ -62,6 +65,7 @@ class SoundMessageWidget extends StatefulWidget {
     super.key,
     required this.message,
     required this.isSelf,
+    this.isRightAligned,
     required this.maxWidth,
     required this.config,
     this.onTap,
@@ -110,6 +114,16 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
       widget.message.conversationType == ConversationType.group;
 
   bool get _isPlaying => _audioPlayer.isPlaying;
+
+  /// 与消息行的对齐规则一致，只有双侧布局才按发送者决定声波和时长的顺序。
+  bool get _isRightAligned =>
+      widget.isRightAligned ??
+      switch (widget.config.alignment) {
+        AppBuilder.MESSAGE_ALIGNMENT_LEFT => false,
+        AppBuilder.MESSAGE_ALIGNMENT_RIGHT => true,
+        _ => widget.isSelf,
+      };
+
   Duration get _currentPosition =>
       Duration(milliseconds: _audioPlayer.getCurrentPosition());
 
@@ -352,6 +366,7 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
   /// 主气泡宽度按时长与实际字体测量，播放动画只改变图标，不移动时长或回执。
   Widget _voiceBubble(AppColorScheme colors, int duration, double width,
       double height, TextStyle labelStyle) {
+    final right = _isRightAligned;
     return Semantics(
         // 记录页的播放动作随语义合并，沿用外层消息行的稳定标识。
         identifier: widget.isInMergedDetailView
@@ -375,9 +390,8 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
                 borderRadius: BorderRadius.circular(12)),
             child: Column(
               mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: widget.isSelf
-                  ? CrossAxisAlignment.end
-                  : CrossAxisAlignment.start,
+              crossAxisAlignment:
+                  right ? CrossAxisAlignment.end : CrossAxisAlignment.start,
               children: [
                 SizedBox(
                   width: width,
@@ -386,7 +400,7 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
                     padding: const EdgeInsets.symmetric(horizontal: 16),
                     child: Row(
                       textDirection:
-                          widget.isSelf ? TextDirection.rtl : TextDirection.ltr,
+                          right ? TextDirection.rtl : TextDirection.ltr,
                       children: [
                         if (_isDownloading)
                           SizedBox(
@@ -402,9 +416,9 @@ class _SoundMessageWidgetState extends State<SoundMessageWidget>
                                   ? .45
                                   : 1,
                               duration: const Duration(milliseconds: 180),
-                              // 仅反转己方声波，图标槽和时长继续沿用原来的布局。
+                              // 右侧声波向左展开，播放动画仅改变透明度。
                               child: Transform.flip(
-                                flipX: widget.isSelf,
+                                flipX: right,
                                 child: Icon(AppIcons.voice,
                                     size: 20, color: colors.textPrimary),
                               )),

@@ -588,6 +588,8 @@ class _MessageBubbleState extends State<MessageBubble> {
         bodyContainsReactions = true;
         messageWidget = SoundMessageWidget(
           message: widget.message,
+          // 回复详情的原消息与回复均靠左，不能沿用来源会话的左右布局。
+          isRightAligned: widget.replyDetail == null ? null : false,
           conversationID: widget.conversationID,
           asrDisplayManager: widget.asrDisplayManager,
           reactionBar: bodyReactionBar,

@@ -255,6 +255,32 @@ void main() {
     expect(find.text('无法识别'), findsNothing);
   });
 
+  testWidgets('语音声波和时长跟随气泡左右位置，底色与转文字仍取决于发送者', (tester) async {
+    for (final (alignment, self) in [('left', true), ('right', false)]) {
+      final key = GlobalKey();
+      await tester.pumpWidget(_host(SoundMessageWidget(
+        message: _voice(12)..isSentBySelf = self,
+        isSelf: self,
+        maxWidth: 390,
+        bubbleKey: key,
+        config: ChatMessageListConfig(alignment: alignment),
+        conversationID: 'c2c_peer',
+        onConvertToText: () {},
+      )));
+      final wave = find.byIcon(AppIcons.voice);
+      final label = find.text('12″');
+      final right = alignment == 'right';
+      expect(tester.renderObject(wave).getTransformTo(null).entry(0, 0),
+          right ? -1.0 : 1.0);
+      expect(tester.getCenter(wave).dx > tester.getCenter(label).dx, right);
+      final bubble = tester.widget<Container>(find.byKey(key));
+      final colors = tester.element(wave).appColors;
+      expect((bubble.decoration as BoxDecoration).color,
+          self ? colors.chatOutgoingBubble : colors.chatIncomingBubble);
+      expect(find.text('转文字'), self ? findsNothing : findsOneWidget);
+    }
+  });
+
   testWidgets('群聊收发语音复用单聊主气泡尺寸和状态区', (tester) async {
     for (final isSelf in [false, true]) {
       Size? directSize;
