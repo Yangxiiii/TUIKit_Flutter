@@ -5,7 +5,7 @@ import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
 import 'package:tuikit_atomic_x/base_component/base_component.dart';
 import 'package:tencent_chat_uikit/src/conversation_list/conversation_preview.dart';
-import 'package:tencent_chat_uikit/src/emoji_picker/emoji_manager.dart';
+import 'package:tencent_chat_uikit/src/conversation_list/conversation_push_preview.dart';
 import 'package:tencent_chat_uikit/src/message_list/message_list_config.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/forward/forward_target_selector.dart';
 
@@ -544,8 +544,7 @@ class ForwardService {
     }
 
     if (message != null) {
-      description =
-          _trimPushDescription(_getMessageTypeAbstract(context, message));
+      description = conversationPushDescription(context, message);
     }
 
     final ext = _createOfflinePushExtJson(
@@ -574,48 +573,6 @@ class ForwardService {
     };
 
     return pushInfo;
-  }
-
-  /// Get message type abstract for push notification
-  ///
-  /// 获取推送通知的消息类型摘要
-  static String _getMessageTypeAbstract(
-      BuildContext context, MessageInfo message) {
-    final locale = AppLocalization.of(context);
-    switch (message.messageType) {
-      case MessageType.text:
-        // Convert emoji codes to localized names
-        //
-        // 将表情代码转换为本地化名称
-        return EmojiManager.createLocalizedStringFromEmojiCodes(context,
-            (message.messagePayload as TextMessagePayload?)?.text ?? '');
-      case MessageType.image:
-        return locale.messageTypeImage;
-      case MessageType.video:
-        return locale.messageTypeVideo;
-      case MessageType.file:
-        return locale.messageTypeFile;
-      case MessageType.audio:
-        return voicePayloadPreview(
-            locale.messageTypeVoice, message.messagePayload);
-      case MessageType.face:
-        return locale.messageTypeSticker;
-      case MessageType.merged:
-        return '[${locale.chatHistory}]';
-      default:
-        return '';
-    }
-  }
-
-  /// Trim push description to max length
-  ///
-  /// 将推送描述裁剪到最大长度
-  static String _trimPushDescription(String text, {int maxLength = 50}) {
-    final normalized = text.trim().replaceAll('\n', ' ').replaceAll('\r', ' ');
-    if (normalized.length <= maxLength) {
-      return normalized;
-    }
-    return normalized.substring(0, maxLength);
   }
 
   /// Create offline push ext JSON string

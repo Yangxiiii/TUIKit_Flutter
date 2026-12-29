@@ -1,5 +1,4 @@
-import '../conversation_list/conversation_preview.dart';
-import '../conversation_list/rich_content_preview.dart';
+import '../conversation_list/conversation_push_preview.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
 import 'package:tencent_cloud_chat_sdk/enum/message_status.dart' as sdk_status;
@@ -12,7 +11,6 @@ import 'rich_content_attachment_upload.dart';
 import 'rich_content_media_preparation.dart';
 import 'widget/call_selection_sheet.dart';
 import '../message_list/message_reply_config.dart';
-import '../message_list/utils/big_file_message.dart';
 import 'rich_content_selection_format.dart';
 import 'dart:async';
 import 'dart:convert';
@@ -72,39 +70,8 @@ import '../message_list/message_recall_config.dart';
 export 'mention/mention_info.dart';
 export 'message_input_config.dart';
 
-/// 输入框和逐条转发共用会话列表的表情名称。无已注册表情时保留各消息类型原有摘要。
-String? emojiPushDescription({
-  String? text,
-  String? customData,
-  RichContentPreviewLabels? labels,
-}) {
-  final source = text ?? customData;
-  if (source == null || !EmojiManager.tokenPattern.hasMatch(source)) {
-    return null;
-  }
-  // 自定义协议只从可识别的图文块提取可见文字，不能把原始 JSON 或搜索词发到锁屏。
-  final preview = text != null
-      ? EmojiManager.previewText(singleLineConversationPreview(text))
-      : richContentConversationSummary(
-          MessageInfo(
-            messageType: MessageType.custom,
-            messagePayload: CustomMessagePayload(customData: customData!),
-          ),
-          labels: labels,
-        );
-  if (preview == null || preview.trim().isEmpty) return null;
-  // 先转换再截取，末尾放不下完整表情名称时整项省略。搜索字段仍按原文截取。
-  final clipped = _trimPushDescription(preview);
-  final start = clipped.lastIndexOf('[');
-  if (start >= 0 && !clipped.contains(']', start)) {
-    final suffix = preview.trimLeft().substring(start);
-    if (EmojiManager.emojis
-        .any((item) => suffix.startsWith('[${item.label}]'))) {
-      return clipped.substring(0, start).trimRight();
-    }
-  }
-  return clipped;
-}
+export '../conversation_list/conversation_push_preview.dart'
+    show emojiPushDescription;
 
 /// 沿用原有推送和搜索字段的长度限制，调用方分别传入展示文案和原始正文。
 String _trimPushDescription(String text, {int maxLength = 50}) {
@@ -2784,7 +2751,7 @@ class MessageInputState extends State<MessageInput>
 
     final senderNickName = isGroup ? (chatName ?? groupId) : selfName;
 
-    final description = _createOfflinePushDescription(message);
+    final description = conversationPushDescription(context, message);
     final ext = _createOfflinePushExtJson(
       isGroup: isGroup,
       senderId: isGroup ? groupId : selfUserId,
@@ -2811,68 +2778,6 @@ class MessageInputState extends State<MessageInput>
     };
 
     return pushInfo;
-  }
-
-  /// 按消息类型生成离线推送摘要，富文本优先取正文，其次使用媒体类型。
-  String _createOfflinePushDescription(MessageInfo message) {
-    String content;
-    switch (message.messageType) {
-      case MessageType.text:
-        final text =
-            (message.messagePayload as TextMessagePayload?)?.text ?? '';
-        return emojiPushDescription(text: text) ?? _trimPushDescription(text);
-      case MessageType.image:
-        content = atomicLocale.messageTypeImage;
-        break;
-      case MessageType.video:
-        content = atomicLocale.messageTypeVideo;
-        break;
-      case MessageType.file:
-        content = atomicLocale.messageTypeFile;
-        break;
-      case MessageType.audio:
-        content = voicePayloadPreview(
-            atomicLocale.messageTypeVoice, message.messagePayload);
-        break;
-      case MessageType.face:
-        // 纯表情通过 SDK 表情元素发送，其他贴纸仍沿用通用类型文案。
-        final face = (message.messagePayload as FaceMessagePayload?)?.faceData;
-        return emojiPushDescription(text: face) ??
-            atomicLocale.messageTypeSticker;
-      case MessageType.merged:
-        content = '[${atomicLocale.chatHistory}]';
-        break;
-      case MessageType.custom:
-        final custom = message.messagePayload as CustomMessagePayload?;
-        final preview = emojiPushDescription(
-          customData: custom?.customData,
-          labels: richContentPreviewLabels(context),
-        );
-        if (preview != null) return preview;
-        // 富文本推送从已编码正文提取独立摘要，不使用媒体搜索索引。
-        final richContent = RichContentMessage.tryParse(custom?.customData);
-        content = BigFileMessage.tryParse(custom?.customData) != null
-            ? atomicLocale.messageTypeFile
-            : richContent != null
-                ? _richContentPushDescription(richContent)
-                : custom?.description ?? '';
-        break;
-      default:
-        content = '';
-    }
-    return _trimPushDescription(content);
-  }
-
-  /// 无正文时用媒体类型生成推送摘要，避免 SDK 回退显示自定义消息的索引词。
-  String _richContentPushDescription(RichContentMessage content) {
-    final text = content.plainTextPreview;
-    if (text.isNotEmpty) return _trimPushDescription(text);
-    return [
-      if (content.mediaBlocks.any((block) => block is RichImageBlock))
-        atomicLocale.messageTypeImage,
-      if (content.mediaBlocks.any((block) => block is RichFileBlock))
-        atomicLocale.messageTypeVideo,
-    ].join(' ');
   }
 
   /// Create offline push ext JSON string (same as Swift's createOfflinePushExtJson)

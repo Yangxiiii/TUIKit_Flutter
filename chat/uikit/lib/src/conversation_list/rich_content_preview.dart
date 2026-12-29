@@ -66,8 +66,10 @@ TextSpan? richContentConversationPreview(
 String? richContentConversationSummary(
   MessageInfo? message, {
   RichContentPreviewLabels? labels,
+  bool plainText = false,
 }) =>
-    _richContentPreview(message, const TextStyle(), labels: labels)
+    _richContentPreview(message, const TextStyle(),
+            labels: labels, plainText: plainText)
         ?.toPlainText();
 
 /// 统一按原顺序生成摘要，其他协议和撤回消息交给调用方处理。
@@ -116,7 +118,7 @@ TextSpan? _richContentPreview(
             ],
           ]),
         RichImageBlock() => TextSpan(text: mediaLabels.image),
-        // 会话和搜索的纯文本摘要附加文件名，转发和推送仍沿用原来的占位。
+        // 会话、搜索和通知的纯文本摘要附加文件名，合并卡片保留原占位。
         RichFileBlock(:final mimeType, :final name) => TextSpan(
             text: mimeType.startsWith('video/')
                 ? mediaLabels.video

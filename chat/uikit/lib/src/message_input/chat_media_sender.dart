@@ -7,6 +7,7 @@ import 'package:atomic_x_core/impl/message/message_action_store_impl.dart';
 import 'package:atomic_x_core/impl/message/message_input_store_impl.dart';
 import 'package:atomic_x_core/impl/message/message_list_store_impl.dart';
 import 'package:flutter/widgets.dart';
+import '../conversation_list/conversation_push_preview.dart';
 import '../message_list/utils/big_file_message.dart';
 
 /// 批量附件从提交到发送结果共用名额，字节传输另有队列，也接收非批量任务。
@@ -381,9 +382,14 @@ Future<CompletionHandler> sendChatMedia(
 
   Future<CompletionHandler> send(SendMessagePayload next,
       {void Function(MessageInfo message)? onCreated}) {
-    if (next is CustomSendMessagePayload &&
-        BigFileMessage.tryParse(next.customData) != null) {
-      option.offlinePushInfo?.description = '[文件]';
+    // 切换大文件传输后补齐实际文件名，保留隐藏详情和调用方指定的正文。
+    final push = option.offlinePushInfo;
+    if (next is CustomSendMessagePayload && push != null) {
+      final file = BigFileMessage.tryParse(next.customData);
+      if (file != null) {
+        push.description =
+            filePushDescription(push.description, file.name) ?? push.description;
+      }
     }
     // 无前置动作的发送不注册观察者，只有文件字节传输需要排队。
     if (queued == null &&

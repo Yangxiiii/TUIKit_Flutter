@@ -75,6 +75,11 @@ void main() {
         matching: find.byType(RichText),
       ));
       expect(subtitle.text.toPlainText(), contains(label));
+      // 通知仅提取该条消息，草稿和提及标记属于接收设备的会话行。
+      expect(
+          conversationPushDescription(
+              tester.element(find.byType(ConversationItem)), message),
+          message == rich ? '富文本摘要' : label);
       if (mentions) {
         final locale =
             AppLocalization.of(tester.element(find.byType(ConversationItem)));
@@ -154,6 +159,34 @@ void main() {
         findsNothing);
     await tester.tap(find.byType(ConversationItem));
     expect(openedChats, 1);
+  });
+
+  testWidgets('直发推送按图文顺序展示附件，移除排版并保留可见的链接文字', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: SizedBox()));
+    final context = tester.element(find.byType(ScaffoldMessenger));
+    final message = MessageInfo(
+      messageType: MessageType.custom,
+      messagePayload: CustomMessagePayload(
+        description: 'oarichimage',
+        customData:
+            '{"businessID":"oa_rich_content","version":1,"payload":{"blocks":['
+            '{"type":"image","url":"https://example.com/a.png","width":24,"height":24},'
+            '{"type":"text","text":"**收到**[详情](https://example.com)"}]}}',
+      ),
+    );
+    expect(conversationPushDescription(context, message), '[图片] 收到详情');
+    expect(
+        conversationPushDescription(
+            context, MessageInfo(messageType: MessageType.merged)),
+        '[会话记录]');
+    final prefix = '字' * 49;
+    expect(clipConversationPush('$prefix🙂后'), '$prefix🙂');
+  });
+
+  test('媒体转文件时保留语言和隐藏详情设置', () {
+    expect(filePushDescription('[视频]', '拍摄.mp4'), '[文件]拍摄.mp4');
+    expect(filePushDescription('[Image]', 'a.pdf'), '[File]a.pdf');
+    expect(filePushDescription('你收到一条新消息', 'a.pdf'), isNull);
   });
 
   test('语音会话摘要保留空格和设计秒号，历史未知秒数不伪造', () {

@@ -108,7 +108,8 @@ void main() {
             onCreated: (m) => created.add(m.msgID)));
     expect(created, ['real']);
     expect(deleted, 1);
-    expect(option.offlinePushInfo!.description, '[文件]');
+    // 相册图片转为大文件后，通知跟随最终消息类型和文件名。
+    expect(option.offlinePushInfo!.description, '[文件]a.pdf');
     notificationCenter.post(
         MessageSendNotifyKey.messageSendBegin,
         MessageSendEventData(

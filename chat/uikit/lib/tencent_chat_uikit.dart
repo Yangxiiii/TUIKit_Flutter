@@ -16,6 +16,7 @@ export 'src/contact_list/pages/start_c2c_chat.dart';
 export 'src/contact_list/pages/start_group_chat.dart';
 export 'src/conversation_list/conversation_list.dart';
 export 'src/conversation_list/conversation_preview.dart';
+export 'src/conversation_list/conversation_push_preview.dart';
 export 'src/conversation_list/rich_content_preview.dart'
     show
         RichContentPreviewLabels,
