@@ -125,20 +125,122 @@ void main() {
             ),
           ],
           imageUpdates: updates.stream,
+          actionBarBuilder: (_, __) => const Text('图片操作'),
           onEventTriggered: (_, complete) => complete(null),
         ),
       ));
       await tester.pump();
       expect(find.text('loading...'),
           waitingForImage ? findsOneWidget : findsNothing);
+      expect(find.text('加载失败，稍后重试'), findsNothing);
+      if (waitingForImage) expect(find.text('图片操作'), findsNothing);
 
       updates.add(const [
         ImageElement(type: 0, imagePath: image1, mediaId: 'selected-image'),
       ]);
       await tester.pumpAndSettle();
       expect(find.text('loading...'), findsNothing);
+      expect(find.text('图片操作'), findsOneWidget);
       await updates.close();
     }
+  });
+
+  testWidgets('首张图片未取得地址时等待查询结束，空结果或错误只保留失败提示', (tester) async {
+    for (final result in ['无地址', '空列表', '异常', '无结果结束']) {
+      final updates = StreamController<List<ImageElement>>();
+      const initial = ImageElement(type: 0, imagePath: '', mediaId: 'pending');
+      await tester.pumpWidget(MaterialApp(
+        home: ImageViewerWidget(
+          key: ValueKey(result),
+          imageElements: const [initial],
+          imageUpdates: updates.stream,
+          actionBarBuilder: (_, __) => const Text('图片操作'),
+          onEventTriggered: (_, complete) => complete(null),
+        ),
+      ));
+      await tester.pump();
+      expect(find.text('loading...'), findsOneWidget);
+      expect(find.byIcon(Icons.image), findsNothing);
+      expect(find.text('加载失败，稍后重试'), findsNothing);
+      expect(find.text('图片操作'), findsNothing);
+
+      // SDK 可能只回填消息标识，也可能在返回任何地址之前结束。
+      switch (result) {
+        case '无地址':
+          updates.add(const [initial]);
+        case '空列表':
+          updates.add(const []);
+        case '异常':
+          updates.addError(const SocketException('离线'));
+        case '无结果结束':
+          await updates.close();
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('loading...'), findsNothing);
+      expect(find.text('图片操作'), findsNothing);
+      expect(find.text('加载失败，稍后重试'), findsOneWidget);
+      if (!updates.isClosed) await updates.close();
+    }
+  });
+
+  testWidgets('同一消息换图后等待新首帧，迟到的旧图和相邻图不能恢复工具栏', (tester) async {
+    final cache = PaintingBinding.instance.imageCache;
+    addTearDown(() {
+      cache.clear();
+      cache.clearLiveImages();
+    });
+    final updates = StreamController<List<ImageElement>>();
+    addTearDown(updates.close);
+    final first = Completer<ImageInfo>();
+    final second = Completer<ImageInfo>();
+    cache.putIfAbsent(const CachedNetworkImageProvider(image1),
+        () => OneFrameImageStreamCompleter(first.future));
+    cache.putIfAbsent(const CachedNetworkImageProvider(image2),
+        () => OneFrameImageStreamCompleter(second.future));
+    const old = ImageElement(type: 0, imagePath: image1, mediaId: 'photo');
+    const current = ImageElement(type: 0, imagePath: image2, mediaId: 'photo');
+    const missing = ImageElement(type: 0, imagePath: '', mediaId: 'missing');
+    var loadingHistory = false;
+    await tester.pumpWidget(MaterialApp(
+      home: ImageViewerWidget(
+        imageElements: const [old],
+        imageUpdates: updates.stream,
+        actionBarBuilder: (_, item) => Text('操作 ${item.mediaId}'),
+        onEventTriggered: (event, _) {
+          loadingHistory = event['event'] == 'onLoadMore';
+        },
+      ),
+    ));
+    await tester.pump();
+    expect(find.text('操作 photo'), findsNothing);
+    expect(find.text('加载失败，稍后重试'), findsNothing);
+    updates.add(const [current, missing]);
+    await tester.pump();
+    await tester.pump();
+    first.complete(ImageInfo(image: (await tester.runAsync(createTestImage))!));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('操作 photo'), findsNothing);
+    second
+        .complete(ImageInfo(image: (await tester.runAsync(createTestImage))!));
+    await tester.pumpAndSettle();
+    expect(find.text('操作 photo'), findsOneWidget);
+
+    // 补齐历史只改变页号，销毁工具栏会中断尚未完成的操作。
+    final toolbar = tester.element(find.text('操作 photo'));
+    updates.add(const [missing, current]);
+    await tester.pumpAndSettle();
+    expect(toolbar.mounted, isTrue);
+    expect(find.text('操作 photo'), findsOneWidget);
+    await tester.drag(find.byType(PageView), const Offset(600, 0));
+    await tester.pumpAndSettle();
+    // 到达历史边缘后，慢分页的延时进度不能遮住当前图片的失败提示。
+    expect(loadingHistory, isTrue);
+    await tester.pump(const Duration(seconds: 4));
+    expect(find.text('loading...'), findsNothing);
+    expect(find.text('操作 photo'), findsNothing);
+    expect(find.text('操作 missing'), findsNothing);
+    expect(find.text('加载失败，稍后重试'), findsOneWidget);
   });
 
   testWidgets('本机大图缺失时显示备用图，左右滑动定位其他照片', (tester) async {
@@ -195,6 +297,8 @@ void main() {
                 ImageElement(
                     type: 0, imagePath: image1, mediaId: 'offline-photo'),
               ],
+              actionBarBuilder: (_, media) =>
+                  Text(media.isVideo ? '视频操作' : '图片操作'),
               onEventTriggered: (_, complete) => complete(<String>[]),
             ),
             child: const Text('打开视频'),
@@ -211,6 +315,8 @@ void main() {
     coverFrame.completeError(const SocketException('视频封面下载失败'));
     await tester.pumpAndSettle();
     expect(find.byIcon(Icons.download), findsOneWidget);
+    expect(find.text('视频操作'), findsOneWidget);
+    expect(find.text('加载失败，稍后重试'), findsNothing);
 
     // 图片加载器失败时会驱逐缓存，让最后一个监听移除后真正释放图片流。
     tester.widget<PageView>(find.byType(PageView)).controller!.jumpToPage(1);
@@ -218,13 +324,19 @@ void main() {
     await tester.pump(const Duration(milliseconds: 250));
     expect(
         find.bySemanticsIdentifier('tim.image_viewer.dismiss'), findsOneWidget);
+    expect(find.text('视频操作'), findsNothing);
+    expect(find.text('图片操作'), findsNothing);
+    expect(find.text('加载失败，稍后重试'), findsNothing);
     cache.evict(photo);
     photoFrame.completeError(const SocketException('相邻图片下载失败'));
     await tester.pumpAndSettle();
     expect(find.byIcon(Icons.image), findsOneWidget);
+    expect(find.text('加载失败，稍后重试'), findsOneWidget);
+    expect(find.text('图片操作'), findsNothing);
 
     // 退出会销毁图片页，仍必须回到原入口且无重复释放异常。
-    Navigator.of(tester.element(find.byType(ImageViewerWidget))).pop();
+    await tester.tap(find.text('加载失败，稍后重试'));
+    await tester.pump(const Duration(milliseconds: 350));
     await tester.pumpAndSettle();
     expect(find.text('打开视频'), findsOneWidget);
     expect(find.byType(ImageViewerWidget), findsNothing);
@@ -236,44 +348,63 @@ void main() {
         TargetPlatform.ohos,
       }));
 
-  testWidgets('预览主图的图片流失败后仍可解码备用图', (tester) async {
-    final cache = PaintingBinding.instance.imageCache;
-    addTearDown(() {
-      cache.clear();
-      cache.clearLiveImages();
-    });
-    const main = CachedNetworkImageProvider(image1);
-    const fallback = CachedNetworkImageProvider(image2);
-    final mainFrame = Completer<ImageInfo>();
-    final backupImage =
-        (await tester.runAsync(() => createTestImage(width: 96, height: 48)))!;
-    cache.putIfAbsent(
-        main, () => OneFrameImageStreamCompleter(mainFrame.future));
-    cache.putIfAbsent(
-        fallback,
-        () => OneFrameImageStreamCompleter(
-            Future.value(ImageInfo(image: backupImage))));
-    await tester.pumpWidget(MaterialApp(
-      home: ImageViewerWidget(
-        imageElements: const [
-          ImageElement(
-              type: 0, imagePath: image1, fallbackImagePaths: [image2]),
-        ],
-        onEventTriggered: (_, complete) => complete(null),
-      ),
-    ));
+  for (final canDecode in [true, false]) {
+    testWidgets(canDecode ? '预览主图的图片流失败后仍可解码备用图' : '原图下载失败且备用图无法解码时只保留失败占位',
+        (tester) async {
+      final cache = PaintingBinding.instance.imageCache;
+      addTearDown(() {
+        cache.clear();
+        cache.clearLiveImages();
+      });
+      const main = CachedNetworkImageProvider(image1);
+      const fallback = CachedNetworkImageProvider(image2);
+      final mainFrame = Completer<ImageInfo>();
+      final backupFrame = Completer<ImageInfo>();
+      cache.putIfAbsent(
+          main, () => OneFrameImageStreamCompleter(mainFrame.future));
+      cache.putIfAbsent(
+          fallback, () => OneFrameImageStreamCompleter(backupFrame.future));
+      await tester.pumpWidget(MaterialApp(
+        home: ImageViewerWidget(
+          imageElements: const [
+            ImageElement(
+                type: 0, imagePath: image1, fallbackImagePaths: [image2]),
+          ],
+          actionBarBuilder: (_, __) => const Text('图片操作'),
+          onEventTriggered: (_, complete) => complete(null),
+        ),
+      ));
 
-    // 原图存在地址但解码失败，备用图从缓存立即返回首帧。
-    cache.evict(main);
-    mainFrame.completeError(const SocketException('原图下载失败'));
-    await tester.pumpAndSettle();
-    final picture = find.byWidgetPredicate(
-        (widget) => widget is Image && widget.image == fallback);
-    expect(picture.hitTestable(), findsOneWidget);
-    expect(tester.widget<RawImage>(find.byType(RawImage)).image!.width, 96);
-    await tester.pumpWidget(const SizedBox.shrink());
-    expect(tester.takeException(), isNull);
-  });
+      // 原图下载失败，备用图加载期间不应闪现失败提示或操作栏。
+      cache.evict(main);
+      mainFrame.completeError(const SocketException('原图下载失败'));
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('加载失败，稍后重试'), findsNothing);
+      expect(find.text('图片操作'), findsNothing);
+      if (!canDecode) {
+        cache.evict(fallback);
+        backupFrame.completeError(const FormatException('图片数据损坏'));
+        await tester.pumpAndSettle();
+        expect(find.byIcon(Icons.image), findsOneWidget);
+        expect(find.text('加载失败，稍后重试'), findsOneWidget);
+        expect(find.text('图片操作'), findsNothing);
+        return;
+      }
+      final backupImage = (await tester
+          .runAsync(() => createTestImage(width: 96, height: 48)))!;
+      backupFrame.complete(ImageInfo(image: backupImage));
+      await tester.pumpAndSettle();
+      expect(find.text('图片操作'), findsOneWidget);
+      expect(find.text('加载失败，稍后重试'), findsNothing);
+      final picture = find.byWidgetPredicate(
+          (widget) => widget is Image && widget.image == fallback);
+      expect(picture.hitTestable(), findsOneWidget);
+      expect(tester.widget<RawImage>(find.byType(RawImage)).image!.width, 96);
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets('多个无封面视频按资源区分，下载失败可重试且关闭后的失败不再提示', (tester) async {
     const second = 'https://example.com/second.mp4';

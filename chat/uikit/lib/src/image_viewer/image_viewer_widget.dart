@@ -139,6 +139,12 @@ class _ImageItemView extends StatefulWidget {
   /// 仅登记当前预览器内的缩放视口，销毁时移除本页。
   final Map<int, _ImageItemViewState> imageViews;
 
+  /// 首次打开普通消息时，空地址可能仍在等待 SDK 补齐。
+  final bool waitingForSource;
+
+  /// 图片首帧的可见性改变时，请预览器重新判断当前页能否显示操作栏。
+  final VoidCallback onFrameChanged;
+
   /// 捏合进行中或画面放大时暂停外层切页和纵向退出。
   final ValueChanged<bool>? onInteractionChanged;
 
@@ -149,6 +155,8 @@ class _ImageItemView extends StatefulWidget {
     this.videoPicture,
     required this.index,
     required this.imageViews,
+    required this.waitingForSource,
+    required this.onFrameChanged,
     this.onInteractionChanged,
   });
 
@@ -166,6 +174,9 @@ class _ImageItemViewState extends State<_ImageItemView>
 
   /// 当前尝试的图片源，解码失败时与尺寸监听一起切换。
   ImageProvider? _imageProvider;
+
+  /// 以图片控件实际显示的首帧为准，存在地址或已知尺寸都不能代替图片加载成功。
+  bool _hasFrame = false;
 
   // Current committed scale & offset (updated on gesture end / animation)
   //
@@ -228,6 +239,8 @@ class _ImageItemViewState extends State<_ImageItemView>
   /// 从实际图片来源读取固有尺寸，缩放边界不能假设远端资源存在于本地文件系统。
   void _loadImageSize([int candidate = 0]) {
     _stopListeningToImageSize();
+    _imageSize = null;
+    _setFrameVisible(false);
     final paths = [
       widget.element.imagePath,
       ...widget.element.fallbackImagePaths
@@ -689,31 +702,58 @@ class _ImageItemViewState extends State<_ImageItemView>
     );
   }
 
-  Widget _buildImage() {
-    final provider = _imageProvider;
-    if (provider != null) {
-      return Image(
-        image: provider,
-        fit: BoxFit.contain,
-        frameBuilder: (context, child, frame, synchronous) =>
-            frame != null || synchronous
-                ? child
-                : const Center(child: CircularProgressIndicator()),
-        errorBuilder: (context, error, stackTrace) => _buildErrorImage(),
-      );
-    } else {
-      return _buildErrorImage();
-    }
+  /// 动图后续帧不重复刷新工具栏，切换备用图时先撤掉上一张图的操作。
+  void _setFrameVisible(bool visible) {
+    if (_hasFrame == visible) return;
+    _hasFrame = visible;
+    // 缓存首帧可能在布局期间同步返回，等本帧完成后再通知外层。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) widget.onFrameChanged();
+    });
   }
 
+  Widget _buildImage() {
+    final provider = _imageProvider;
+    if (provider == null) {
+      return widget.waitingForSource
+          ? const Center(child: _LoadingIndicatorView(isShowing: true))
+          : _buildErrorImage();
+    }
+    const loading = Center(child: CircularProgressIndicator());
+    return Image(
+      image: provider,
+      fit: BoxFit.contain,
+      frameBuilder: (context, child, frame, synchronous) {
+        final visible = frame != null || synchronous;
+        _setFrameVisible(visible);
+        return visible ? child : loading;
+      },
+      // 尺寸监听负责依次尝试备用来源，全部耗尽后才由空图片源展示失败提示。
+      errorBuilder: (context, error, stackTrace) => loading,
+    );
+  }
+
+  /// 图片失败仍保留原有的单击退出和左右切页手势。
   Widget _buildErrorImage() {
+    final colors = context.appColors;
     return Container(
-      color: Colors.grey.withOpacity(0.3),
-      child: const Center(
-        child: Icon(
-          Icons.image,
-          color: Colors.grey,
-          size: 80,
+      color: colors.onScrim.withValues(alpha: .18),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.image, color: colors.onScrimSecondary, size: 80),
+            const SizedBox(height: 12),
+            Text(
+              '加载失败，稍后重试',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                inherit: false,
+                fontSize: 14,
+                color: colors.onScrim,
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -959,7 +999,10 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
 
   bool _isUpdatingData = false;
 
-  /// 当前图片缺少预览资源或边缘分页耗时较长时，显示预览层的加载提示。
+  /// 仅首次打开的空地址需要等待资源回填，不能让相邻页或翻页请求延后失败提示。
+  ImageElement? _pendingImage;
+
+  /// 边缘分页耗时较长时，显示预览层的加载提示。
   bool _showLoadingIndicator = false;
   Timer? _loadingTimer;
 
@@ -992,9 +1035,11 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
     if (widget.imageUpdates case final updates?) {
       // 相邻媒体在后台补齐；当前图片已有资源时由图片组件自行处理解码状态。
       final initial = _imageElements[_currentIndex];
-      _showLoadingIndicator = initial.isImage &&
+      if (initial.isImage &&
           initial.imagePath.isEmpty &&
-          initial.fallbackImagePaths.isEmpty;
+          initial.fallbackImagePaths.isEmpty) {
+        _pendingImage = initial;
+      }
       // 先让分页控制器连到首帧，缓存立即返回时也能正确定位到选中照片。
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _subscribeToImageUpdates(updates);
@@ -1013,13 +1058,20 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
 
   /// 资源窗口扩充时按原媒体标识保留浏览位置，失败仍可关闭预览。
   void _subscribeToImageUpdates(Stream<List<ImageElement>> updates) {
+    // 首次查询失败、返回空列表或无结果结束都应解除等待，允许展示失败占位。
+    void finishLookup() {
+      if (mounted && _pendingImage != null) {
+        setState(() => _pendingImage = null);
+      }
+    }
+
     _imageUpdatesSubscription = updates.listen((elements) {
       if (!mounted) return;
-      setState(() => _showLoadingIndicator = false);
+      finishLookup();
       if (elements.isNotEmpty) _updateImageElements(elements, false);
-    }, onError: (Object _, StackTrace __) {
-      if (mounted) setState(() => _showLoadingIndicator = false);
-    });
+    },
+        onError: (Object _, StackTrace __) => finishLookup(),
+        onDone: finishLookup);
   }
 
   /// 关闭当前媒体承载容器，浮层模式不弹出下方仍持有转发草稿的页面。
@@ -1314,7 +1366,16 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
   @override
   Widget build(BuildContext context) {
     final current = _imageElements[_currentIndex];
-    final actionBar = widget.actionBarBuilder?.call(context, current);
+    // 插入历史时，有稳定标识的图片会沿用旧页，保留其工具栏和进行中的操作。
+    // 地址回填可能复用标识和页码，须核对完整图片源。无标识时只认当前页。
+    final canShowOverlay = current.isVideo ||
+        _imageViews.values.any((view) =>
+            view._hasFrame &&
+            view.widget.element == current &&
+            (view.widget.index == _currentIndex ||
+                current.mediaId?.isNotEmpty == true));
+    final actionBar =
+        canShowOverlay ? widget.actionBarBuilder?.call(context, current) : null;
     final safeArea = MediaQuery.paddingOf(context);
     final actionBarBottom =
         current.isVideo ? safeArea.bottom + 16 : _imageActionBarBottom;
@@ -1403,11 +1464,10 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
               ),
             ),
 
-          // Loading indicator
-          //
-          // 加载指示器
+          // 历史分页的进度不能盖住当前图片自己的加载或失败提示。
           Center(
-            child: _LoadingIndicatorView(isShowing: _showLoadingIndicator),
+            child: _LoadingIndicatorView(
+                isShowing: _showLoadingIndicator && canShowOverlay),
           ),
           // PageView 正在横滑时会屏蔽子节点触点，缩放层放在视口上方接收加入的第二指。
           if (current.isImage || _videoPathOf(current) != null)
@@ -1487,6 +1547,13 @@ class _ImageViewerWidgetState extends State<ImageViewerWidget> {
           onTap: _onImageTap,
           index: index,
           imageViews: _imageViews,
+          waitingForSource: identical(element, _pendingImage),
+          onFrameChanged: () {
+            // 预加载相邻页的首帧不能改变当前页操作栏。
+            if (mounted && !_isClosing && index == _currentIndex) {
+              setState(() {});
+            }
+          },
           onInteractionChanged: (locked) =>
               _setImageGesturesLocked(index, locked),
         );
