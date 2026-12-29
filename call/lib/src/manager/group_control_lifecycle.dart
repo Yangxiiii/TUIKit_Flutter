@@ -269,10 +269,12 @@ class GroupControlLifecycle {
     GlobalState.instance.setGroupControlState(current?.value);
   }
 
-  /// 连接恢复由宿主主动触发，仍只向已验证主持请求当前在线策略。
+  /// IM 重连后分别恢复成员身份和主持策略，任一通道不可用都不阻塞另一方。
   void syncPolicy() {
     final controller = _controller;
-    if (controller != null) unawaited(controller.requestSync());
+    if (controller == null) return;
+    controller.refreshPeerSessions();
+    unawaited(controller.requestSync());
   }
 
   /// SDK 结束、账号退出或通道注销时取消旧 session，媒体释放仍由 SDK 负责。

@@ -8,18 +8,14 @@ import '../state/group_control_state.dart';
 
 part 'group_control_message.g.dart';
 
-/// 设备指令与在席握手、策略同步、主持交接共用在线消息外层。
+/// 设备指令与入会标识同步、策略同步、主持交接共用在线消息外层。
 enum GroupControlMessageKind {
   hello,
   sync,
   command,
-  memberRequest,
 
-  /// 本次逐人操作先向设备所属成员询问入会身份。
-  peerHello,
-
-  /// 对方返回入会标识和本次操作的一次性序号。
-  peerReady,
+  /// 向在线成员同步发送方本次入会标识，不触发设备操作。
+  peerSession,
 
   /// 已核对两端入会的单设备关闭或开启请求。
   peerCommand,
@@ -61,7 +57,6 @@ class GroupControlMessage {
     this.expiresAtMs,
     this.device,
     this.action,
-    this.memberUserId,
     this.allowed,
     this.status,
     this.deviceState,
@@ -94,10 +89,10 @@ class GroupControlMessage {
   /// 目标 IM 用户 ID，与 C2C receiver 一致。
   final String targetUserId;
 
-  /// 目标设备本次入会的标识，只有两种握手请求允许尚未获知目标入会标识。
+  /// 目标设备本次入会标识。向主持请求策略或主动同步标识时为空，定向补发时须指定。
   final String targetSessionId;
 
-  /// 主持操作按主持代次递增，直连操作单独使用目标设备本次入会分配的序号。
+  /// 主持操作按主持代次递增。入会标识同步固定为零，逐人指令使用发送方本次入会内递增的正整数。
   @JsonKey(name: 'revision')
   final int version;
 
@@ -112,9 +107,6 @@ class GroupControlMessage {
 
   /// 目标设备的操作，开启必须由本人确认。
   final GroupControlAction? action;
-
-  /// 仅旧版转发请求使用，标识主持端应将指令转发给哪位成员。
-  final String? memberUserId;
 
   /// setAllowed 必填，true 只恢复权限，false 还会关闭正在采集的设备。
   final bool? allowed;
@@ -181,13 +173,15 @@ class GroupControlMessage {
       }
       _normalizeLegacyHarmonyTiming(payload);
       final message = _$GroupControlMessageFromJson(payload);
+      // 主动通知时可能尚未获知对方的入会标识，定向补发仍须与原始标识精确匹配。
+      final allowEmptyTarget = message.kind == GroupControlMessageKind.hello ||
+          message.kind == GroupControlMessageKind.peerSession;
       if ([
             message.callId,
             message.commandId,
             message.senderSessionId,
             message.targetUserId,
-            if (message.kind != GroupControlMessageKind.hello &&
-                message.kind != GroupControlMessageKind.peerHello)
+            if (!allowEmptyTarget || message.targetSessionId.isNotEmpty)
               message.targetSessionId,
           ].any((id) => id.isEmpty || id != id.trim()) ||
           message.groupId != message.groupId.trim()) {
@@ -209,39 +203,20 @@ class GroupControlMessage {
       final hasStatus =
           const {'status', 'deviceState'}.any(payload.containsKey);
       final hasExpiry = (message.expiresAtMs ?? 0) > 0;
-      if (message.kind != GroupControlMessageKind.memberRequest &&
-          payload.containsKey('memberUserId')) {
-        return null;
-      }
-      final member = message.memberUserId;
-      // 直连消息只操作一个设备，不能发布权限、主持身份或全员策略。
-      final peer = !hasPolicy &&
-          !hasStatus &&
-          hasExpiry &&
-          message.hostEpoch == 0 &&
-          message.device != null;
+      // 直连消息不能发布权限或主持策略。同步标识与实际控制分开校验，避免夹带设备指令。
+      final peer =
+          !hasPolicy && !hasStatus && hasExpiry && message.hostEpoch == 0;
       final valid = switch (message.kind) {
-        GroupControlMessageKind.peerHello => peer &&
+        GroupControlMessageKind.peerSession => peer &&
             !hasAction &&
             message.version == 0 &&
-            message.targetSessionId.isEmpty,
-        GroupControlMessageKind.peerReady =>
-          peer && !hasAction && message.version > 0,
+            !payload.containsKey('device'),
         GroupControlMessageKind.peerCommand => peer &&
             message.version > 0 &&
-            !payload.containsKey('allowed') &&
-            (message.action == GroupControlAction.close ||
-                message.action == GroupControlAction.requestOpen),
-        GroupControlMessageKind.memberRequest => !hasPolicy &&
-            !hasStatus &&
-            hasExpiry &&
             message.device != null &&
             !payload.containsKey('allowed') &&
             (message.action == GroupControlAction.close ||
-                message.action == GroupControlAction.requestOpen) &&
-            member != null &&
-            member.isNotEmpty &&
-            member == member.trim(),
+                message.action == GroupControlAction.requestOpen),
         GroupControlMessageKind.command => !hasPolicy &&
             !hasStatus &&
             hasExpiry &&
