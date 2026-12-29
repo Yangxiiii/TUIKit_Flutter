@@ -70,66 +70,67 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
     TextStyle? textStyle,
     SpecialTextGestureTapCallback? onTap,
   }) {
-    final source = _buildTokenSpans(data, textStyle, onTap);
-    if (!linkifyHttpUrls &&
-        mentionRanges.isEmpty &&
-        !richContentMarkdownStartPattern.hasMatch(data)) {
-      return source;
+    if (data.isEmpty) return TextSpan(text: '', style: textStyle);
+    final children = <InlineSpan>[];
+    final emojis = <int, _InlineMatch>{};
+    var lastEmojiEnd = -1;
+    var textStart = 0;
+    var offset = 0;
+
+    // 表情只记录原文位置，格式配对时保留连续正文，旧链接和附件仍独立排版。
+    void appendText(int end) {
+      if (textStart >= end) return;
+      children.addAll(_buildMarkdownSpans(
+        data.substring(textStart, end),
+        textStyle,
+        textStart,
+        emojis,
+      ));
+      emojis.clear();
     }
 
-    final children = <InlineSpan>[];
-    var sourceOffset = 0;
-    for (final span in source.children ?? const <InlineSpan>[]) {
-      if (span is TextSpan &&
-          span is! SpecialInlineSpanBase &&
-          span.children == null &&
-          span.text != null) {
-        var offset = sourceOffset;
-        for (final part in _buildMarkdownSpans(
-            span.text!, span.style ?? textStyle, offset)) {
-          children.addAll(_highlightMentions(part, offset));
-          offset += part is SpecialInlineSpanBase
-              ? (part as SpecialInlineSpanBase).actualText.length
-              : part.toPlainText().length;
-        }
-      } else {
-        children.add(span);
+    for (final match in tokenStartPattern.allMatches(data)) {
+      // 跳过已被前一个令牌消费的范围，其中的起始标记属于该令牌正文。
+      if (match.start < offset) continue;
+      final token = createSpecialText(
+        match[0]!,
+        textStyle: textStyle,
+        onTap: onTap,
+        index: match.end - 1,
+      );
+      if (token == null) continue;
+      final end = data.indexOf(token.endFlag, match.end);
+      // 输入尚未闭合时保留原文，包括它后面的候选标记。
+      if (end < 0) break;
+      offset = end + token.endFlag.length;
+      token.appendContent(data.substring(match.end, offset));
+      if (token is EmojiText) {
+        // 相邻表情只由前一个表情留间距，编辑框不额外占宽。
+        final span = token.finishText(
+          margin: spaceMessageEmoji
+              ? EdgeInsets.only(
+                  left: match.start > 0 && lastEmojiEnd != match.start ? 2 : 0,
+                  right: offset < data.length ? 2 : 0,
+                )
+              : EdgeInsets.zero,
+        );
+        // 未注册表情保留文字边界，避免相邻网址把它和后面的正文一起吞入。
+        emojis[match.start] = (span: span, length: offset - match.start);
+        if (span is ImageSpan) lastEmojiEnd = offset;
+        continue;
       }
-      final specialSpan =
-          span is SpecialInlineSpanBase ? span as SpecialInlineSpanBase : null;
-      sourceOffset +=
-          specialSpan?.actualText.length ?? span.toPlainText().length;
+      appendText(match.start);
+      children.add(token.finishText());
+      textStart = offset;
     }
-    return TextSpan(children: children, style: source.style ?? textStyle);
+    appendText(data.length);
+    return TextSpan(children: children, style: textStyle);
   }
 
-  /// 对普通文字片段叠加提及色，保留表情、附件和隐藏格式标记的原始偏移。
-  List<InlineSpan> _highlightMentions(InlineSpan part, int offset) {
-    if (mentionRanges.isEmpty ||
-        part is! TextSpan ||
-        part is SpecialInlineSpanBase) {
-      return [part];
-    }
-    final nested = part.children;
-    if (nested != null) {
-      var childOffset = offset + (part.text?.length ?? 0);
-      final children = <InlineSpan>[];
-      for (final child in nested) {
-        children.addAll(_highlightMentions(child, childOffset));
-        childOffset += child is SpecialInlineSpanBase
-            ? (child as SpecialInlineSpanBase).actualText.length
-            : child.toPlainText().length;
-      }
-      return [
-        TextSpan(
-            text: part.text,
-            style: part.style,
-            children: children,
-            recognizer: part.recognizer)
-      ];
-    }
+  /// 直接按普通文字在原文中的起点叠加提及色，避免隐藏标记和表情改变后续位置。
+  List<InlineSpan> _highlightMentions(TextSpan part, int offset) {
     final text = part.text;
-    if (text == null || text.isEmpty || part.children != null) return [part];
+    if (mentionRanges.isEmpty || text == null || text.isEmpty) return [part];
     final result = <InlineSpan>[];
     var cursor = 0;
     for (final range in mentionRanges.entries) {
@@ -154,74 +155,26 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
     return result;
   }
 
-  /// 按起始标记扫描令牌，普通文字整段输出并保留原文偏移。
-  TextSpan _buildTokenSpans(
-    String data,
-    TextStyle? textStyle,
-    SpecialTextGestureTapCallback? onTap,
-  ) {
-    if (data.isEmpty) return TextSpan(text: '', style: textStyle);
-    final children = <InlineSpan>[];
-    var offset = 0;
-    for (final match in tokenStartPattern.allMatches(data)) {
-      // 跳过已被前一个令牌消费的范围；其中的起始标记属于该令牌正文。
-      if (match.start < offset) continue;
-      final token = createSpecialText(
-        match[0]!,
-        textStyle: textStyle,
-        onTap: onTap,
-        index: match.end - 1,
-      );
-      if (token == null) continue;
-      if (offset < match.start) {
-        children.add(TextSpan(
-          text: data.substring(offset, match.start),
-          style: textStyle,
-        ));
-      }
-      final end = data.indexOf(token.endFlag, match.end);
-      // 输入尚未闭合时保留原文，包括它后面的候选标记。
-      if (end < 0) {
-        offset = match.start;
-        break;
-      }
-      offset = end + token.endFlag.length;
-      token.appendContent(data.substring(match.end, offset));
-      if (spaceMessageEmoji && token is EmojiText) {
-        // 相邻表情只由前一个表情留间距；令牌的原文偏移保持不变。
-        children.add(token.finishText(
-          margin: EdgeInsets.only(
-            left: children.isNotEmpty && children.last is! ImageSpan ? 2 : 0,
-            right: offset < data.length ? 2 : 0,
-          ),
-        ));
-      } else {
-        children.add(token.finishText());
-      }
-    }
-    if (offset < data.length) {
-      children.add(TextSpan(text: data.substring(offset), style: textStyle));
-    }
-    return TextSpan(children: children, style: textStyle);
-  }
-
-  /// 将普通文本分成原始标记和可见内容，并按输入控件选择等长或原文映射标签。
+  /// 先配对正文格式，再按原文位置插入表情，代码中只替换表情。
   List<InlineSpan> _buildMarkdownSpans(
     String text,
     TextStyle? baseStyle,
     int sourceStart,
-  ) {
+    Map<int, _InlineMatch> emojis, {
+    bool isCode = false,
+  }) {
     final spans = <InlineSpan>[];
     var offset = 0;
     var plainStart = 0;
     // 仅隐藏已经完整配对的共享格式片段，未闭合的输入和普通文字必须原样保留。
-    while (
-        (offset = text.indexOf(richContentMarkdownStartPattern, offset)) >= 0) {
-      final combined = _formatAt(text, offset, sourceStart, baseStyle);
-      final match = combined == null
-          ? richContentMarkdownPattern.matchAsPrefix(text, offset)
-          : null;
-      if (combined == null && match == null) {
+    final pattern = isCode ? EmojiText.flag : richContentMarkdownStartPattern;
+    while ((offset = text.indexOf(pattern, offset)) >= 0) {
+      final inline = emojis[sourceStart + offset] ??
+          (isCode
+              ? null
+              : _markdownAt(text, offset, sourceStart, baseStyle, emojis));
+      // 未知令牌可能包含格式边界，不能把下一段原文带入当前子段。
+      if (inline == null || offset + inline.length > text.length) {
         offset++;
         continue;
       }
@@ -230,15 +183,16 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
           text.substring(plainStart, offset),
           baseStyle,
           sourceStart + plainStart,
+          isCode: isCode,
         ));
       }
-      if (combined != null) {
-        spans.add(combined.span);
-        offset = combined.end;
-      } else {
-        spans.add(_buildMarkdownSpan(match!, sourceStart, baseStyle));
-        offset = match.end;
-      }
+      // 编辑控件的图片自带原文和删除范围，仅在有文字格式时用父节点隔开样式。
+      final emojiStyle =
+          inline.span is ImageSpan ? richContentEmojiStyle(baseStyle) : null;
+      spans.add(emojiStyle == null
+          ? inline.span
+          : TextSpan(style: emojiStyle, children: [inline.span]));
+      offset += inline.length;
       plainStart = offset;
     }
     if (plainStart < text.length) {
@@ -246,6 +200,7 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
         text.substring(plainStart),
         baseStyle,
         sourceStart + plainStart,
+        isCode: isCode,
       ));
     }
     return spans.isEmpty ? [TextSpan(text: text, style: baseStyle)] : spans;
@@ -255,14 +210,17 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
   Iterable<InlineSpan> _plainSpans(
     String text,
     TextStyle? style,
-    int sourceStart,
-  ) sync* {
+    int sourceStart, {
+    required bool isCode,
+  }) sync* {
     var offset = 0;
-    if (linkifyHttpUrls) {
+    if (linkifyHttpUrls && !isCode) {
       for (final link in chatHttpLinks(text)) {
         if (offset < link.start) {
-          yield TextSpan(
-              text: text.substring(offset, link.start), style: style);
+          yield* _highlightMentions(
+            TextSpan(text: text.substring(offset, link.start), style: style),
+            sourceStart + offset,
+          );
         }
         final linkSpan = TextSpan(
           text: link.text,
@@ -281,19 +239,30 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
       }
     }
     if (offset < text.length) {
-      yield TextSpan(text: text.substring(offset), style: style);
+      yield* _highlightMentions(
+        TextSpan(text: text.substring(offset), style: style),
+        sourceStart + offset,
+      );
     }
   }
 
   /// 用共用格式边界叠加样式，隐藏标签仍保留编辑器所需的原文偏移。
-  _CombinedFormatMatch? _formatAt(
+  _InlineMatch? _markdownAt(
     String text,
     int start,
     int sourceStart,
     TextStyle? baseStyle,
+    Map<int, _InlineMatch> emojis,
   ) {
     final nested = parseRichContentMarkdownFormatAt(text, start);
-    if (nested == null) return null;
+    if (nested == null) {
+      final match = richContentMarkdownPattern.matchAsPrefix(text, start);
+      if (match == null) return null;
+      return (
+        span: _buildMarkdownSpan(match, sourceStart, baseStyle, emojis),
+        length: match.end - start,
+      );
+    }
     final markers = nested.markers;
     final closing = markers.reversed.join();
 
@@ -306,9 +275,9 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
       fontSize: 0.01,
       height: 0.01,
     );
-    return _CombinedFormatMatch(
-      nested.closeEnd,
-      TextSpan(
+    return (
+      length: nested.closeEnd - start,
+      span: TextSpan(
         children: [
           _hiddenMarkdownMarker(
             markers.join(),
@@ -322,6 +291,7 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
               text.substring(nested.contentStart, nested.contentEnd),
               contentStyle,
               sourceStart + nested.contentStart,
+              emojis,
             ),
           ),
           _hiddenMarkdownMarker(
@@ -339,6 +309,7 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
     Match match,
     int sourceStart,
     TextStyle? baseStyle,
+    Map<int, _InlineMatch> emojis,
   ) {
     final hiddenStyle = (baseStyle ?? const TextStyle()).copyWith(
       color: Colors.transparent,
@@ -358,7 +329,7 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
           TextSpan(
             style: linkStyle,
             children: _buildMarkdownSpans(
-                label, linkStyle, sourceStart + match.start + 1),
+                label, linkStyle, sourceStart + match.start + 1, emojis),
           ),
           _hiddenMarkdownMarker(
             '](${match.group(11)})',
@@ -373,12 +344,15 @@ class ChatSpecialTextSpanBuilder extends SpecialTextSpanBuilder {
     return TextSpan(
       children: [
         _hiddenMarkdownMarker('```', sourceStart + match.start, hiddenStyle),
-        TextSpan(
-          text: code,
-          style: (baseStyle ?? const TextStyle()).copyWith(
+        ..._buildMarkdownSpans(
+          code,
+          (baseStyle ?? const TextStyle()).copyWith(
             // 代码块沿用宿主字体，避免输入与普通消息使用不同字族。
             backgroundColor: colorScheme.bgColorInput,
           ),
+          sourceStart + match.start + 3,
+          emojis,
+          isCode: true,
         ),
         _hiddenMarkdownMarker('```', sourceStart + match.end - 3, hiddenStyle),
       ],
@@ -440,12 +414,8 @@ class ChatDisplayOnlySpan extends TextSpan {
       : super(text: text);
 }
 
-final class _CombinedFormatMatch {
-  final int end;
-  final TextSpan span;
-
-  const _CombinedFormatMatch(this.end, this.span);
-}
+/// 行内元素及其占用的原文 UTF-16 长度，隐藏标记和表情均按原文推进。
+typedef _InlineMatch = ({InlineSpan span, int length});
 
 /// 为已注册业务表情创建带原文偏移的图片，保留输入、复制与整项删除语义。
 class EmojiText extends SpecialText {

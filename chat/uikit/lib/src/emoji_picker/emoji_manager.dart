@@ -65,7 +65,9 @@ class EmojiManager {
       };
 
   /// 富文本正文用业务表情资源保留令牌顺序，并为相邻内容留出 2 像素。
-  static List<InlineSpan> buildInlineSpans(String text, {double size = 18}) {
+  /// [emojiStyle] 只作用于图片占位，未指定时沿用所在段落的样式。
+  static List<InlineSpan> buildInlineSpans(String text,
+      {double size = 18, TextStyle? emojiStyle}) {
     final spans = <InlineSpan>[];
     var offset = 0;
     // 仅把已知令牌替换为图片，令牌之间的文字及旧编码均按原文保留。
@@ -76,6 +78,7 @@ class EmojiManager {
       final emoji = getEmoji(match.group(0)!)!;
       spans.add(WidgetSpan(
         alignment: PlaceholderAlignment.middle,
+        style: emojiStyle,
         child: Padding(
           padding: EdgeInsets.only(
             left: match.start > offset ? 2 : 0,

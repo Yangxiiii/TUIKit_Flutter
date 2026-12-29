@@ -20,6 +20,21 @@ TextStyle richContentMarkdownStyle(TextStyle base, Iterable<String> markers) {
   );
 }
 
+/// 图片占位也会继承段落里的文字装饰，只重置文字格式，保留字号、行高和基线。
+TextStyle? richContentEmojiStyle(TextStyle? parent) {
+  if (parent == null ||
+      ((parent.fontWeight ?? FontWeight.normal) == FontWeight.normal &&
+          (parent.fontStyle ?? FontStyle.normal) == FontStyle.normal &&
+          (parent.decoration ?? TextDecoration.none) == TextDecoration.none)) {
+    return null;
+  }
+  return const TextStyle(
+    fontWeight: FontWeight.normal,
+    fontStyle: FontStyle.normal,
+    decoration: TextDecoration.none,
+  );
+}
+
 /// 正文与摘要共用的行内样式转换；传入摘要图片标签时压缩块布局和表情。
 /// 会话和搜索启用 [plainText] 时保留表情编码，交给行组件统一处理高亮和图片。
 /// 链接识别器由聊天组件创建并释放，列表不传入以保留整行点击行为。
@@ -54,10 +69,11 @@ TextSpan richContentMarkdownSpan(
     final hasEmoji = !compact && EmojiManager.tokenPattern.hasMatch(text);
     return TextSpan(
         text: hasEmoji ? null : text,
-        // 富文本正文与普通气泡共享表情资源，格式和链接仍由父级样式继承。
+        // 只给表情占位重置格式，两侧文字继续继承父级的样式和链接。
         children: hasEmoji
             ? EmojiManager.buildInlineSpans(text,
-                size: emojiExtent ?? style.fontSize ?? 16)
+                size: emojiExtent ?? style.fontSize ?? 16,
+                emojiStyle: richContentEmojiStyle(style))
             : null,
         style: style,
         recognizer: inheritedRecognizer);

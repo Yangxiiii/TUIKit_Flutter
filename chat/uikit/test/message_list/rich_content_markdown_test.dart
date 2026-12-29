@@ -352,13 +352,18 @@ void main() {
     }
   }, variant: mobilePlatforms);
 
-  testWidgets('群聊和单聊的富文本气泡使用与纯表情一致的尺寸', (tester) async {
+  testWidgets('群聊和单聊的富文本表情保持原尺寸，文字格式只作用于两侧正文', (tester) async {
     _configureLikeEmoji();
-    const text = '收到[ZDEmoji_Like][ZDEmoji_Like] @小张 '
-        '**加粗[ZDEmoji_Like]**\n\n- 列表[ZDEmoji_Like] [ZDEmoji_Unknown]😀';
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
     final emoji =
         find.byWidgetPredicate((w) => w is Image && w.semanticLabel == '点赞');
     for (final type in [ConversationType.group, ConversationType.c2c]) {
+      // 群聊在同一格式段内混排提及和表情，放大系统字号后仍应在窄气泡中正常换行。
+      final scale = type == ConversationType.group ? 1.2 : 1.0;
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      final mention = type == ConversationType.group ? '@小张 ' : '';
+      final text = '收到[ZDEmoji_Like][ZDEmoji_Like] '
+          '***~~~$mention前[ZDEmoji_Like]后~~~***\n\n- 列表[ZDEmoji_Like] [ZDEmoji_Unknown]😀';
       final message = MessageInfo(
         conversationType: type,
         messageType: MessageType.custom,
@@ -367,7 +372,7 @@ void main() {
             : MessageStatus.localImported,
         messagePayload: CustomMessagePayload(
             customData:
-                const RichContentMessage([RichTextBlock(text)]).toCustomData()),
+                RichContentMessage([RichTextBlock(text)]).toCustomData()),
         rawMessage: type != ConversationType.group
             ? null
             : V2TimMessage.fromJson({
@@ -392,11 +397,15 @@ void main() {
         bundle: _EmojiAssetBundle(),
         child: MaterialApp(
           home: Scaffold(
-            body: CustomMessageWidget(
+            // 与聊天列表相同，窄气泡可以随系统字号向下增高并滚动。
+            body: SingleChildScrollView(
+              child: CustomMessageWidget(
                 message: message,
                 isSelf: true,
                 maxWidth: type == ConversationType.group ? 144 : 400,
-                config: const ChatMessageListConfig()),
+                config: const ChatMessageListConfig(),
+              ),
+            ),
           ),
         ),
       ));
@@ -408,7 +417,21 @@ void main() {
       }
       expect(find.textContaining('[ZDEmoji_Unknown]😀', findRichText: true),
           findsOneWidget);
-      expect(find.textContaining('@小张', findRichText: true), findsOneWidget);
+      expect(find.textContaining('@小张', findRichText: true),
+          mention.isEmpty ? findsNothing : findsOneWidget);
+      // 直接显示原文也能看到姓名，另查提及定位，确保进入对应的渲染分支。
+      final markdown =
+          tester.widget<RichContentMarkdown>(find.byType(RichContentMarkdown));
+      expect(markdown.mentions, hasLength(mention.isEmpty ? 0 : 1));
+      final paragraph = tester.renderObject<RenderParagraph>(
+          find.byWidgetPredicate(
+              (w) => w is RichText && w.text.toPlainText().contains('前')));
+      _expectFormattedEmoji(paragraph.text);
+      expect(paragraph.textScaler.scale(16), closeTo(16 * scale, .001));
+      if (type == ConversationType.group) {
+        expect(_characterCenter(paragraph, '后').dy,
+            greaterThan(_characterCenter(paragraph, '收').dy));
+      }
       expect(tester.takeException(), isNull);
     }
 
@@ -441,7 +464,7 @@ void main() {
     expect(tester.getSize(emoji.first), const Size.square(22));
     expect(tester.getSize(emoji.last), const Size.square(14));
     expect(tester.takeException(), isNull);
-  });
+  }, variant: mobilePlatforms);
 
   for (final rich in [false, true]) {
     testWidgets('${rich ? '图文' : '普通'}群消息只给当前接收者的个人提及添加胶囊', (tester) async {
@@ -1036,6 +1059,37 @@ Future<RenderParagraph> _pumpEmojiBubble(WidgetTester tester, String text,
   await tester.pumpAndSettle();
   return tester.renderObject<RenderParagraph>(find.byWidgetPredicate((widget) =>
       widget is RichText && widget.text.toPlainText().contains('今')));
+}
+
+/// 沿段落逐层合并样式，避免只检查表情自身而漏掉父节点的装饰线。
+void _expectFormattedEmoji(InlineSpan root) {
+  final lines = TextDecoration.combine(
+      [TextDecoration.underline, TextDecoration.lineThrough]);
+  final words = StringBuffer();
+  void inspect(InlineSpan span, TextStyle parent) {
+    final style = parent.merge(span.style);
+    if (span is WidgetSpan) {
+      expect(style.decoration ?? TextDecoration.none, TextDecoration.none);
+      expect(style.fontWeight, isNot(FontWeight.bold));
+      expect(style.fontStyle, isNot(FontStyle.italic));
+    } else if (span is TextSpan) {
+      // 表情两侧的文字必须保留全部格式，防止整段清除样式也通过检查。
+      final word = span.text?.trim();
+      if (word == '前' || word == '后') {
+        words.write(word);
+        expect(style.fontWeight, FontWeight.bold);
+        expect(style.fontStyle, FontStyle.italic);
+        expect(style.decoration, lines);
+      }
+      for (final child in span.children ?? const <InlineSpan>[]) {
+        inspect(child, style);
+      }
+    }
+  }
+
+  expect(root.toPlainText(includeSemanticsLabels: false), contains('前\uFFFC后'));
+  inspect(root, const TextStyle());
+  expect(words.toString(), '前后');
 }
 
 /// 使用占位符计算偏移，避免把表情的无障碍标签长度算入文字位置。

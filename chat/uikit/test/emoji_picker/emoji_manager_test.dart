@@ -155,6 +155,90 @@ void main() {
     expect(compact.toPlainText(), contains('[微笑]乙[TUIEmoji_Smile]'));
   });
 
+  testWidgets('叠加格式中间插入表情后，输入框和气泡都保留样式及后续提及位置', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+    final colors =
+        SemanticColorScheme.of(tester.element(find.byType(Scaffold)));
+    const source = '😀**~~*~甲[ZDEmoji_Like][ZDEmoji_Smile]乙~*~~**@小张';
+    for (final editing in [true, false]) {
+      final rendered = ChatSpecialTextSpanBuilder(
+        onTapUrl: (_) {},
+        colorScheme: colors,
+        mapMarkdownMarkers: editing,
+        spaceMessageEmoji: !editing,
+        mentionRanges: {source.indexOf('@'): source.length},
+      ).build(source);
+      // 输入框隐藏标记并保留控制器原文，气泡的等长透明标记也不算作可见文字。
+      final visible = <TextSpan>[];
+      rendered.visitChildren((span) {
+        if (span is TextSpan &&
+            span is! ChatDisplayOnlySpan &&
+            (span.text?.isNotEmpty ?? false)) {
+          visible.add(span);
+        }
+        return true;
+      });
+      expect(visible.map((span) => span.text).join(), '😀甲乙@小张');
+      expect(ExtendedTextLibraryUtils.textSpanToActualText(rendered), source);
+      for (final text in ['甲', '乙']) {
+        final style = visible.singleWhere((span) => span.text == text).style!;
+        expect(style.fontWeight, FontWeight.bold);
+        expect(style.fontStyle, FontStyle.italic);
+        expect(style.decoration?.contains(TextDecoration.lineThrough), isTrue);
+        expect(style.decoration?.contains(TextDecoration.underline), isTrue);
+      }
+      expect(visible.last.style?.color, colors.textColorLink);
+      final emojis = _images(rendered).toList();
+      for (final emoji in emojis) {
+        expect(emoji.style.fontWeight ?? FontWeight.normal, FontWeight.normal);
+        expect(emoji.style.fontStyle ?? FontStyle.normal, FontStyle.normal);
+        expect(
+            emoji.style.decoration ?? TextDecoration.none, TextDecoration.none);
+      }
+      final images = emojis.map((emoji) => emoji.span as ImageSpan);
+      expect(images.map((image) => image.start), [
+        source.indexOf('[ZDEmoji_Like]'),
+        source.indexOf('[ZDEmoji_Smile]'),
+      ]);
+      expect(images.map((image) => image.width), editing ? [22, 22] : [26, 24]);
+    }
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
+
+  testWidgets('表情不吞并相邻网址，代码、未知令牌与未配对标签保留原文', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+    final links = <(int, int, String)>[];
+    final editor = ChatSpecialTextSpanBuilder(
+      onTapUrl: (_) {},
+      colorScheme:
+          SemanticColorScheme.of(tester.element(find.byType(Scaffold))),
+      mapMarkdownMarkers: true,
+      linkifyHttpUrls: true,
+      buildHttpLink: (link, span) {
+        links.add((link.start, link.end, link.text));
+        return span;
+      },
+    );
+    const url = 'https://example.com/path';
+    const emoji = '[ZDEmoji_Like]';
+    const unknown = '[ZDEmoji_Unknown]';
+    const source = '**前$emoji$url$unknown后**';
+    final rendered = editor.build(source);
+    expect(rendered.toPlainText(), '前\uFFFC$url$unknown后');
+    expect(links, [(source.indexOf(url), source.indexOf(unknown), url)]);
+    expect(ExtendedTextLibraryUtils.textSpanToActualText(rendered), source);
+
+    // 代码中的星号保持字面含义，半输入状态的标记和表情也不能被隐藏。
+    const code = '```**前$emoji后** $url```';
+    final literal = editor.build(code);
+    expect(literal.toPlainText(), '**前\uFFFC后** $url');
+    expect(ExtendedTextLibraryUtils.textSpanToActualText(literal), code);
+    expect(links, hasLength(1));
+    expect(editor.build('**前$emoji后').toPlainText(), '**前\uFFFC后');
+    expect(editor.build('~前[ZDEmoji_Like后~').toPlainText(), '前[ZDEmoji_Like后');
+  });
+
   testWidgets('长正文后的表情保留原文偏移，未闭合的链接继续显示原文', (tester) async {
     late BuildContext context;
     await tester.pumpWidget(MaterialApp(home: Builder(builder: (value) {
@@ -176,12 +260,14 @@ void main() {
   });
 }
 
-/// 遍历嵌套格式，检查正文表情没有因Markdown样式而退回文字。
-Iterable<WidgetSpan> _images(InlineSpan span) sync* {
-  if (span is WidgetSpan) yield span;
+/// 沿父节点合并样式，避免只看图片自身时漏掉继承的删除线和下划线。
+Iterable<({WidgetSpan span, TextStyle style})> _images(InlineSpan span,
+    [TextStyle parent = const TextStyle()]) sync* {
+  final style = parent.merge(span.style);
+  if (span is WidgetSpan) yield (span: span, style: style);
   if (span is TextSpan) {
-    for (final child in span.children ?? <InlineSpan>[]) {
-      yield* _images(child);
+    for (final child in span.children ?? const <InlineSpan>[]) {
+      yield* _images(child, style);
     }
   }
 }

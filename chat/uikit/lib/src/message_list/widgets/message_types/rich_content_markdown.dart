@@ -703,13 +703,14 @@ class _InlineFormattedTextState extends State<_InlineFormattedText> {
     return TextSpan(style: style, children: spans);
   }
 
-  /// 与其余富文本节点使用相同的业务表情资源和父链接。
+  /// 提及两侧的普通正文与其他段落共用表情样式，保留原有的链接点击行为。
   TextSpan _ordinarySpan(
           String text, TextStyle style, GestureRecognizer? tap) =>
       EmojiManager.tokenPattern.hasMatch(text)
           ? TextSpan(
               children: EmojiManager.buildInlineSpans(text,
-                  size: widget.emojiExtent ?? style.fontSize ?? 16),
+                  size: widget.emojiExtent ?? style.fontSize ?? 16,
+                  emojiStyle: richContentEmojiStyle(style)),
               recognizer: tap)
           : TextSpan(text: text, recognizer: tap);
 

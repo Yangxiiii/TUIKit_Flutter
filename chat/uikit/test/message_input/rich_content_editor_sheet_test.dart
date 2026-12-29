@@ -763,6 +763,75 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('叠加格式中间插入表情，展开与收起后均隐藏标签并保留两侧样式', (tester) async {
+    _configureEditorEmojis();
+    const source = '**~~前后~~**';
+    const code = '[ZDEmoji_Like]';
+    const inserted = '**~~前$code后~~**';
+    final offset = source.indexOf('后');
+    await _openInlineClipboardInput(tester, 'c2c_formatted_emoji', source);
+    await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+    await tester.pumpAndSettle();
+
+    // 从格式正文的两个字之间打开面板，光标偏移包含前面的隐藏标记。
+    final body = _richBodyFields();
+    tester.widget<ExtendedTextField>(body).controller!.selection =
+        TextSelection.collapsed(offset: offset);
+    await tester.pump();
+    await tester.tap(
+        find.bySemanticsIdentifier('tim.rich_content_overlay_toolbar.emoji'));
+    await tester.pumpAndSettle();
+    await tester.tap(_emojiControl('tim.emoji.quick.$code'));
+    await tester.pumpAndSettle();
+
+    // 表情在排版中只占一位，原文选区和整项删除仍依赖完整令牌范围。
+    void expectFormattedEmoji(Finder field) {
+      final controller = tester.widget<ExtendedTextField>(field).controller!;
+      expect(controller.text, inserted);
+      expect(controller.selection,
+          TextSelection.collapsed(offset: offset + code.length));
+      final editable = tester.state<ExtendedEditableTextState>(find.descendant(
+          of: field, matching: find.byType(ExtendedEditableText)));
+      final rendered = editable.buildTextSpan();
+      expect(rendered.toPlainText(), '前\uFFFC后');
+      expect(ExtendedTextLibraryUtils.textSpanToActualText(rendered), inserted);
+      final emoji = _flattenInlineSpans(rendered).whereType<ImageSpan>().single;
+      expect(emoji.actualText, code);
+      expect(emoji.start, offset);
+      for (final word in ['前', '后']) {
+        final style = _flattenTextSpans(rendered)
+            .singleWhere((span) => span.text == word)
+            .style!;
+        expect(style.fontWeight, FontWeight.bold);
+        expect(style.decoration?.contains(TextDecoration.lineThrough), isTrue);
+      }
+    }
+
+    // 收起后从普通输入框重新取渲染结果，覆盖草稿和光标交接。
+    expectFormattedEmoji(body);
+    await tester.tap(find.byTooltip('收起富文本编辑器'));
+    await tester.pumpAndSettle();
+    final normal = find.byKey(const Key('message_input_text_field'));
+    expectFormattedEmoji(normal);
+
+    // 模拟输入法退格只删掉右方括号，控件应整项删除表情并恢复原光标和格式。
+    final controller = tester.widget<ExtendedTextField>(normal).controller!;
+    final editable = tester.state<ExtendedEditableTextState>(find.descendant(
+        of: normal, matching: find.byType(ExtendedEditableText)));
+    final end = controller.selection.extentOffset;
+    editable.updateEditingValue(TextEditingValue(
+      text: inserted.replaceRange(end - 1, end, ''),
+      selection: TextSelection.collapsed(offset: end - 1),
+    ));
+    await tester.pumpAndSettle();
+    expect(controller.text, source);
+    expect(controller.selection, TextSelection.collapsed(offset: offset));
+    expect(editable.buildTextSpan().toPlainText(), '前后');
+    await tester.pumpWidget(const SizedBox());
+  },
+      variant: const TargetPlatformVariant(
+          {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
+
   testWidgets('独立富文本表情面板替换正文选区，发送交出完整令牌草稿', (tester) async {
     _configureEditorEmojis();
     addTearDown(tester.view.resetViewInsets);
@@ -3026,6 +3095,36 @@ void main() {
     expect(input.controller!.text, '前*已有文字*后');
     expect(
         input.controller!.selection.textInside(input.controller!.text), '已有文字');
+  });
+
+  test('单选表情保持原样，反向混选取消和叠加格式只修改两侧文字', () {
+    _configureEditorEmojis();
+    const code = '[ZDEmoji_Like]';
+    const source = '**前$code后**';
+    final emoji = TextEditingValue(
+      text: source,
+      selection: TextSelection(
+          baseOffset: source.indexOf(code), extentOffset: source.indexOf('后')),
+    );
+    expect(richContentSelectionFormats(emoji), isEmpty);
+    expect(toggleSelectedMarkdownFormat(emoji, '~~').value, emoji);
+
+    // 旧草稿可能用同一对标记包住文字和表情，取消粗体不能只给表情留下标记。
+    final mixed = emoji.copyWith(
+      selection: TextSelection(baseOffset: source.length - 2, extentOffset: 2),
+    );
+    final plain = toggleSelectedMarkdownFormat(mixed, '**').value;
+    expect(plain.text, '前$code后');
+    expect(plain.selection,
+        TextSelection(baseOffset: plain.text.length, extentOffset: 0));
+
+    // 沿用反向选区连续叠加格式，表情不参与工具栏的共同样式判断。
+    final bold = toggleSelectedMarkdownFormat(plain, '**').value;
+    final result = toggleSelectedMarkdownFormat(bold, '~~').value;
+    expect(result.text, '**~~前~~**$code**~~后~~**');
+    expect(richContentSelectionFormats(result), {'**', '~~'});
+    expect(result.selection,
+        TextSelection(baseOffset: result.text.length - 4, extentOffset: 4));
   });
 
   test('局部取消与多行添加保留选区外格式、链接地址和附件令牌', () {

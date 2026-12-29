@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/services.dart';
 
+import '../emoji_picker/emoji_manager.dart';
 import '../message_list/utils/rich_content_markdown_format.dart';
 import 'rich_content_draft.dart';
 import 'src/chat_special_text_span_builder.dart' show EmojiText, HttpText;
@@ -100,7 +101,7 @@ Set<String> richContentSelectionFormats(TextEditingValue value,
   );
 }
 
-/// 只比较可编辑正文的格式，选区内的换行和附件不影响按钮状态。
+/// 只比较可编辑正文的格式，选区内的表情、换行和附件不影响按钮状态。
 Set<String> _commonFormats(List<_Piece> pieces) {
   Set<String>? common;
   for (final piece in pieces) {
@@ -162,7 +163,11 @@ List<_Piece> _selectionPieces(
       final linkOrCode = richContentMarkdownPattern.matchAsPrefix(text, start);
       // 未配对的分隔符保留为字面字符，避免新标记把它误读成格式边界。
       add(offset + cursor, offset + start, formats);
-      if (format != null) {
+      if (EmojiManager.getEmoji(boundary[0]!) != null) {
+        // 旧草稿可能将表情和文字包在同一对标记中，重组时不能给表情单独留下标记。
+        cursor = boundary.end;
+        add(offset + start, offset + cursor, const [], editable: false);
+      } else if (format != null) {
         cursor = format.closeEnd;
         if (offset + start >= selection.end ||
             offset + cursor <= selection.start) {
