@@ -22,6 +22,8 @@ class IncomingBannerWidget extends StatelessWidget {
       CallStore.shared.state.activeCall,
       CallStore.shared.state.allParticipants,
       GlobalState.instance.groupCall,
+      GlobalState.instance.answeringCallId,
+      GlobalState.instance.systemConnectingCallId,
     ]),
     builder: (context, _) {
       final call = CallStore.shared.state.activeCall.value;
@@ -52,11 +54,16 @@ class IncomingBannerWidget extends StatelessWidget {
               nickname: inviter?.name,
               groupId: groupId,
             );
+            final accepting =
+                GlobalState.instance.answeringCallId.value == call.callId ||
+                GlobalState.instance.systemConnectingCallId.value ==
+                    call.callId;
             return IncomingBannerContent(
               userId: call.inviterId,
               name: name,
               avatarUrl: inviter?.avatarURL,
               video: call.mediaType == CallMediaType.video,
+              accepting: accepting,
               multi:
                   call.chatGroupId.isNotEmpty ||
                   call.inviteeIds.length > 1 ||
@@ -102,6 +109,7 @@ class IncomingBannerContent extends StatelessWidget {
     required this.avatarUrl,
     required this.video,
     this.multi = false,
+    this.accepting = false,
     required this.onShowCalling,
     required this.onReject,
     required this.onAccept,
@@ -130,6 +138,9 @@ class IncomingBannerContent extends StatelessWidget {
 
   /// 群来源或明确临时多人场景；只影响文案，不授予任何会控权限。
   final bool multi;
+
+  /// 已点击接听、处于「正在接入...」自检阶段；接听按钮置灰并显示加载。
+  final bool accepting;
 
   /// 点击邀请人资料后展开同一场通话。
   final VoidCallback? onShowCalling;
@@ -171,9 +182,12 @@ class IncomingBannerContent extends StatelessWidget {
                     'accept',
                     text.callAcceptAction,
                     'call_assets/dialing.png',
-                    onAccept,
-                    background: video ? colors.success : Colors.transparent,
-                    icon: video
+                    accepting ? null : onAccept,
+                    background: video || accepting
+                        ? colors.success
+                        : Colors.transparent,
+                    loading: accepting,
+                    icon: video && !accepting
                         ? Icon(
                             AppIcons.cameraOnFilled,
                             size: 24,
@@ -222,7 +236,9 @@ class IncomingBannerContent extends StatelessWidget {
                     ),
                   ),
                   Text(
-                    multi
+                    accepting
+                        ? text.resolve('chat.uikit.callConnecting', '正在接入...')
+                        : multi
                         ? video
                               ? text.invitedToMultiVideoCall
                               : text.invitedToMultiAudioCall
@@ -251,29 +267,42 @@ class IncomingBannerContent extends StatelessWidget {
     String id,
     String label,
     String imagePath,
-    VoidCallback onTap, {
+    VoidCallback? onTap, {
     Color background = Colors.transparent,
     Widget? icon,
+    bool loading = false,
   }) => Semantics(
     identifier: 'call.banner.$id',
-    label: label,
+    label: loading ? '正在接入...' : label,
     button: true,
     onTap: onTap,
-    child: Material(
-      color: background,
-      shape: const CircleBorder(),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        excludeFromSemantics: true,
-        child: SizedBox.square(
-          dimension: 40,
-          child:
-              icon ??
-              Ink.image(
-                image: AssetImage(imagePath, package: 'tuikit_atomic_x'),
-                fit: BoxFit.contain,
-              ),
+    child: Opacity(
+      opacity: loading ? .65 : 1,
+      child: Material(
+        color: background,
+        shape: const CircleBorder(),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          excludeFromSemantics: true,
+          child: SizedBox.square(
+            dimension: 40,
+            child: loading
+                ? const Center(
+                    child: SizedBox.square(
+                      dimension: 20,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    ),
+                  )
+                : icon ??
+                    Ink.image(
+                      image: AssetImage(imagePath, package: 'tuikit_atomic_x'),
+                      fit: BoxFit.contain,
+                    ),
+          ),
         ),
       ),
     ),

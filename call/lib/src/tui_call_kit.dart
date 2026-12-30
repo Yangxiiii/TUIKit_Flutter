@@ -13,10 +13,16 @@ import 'manager/group_call_recording.dart' show GroupCallRecordingHandler;
 import 'state/group_call_metadata.dart'
     show EndGroupCallIfLastConnected, GroupCallStartedHandler;
 import 'manager/group_call_attendance_tracker.dart' show GroupCallAttendanceHandler;
-import 'manager/outgoing_call_status.dart' show OutgoingCallStatus;
+import 'manager/outgoing_call_status.dart'
+    show CallNetworkPrecheck, OutgoingCallStatus;
 
 export 'manager/group_call_recording.dart' show GroupCallRecordingHandler;
-export 'manager/outgoing_call_status.dart' show OutgoingCallDecision, OutgoingCallStatus;
+export 'manager/outgoing_call_status.dart'
+    show
+        CallNetworkPrecheck,
+        CallNetworkPrecheckResult,
+        OutgoingCallDecision,
+        OutgoingCallStatus;
 
 /// 当前已选联系人的通话资料；本人、呼叫中和通话中的联系人锁定。
 typedef GroupCallPickerContact = ({
@@ -39,6 +45,11 @@ typedef GroupMemberSubtitleLoader = Future<Map<String, String>> Function(
 abstract class TUICallKit {
   static final TUICallKit _instance = TUICallKitImpl.instance;
   static TUICallKit get instance => _instance;
+
+  /// 宿主按当前登录装配通话前网络自检；未设置时保持原有流程。
+  static void setNetworkPrecheck(CallNetworkPrecheck? precheck) {
+    CallManager.instance.networkPrecheck = precheck;
+  }
 
   /// 只允许已接通的原群通话主动离场。结果表示本机已处理，服务端离场需另行核验。
   static Future<bool> leaveGroupForTransfer({

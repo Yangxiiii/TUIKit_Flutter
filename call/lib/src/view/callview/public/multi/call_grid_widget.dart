@@ -65,6 +65,7 @@ class _CallGridWidgetState extends State<CallGridWidget> {
     DeviceStore.shared.state.currentAudioRoute,
     GlobalState.instance.groupCall,
     GlobalState.instance.systemConnectingCallId,
+    GlobalState.instance.answeringCallId,
     GlobalState.instance.groupControl,
     GlobalState.instance.groupCallRecording,
     CallManager.instance.backgroundBlur,
@@ -165,8 +166,14 @@ class _CallGridWidgetState extends State<CallGridWidget> {
           !ended &&
           call.inviterId != self.id &&
           self.status == CallParticipantStatus.waiting;
-      final connecting = incoming &&
+      final systemConnecting = incoming &&
+          call.callId.isNotEmpty &&
           GlobalState.instance.systemConnectingCallId.value == call.callId;
+      final answering = incoming &&
+          !systemConnecting &&
+          call.callId.isNotEmpty &&
+          GlobalState.instance.answeringCallId.value == call.callId;
+      final connecting = systemConnecting || answering;
       final inviterId = snapshot?.inviterId ?? call.inviterId;
       final members = _members(context);
       final manager = CallManager.instance;
@@ -275,8 +282,9 @@ class _CallGridWidgetState extends State<CallGridWidget> {
               ? () => _toggleRecording(call.callId, reservationKey)
               : null,
           canFlip: connected && cameraOn && (_cameraCount ?? 0) > 1,
+          accepting: answering,
           onEnd: () => _end(incoming: incoming, connected: connected),
-          onAccept: connecting ? null : CallManager.instance.accept,
+          onAccept: systemConnecting ? null : CallManager.instance.accept,
           // 本地等待页与入会后会控使用同一组按钮，按当前阶段分发。
           onMicrophone: () => waiting
               ? CallManager.instance.toggleRingingDevice(

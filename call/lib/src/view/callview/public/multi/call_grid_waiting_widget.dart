@@ -66,7 +66,7 @@ class CallGridWaitingWidget extends StatelessWidget {
                     const SizedBox(height: 48),
                     Text(connecting
                         ? AppLocalization.of(context)
-                            .resolve('chat.uikit.callConnecting', '正在接通…')
+                            .resolve('chat.uikit.callConnecting', '正在接入...')
                         : '邀请你${video ? '视频' : '语音'}通话',
                         style: TextStyle(
                             color: colors.onScrimSecondary,

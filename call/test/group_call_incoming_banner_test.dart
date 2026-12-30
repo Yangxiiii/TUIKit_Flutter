@@ -1748,13 +1748,13 @@ void main() {
         // 本端已点击系统接听时显示进度，真实 SDK 接通状态仍由回包更新。
         GlobalState.instance.systemConnectingCallId.value = callId;
         await tester.pump();
-        expect(find.text('正在接通…'), findsOneWidget);
+        expect(find.text('正在接入...'), findsOneWidget);
         expect(find.bySemanticsIdentifier('call.accept'), findsNothing);
         expect(find.bySemanticsIdentifier('call.end'), findsOneWidget);
         self.value = _Participant('self', status: CallParticipantStatus.accept);
         await tester.pump();
         expect(GlobalState.instance.systemConnectingCallId.value, isNull);
-        expect(find.text('正在接通…'), findsNothing);
+        expect(find.text('正在接入...'), findsNothing);
       }
     } finally {
       GlobalState.instance.systemConnectingCallId.value = null;

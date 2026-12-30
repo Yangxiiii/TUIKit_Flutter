@@ -227,6 +227,38 @@ class CallManager {
     if (_storeOverride == null) CallEngineNative.confirmLocalAnswer();
   }
 
+  /// 宿主按当前登录注入的通话前网络自检；登出时清空，避免持有旧会话闭包。
+  CallNetworkPrecheck? networkPrecheck;
+
+  /// 执行通话前网络自检：明确断网立即阻断并提示，弱网仅提示不阻断。
+  Future<bool> _passNetworkPrecheck({
+    required String offlineMessage,
+    bool showWeakToast = true,
+  }) async {
+    final check = networkPrecheck;
+    if (check == null) return true;
+    CallNetworkPrecheckResult result;
+    try {
+      result = await check().timeout(
+        const Duration(milliseconds: 1500),
+        onTimeout: () => CallNetworkPrecheckResult.ok,
+      );
+    } on Object {
+      return true;
+    }
+    if (result == CallNetworkPrecheckResult.offline) {
+      AppToast.show(offlineMessage, semanticsIdentifier: 'tim.call.network');
+      return false;
+    }
+    if (result == CallNetworkPrecheckResult.weak && showWeakToast) {
+      AppToast.show(
+        '当前网络较差，通话可能出现卡顿',
+        semanticsIdentifier: 'tim.call.network',
+      );
+    }
+    return true;
+  }
+
   /// 仅清理本轮的临时监听，主动重试接听表示用户已改变意图。
   void _clearEndIntent() {
     final listener = _endAfterAnswer;
@@ -405,6 +437,7 @@ class CallManager {
     _clearEndIntent();
     _rejectingRevision = null;
     _answerRevision++;
+    GlobalState.instance.answeringCallId.value = null;
     AppToast.clear('call.answering');
     AppToast.clear('call.rejecting');
     if (_storeOverride == null) CallEngineNative.discardCallActions();
@@ -838,6 +871,15 @@ class CallManager {
                 // 已确认的占用在申请权限前拦截，保留当前通话的设备和会控。
                 bool busy() => _isBusy || canJoin?.call() == false;
                 if (busy()) return _failure(-1203, 'Already in a call');
+                if (!await _passNetworkPrecheck(
+                  offlineMessage: '网络已断开，无法加入通话',
+                )) {
+                  return _failure(-1101, 'Network offline');
+                }
+                if (accountId != _accountId) {
+                  return _failure(-1201, 'Login changed');
+                }
+                if (busy()) return _failure(-1203, 'Already in a call');
                 // 先申请音频权限；join 的真实媒体类型由后续 SDK 接通事件补齐。
                 final epoch = _deviceEpoch;
                 final denied = await _deniedMediaPermission(CallMediaType.audio);
@@ -1073,6 +1115,7 @@ class CallManager {
         bool current() => account == _accountId && epoch == _deviceEpoch &&
             revision == _answerRevision && _activeCallMatching(callId) != null;
         if (!fromSystem && lockedCall == null && current()) {
+          GlobalState.instance.answeringCallId.value = callId;
           AppToast.show('正在接听…', semanticsIdentifier: 'call.answering');
         }
         _clearEndIntent();
@@ -1095,6 +1138,9 @@ class CallManager {
             }
           },
         ).whenComplete(() {
+          if (GlobalState.instance.answeringCallId.value == callId) {
+            GlobalState.instance.answeringCallId.value = null;
+          }
           if (revision == _answerRevision) _answerRevision++;
         });
       },
@@ -1122,6 +1168,18 @@ class CallManager {
             (lockedCall.callId != callId || lockedCall.userId != _accountId)) ||
         activeCall.inviterId == self.id ||
         self.status != CallParticipantStatus.waiting) {
+      return false;
+    }
+
+    if (!await _passNetworkPrecheck(offlineMessage: '网络已断开，无法接听通话')) {
+      return false;
+    }
+    if (waitingEpoch != _deviceEpoch ||
+        revision != _answerRevision ||
+        account != _accountId ||
+        _activeCallMatching(callId) == null ||
+        _store.state.selfInfo.value.status != CallParticipantStatus.waiting ||
+        canJoin?.call() == false) {
       return false;
     }
 
@@ -1321,6 +1379,9 @@ class CallManager {
     }
     // 先作废尚未完成的接听，后续同轮拒接共享这一次结果。
     final revision = _rejectingRevision ??= ++_answerRevision;
+    if (GlobalState.instance.answeringCallId.value == callId) {
+      GlobalState.instance.answeringCallId.value = null;
+    }
     return AppServiceLocator.get<ActionGuard>().throttleAsync(
       (_endActionKey('tim.call.reject'), revision),
       () {
@@ -1427,6 +1488,7 @@ class CallManager {
         final epoch = _deviceEpoch;
         final connected = self.status == CallParticipantStatus.accept;
         _answerRevision++;
+        GlobalState.instance.answeringCallId.value = null;
         _clearEndIntent();
 
         // 仍持有本场名单时投递交接、登记解散请求，交接与服务端裁决都不阻塞本人。
@@ -1528,6 +1590,7 @@ class CallManager {
             epoch == _deviceEpoch &&
             callId == state.activeCall.value.callId;
         _answerRevision++;
+        GlobalState.instance.answeringCallId.value = null;
         _clearEndIntent();
         final reservationKey =
             GlobalState.instance.groupCallSession.recordingReservationKey;

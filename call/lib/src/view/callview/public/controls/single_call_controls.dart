@@ -19,7 +19,11 @@ class SingleCallControls extends StatelessWidget {
       required this.onSpeaker,
       required this.onCamera,
       required this.onFlip,
+      this.accepting = false,
       this.audioOutputActions});
+
+  /// 应用内已点击接听、仍在自检与接入中；接听按钮置灰并显示加载，拒接保持可点。
+  final bool accepting;
 
   /// 当前媒体是否为视频。
   final bool video;
@@ -83,7 +87,8 @@ class SingleCallControls extends StatelessWidget {
       'accept',
       'call_assets/dialing.png',
       l10n.callAcceptAction,
-      onAccept,
+      accepting ? null : onAccept,
+      pending: accepting,
     );
     // 单聊语音不提供摄像头，主被叫接通后共用一排麦克风、挂断和扬声器。
     if (!video) {
@@ -181,19 +186,44 @@ class SingleCallControls extends StatelessWidget {
     String label,
     VoidCallback? onTap, {
     VoidCallback? onLongPress,
+    bool pending = false,
   }) {
     final colors = context.appColors;
-    return ControlsButton(
-      imgUrl: imagePath,
-      imgHeight: 60,
-      dimension: 60,
-      labelMaxLines: 1,
-      tips: label,
-      semanticsIdentifier: 'call.$id',
-      backgroundColor: Colors.transparent,
-      textColor: colors.onScrim,
-      onTap: onTap,
-      onLongPress: onLongPress,
+    final button = Opacity(
+      opacity: pending ? .55 : 1,
+      child: ControlsButton(
+        imgUrl: imagePath,
+        imgHeight: 60,
+        dimension: 60,
+        labelMaxLines: 1,
+        tips: label,
+        semanticsIdentifier: 'call.$id',
+        backgroundColor: Colors.transparent,
+        textColor: colors.onScrim,
+        onTap: onTap,
+        onLongPress: onLongPress,
+      ),
+    );
+    if (!pending) return button;
+    return Stack(
+      alignment: Alignment.topCenter,
+      children: [
+        button,
+        Positioned(
+          top: 18,
+          child: Semantics(
+            label: '正在接入...',
+            liveRegion: true,
+            child: SizedBox.square(
+              dimension: 24,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: colors.onScrim,
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

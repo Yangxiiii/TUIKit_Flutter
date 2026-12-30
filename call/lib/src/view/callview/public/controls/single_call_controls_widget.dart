@@ -15,6 +15,7 @@ class SingleCallControlsWidget extends StatelessWidget {
           CallStore.shared.state.activeCall,
           CallStore.shared.state.selfInfo,
           GlobalState.instance.systemConnectingCallId,
+          GlobalState.instance.answeringCallId,
           DeviceStore.shared.state.microphoneStatus,
           DeviceStore.shared.state.currentAudioRoute,
           DeviceStore.shared.state.cameraStatus,
@@ -29,13 +30,19 @@ class SingleCallControlsWidget extends StatelessWidget {
           }
           final accepted = self.status == CallParticipantStatus.accept;
           final incoming = !accepted && self.id != call.inviterId;
-          final connecting = incoming &&
+          final systemConnecting = incoming &&
+              call.callId.isNotEmpty &&
               GlobalState.instance.systemConnectingCallId.value == call.callId;
+          final answering = incoming &&
+              !systemConnecting &&
+              call.callId.isNotEmpty &&
+              GlobalState.instance.answeringCallId.value == call.callId;
           final video = call.mediaType == CallMediaType.video;
           return SingleCallControls(
             video: video,
             incoming: incoming,
             accepted: accepted,
+            accepting: answering,
             microphoneOn: DeviceStore.shared.state.microphoneStatus.value ==
                 DeviceStatus.on,
             speakerOn: DeviceStore.shared.state.currentAudioRoute.value ==
@@ -52,7 +59,7 @@ class SingleCallControlsWidget extends StatelessWidget {
                 CallManager.instance.hangup();
               }
             },
-            onAccept: connecting ? null : CallManager.instance.accept,
+            onAccept: systemConnecting ? null : CallManager.instance.accept,
             onMicrophone: CallManager.instance.toggleMicrophone,
             onSpeaker: CallManager.instance.toggleSpeaker,
             onCamera: CallManager.instance.toggleCamera,
