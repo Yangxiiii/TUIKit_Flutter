@@ -140,11 +140,12 @@ class GroupCallScene extends StatelessWidget {
     ]);
   }
 
-  /// 标题先给两侧动作预留空间；Stack 占满宽度，管理入口相对屏幕右侧定位。
-  Widget _header(BuildContext context) => SizedBox(
+  /// 标题先给两侧动作预留空间，大字号时由媒体区让出计时所需的额外高度。
+  Widget _header(BuildContext context) => Container(
       width: double.infinity,
-      height: 48,
+      constraints: const BoxConstraints(minHeight: 48),
       child: Stack(alignment: Alignment.center, children: [
+        // 保留两侧操作位置，群名和计时按实际行高居中。
         Padding(
             padding: const EdgeInsets.symmetric(horizontal: 96),
             child: Column(mainAxisSize: MainAxisSize.min, children: [

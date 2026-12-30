@@ -261,9 +261,12 @@ class GroupCallControls extends StatelessWidget {
   Widget _row(List<Widget> children) => LayoutBuilder(
     builder: (context, constraints) {
       final width = constraints.maxWidth;
+      // 最大档五个汉字宽约 105，另外保留左右间距。窄屏均分三列，避免挤掉末字。
+      final columnWidth = (width / 3).clamp(0.0, 112.0).toDouble();
+      // 手机沿用相邻圆心间距 126，空间不足时由父约束收窄整排。
       final rowWidth = useWideGroupCallLayout(context, width)
           ? (width * 0.75).clamp(0.0, 640.0).toDouble()
-          : 322.0;
+          : 2 * 126.0 + columnWidth;
       return Center(
         child: SizedBox(
           width: rowWidth,
@@ -271,7 +274,7 @@ class GroupCallControls extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: children
-                .map((child) => SizedBox(width: 70, child: child))
+                .map((child) => SizedBox(width: columnWidth, child: child))
                 .toList(),
           ),
         ),

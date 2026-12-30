@@ -40,7 +40,7 @@ class ControlsButton extends StatelessWidget {
   /// 标签与圆形按钮之间的逻辑像素间距，群通话使用设计的 8 像素。
   final double labelSpacing;
 
-  /// 群通话短标签固定单行；未指定时保留其他场景的自动换行。
+  /// 单行标签仅在列宽不足时缩小，未指定行数的布局仍可自动换行。
   final int? labelMaxLines;
 
   /// 单聊圆形操作底色，由当前主题提供。
@@ -57,6 +57,7 @@ class ControlsButton extends StatelessWidget {
   final Color? imgColor;
   final double imgOffsetX;
   final double imgOffsetY;
+  /// 操作名称或当前开关状态，显示文案与读屏说明保持一致。
   final String tips;
   final GestureTapCallback? onTap;
   /// 扬声器可在原按钮上长按打开输出源菜单。
@@ -84,6 +85,29 @@ class ControlsButton extends StatelessWidget {
             width: imgHeight > 0 ? imgHeight : 52.0,
             child: image,
           );
+  }
+
+  /// 只让文字适应列宽，行高跟随实际字号，圆钮和菜单锚点不参与缩放。
+  Widget _buildLabel() {
+    final label = Text(
+      tips,
+      maxLines: labelMaxLines,
+      softWrap: labelMaxLines != 1,
+      textAlign: TextAlign.center,
+      style: TextStyle(
+        fontSize: 14,
+        height: 20 / 14,
+        fontWeight: FontWeight.w400,
+        letterSpacing: 0,
+        color: textColor,
+      ),
+    );
+    if (labelMaxLines != 1) return label;
+    // 先测量完整单行，再按可用宽度等比收缩，保留末尾的开关状态和相邻标签间距。
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 3),
+      child: FittedBox(fit: BoxFit.scaleDown, child: label),
+    );
   }
 
   @override
@@ -129,16 +153,7 @@ class ControlsButton extends StatelessWidget {
             ),
           ),
           SizedBox(height: labelSpacing),
-          Text(tips,
-              maxLines: labelMaxLines,
-              softWrap: labelMaxLines != 1,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                  fontSize: 14,
-                  height: 20 / 14,
-                  fontWeight: FontWeight.w400,
-                  letterSpacing: 0,
-                  color: textColor)),
+          _buildLabel(),
         ],
       );
     }
@@ -162,7 +177,7 @@ class ControlsButton extends StatelessWidget {
             alignment: Alignment.center,
             child: Text(
               tips,
-              textScaleFactor: 1.0,
+              textScaler: TextScaler.noScaling,
               style: TextStyle(fontSize: 12, color: textColor),
             ),
           ),

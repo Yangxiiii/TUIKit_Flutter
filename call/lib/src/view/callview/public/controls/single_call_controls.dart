@@ -187,6 +187,7 @@ class SingleCallControls extends StatelessWidget {
       imgUrl: imagePath,
       imgHeight: 60,
       dimension: 60,
+      labelMaxLines: 1,
       tips: label,
       semanticsIdentifier: 'call.$id',
       backgroundColor: Colors.transparent,
