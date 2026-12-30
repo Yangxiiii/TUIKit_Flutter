@@ -18,6 +18,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
@@ -144,7 +145,7 @@ internal class NotificationView private constructor(private val context: Context
                 .also { current = it }
         }
         if (call.actionConsumed || call.lockedAccepting || remainingTime(call) <= 0) return
-        createChannel()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) createChannel(context, manager)
         // 成员或文案变化时沿用同一个头像请求，避免刷新通知时头像闪回占位。
         if (call.display.avatarUrl != display.avatarUrl) clearAvatar(call)
         call.display = display
@@ -467,33 +468,6 @@ internal class NotificationView private constructor(private val context: Context
             PendingIntent.getActivity(context, 0, it, PendingIntent.FLAG_IMMUTABLE)
         }
 
-    /** 新荣耀首次登录后提前提供来电设置入口。已创建的渠道完全沿用用户的选择。 */
-    fun prepareHonorChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
-            !Build.MANUFACTURER.equals("HONOR", ignoreCase = true)
-        ) return
-        try {
-            if (manager?.getNotificationChannel(CHANNEL_ID) == null) createChannel()
-        } catch (_: RuntimeException) {
-            // 系统通知服务暂不可用时，让首次真实来电沿用原有创建流程。
-            traceIncoming("荣耀来电渠道暂不可用")
-        }
-    }
-
-    /** 登录时的准备和首次真实来电共用同一渠道配置，不代发来电。 */
-    private fun createChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            context.getString(R.string.tuicallkit_incoming_call_channel),
-            NotificationManager.IMPORTANCE_HIGH,
-        )
-        // 铃声和振动沿用 Flutter 通话引擎，通知通道不再播放一遍。
-        channel.setSound(null, null)
-        channel.setShowBadge(true)
-        manager?.createNotificationChannel(channel)
-    }
-
     /** 未获全屏权限时仍发布可操作的高优先级通知，不通过后台直接拉起 Activity。 */
     private fun post(call: IncomingCall) {
         val timeout = remainingTime(call)
@@ -669,6 +643,35 @@ internal class NotificationView private constructor(private val context: Context
 
         /** 同一进程内共用展示状态，供系统广播和 Flutter 插件在主线程验证原通知。 */
         private var instance: NotificationView? = null
+
+        /** 仅为 OPPO 品牌和新荣耀制造商预建缺失的来电类别，保留用户已有设置。 */
+        @RequiresApi(Build.VERSION_CODES.O)
+        fun prepareIncomingChannel(context: Context, brand: String, manufacturer: String) {
+            if (!brand.equals("OPPO", ignoreCase = true) && !manufacturer.equals("HONOR", ignoreCase = true)) return
+            try {
+                val manager = context.getSystemService(NotificationManager::class.java) ?: return
+                if (manager.getNotificationChannel(CHANNEL_ID) == null) createChannel(context, manager)
+            } catch (_: RuntimeException) {
+                // 查询失败时不覆盖未知设置，首次真实来电仍会按原流程创建渠道。
+                if (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+                    Log.d(TAG, "OA来电诊断 来电渠道暂不可用")
+                }
+            }
+        }
+
+        /** 登录时的准备和首次真实来电共用同一渠道配置，不代发来电。 */
+        @RequiresApi(Build.VERSION_CODES.O)
+        private fun createChannel(context: Context, manager: NotificationManager?) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                context.getString(R.string.tuicallkit_incoming_call_channel),
+                NotificationManager.IMPORTANCE_HIGH,
+            )
+            // 铃声和振动沿用 Flutter 通话引擎，通知通道不再播放一遍。
+            channel.setSound(null, null)
+            channel.setShowBadge(true)
+            manager?.createNotificationChannel(channel)
+        }
 
         fun getInstance(context: Context): NotificationView = instance
             ?: NotificationView(context.applicationContext).also { instance = it }

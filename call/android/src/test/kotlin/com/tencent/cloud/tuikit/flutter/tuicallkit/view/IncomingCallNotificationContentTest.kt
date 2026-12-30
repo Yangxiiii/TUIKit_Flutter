@@ -1,5 +1,7 @@
 package com.tencent.cloud.tuikit.flutter.tuicallkit.view
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.res.AssetManager
@@ -20,7 +22,7 @@ import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 
-/** 核对三个自定义布局及其操作，避免头像回填到新荣耀或 OPPO 顶部横幅。 */
+/** 核对来电类别的预建范围和三个自定义布局，避免头像回填到新荣耀或 OPPO 顶部横幅。 */
 class IncomingCallNotificationContentTest {
     private val context = mock(Context::class.java)
     private val open = mock(PendingIntent::class.java)
@@ -39,6 +41,35 @@ class IncomingCallNotificationContentTest {
         `when`(resources.displayMetrics).thenReturn(mock(DisplayMetrics::class.java))
         `when`(context.getString(R.string.tuicallkit_invited_group_audio)).thenReturn("群语音")
         `when`(context.getString(R.string.tuicallkit_invited_group_video)).thenReturn("群视频")
+    }
+
+    @Test
+    fun onlyOppoAndNewHonorPrepareMissingCallChannels() {
+        val manager = mock(NotificationManager::class.java)
+        `when`(context.getSystemService(NotificationManager::class.java)).thenReturn(manager)
+        `when`(context.getString(R.string.tuicallkit_incoming_call_channel)).thenReturn("来电")
+        mockConstruction(NotificationChannel::class.java) { _, creation ->
+            assertEquals(listOf("CallChannelId", "来电", NotificationManager.IMPORTANCE_HIGH), creation.arguments())
+        }.use { channels ->
+            // 旧荣耀和同一制造商的其他品牌仍等首次来电才创建类别。
+            NotificationView.prepareIncomingChannel(context, "HONOR", "HUAWEI")
+            NotificationView.prepareIncomingChannel(context, "OnePlus", "OPPO")
+            NotificationView.prepareIncomingChannel(context, "realme", "OPPO")
+            verify(manager, never()).getNotificationChannel("CallChannelId")
+
+            NotificationView.prepareIncomingChannel(context, "oppo", "OPPO")
+            NotificationView.prepareIncomingChannel(context, "HONOR", "Honor")
+            assertEquals(2, channels.constructed().size)
+            for (channel in channels.constructed()) {
+                verify(channel).setSound(null, null)
+                verify(manager).createNotificationChannel(channel)
+            }
+
+            // 重新登录时不覆盖用户调整过的同名类别。
+            `when`(manager.getNotificationChannel("CallChannelId")).thenReturn(channels.constructed().first())
+            NotificationView.prepareIncomingChannel(context, "OPPO", "OPPO")
+            assertEquals(2, channels.constructed().size)
+        }
     }
 
     @Test
