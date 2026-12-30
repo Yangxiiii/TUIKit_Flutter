@@ -1,8 +1,6 @@
 package io.trtc.tuikit.atomicx.albumpicker
 
-import android.content.Context
 import android.content.Intent
-import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
@@ -37,12 +35,6 @@ class AlbumPickerHostActivity : AppCompatActivity() {
     private var cameraPermission: AlbumCameraPermission? = null
     /** 等 SDK 的原生网格挂载完后替换拍照回调。 */
     private var gridObserver: ViewTreeObserver.OnGlobalLayoutListener? = null
-
-    /** 相册网格、预览和权限提示共用窗口字号，其他配置继续由系统和主题管理。 */
-    override fun attachBaseContext(newBase: Context) {
-        val fontConfig = Configuration().apply { fontScale = 1f }
-        super.attachBaseContext(newBase.createConfigurationContext(fontConfig))
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

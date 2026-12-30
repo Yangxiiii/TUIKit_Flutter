@@ -2,9 +2,7 @@
 // Author: eddardliu
 
 package com.tencent.cloud.tuikit.flutter.tuichatkit.videorecorder.view;
-import android.content.Context;
 import android.content.pm.ActivityInfo;
-import android.content.res.Configuration;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
@@ -21,14 +19,6 @@ import com.tencent.cloud.tuikit.flutter.tuichatkit.videorecorder.utils.VideoReco
 public class VideoRecorderActivity extends AppCompatActivity {
 
     private final String TAG = VideoRecorderActivity.class.getSimpleName() + "_" + hashCode();
-
-    /** 录制控件和画布都从窗口读取字号，仅覆盖字体倍率，保留语言与夜间主题。 */
-    @Override
-    protected void attachBaseContext(Context newBase) {
-        Configuration fontConfig = new Configuration();
-        fontConfig.fontScale = 1f;
-        super.attachBaseContext(newBase.createConfigurationContext(fontConfig));
-    }
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {

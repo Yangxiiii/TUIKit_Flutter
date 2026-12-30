@@ -1,8 +1,6 @@
 package io.trtc.tuikit.atomicx.albumpicker
 
-import android.content.Context
 import android.content.Intent
-import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
@@ -32,12 +30,6 @@ internal class AlbumImageEditActivity : AppCompatActivity(), ImageEditListener {
     private var editor: ImageEditView? = null
     // 写入完成前屏蔽重复确认和退出，避免留下半写入的副本。
     private var exporting = false
-
-    /** 独立编辑页不经过相册宿主，单独保持与相册内编辑器一致的字号倍率。 */
-    override fun attachBaseContext(newBase: Context) {
-        val fontConfig = Configuration().apply { fontScale = 1f }
-        super.attachBaseContext(newBase.createConfigurationContext(fontConfig))
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
