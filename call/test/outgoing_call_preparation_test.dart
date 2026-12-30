@@ -96,7 +96,7 @@ void main() {
     expect(checks, 1);
     expect(navigator.canPop(), isFalse);
     expect(find.byType(CallScene), findsOneWidget);
-    expect(find.text('正在准备通话…'), findsOneWidget);
+    expect(find.text('正在接入...'), findsOneWidget);
     expect(find.byType(CircularProgressIndicator), findsNothing);
     expect(find.text('peer'), findsWidgets);
     checking.completeError(StateError('当前正在通话中，无法发起新通话'));
@@ -294,7 +294,7 @@ void main() {
       await tester.pump();
       expect(navigator.canPop(), isFalse);
       expect(find.byType(GroupCallScene), findsOneWidget);
-      expect(find.text('正在准备通话…'), findsOneWidget);
+      expect(find.text('正在接入...'), findsOneWidget);
       expect(find.text('未加入'), findsNothing);
       expect(
         find.bySemanticsIdentifier('call.group.member.peer'),
@@ -419,7 +419,7 @@ void main() {
       onFailure: (_) => fail('接管后不重复提示'),
     );
     await tester.pumpAndSettle();
-    expect(find.text('正在准备通话…'), findsOneWidget);
+    expect(find.text('正在接入...'), findsOneWidget);
     expect(find.text('聊天页'), findsNothing);
     ready = true;
     await messenger.handlePlatformMessage(
@@ -434,7 +434,7 @@ void main() {
     await result;
     await tester.pump();
     expect(find.byType(CallScene), findsOneWidget);
-    expect(find.text('正在准备通话…'), findsNothing);
+    expect(find.text('正在接入...'), findsNothing);
     expect(find.text('聊天页'), findsNothing);
     expect(find.bySemanticsIdentifier('call.end'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());

@@ -19,7 +19,7 @@ class OutgoingCallScene extends StatelessWidget {
   Widget build(BuildContext context) {
     final target = preview.target;
     final text = AppLocalization.of(context);
-    final status = text.resolve(LocaleKeys.chat_uikit_callPreparing, '正在准备通话…');
+    final status = text.resolve(LocaleKeys.chat_uikit_callPreparing, '正在接入...');
     // 保持红色圆钮的位置，提交后暂时置灰，避免用本地取消假装撤回已发信令。
     final controls = Opacity(
       opacity: preview.cancel == null ? .4 : 1,

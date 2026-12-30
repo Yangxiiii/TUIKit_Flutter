@@ -46,6 +46,9 @@ class GlobalState {
   /// 用户已在 iOS 系统界面接听、仍在准备接通的场次，只用于本端通话页展示。
   final ValueNotifier<String?> systemConnectingCallId = ValueNotifier(null);
 
+  /// 用户已在应用内点击接听、仍在自检与接入中的场次，用于统一展示「正在接入...」和接听钮 loading/置灰。
+  final ValueNotifier<String?> answeringCallId = ValueNotifier(null);
+
   /// 云端录制片段随 SDK 通话生命周期收尾，浮窗和全屏共享。
   final groupCallRecording = GroupCallRecording();
 
@@ -81,6 +84,7 @@ class GlobalState {
 
   /// 退出账号后清理群资料和展示结果，保留宿主提供的选人能力。
   void clearGroupCall() {
+    answeringCallId.value = null;
     groupLocalVideoView.value = null;
     _groupTitles.clear();
     groupCallSession.clear();

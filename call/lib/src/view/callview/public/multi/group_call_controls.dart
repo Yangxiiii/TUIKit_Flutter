@@ -37,7 +37,11 @@ class GroupCallControls extends StatelessWidget {
     this.recordingScheduled = false,
     this.recordingPending = false,
     this.onRecord,
+    this.accepting = false,
   });
+
+  /// 应用内已点击接听、仍在自检与接入中；接听钮置灰并展示加载，拒绝保持可点。
+  final bool accepting;
 
   /// 尚未接听的被叫只显示拒绝与接听。
   final bool incoming;
@@ -130,8 +134,15 @@ class GroupCallControls extends StatelessWidget {
           children: [
             _button(context, 'reject', '拒绝', onEnd,
                 imagePath: 'call_assets/hangup.png'),
-            _button(context, 'accept', '接听', onAccept,
-                imagePath: 'call_assets/dialing.png'),
+            _button(
+              context,
+              'accept',
+              '接听',
+              accepting ? null : onAccept,
+              imagePath: 'call_assets/dialing.png',
+              pending: accepting,
+              pendingLabel: '正在接入...',
+            ),
           ],
         ),
       );

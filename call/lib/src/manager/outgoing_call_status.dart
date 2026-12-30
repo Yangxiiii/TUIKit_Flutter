@@ -5,6 +5,21 @@ import 'package:tuikit_atomic_x/atomicx.dart' show CompletionHandler;
 /// 主叫检查只对明确的占用显示原忙线提示，接口失败或操作失效时静默退出。
 enum OutgoingCallDecision { ready, busy, stop }
 
+/// 通话发起、接听或加入前的网络自检结论。
+enum CallNetworkPrecheckResult {
+  /// 网络可用或状态未知，不阻断主流程。
+  ok,
+
+  /// 弱网或高延迟，放行并提示用户注意通话质量。
+  weak,
+
+  /// 明确离线或 IM 断连，0ms 快速拦截，避免 SDK 卡在等待态。
+  offline,
+}
+
+/// 宿主提供的通话前网络自检回调，避免将业务网络栈耦合进通话组件。
+typedef CallNetworkPrecheck = Future<CallNetworkPrecheckResult> Function();
+
 /// 宿主按当前登录会话维护本人的通话状态，通话组件不持有业务凭证。
 abstract interface class OutgoingCallStatus {
   /// 清除前必须再次核对发起尝试和本机空闲状态，取消或新来电优先。

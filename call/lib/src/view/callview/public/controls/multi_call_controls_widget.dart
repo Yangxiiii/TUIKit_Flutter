@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:tuikit_atomic_x/base_component/base_component.dart'
     show AppChatLocalizedText, AppLocalization, AppLocalizedText;
 import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
+import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/view/callview/core/common/widget/controls_button.dart';
 
 import '../../core/common/call_colors.dart';
@@ -40,12 +41,21 @@ class _MultiCallControlsWidgetState extends State<MultiCallControlsWidget> {
   @override
   Widget build(BuildContext context) {
     _l10n = AppLocalization.of(context);
-    return ValueListenableBuilder(
-      valueListenable: CallStore.shared.state.selfInfo,
-      builder: (context, selfInfo, child) {
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        CallStore.shared.state.selfInfo,
+        CallStore.shared.state.activeCall,
+        GlobalState.instance.answeringCallId,
+      ]),
+      builder: (context, child) {
+        final selfInfo = CallStore.shared.state.selfInfo.value;
+        final call = CallStore.shared.state.activeCall.value;
         if (selfInfo.status == CallParticipantStatus.waiting &&
-            selfInfo.id != CallStore.shared.state.activeCall.value.inviterId) {
-          return _buildWaitingFunctionView();
+            selfInfo.id != call.inviterId) {
+          final accepting =
+              call.callId.isNotEmpty &&
+              GlobalState.instance.answeringCallId.value == call.callId;
+          return _buildWaitingFunctionView(accepting: accepting);
         } else {
           return _buildAcceptedFunctionView(context);
         }
@@ -53,12 +63,12 @@ class _MultiCallControlsWidgetState extends State<MultiCallControlsWidget> {
     );
   }
 
-  _buildWaitingFunctionView() {
+  _buildWaitingFunctionView({bool accepting = false}) {
     return Column(
       children: [
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: [_getRejectButton(), _getAcceptButton()],
+          children: [_getRejectButton(), _getAcceptButton(accepting: accepting)],
         ),
         const SizedBox(height: 40),
       ],
@@ -226,15 +236,37 @@ class _MultiCallControlsWidgetState extends State<MultiCallControlsWidget> {
     );
   }
 
-  Widget _getAcceptButton() {
-    return ControlsButton(
-      imgUrl: "call_assets/dialing.png",
-      tips: _l10n.callAcceptAction,
-      textColor: CallColors.colorG7,
-      imgHeight: 60,
-      onTap: () {
-        CallManager.instance.accept();
-      },
+  Widget _getAcceptButton({bool accepting = false}) {
+    final button = Opacity(
+      opacity: accepting ? .55 : 1,
+      child: ControlsButton(
+        imgUrl: "call_assets/dialing.png",
+        tips: _l10n.callAcceptAction,
+        textColor: CallColors.colorG7,
+        imgHeight: 60,
+        onTap: accepting
+            ? null
+            : () {
+                CallManager.instance.accept();
+              },
+      ),
+    );
+    if (!accepting) return button;
+    return Stack(
+      alignment: Alignment.topCenter,
+      children: [
+        button,
+        const Positioned(
+          top: 18,
+          child: SizedBox.square(
+            dimension: 24,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              color: CallColors.colorG7,
+            ),
+          ),
+        ),
+      ],
     );
   }
 

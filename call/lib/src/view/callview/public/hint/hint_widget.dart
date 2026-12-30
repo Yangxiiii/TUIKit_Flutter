@@ -14,6 +14,7 @@ class HintWidget extends StatelessWidget {
           CallStore.shared.state.activeCall,
           CallStore.shared.state.selfInfo,
           GlobalState.instance.systemConnectingCallId,
+          GlobalState.instance.answeringCallId,
           CallStore.shared.state.networkQualities
         ]),
         builder: (context, _) {
@@ -23,10 +24,13 @@ class HintWidget extends StatelessWidget {
           final text = AppLocalization.of(context);
           final List<String> hints = [];
           if (self.status == CallParticipantStatus.waiting) {
+            final connecting = call.callId.isNotEmpty &&
+                (GlobalState.instance.systemConnectingCallId.value == call.callId ||
+                    GlobalState.instance.answeringCallId.value == call.callId);
             hints.add(self.id == call.inviterId
                 ? text.callWaitingForInvitationAcceptance
-                : GlobalState.instance.systemConnectingCallId.value == call.callId
-                    ? text.resolve('chat.uikit.callConnecting', '正在接通…')
+                : connecting
+                    ? text.resolve('chat.uikit.callConnecting', '正在接入...')
                 : call.mediaType == CallMediaType.video
                     ? text.callInvitedToVideoCall
                     : text.callInvitedToAudioCall);
