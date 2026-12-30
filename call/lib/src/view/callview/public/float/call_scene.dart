@@ -105,31 +105,30 @@ class CallScene extends StatelessWidget {
               ),
             ),
           ),
-        // 语音等待和接通共用操作区节点，接通时保留扬声器菜单和路由监听。
-        if (!video)
+        // 单人等待页按按钮的实测高度分配上方空间，语音接通时保留原操作区节点。
+        if (!video || !accepted)
           ClipRect(
             child: CustomMultiChildLayout(
-              delegate: _VoiceCallLayout(
+              delegate: _SingleCallLayout(
+                video: video,
                 accepted: accepted,
+                safeTop: padding.top,
                 controlsBottom: controlsBottom,
               ),
               children: [
                 LayoutId(
-                  id: _VoiceCallSlot.details,
-                  child: _userInfo(context, remote),
+                  id: _CallSlot.details,
+                  // 极矮窗口优先露出姓名和职位，资料再长也只能在操作区上方滚动。
+                  child: SingleChildScrollView(
+                    primary: false,
+                    reverse: true,
+                    child: _userInfo(context, remote),
+                  ),
                 ),
-                LayoutId(id: _VoiceCallSlot.hint, child: hint),
-                LayoutId(id: _VoiceCallSlot.controls, child: controls),
+                LayoutId(id: _CallSlot.hint, child: hint),
+                LayoutId(id: _CallSlot.controls, child: controls),
               ],
             ),
-          )
-        // 视频接通后让主画面保持完整。
-        else if (!accepted)
-          Positioned(
-            top: padding.top + 80,
-            left: _detailsInset,
-            right: _detailsInset,
-            child: _userInfo(context, remote),
           ),
         if (video && accepted && combinedVideo == null)
           _CallSmallWindow(
@@ -142,15 +141,8 @@ class CallScene extends StatelessWidget {
               showAvatar: true,
             ),
           ),
-        if (video && !accepted)
-          Positioned(
-            top: (MediaQuery.sizeOf(context).height - 20) / 2,
-            left: 24,
-            right: 24,
-            child: Center(child: hint),
-          ),
-        // 视频操作区距底部至少 50 逻辑像素，底部安全区更大时优先避开系统手势区。
-        if (video)
+        // 视频接通后只在操作区上方展示网络提示，主画面不再显示对端资料。
+        if (video && accepted)
           Positioned(
             left: 0,
             right: 0,
@@ -158,12 +150,10 @@ class CallScene extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                // 用户确认网络不佳也保留操作区；提示随实际内容高度排在按钮上方，不互相覆盖。
-                if (accepted)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(24, 0, 24, 16),
-                    child: Center(child: hint),
-                  ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 0, 24, 16),
+                  child: Center(child: hint),
+                ),
                 controls,
               ],
             ),
@@ -229,8 +219,7 @@ class CallScene extends StatelessWidget {
         Text(
           remote!.subtitle,
           textAlign: TextAlign.center,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
+          softWrap: true,
           style: TextStyle(
             fontSize: 16,
             height: 22 / 16,
@@ -248,11 +237,22 @@ class CallScene extends StatelessWidget {
       AppUserAvatarScope.personName(context, info?.id, fallback: info?.name);
 }
 
-enum _VoiceCallSlot { details, hint, controls }
+enum _CallSlot { details, hint, controls }
 
-/// 用实测文字高度排列语音等待页，并沿用接通后的资料和提示位置。
-class _VoiceCallLayout extends MultiChildLayoutDelegate {
-  _VoiceCallLayout({required this.accepted, required this.controlsBottom});
+/// 固定单人通话操作区，按剩余高度排列对端资料和状态提示。
+class _SingleCallLayout extends MultiChildLayoutDelegate {
+  _SingleCallLayout({
+    required this.video,
+    required this.accepted,
+    required this.safeTop,
+    required this.controlsBottom,
+  });
+
+  /// 语音和视频等待页各自保留原有的资料与提示起始位置。
+  final bool video;
+
+  /// 顶部系统安全区高度，单位为逻辑像素。
+  final double safeTop;
 
   /// 接通后的状态提示紧贴操作区上方，等待提示则跟随对端资料。
   final bool accepted;
@@ -264,40 +264,51 @@ class _VoiceCallLayout extends MultiChildLayoutDelegate {
   void performLayout(Size size) {
     const gap = 8.0;
     final contentWidth = math.max(0.0, size.width - 2 * _detailsInset);
-    final details = layoutChild(
-      _VoiceCallSlot.details,
-      BoxConstraints.tightFor(width: contentWidth),
-    );
-    final hint = layoutChild(
-      _VoiceCallSlot.hint,
-      BoxConstraints(maxWidth: contentWidth),
-    );
+    // 按钮始终贴原底边，来电接听、拒绝和主叫取消均不参与资料换行。
     final controls = layoutChild(
-      _VoiceCallSlot.controls,
+      _CallSlot.controls,
       BoxConstraints.tightFor(width: size.width),
     );
-
     final controlsTop = size.height - controlsBottom - controls.height;
-    var detailsTop = size.height * _voiceDetailsTopFraction;
-    var hintTop = controlsTop - hint.height - 16;
-    // 保留原锚点。等待提示与资料相交时先下移提示，抵达操作区后再上移资料。
-    if (!accepted) {
-      hintTop = math.min(
-        controlsTop - hint.height - gap,
-        math.max(size.height * .578, detailsTop + details.height + gap),
-      );
-      detailsTop = math.min(detailsTop, hintTop - details.height - gap);
-    }
-    positionChild(_VoiceCallSlot.details, Offset(_detailsInset, detailsTop));
+    positionChild(_CallSlot.controls, Offset(0, controlsTop));
+
+    // 给提示和通话计时预留空间，剩余高度作为资料的最大可见范围。
+    final hint = layoutChild(
+      _CallSlot.hint,
+      BoxConstraints(maxWidth: contentWidth),
+    );
+    final latestHintTop = controlsTop - hint.height - (accepted ? 16 : gap);
+    final minTop = safeTop + (accepted ? 44 : 0);
+    final details = layoutChild(
+      _CallSlot.details,
+      BoxConstraints.tightFor(width: contentWidth).copyWith(
+        maxHeight: math.max(0, latestHintTop - gap - minTop),
+      ),
+    );
+
+    // 优先保留头像位置，提示下移到按钮上沿后，才将资料整体上移。
+    final anchor = video
+        ? safeTop + 80
+        : size.height * _voiceDetailsTopFraction;
+    final detailsTop = math.min(anchor, latestHintTop - gap - details.height);
+    final waitingTop = video ? (size.height - 20) / 2 : size.height * .578;
+    final hintTop = accepted
+        ? latestHintTop
+        : math.min(
+            latestHintTop,
+            math.max(waitingTop, detailsTop + details.height + gap),
+          );
+    positionChild(_CallSlot.details, Offset(_detailsInset, detailsTop));
     positionChild(
-      _VoiceCallSlot.hint,
+      _CallSlot.hint,
       Offset((size.width - hint.width) / 2, hintTop),
     );
-    positionChild(_VoiceCallSlot.controls, Offset(0, controlsTop));
   }
 
   @override
-  bool shouldRelayout(_VoiceCallLayout oldDelegate) =>
+  bool shouldRelayout(_SingleCallLayout oldDelegate) =>
+      video != oldDelegate.video ||
+      safeTop != oldDelegate.safeTop ||
       accepted != oldDelegate.accepted ||
       controlsBottom != oldDelegate.controlsBottom;
 }

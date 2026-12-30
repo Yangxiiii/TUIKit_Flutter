@@ -8,6 +8,159 @@ import 'package:tencent_calls_uikit/src/view/callview/public/hint/call_hint_mess
 import 'support/repository_assets.dart';
 
 void main() {
+  const platforms = TargetPlatformVariant({
+    TargetPlatform.android,
+    TargetPlatform.iOS,
+    TargetPlatform.ohos,
+  });
+  testWidgets('单人通话职位换行不移动接听、拒绝及挂断按钮', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    const longTitle = '研发中心-智能产品事业部-移动应用开发组 I 高级软件开发工程师（专业技术六级）';
+    for (final (size, scale) in [
+      (const Size(390, 844), 1.0),
+      (const Size(720, 900), 1.3),
+      (const Size(320, 640), 1.3),
+      (const Size(320, 480), 1.3),
+    ]) {
+      tester.view.physicalSize = size;
+      for (final video in [false, true]) {
+        for (final (incoming, accepted) in [
+          (true, false),
+          (false, false),
+          if (!video) (false, true),
+        ]) {
+          // 与生产的场次键一致，切换主被叫时不能沿用上一通手动滚动的偏移。
+          final sceneKey = UniqueKey();
+          var answered = 0;
+          var ended = 0;
+          Future<void> show(String title) => tester.pumpWidget(
+            MaterialApp(
+              theme: AppThemeFactory.create(
+                const AppNormalColorScheme(),
+                Brightness.light,
+              ),
+              builder: (context, child) => MediaQuery(
+                data: MediaQuery.of(context).copyWith(
+                  textScaler: TextScaler.linear(scale),
+                  padding: const EdgeInsets.only(top: 24),
+                ),
+                child: DefaultAssetBundle(
+                  bundle: RepositoryAssets(),
+                  child: child!,
+                ),
+              ),
+              home: CallScene(
+                key: sceneKey,
+                self: (
+                  id: 'me',
+                  name: '本人',
+                  avatarUrl: '',
+                  subtitle: '',
+                  cameraOn: false,
+                ),
+                remote: (
+                  id: 'peer',
+                  name: '对端',
+                  avatarUrl: '',
+                  subtitle: title,
+                  cameraOn: false,
+                ),
+                video: video,
+                accepted: accepted,
+                localInMainView: false,
+                onSwap: () {},
+                videoBuilder: (_) => const SizedBox.shrink(),
+                hint: CallHintMessages(
+                  messages: const ['通话状态'],
+                  waiting: !accepted,
+                ),
+                timer: accepted ? const Text('00:20') : const SizedBox.shrink(),
+                controls: SingleCallControls(
+                  video: video,
+                  incoming: incoming,
+                  accepted: accepted,
+                  microphoneOn: true,
+                  speakerOn: false,
+                  cameraOn: false,
+                  onEnd: () => ended++,
+                  onAccept: () => answered++,
+                  onMicrophone: () {},
+                  onSpeaker: () {},
+                  onCamera: () {},
+                  onFlip: () {},
+                ),
+              ),
+            ),
+          );
+
+          // 在同一通话中模拟资料回填，记录真实按钮的点击区域作为对照。
+          final accept = find.bySemanticsIdentifier('call.accept');
+          final end = find.bySemanticsIdentifier('call.end');
+          final controls = find.byType(SingleCallControls);
+          await show('');
+          final initialControls = tester.getRect(controls);
+          final initialEnd = tester.getRect(end);
+          final initialAccept = incoming ? tester.getRect(accept) : null;
+          await show('工程师');
+          final shortHeight = tester.getSize(find.text('工程师')).height;
+          expect(tester.getRect(controls), initialControls);
+          expect(tester.getRect(end), initialEnd);
+          if (incoming) expect(tester.getRect(accept), initialAccept);
+
+          // 状态提示和整排操作不能被换行后的内容覆盖。
+          await show(longTitle);
+          await tester.pump();
+          final title = find.text(longTitle);
+          final hint = tester.getRect(find.text('通话状态'));
+          expect(tester.getSize(title).height, greaterThan(shortHeight));
+          expect(tester.widget<Text>(title).maxLines, isNull);
+          expect(tester.widget<Text>(title).textAlign, TextAlign.center);
+          expect(
+            tester.getRect(title).bottom,
+            lessThanOrEqualTo(hint.top - 7.99),
+          );
+          expect(hint.bottom, lessThanOrEqualTo(initialControls.top - 7.99));
+          expect(tester.getRect(controls), initialControls);
+          expect(initialControls.bottom, size.height - (video ? 50 : 84));
+          // 最矮窗口中滑动资料查看头像，操作区不跟随滚动。
+          if (video && size.height == 480) {
+            final scroll = find.ancestor(
+              of: title,
+              matching: find.byType(Scrollable),
+            );
+            final position = tester.state<ScrollableState>(scroll).position;
+            expect(position.maxScrollExtent, greaterThan(0));
+            position.jumpTo(position.maxScrollExtent);
+            await tester.pump();
+            final avatar = find.descendant(
+              of: scroll,
+              matching: find.byType(AppUserAvatar),
+            );
+            expect(tester.getTopLeft(avatar).dy, greaterThanOrEqualTo(24));
+            expect(
+              tester.getRect(scroll).bottom,
+              lessThanOrEqualTo(hint.top - 7.99),
+            );
+            expect(tester.getRect(controls), initialControls);
+          }
+          expect(tester.getRect(end), initialEnd);
+          if (incoming) {
+            expect(tester.getRect(accept), initialAccept);
+            await tester.tap(accept);
+            expect(answered, 1);
+          }
+          await tester.tap(end);
+          expect(ended, 1);
+          expect(tester.takeException(), isNull);
+        }
+      }
+    }
+    // 移除最后一次点击的动画，让鸿蒙引擎的刷新率检测计时器走完。
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 500));
+  }, variant: platforms);
+
   testWidgets('语音呼叫等待提示避开组织名和操作区，正常窗口保留原位置', (tester) async {
     const organization = '示例集团-技术研发中心-移动技术部 I 测试工程师';
     const waiting = '正在呼叫...';

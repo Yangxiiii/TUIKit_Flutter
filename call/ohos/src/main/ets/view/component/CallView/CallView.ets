@@ -24,6 +24,12 @@ export struct CallView {
   @State controlsHeight: number = CallConstants.groupFunctionViewHeight;
   @State smartCellularVisible: boolean = false;
   @State screenHeightVp: number = 800;
+  /** 单人操作区实测高度，包含原有底部安全区，单位为 vp。 */
+  @State private singleControlsHeight: number = 0;
+  /** 单人状态提示含自身上边距的高度，单位为 vp。 */
+  @State private singleHintHeight: number = 0;
+  /** 头像、姓名和多行任职资料的自然高度，单位为 vp。 */
+  @State private singleIdentityHeight: number = 0;
 
   @ObjectLink viewState: ViewStateClass;
   @ObjectLink callState_activeCall: CallInfo;
@@ -52,7 +58,14 @@ export struct CallView {
             viewName: 'oa_native_waiting_local_video',
           }).expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM]);
         }
-        this.singleIdentity();
+        // 资料过长时只在提示上方滚动，底部按钮不参与资料排版。
+        Scroll() {
+          this.singleIdentity();
+        }
+        .width('100%')
+        .constraintSize({ maxHeight: Math.max(0, this.singleHintTop() - this.singleIdentityTop()) })
+        .margin({ top: this.singleIdentityTop() })
+        .scrollBar(BarState.Off);
       } else {
         CallCoreView({ controller: this.controller })
           .width('100%')
@@ -94,7 +107,10 @@ export struct CallView {
         }
         .width('100%')
         .alignItems(HorizontalAlign.Center)
-        .padding({ top: this.screenHeightVp * 2 / 3 })
+        .margin({ top: this.singleHintTop() })
+        .onAreaChange((_old: Area, area: Area): void => {
+          this.singleHintHeight = Number(area.height);
+        })
         .hitTestBehavior(HitTestMode.None);
       }
 
@@ -120,6 +136,9 @@ export struct CallView {
             //
             // 单人没有卡片背景；它只是在自身底部填充中添加安全区域插入。
             bottomSafeInset: this.viewState.navBarHeight,
+          })
+          .onAreaChange((_old: Area, area: Area): void => {
+            this.singleControlsHeight = Number(area.height);
           });
         }
       }
@@ -148,6 +167,23 @@ export struct CallView {
       }
     })
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM]);
+  }
+
+  /** 单聊资料出现时，状态提示最迟排在操作区上方，视频接通后沿用原位置。 */
+  private singleHintTop(): number {
+    const preferred = this.screenHeightVp * 2 / 3;
+    if (!this.shouldShowSingleIdentity()) return preferred;
+    return Math.max(0, Math.min(preferred,
+      this.screenHeightVp - this.singleControlsHeight - this.singleHintHeight - 8));
+  }
+
+  /** 优先保留原头像位置，换行后空间不足时先上移资料，避开顶部计时。 */
+  private singleIdentityTop(): number {
+    const preferred = this.callState_activeCall.mediaType === CallMediaType.video
+      ? this.viewState.statusBarHeight + 80 : this.screenHeightVp * 250 / 844;
+    const safeTop = this.viewState.statusBarHeight +
+      (this.callState_selfInfo.status === CallParticipantStatus.accept ? 48 : 0);
+    return Math.max(safeTop, Math.min(preferred, this.singleHintTop() - this.singleIdentityHeight));
   }
 
   /** 单聊头像、姓名与组织在同一栏，视频接通后把空间留给双路画面。 */
@@ -180,15 +216,16 @@ export struct CallView {
           .fontSize(16)
           .lineHeight(22)
           .fontWeight(FontWeight.Medium)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+          .textAlign(TextAlign.Center)
           .margin({ top: 16 });
       }
     }
     .width('100%')
     .padding({ left: 24, right: 24 })
-    .margin({ top: this.callState_activeCall.mediaType === CallMediaType.video
-      ? this.viewState.statusBarHeight + 80 : this.screenHeightVp * 250 / 844 })
+    .onAreaChange((_old: Area, area: Area): void => {
+      this.singleIdentityHeight = Number(area.height);
+    })
     .hitTestBehavior(HitTestMode.None);
   }
 
