@@ -9,6 +9,7 @@ import '../tui_call_kit.dart' show GroupCallPickerContact;
 import '../common/utils/error_parser.dart';
 import 'call_manager.dart';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:tuikit_atomic_x/atomicx.dart';
@@ -20,6 +21,7 @@ import '../view/outgoing_call_preparation.dart';
 import '../view/outgoing_call_scene.dart';
 import '../view/callview/public/float/call_compact_widget.dart';
 import '../view/callview/public/multi/group_device_open_dialog.dart';
+import '../view/callview/public/participant/call_video_view.dart';
 import '../view/component/incoming_banner/incoming_banner_widget.dart';
 import '../view/component/inviter/invite_user_widget.dart';
 
@@ -70,8 +72,12 @@ class InviteUserCallbacks {
 
 /// 以单一浮层协调通话、来电横幅与小窗，权限提示只负责引导系统设置。
 class CallPageRouter {
-  /// 每次浮层关闭后换键，防止同一帧的新浮层继承上一场的导航栈。
+  /// 浮层关闭或系统画中画切换时换键，使旧导航栈排队的跳转失效。
   GlobalKey<NavigatorState> _callNavigatorKey = GlobalKey<NavigatorState>();
+
+  /// 仅系统画中画与来源页同帧交接本机预览，普通路由转场可能同时展示两页。
+  GlobalKey _localPreviewKey = GlobalKey();
+
   final NavigatorState? Function() _navigatorGetter;
 
   /// 告知 Android 宿主是否应将当前返回留给上方的通话导航栈。
@@ -730,14 +736,12 @@ class CallPageRouter {
 
     if (previousPageType == CallPageType.pip ||
         targetPageType == CallPageType.pip) {
-      // 系统负责窗口动画，直接替换布局，不能在画中画里播放小窗位移动画。
+      // 系统已接管窗口尺寸，本帧直接按目标页创建内层导航，避免旧页面再布局一帧。
+      // 保留宿主浮层和本机预览，返回资格由新路由挂载时同步。
       _shouldAnimateRect = false;
       _currentPageType = targetPageType;
+      _resetCallNavigator();
       _callOverlayEntry?.markNeedsBuild();
-      _updateHostBackAvailability();
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _navigateToPage(targetPageType, navigatorKey);
-      });
     } else if (isFromSmallToFull) {
       // Small window → Fullscreen:
       // Immediately update page type and rebuild overlay, then navigate route.
@@ -821,11 +825,17 @@ class CallPageRouter {
     }
     _callOverlayEntry?.remove();
     _callOverlayEntry = null;
+    _localPreviewKey = GlobalKey();
+    _resetCallNavigator();
+    _currentPageType = CallPageType.none;
+    _updateHostBackAvailability();
+  }
+
+  /// 只重建通话内部路由，底层聊天及其返回栈继续保留。
+  void _resetCallNavigator() {
     _callNavigatorKey = GlobalKey<NavigatorState>();
     _callRoutes = _CallTopRouteObserver(_updateHostBackAvailability);
-    _currentPageType = CallPageType.none;
     _callingRoute = null;
-    _updateHostBackAvailability();
   }
 
   /// 帧末切页只操作发起切换的原浮层，避免旧场次的动画跳转覆盖新来电。
@@ -842,6 +852,8 @@ class CallPageRouter {
     if (pageType == CallPageType.invite) {
       navigator.pushNamed(routeName);
     } else {
+      // 普通跳转会短暂保留旧页，分别持有预览键，避免两个页面同时挂载同一节点。
+      _localPreviewKey = GlobalKey();
       if (!navigator.canPop()) {
         navigator.pushNamed(routeName);
       } else {
@@ -871,6 +883,8 @@ class CallPageRouter {
   Widget _buildCallNavigator(BuildContext context) {
     final theme = Theme.of(context);
     return _CallOverlayLayout(
+      // 同步丢弃被系统画中画打断的浮窗动画，即使目标矩形与还原动画的终点相同。
+      key: ObjectKey(_callNavigatorKey),
       rectGetter: _getPageRect,
       borderRadiusGetter: _getPageBorderRadius,
       isAnimatingGetter: () => _shouldAnimateRect,
@@ -954,34 +968,45 @@ class CallPageRouter {
     _callOverlayEntry?.markNeedsBuild();
   }
 
+  /// 创建路由时固定本页预览键，后续重建不读取其他页面已切换的键。
+  Widget _callPage(CallPageType type) {
+    final full = type == CallPageType.calling;
+    final page = CallMainWidget(
+      callPageType: type,
+      callbacks: _buildCallPageCallbacks(),
+      onBackAvailabilityChanged: full ? _updateHostBackAvailability : null,
+    );
+    if (defaultTargetPlatform != TargetPlatform.android) return page;
+    return AndroidCallPreview(
+      previewKey: _localPreviewKey,
+      child: full
+          ? _AndroidCallViewport(
+              canEnterPip: () => _eligiblePipCall() != null,
+              child: page,
+            )
+          : page,
+    );
+  }
+
+  /// 全屏页面负责通话返回，小窗通过各自的路由展示，不接管宿主返回。
   Route<dynamic>? _buildRoute(RouteSettings settings) {
     Widget page;
     bool fullscreenDialog = false;
 
     switch (settings.name) {
       case '/calling':
-        final callbacks = _buildCallPageCallbacks();
+        page = _callPage(CallPageType.calling);
         return _callingRoute = CallFullScreenRoute(
           settings: settings,
           isExposed: () => _fullScreenExposed,
           onLocalHistoryChanged: _updateHostBackAvailability,
-          builder: (_) => CallMainWidget(
-            callPageType: CallPageType.calling,
-            callbacks: callbacks,
-            onBackAvailabilityChanged: _updateHostBackAvailability,
-          ),
+          builder: (_) => page,
         );
       case '/floating':
-        page = CallMainWidget(
-          callPageType: CallPageType.floating,
-          callbacks: _buildCallPageCallbacks(),
-        );
+        page = _callPage(CallPageType.floating);
         break;
       case '/pip':
-        page = CallMainWidget(
-          callPageType: CallPageType.pip,
-          callbacks: _buildCallPageCallbacks(),
-        );
+        page = _callPage(CallPageType.pip);
         break;
       case '/invite':
         fullscreenDialog = true;
@@ -1204,17 +1229,57 @@ final class _CallTopRouteObserver extends NavigatorObserver {
   }
 }
 
+/// 安卓窗口可能先缩小后通知进入，或先通知退出再放大。只保护此时仍在布局的全屏页。
+class _AndroidCallViewport extends StatelessWidget {
+  const _AndroidCallViewport({required this.canEnterPip, required this.child});
+
+  /// 窗口尺寸变化时按当前场次复核，仅保护可进入系统画中画的全屏通话。
+  final bool Function() canEnterPip;
+
+  /// 全屏通话页，保留原有状态和原生视频视图。
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
+    // 超小窗口仍需容纳标题、媒体区及两排操作。等比布局避免过渡帧露出底层聊天，
+    // 尺寸足够或无画中画资格时保持原布局，是否切换画中画仍由系统事件决定。
+    final window = media.size;
+    var size = window;
+    if (window.isEmpty) {
+      size = const Size(320, 480);
+    } else if ((window.width < 320 || window.height < 480) && canEnterPip()) {
+      size = window * max(320 / window.width, 480 / window.height);
+    }
+    return FittedBox(
+      fit: BoxFit.scaleDown,
+      child: SizedBox.fromSize(
+        size: size,
+        child: MediaQuery(data: media.copyWith(size: size), child: child),
+      ),
+    );
+  }
+}
+
 /// 用当前路由的几何裁剪通话浮层，保留必要的卡片阴影。
 class _CallOverlayLayout extends StatelessWidget {
+  /// 按当前窗口的实际尺寸和安全区定位，不使用原始全屏尺寸。
   final Rect Function(Size screenSize, EdgeInsets viewPadding) rectGetter;
+
+  /// 只有应用内浮窗需要裁剪圆角。
   final BorderRadius Function() borderRadiusGetter;
+
+  /// 系统画中画交接时由安卓控制动画。
   final bool Function() isAnimatingGetter;
 
   /// 状态小窗在导航层之外绘制底色和阴影，避免阴影被路由裁剪。
   final bool showCompactSurface;
+
+  /// 独立于宿主聊天的通话导航栈。
   final Widget child;
 
   const _CallOverlayLayout({
+    super.key,
     required this.rectGetter,
     required this.borderRadiusGetter,
     required this.isAnimatingGetter,

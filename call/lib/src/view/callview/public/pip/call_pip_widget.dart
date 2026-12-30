@@ -13,10 +13,12 @@ class CallPipWidget extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final state = CallStore.shared.state;
+    final global = GlobalState.instance;
     return ListenableBuilder(
       listenable: Listenable.merge([
         state.activeCall,
-        GlobalState.instance.groupCall,
+        global.groupCall,
+        global.groupControl,
         state.selfInfo,
         state.allParticipants,
         DeviceStore.shared.state.cameraStatus,
@@ -25,22 +27,32 @@ class CallPipWidget extends StatelessWidget {
       builder: (context, _) {
         final self = state.selfInfo.value;
         final call = state.activeCall.value;
-        final group =
-            GlobalState.instance.groupCall.value != null ||
-            call.chatGroupId.isNotEmpty ||
-            call.inviteeIds.length > 1;
+        final snapshot = global.groupCall.value;
+        final currentGroup = snapshot?.callId == call.callId ? snapshot : null;
         // 结束事件与系统退窗可能跨帧到达，等待期间不再绑定视频。
         if (call.callId.isEmpty ||
-            GlobalState.instance.groupCall.value?.ended == true ||
+            currentGroup?.ended == true ||
             self.id.isEmpty ||
             self.status != CallParticipantStatus.accept) {
           return const ColoredBox(color: AppColors.gray950);
         }
+        final group =
+            currentGroup != null ||
+            call.chatGroupId.isNotEmpty ||
+            call.inviteeIds.length > 1;
+        // 群及临时多人会控直接操作引擎，设备仓库可能滞后。仅采信本场本人结果。
+        final control = global.groupControl.value;
+        final ownControl =
+            control?.callId == call.callId && control?.selfId == self.id
+            ? control
+            : null;
         return CallPipCanvas(
           key: ValueKey(call.callId),
           self: self,
           participants: state.allParticipants.value,
-          localCameraOn: CallManager.instance.localCameraOn,
+          localCameraOn: group
+              ? ownControl?.cameraOn ?? self.isCameraOpened
+              : CallManager.instance.localCameraOn,
           videoBuilder: (id) => CallVideoView(
             userId: id,
             local: id == self.id,
@@ -68,7 +80,7 @@ class CallPipCanvas extends StatelessWidget {
   /// 保留 SDK 成员顺序，最多展示前九人。
   final List<CallParticipantInfo> participants;
 
-  /// 本机以实际采集状态为准，避免使用延迟的远端通知。
+  /// 与全屏保持一致，单聊遵循本机选择，多人优先使用本场会控结果。
   final bool localCameraOn;
 
   /// 由当前通话提供本机预览和远端订阅。
@@ -127,11 +139,28 @@ class CallPipCanvas extends StatelessWidget {
     );
   }
 
-  /// 关闭镜头时只显示该成员头像，地址为空或加载失败时沿用 iOS 的默认头像。
+  /// 本机关镜头只隐藏视频，保留同场预览绑定，重开时无需等待新的原生视图。
   Widget _picture(CallParticipantInfo member) {
-    if (member.id == self.id ? localCameraOn : member.isCameraOpened) {
-      return videoBuilder(member.id);
+    if (member.id != self.id) {
+      return member.isCameraOpened ? videoBuilder(member.id) : _avatar(member);
     }
+    // 本机预览保持挂载。关镜头时由不透明背景和头像完整覆盖原区域。
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Visibility(
+          visible: localCameraOn,
+          maintainState: true,
+          child: videoBuilder(member.id),
+        ),
+        if (!localCameraOn)
+          ColoredBox(color: AppColors.gray950, child: _avatar(member)),
+      ],
+    );
+  }
+
+  /// 头像地址为空或加载失败时沿用 iOS 的默认头像。
+  Widget _avatar(CallParticipantInfo member) {
     final fallback = Image.asset(
       'assets/images/user_icon.png',
       package: 'tencent_calls_uikit',
