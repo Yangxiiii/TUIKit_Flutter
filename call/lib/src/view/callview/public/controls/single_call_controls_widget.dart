@@ -20,6 +20,7 @@ class SingleCallControlsWidget extends StatelessWidget {
           DeviceStore.shared.state.currentAudioRoute,
           DeviceStore.shared.state.cameraStatus,
           CallManager.instance.localCameraSelectionChanges,
+          CallManager.instance.backgroundBlur,
         ]),
         builder: (context, _) {
           final call = CallStore.shared.state.activeCall.value;
@@ -38,6 +39,7 @@ class SingleCallControlsWidget extends StatelessWidget {
               call.callId.isNotEmpty &&
               GlobalState.instance.answeringCallId.value == call.callId;
           final video = call.mediaType == CallMediaType.video;
+          final manager = CallManager.instance;
           return SingleCallControls(
             video: video,
             incoming: incoming,
@@ -47,7 +49,16 @@ class SingleCallControlsWidget extends StatelessWidget {
                 DeviceStatus.on,
             speakerOn: DeviceStore.shared.state.currentAudioRoute.value ==
                 AudioRoute.speakerphone,
-            cameraOn: CallManager.instance.localCameraOn,
+            cameraOn: manager.localCameraOn,
+            backgroundBlur: video && !incoming && manager.supportsBackgroundBlur
+                ? (
+                    selected: manager.backgroundBlur.value,
+                    onTap: () => manager.toggleBackgroundBlur(
+                      call.callId,
+                      singleVideo: true,
+                    ),
+                  )
+                : null,
             onEnd: () {
               // 调试包区分按钮是否命中、SDK 是否已提交，日志不携带场次和账号。
               if (kDebugMode) {

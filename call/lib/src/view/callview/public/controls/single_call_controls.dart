@@ -19,6 +19,7 @@ class SingleCallControls extends StatelessWidget {
       required this.onSpeaker,
       required this.onCamera,
       required this.onFlip,
+      this.backgroundBlur,
       this.accepting = false,
       this.audioOutputActions});
 
@@ -64,6 +65,9 @@ class SingleCallControls extends StatelessWidget {
   /// 翻转本端镜头。
   final VoidCallback onFlip;
 
+  /// 本场虚化选择与切换动作。未接入虚化的平台保留空列。
+  final ({bool selected, VoidCallback onTap})? backgroundBlur;
+
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalization.of(context);
@@ -108,7 +112,10 @@ class SingleCallControls extends StatelessWidget {
           incoming
               ? [end, const SizedBox.shrink(), accept]
               : [
-                  const SizedBox.shrink(),
+                  if (backgroundBlur case final action?)
+                    _blurButton(context, action)
+                  else
+                    const SizedBox.shrink(),
                   end,
                   // 镜头翻转与群通话使用相同的完整圆钮。
                   _button(
@@ -132,6 +139,28 @@ class SingleCallControls extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: children.map((child) => Expanded(child: child)).toList()),
       );
+
+  /// 关闭镜头后仍可预选虚化，不跟随翻转按钮禁用。
+  Widget _blurButton(
+    BuildContext context,
+    ({bool selected, VoidCallback onTap}) action,
+  ) {
+    final colors = context.appColors;
+    return ControlsButton(
+      semanticsIdentifier: 'call.backgroundBlur',
+      icon: AppIcons.blur,
+      iconSize: 32,
+      dimension: 60,
+      labelMaxLines: 1,
+      tips: action.selected ? '虚化已开' : '背景虚化',
+      backgroundColor: colors.singleCallControlBackground(
+        selected: action.selected,
+      ),
+      imgColor: action.selected ? colors.callHintBackground : colors.onScrim,
+      textColor: colors.onScrim,
+      onTap: action.onTap,
+    );
+  }
 
   Widget _microphone(BuildContext context) {
     final on = microphoneOn;

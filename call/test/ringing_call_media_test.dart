@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:rtc_room_engine/rtc_room_engine.dart'
+    show TUIActionCallback, TUIError;
 import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
 import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
 import 'package:tencent_calls_uikit/src/state/group_control_state.dart';
@@ -21,6 +23,8 @@ void main() {
   late Future<String> Function(String) check;
   late String requestResult;
   late bool visible;
+  late List<int> blurLevels;
+  late Future<TUIActionCallback> Function() blurReply;
 
   setUp(() {
     final lifecycle = AppLifecycle.instance;
@@ -49,10 +53,16 @@ void main() {
     );
     store = FakeCallStore();
     devices = _Devices();
+    blurLevels = [];
+    blurReply = () async => TUIActionCallback(code: TUIError.success, message: '');
     manager = CallManager.testing(
       store: store,
       accountId: () => 'self',
       ringingDevices: devices,
+      setBlurBackground: (level) {
+        blurLevels.add(level);
+        return blurReply();
+      },
       setAudioRoute: (_) {},
     );
     addTearDown(manager.invalidateDevicePreparation);
@@ -83,6 +93,74 @@ void main() {
       isCameraOpened: sdkCameraOn,
     );
   }
+
+  Future<void> toggleBlur() =>
+      manager.toggleBackgroundBlur('ringing', singleVideo: true);
+
+  testWidgets('单聊视频等待时可预选虚化，接通和开关镜头均保留最后一次选择', (tester) async {
+    openCall(CallMediaType.video, 'self', groupId: '');
+    await toggleBlur();
+    expect(manager.backgroundBlur.value, isTrue);
+    expect(devices.operations, isEmpty);
+    expect(blurLevels, isEmpty);
+    devices.state.cameraStatus.value = DeviceStatus.on;
+    expect(blurLevels, [2]);
+    connect();
+    expect(manager.backgroundBlur.value, isTrue);
+    devices.state.cameraStatus.value = DeviceStatus.on;
+    expect(blurLevels, [2, 2]);
+    await manager.closeLocalCamera();
+    await toggleBlur();
+    expect(manager.backgroundBlur.value, isFalse);
+    expect(blurLevels, [2, 2]);
+    devices.state.cameraStatus.value = DeviceStatus.on;
+    expect(blurLevels, [2, 2, 0]);
+    await toggleBlur();
+    await toggleBlur();
+    expect(blurLevels, [2, 2, 0, 2, 0]);
+    expect(manager.backgroundBlur.value, isFalse);
+  }, variant: const TargetPlatformVariant({
+    TargetPlatform.android,
+    TargetPlatform.iOS,
+  }));
+
+  test('单聊被叫接通后才允许虚化，旧镜头失败回执不能覆盖关镜头后的预选', () async {
+    openCall(CallMediaType.video, 'peer', groupId: '');
+    await toggleBlur();
+    expect(manager.backgroundBlur.value, isFalse);
+    connect();
+    devices.state.cameraStatus.value = DeviceStatus.on;
+    final pending = Completer<TUIActionCallback>();
+    blurReply = () => pending.future;
+    await toggleBlur();
+    await manager.closeLocalCamera();
+    await toggleBlur();
+    await toggleBlur();
+    pending.complete(TUIActionCallback(code: TUIError.errFailed, message: '失败'));
+    await Future<void>.delayed(Duration.zero);
+    expect(manager.backgroundBlur.value, isTrue);
+    expect(blurLevels, [2]);
+    manager.invalidateDevicePreparation();
+    expect(manager.backgroundBlur.value, isFalse);
+    devices.state.cameraStatus.value = DeviceStatus.on;
+    expect(blurLevels, [2, 0]);
+  });
+
+  test('单聊虚化不作用于语音和多人通话，未开镜头的预选在挂断后清空', () async {
+    openCall(CallMediaType.audio, 'self', groupId: '');
+    await toggleBlur();
+    expect(manager.backgroundBlur.value, isFalse);
+    openCall(CallMediaType.video, 'self');
+    await toggleBlur();
+    expect(manager.backgroundBlur.value, isFalse);
+    openCall(CallMediaType.video, 'self', groupId: '');
+    await toggleBlur();
+    expect(manager.backgroundBlur.value, isTrue);
+    manager.invalidateDevicePreparation();
+    expect(manager.backgroundBlur.value, isFalse);
+    devices.state.cameraStatus.value = DeviceStatus.on;
+    expect(blurLevels, isEmpty);
+  });
 
   for (final inviter in ['self', 'peer']) {
     for (final media in CallMediaType.values) {

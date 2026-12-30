@@ -332,6 +332,7 @@ void main() {
         var end = 0;
         var accept = 0;
         var camera = 0;
+        var blur = false;
         Future<void> show({bool reportedCameraOn = false}) => tester.pumpWidget(
           MaterialApp(
             builder: (_, child) =>
@@ -369,6 +370,10 @@ void main() {
                 microphoneOn: true,
                 speakerOn: false,
                 cameraOn: reportedCameraOn,
+                backgroundBlur: (
+                  selected: blur,
+                  onTap: () => blur = !blur,
+                ),
                 onEnd: () => end++,
                 onAccept: () => accept++,
                 onMicrophone: () {},
@@ -477,6 +482,42 @@ void main() {
                   .getSemanticsData()
                   .hasAction(SemanticsAction.tap),
               isTrue);
+        }
+        final blurButton = find.bySemanticsIdentifier('call.backgroundBlur');
+        if (video && !incoming) {
+          // 检查圆钮实际绘制的底色，覆盖关镜头预选和重新开镜头两种场景。
+          final blurSurface = find.ancestor(
+            of: blurButton,
+            matching: find.byType(Material),
+          ).first;
+          Color? blurBackground() => tester.widget<Material>(blurSurface).color;
+          final endButton = find.bySemanticsIdentifier('call.end');
+          final flipButton = find.bySemanticsIdentifier('call.flip');
+          final endCenter = tester.getCenter(endButton);
+          final flipCenter = tester.getCenter(flipButton);
+          expect(tester.getSize(blurButton), const Size.square(60));
+          expect(tester.getCenter(blurButton).dx, closeTo(87.67, 1));
+          expect(tester.getCenter(blurButton).dy, endCenter.dy);
+          expect(endCenter.dx, closeTo(195, .01));
+          expect(flipCenter.dx, closeTo(302.33, 1));
+          expect(find.byIcon(AppIcons.blur), findsOneWidget);
+          expect(find.text('背景虚化'), findsOneWidget);
+          expect(blurBackground(), const Color(0x8022262E));
+          // 镜头关闭时也能切换，重开和再关闭不改变虚化状态或相邻按钮位置。
+          await tester.tap(blurButton);
+          for (final cameraOn in [false, true, false]) {
+            await show(reportedCameraOn: cameraOn);
+            expect(find.text('虚化已开'), findsOneWidget);
+            expect(blurBackground(), const Color(0xE5FFFFFF));
+            expect(tester.getCenter(endButton), endCenter);
+            expect(tester.getCenter(flipButton), flipCenter);
+          }
+          await tester.tap(blurButton);
+          await show();
+          expect(find.text('背景虚化'), findsOneWidget);
+          expect(blurBackground(), const Color(0x8022262E));
+        } else {
+          expect(blurButton, findsNothing);
         }
         if (incoming) {
           expect(tester.getCenter(find.bySemanticsIdentifier('call.end')).dx,

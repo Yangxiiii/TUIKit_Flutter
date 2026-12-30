@@ -415,6 +415,9 @@ class CallManager {
   /// 开启后到关闭生效前，挂断时需补发关闭，防止本机效果带入下一场。
   bool _blurNeedsReset = false;
 
+  /// 单聊首次选择虚化后监听本机镜头，通话结束时解除，避免旧选择影响下一场。
+  VoidCallback? _stopBlurCameraWatch;
+
   /// 鸿蒙通话由原生通道持有，当前没有可调用的同等接口。
   bool get supportsBackgroundBlur =>
       defaultTargetPlatform == TargetPlatform.android ||
@@ -443,10 +446,13 @@ class CallManager {
     if (_storeOverride == null) CallEngineNative.discardCallActions();
     _deviceEpoch++;
     _stopAndroidRouteWatch();
+    _stopBlurCameraWatch?.call();
+    _stopBlurCameraWatch = null;
+    // 关镜头时可能只做过预选，未提交给引擎的选择也必须随场次清空。
+    _backgroundBlur.value = false;
     // 已提交的开启即使尚未回执也要清理，避免下一场继续处理本机画面。
     if (_blurNeedsReset) {
       _blurNeedsReset = false;
-      _backgroundBlur.value = false;
       unawaited(_writeBackgroundBlur(false));
     }
     _ringingDevicePreparation = null;
@@ -2324,8 +2330,8 @@ class CallManager {
       ? Map.unmodifiable(_ringingDeviceChoices)
       : const {};
 
-  /// 多人通话中本人开启摄像头后可立即切换虚化，无需等待原生回执。
-  Future<void> toggleBackgroundBlur(String callId) {
+  /// 单聊视频允许关镜头时预选虚化，多人入口仍由本人画面的摄像头状态控制。
+  Future<void> toggleBackgroundBlur(String callId, {bool singleVideo = false}) {
     final epoch = _deviceEpoch;
     final account = _accountId;
     bool current() {
@@ -2333,29 +2339,61 @@ class CallManager {
       if (!supportsBackgroundBlur || epoch != _deviceEpoch) return false;
       final self = _store.state.selfInfo.value;
       final call = _activeCallMatching(callId);
-      // 页面点击时已复核本机摄像头。语音通话开启摄像头后，邀请类型仍为语音。
+      // 区分两个入口，避免单聊语音误用多人通话开镜头后的虚化能力。
       return account.isNotEmpty &&
           account == _accountId &&
           account == self.id &&
           call != null &&
-          _groupPolicyRequired &&
-          GlobalState.instance.groupCall.value?.ended != true &&
+          (singleVideo
+              ? !_groupPolicyRequired && call.mediaType == CallMediaType.video
+              : _groupPolicyRequired &&
+                  GlobalState.instance.groupCall.value?.ended != true) &&
           (self.status == CallParticipantStatus.accept ||
               (self.status == CallParticipantStatus.waiting &&
                   call.inviterId == self.id));
     }
 
     if (!current()) return Future.value();
-    // 每次点击都反转目标，按点击顺序直接提交，不能把关闭合并到上一次开启。
+    // 单聊关镜头时仅更新选择，不启动采集。采集中则按点击顺序逐次提交。
+    _backgroundBlur.value = !_backgroundBlur.value;
+    if (singleVideo) {
+      _watchBlurCamera(current);
+      if (!localCameraOn) return Future.value();
+    }
+    _applyBackgroundBlur(current);
+    return Future.value();
+  }
+
+  /// 只跟随实际采集状态变更，覆盖主叫等待、接通和小窗期间的镜头重开。
+  void _watchBlurCamera(bool Function() current) {
+    if (_stopBlurCameraWatch != null) return;
+    final camera = _devices.state.cameraStatus;
+    void changed() {
+      if (!current()) return;
+      // 关闭镜头后，上一段采集的迟到回执不能回滚用户的新选择。
+      if (camera.value != DeviceStatus.on) {
+        _blurRevision++;
+        return;
+      }
+      // 若关镜头期间取消了已提交的虚化，重开时仍需向引擎提交关闭。
+      if (_backgroundBlur.value || _blurNeedsReset) {
+        _applyBackgroundBlur(current);
+      }
+    }
+
+    camera.addListener(changed);
+    _stopBlurCameraWatch = () => camera.removeListener(changed);
+  }
+
+  /// 采集开启时立即提交最新选择，只有本场最后一次提交的回执可以回写。
+  void _applyBackgroundBlur(bool Function() current) {
     final revision = ++_blurRevision;
-    final enabled = !_backgroundBlur.value;
+    final enabled = _backgroundBlur.value;
     if (enabled) _blurNeedsReset = true;
-    _backgroundBlur.value = enabled;
     unawaited(_writeBackgroundBlur(
       enabled,
       current: () => revision == _blurRevision && current(),
     ));
-    return Future.value();
   }
 
   /// 腾讯可能只在失败时回调。挂断清理不传场次校验，禁止它回写页面或弹出提示。

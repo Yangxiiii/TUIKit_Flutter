@@ -2,6 +2,7 @@ import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/semantics.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_calls_uikit/src/view/callview/core/common/widget/controls_button.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/controls/single_call_controls.dart';
@@ -55,29 +56,38 @@ void main() {
     semantics.dispose();
   });
 
-  testWidgets('小屏来电与接通后六档字号均能显示完整标签，圆钮避开底部手势区', (tester) async {
+  testWidgets('小屏来电与接通后系统字号叠加六档仍能显示完整标签，圆钮避开底部手势区', (tester) async {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     final assets = RepositoryAssets();
+    // 由真实应用入口叠加两种字号，避免只验证分别放大时的布局。
+    final scales = [
+      for (final system in [1.0, 2.0])
+        for (final size in AppTextSize.values) (system, size),
+    ];
     for (final screen in const [Size(320, 568), Size(360, 640)]) {
       tester.view.physicalSize = screen;
       for (final group in [true, false]) {
         for (final incoming in [false, true]) {
           // 连续切换字号，覆盖显示开关状态的五字标签、接听和下排操作。
-          for (final size in AppTextSize.values) {
+          for (final (system, size) in scales) {
             await tester.pumpWidget(
-              MaterialApp(
-                theme: AppThemeFactory.create(
-                  const AppNormalColorScheme(),
-                  Brightness.light,
-                ),
-                home: MediaQuery(
-                  data: MediaQueryData(
-                    size: screen,
-                    padding: const EdgeInsets.only(top: 24, bottom: 34),
-                    textScaler: TextScaler.linear(size.fontScale),
+              ProviderScope(
+                overrides: [initialTextSizeProvider.overrideWithValue(size)],
+                child: MaterialApp(
+                  theme: AppThemeFactory.create(
+                    const AppNormalColorScheme(),
+                    Brightness.light,
                   ),
-                  child: DefaultAssetBundle(
+                  builder: (_, child) => MediaQuery(
+                    data: MediaQueryData(
+                      size: screen,
+                      padding: const EdgeInsets.only(top: 24, bottom: 34),
+                      textScaler: TextScaler.linear(system),
+                    ),
+                    child: AppDisplayScale(child: child!),
+                  ),
+                  home: DefaultAssetBundle(
                     bundle: assets,
                     child: Scaffold(
                       body: _call(group: group, incoming: incoming),
@@ -96,18 +106,19 @@ void main() {
               expect(
                 tester.getBottomRight(timer).dy,
                 lessThanOrEqualTo(tester.getBottomRight(header).dy),
-                reason: '$screen $size',
+                reason: '$screen $size system=$system',
               );
             }
             expect(
               tester.takeException(),
               isNull,
-              reason: '$screen $size group=$group incoming=$incoming',
+              reason:
+                  '$screen $size system=$system group=$group incoming=$incoming',
             );
             final controls = find.byType(ControlsButton);
             expect(controls, findsNWidgets(group ? (incoming ? 2 : 6) : 5));
             for (final button in tester.widgetList<ControlsButton>(controls)) {
-              _checkLabel(tester, button, screen, size);
+              _checkLabel(tester, button, screen, system * size.fontScale);
             }
           }
         }
@@ -179,7 +190,7 @@ void _checkLabel(
   WidgetTester tester,
   ControlsButton button,
   Size screen,
-  AppTextSize size,
+  double scale,
 ) {
   final label = find.text(button.tips);
   final paragraph = tester.renderObject<RenderParagraph>(label);
@@ -188,7 +199,7 @@ void _checkLabel(
   );
   expect(boxes, isNotEmpty);
   expect(paragraph.didExceedMaxLines, isFalse);
-  expect(paragraph.textScaler.scale(14), closeTo(14 * size.fontScale, 0.01));
+  expect(paragraph.textScaler.scale(14), closeTo(14 * scale, 0.01));
   for (final box in boxes) {
     expect(box.left, greaterThanOrEqualTo(-0.01), reason: button.tips);
     expect(
