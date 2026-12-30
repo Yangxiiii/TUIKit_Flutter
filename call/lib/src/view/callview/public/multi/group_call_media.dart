@@ -144,7 +144,7 @@ class _GroupCallMediaState extends State<GroupCallMedia> {
             child: SizedBox(
               height: mainHeight + stripHeight,
               child: Column(children: [
-                // 主画面和其缩略图不会同时绑定同一视频纹理。
+                // 点大画面返回宫格，成员名单和媒体状态仍由上层提供。
                 SizedBox(
                     height: mainHeight,
                     child: _tile(focused,
@@ -152,19 +152,17 @@ class _GroupCallMediaState extends State<GroupCallMedia> {
                         onTap: () => setState(() => _focusedId = null))),
                 SizedBox(
                     height: stripHeight,
-                    // 双人大图只显示另一人的缩略；多人保留选中缩略与绿色边框。
-                    child: _thumbnails(
-                        members.length == 2
-                            ? members
-                                .where((member) => member.id != focused.id)
-                                .toList()
-                            : members,
-                        focused.id)),
+                    // 大画面独占该成员的头像或视频，切换后原成员按名单顺序回到缩略条。
+                    child: _thumbnails([
+                      for (final member in members)
+                        if (member.id != focused.id) member,
+                    ])),
               ]),
             ));
       });
 
-  Widget _thumbnails(List<GroupCallMember> members, String focusedId) =>
+  /// 只为大画面以外的成员挂载视频视图，点击缩略卡时切换本地选择。
+  Widget _thumbnails(List<GroupCallMember> members) =>
       ListView.separated(
         scrollDirection: Axis.horizontal,
         // 最多九人，保留视口外本端纹理，避免切大画面时无法确认本地开摄像头。
@@ -173,17 +171,12 @@ class _GroupCallMediaState extends State<GroupCallMedia> {
         separatorBuilder: (_, _) => const SizedBox(width: _gap),
         itemBuilder: (context, index) {
           final member = members[index];
-          final selected = member.id == focusedId;
           return SizedBox(
               width: 94,
               child: GroupCallMemberTile(
                 member: member,
                 thumbnail: true,
-                selected: selected,
-                showVideo: !selected,
-                video: selected
-                    ? const SizedBox.shrink()
-                    : widget.videoBuilder(member.id),
+                video: widget.videoBuilder(member.id),
                 onTap: () => setState(() => _focusedId = member.id),
               ));
         },

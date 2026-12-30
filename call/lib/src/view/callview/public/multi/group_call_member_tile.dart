@@ -11,10 +11,8 @@ class GroupCallMemberTile extends StatelessWidget {
     required this.member,
     required this.video,
     this.onTap,
-    this.selected = false,
     this.thumbnail = false,
     this.mainView = false,
-    this.showVideo = true,
     this.showOrganization = false,
     this.backgroundBlur,
   });
@@ -22,23 +20,17 @@ class GroupCallMemberTile extends StatelessWidget {
   /// 从当前场次事实映射的成员资料。
   final GroupCallMember member;
 
-  /// 每个用户只允许一个真实视频视图，缩略选中项不重复挂载。
+  /// 同一成员在宫格、大画面和缩略条之间复用的视频视图。
   final Widget video;
 
   /// 切换大画面或回到宫格。
   final VoidCallback? onTap;
 
-  /// 当前大画面对应的缩略卡使用绿色边框。
-  final bool selected;
-
   /// 缩略条使用独立可访问标识，不改变实际成员状态。
   final bool thumbnail;
 
-  /// 大画面的麦克风与姓名并排；宫格和缩略图仍使用右上角状态。
+  /// 大画面向读屏服务标记为已选中，麦克风与姓名并排显示。
   final bool mainView;
-
-  /// 大画面的同人缩略卡只绘头像，避免争抢同一原生纹理。
-  final bool showVideo;
 
   /// 大画面可在姓名下加一行任职资料，空资料不占位。
   final bool showOrganization;
@@ -49,6 +41,7 @@ class GroupCallMemberTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = context.appColors;
+    final showVideo = member.joined && member.cameraOn;
     final speaking = member.joined && member.microphoneOn && member.volume > 0;
     // 准备中的名单和超时结果中的主叫均无待处理邀请，不显示未加入蒙层或等待动画。
     final showInvitationStatus = !member.joined &&
@@ -60,7 +53,7 @@ class GroupCallMemberTile extends StatelessWidget {
       label: member.statusLabel.isEmpty
           ? member.name
           : '${member.name}，${member.statusLabel}',
-      selected: selected,
+      selected: mainView,
       button: onTap != null,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
@@ -68,11 +61,11 @@ class GroupCallMemberTile extends StatelessWidget {
         child: Stack(fit: StackFit.expand, children: [
           // 视频保持绑定；摄像头关闭时只切换覆盖内容，避免开关触发纹理重建。
           Visibility(
-            visible: showVideo && member.cameraOn && member.joined,
+            visible: showVideo,
             maintainState: true,
             child: video,
           ),
-          if (!showVideo || !member.cameraOn || !member.joined)
+          if (!showVideo)
             // 宫格头像随方形卡片显示，主动放大后按大画面尺寸绘制。
             LayoutBuilder(
                 builder: (context, constraints) => AppUserAvatar(
@@ -101,7 +94,7 @@ class GroupCallMemberTile extends StatelessWidget {
           if (member.joined && !mainView)
             Positioned(right: 5, top: 5, child: _microphone(context)),
           // 操作与视频共用显示条件，独立响应点击，避免同时放大或收起成员卡。
-          if (showVideo && member.joined && member.cameraOn && !thumbnail)
+          if (showVideo && !thumbnail)
             if (backgroundBlur case final action?)
               Positioned(
                 left: 4,
@@ -126,7 +119,8 @@ class GroupCallMemberTile extends StatelessWidget {
               bottom: 0,
               child: Align(
                   alignment: Alignment.centerLeft, child: _nameStrip(context))),
-          if (selected || speaking)
+          // 绿框只标记实际发言的成员，放大选择由大画面本身表示。
+          if (speaking)
             IgnorePointer(
                 child: DecoratedBox(
                     decoration: BoxDecoration(

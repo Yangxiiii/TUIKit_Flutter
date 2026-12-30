@@ -308,9 +308,16 @@ void main() {
     expect(tester.widget<Semantics>(button).properties.toggled, isTrue);
     expect(levels, [2]);
 
-    // 切换大画面时，缩略条即使保留本人的卡片也不能复制按钮。
+    // 放大本人时只保留大画面的虚化按钮，切到他人后本人的缩略卡不显示按钮。
     await tester.tap(self);
     await tester.pumpAndSettle();
+    final selfThumbnail = find.bySemanticsIdentifier(
+      'call.group.thumbnail.self',
+    );
+    final peerThumbnail = find.bySemanticsIdentifier(
+      'call.group.thumbnail.peer',
+    );
+    expect(selfThumbnail, findsNothing);
     expect(button, findsOneWidget);
     expect(peer, findsNothing);
     await tester.tap(button);
@@ -319,8 +326,10 @@ void main() {
     expect(tester.widget<Semantics>(button).properties.toggled, isFalse);
     expect(buttonColor(), initialColor);
     expect(peer, findsNothing);
-    await tester.tap(find.bySemanticsIdentifier('call.group.thumbnail.peer'));
+    await tester.tap(peerThumbnail);
     await tester.pumpAndSettle();
+    expect(selfThumbnail, findsOneWidget);
+    expect(peerThumbnail, findsNothing);
     expect(button, findsNothing);
     await tester.tap(peer);
     await tester.pumpAndSettle();

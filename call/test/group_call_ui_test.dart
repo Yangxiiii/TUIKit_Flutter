@@ -336,6 +336,18 @@ void main() {
           expect(find.descendant(of: invitee, matching: find.byType(GroupCallDots)),
               findsOneWidget);
           expect(find.byType(GroupCallDots), findsNWidgets(outgoingWaiting ? 2 : 1));
+
+          // 等待接听的成员也能放大，等待状态只随该成员出现一次。
+          await tester.tap(invitee);
+          await tester.pump();
+          expect(tester.getSize(invitee), const Size(390, 340));
+          expect(
+            find.bySemanticsIdentifier('call.group.thumbnail.1'),
+            findsNothing,
+          );
+          expect(find.byType(GroupCallDots), findsNWidgets(outgoingWaiting ? 2 : 1));
+          await tester.tap(invitee);
+          await tester.pump();
         }
       }
     }
@@ -454,12 +466,13 @@ void main() {
     expect(find.text('+1'), findsOneWidget);
   });
 
-  testWidgets('多人方形宫格及放大每人只有一份视频纹理', (tester) async {
+  testWidgets('多人方形宫格放大和切换后缩略条只显示其他成员，每人仅一份视频纹理', (tester) async {
     final keys = {
       for (var index = 0; index < 9; index++) '$index': GlobalKey(),
     };
-    final semantics = tester.ensureSemantics();
-    for (final count in [2, 3, 4, 5, 9]) {
+    final main = find.bySemanticsIdentifier(RegExp(r'^call.group.member\.'));
+    for (var count = 2; count <= 9; count++) {
+      final members = List.generate(count, _member);
       await tester.pumpWidget(
         _app(
           Center(
@@ -468,7 +481,7 @@ void main() {
               height: 434,
               child: GroupCallMedia(
                 key: ValueKey(count),
-                members: List.generate(count, _member),
+                members: members,
                 videoBuilder: (id) => SizedBox(key: keys[id]),
               ),
             ),
@@ -476,10 +489,7 @@ void main() {
         ),
       );
       await tester.pump();
-      expect(
-        find.bySemanticsIdentifier(RegExp(r'^call.group.member\.')),
-        findsNWidgets(count),
-      );
+      expect(main, findsNWidgets(count));
       final first = tester.getRect(
         find.bySemanticsIdentifier('call.group.member.0'),
       );
@@ -498,21 +508,63 @@ void main() {
         expect(nextRow.top - first.bottom, closeTo(gap, 0.01));
         expect(nextRow.left, first.left);
       }
-      await tester.tap(find.bySemanticsIdentifier('call.group.member.0'));
+      // 先放大首人，再切到另一人。九人时横滑到末尾，验证屏幕外的缩略卡。
+      for (final (source, id) in [
+        ('member', '0'),
+        ('thumbnail', '1'),
+        if (count == 9) ('thumbnail', '8'),
+      ]) {
+        if (id == '8') {
+          await tester.drag(find.byType(ListView), const Offset(-480, 0));
+          await tester.pumpAndSettle();
+          // 鸿蒙框架在滚动后探测动态刷新率，组件测试中需走完 500 毫秒的原生查询超时。
+          await tester.pump(const Duration(milliseconds: 500));
+        }
+        await tester.tap(find.bySemanticsIdentifier('call.group.$source.$id'));
+        await tester.pump();
+        expect(main, findsOneWidget);
+        final data = tester.getSemantics(main).getSemanticsData();
+        expect(data.identifier, 'call.group.member.$id');
+        expect(data.flagsCollection.isSelected, Tristate.isTrue);
+        expect(data.hasAction(SemanticsAction.tap), isTrue);
+        expect(
+          find.bySemanticsIdentifier('call.group.thumbnail.$id'),
+          findsNothing,
+        );
+        // 视口外仍挂载的卡片也要参与顺序和视频唯一性检查。
+        final tiles = tester.widgetList<GroupCallMemberTile>(
+          find.byType(GroupCallMemberTile, skipOffstage: false),
+        );
+        expect(
+          tiles.where((tile) => tile.thumbnail).map((tile) => tile.member.id),
+          [
+            for (final member in members)
+              if (member.id != id) member.id,
+          ],
+        );
+        for (final member in members) {
+          expect(
+            find.byKey(keys[member.id]!, skipOffstage: false),
+            findsOneWidget,
+          );
+        }
+      }
+      // 点大画面还原完整宫格，清除本次放大选择。
+      await tester.tap(main);
       await tester.pump();
+      expect(main, findsNWidgets(count));
       expect(
-        find.bySemanticsIdentifier('call.group.thumbnail.0'),
-        count == 2 ? findsNothing : findsOneWidget,
+        find.bySemanticsIdentifier(RegExp(r'^call.group.thumbnail\.')),
+        findsNothing,
       );
-      expect(find.byKey(keys['0']!, skipOffstage: false), findsOneWidget);
-      await tester.tap(find.bySemanticsIdentifier('call.group.thumbnail.1'));
-      await tester.pump();
-      expect(find.byKey(keys['0']!, skipOffstage: false), findsOneWidget);
-      expect(find.byKey(keys['1']!, skipOffstage: false), findsOneWidget);
       expect(tester.takeException(), isNull);
     }
-    semantics.dispose();
-  });
+  }, variant: TargetPlatformVariant({
+    TargetPlatform.android,
+    TargetPlatform.iOS,
+    // 通用 Flutter 工具链没有鸿蒙枚举，使用项目工具链时再覆盖该平台。
+    ...TargetPlatform.values.where((platform) => platform.name == 'ohos'),
+  }));
 
   testWidgets('折叠展开只调整宽屏宫格和控件，收起后恢复手机原位', (tester) async {
     tester.view.devicePixelRatio = 1;
@@ -599,6 +651,7 @@ void main() {
       // 点击头像和视频都能放大，返回宫格时恢复原来分配的卡片位置。
       await tester.tap(item('member.0'));
       await tester.pump();
+      expect(item('thumbnail.0'), findsNothing);
       expect(item('thumbnail.1'), findsOneWidget);
       await tester.tap(item('member.0'));
       await tester.pump();
@@ -1057,12 +1110,14 @@ void main() {
     expect(stage, findsNWidgets(8));
     expect(find.byType(GroupCallDots), findsNWidgets(3));
     final invitee = find.bySemanticsIdentifier('call.group.member.user1');
+    final thumbnail = find.bySemanticsIdentifier('call.group.thumbnail.user1');
     final name = find.descendant(of: invitee, matching: find.text('测试成员1'));
     final subtitle = find.descendant(of: invitee, matching: find.text('开发部'));
     expect(name, findsOneWidget);
     expect(find.text('开发部'), findsNothing);
     await tester.tap(invitee);
     await tester.pump();
+    expect(thumbnail, findsNothing);
     expect(find.text('开发部'), findsOneWidget);
     expect(
       tester.getTopLeft(subtitle).dy,
@@ -1083,10 +1138,10 @@ void main() {
     await tapMenu(sceneMenu);
     await tapMenu(find.text('大画面'));
     expect(find.text('开发部'), findsNothing);
-    final thumbnail = find.bySemanticsIdentifier('call.group.thumbnail.user1');
     expect(thumbnail, findsOneWidget);
     await tester.tap(thumbnail);
     await tester.pump();
+    expect(thumbnail, findsNothing);
     expect(subtitle, findsOneWidget);
     expect(find.text('开发部'), findsOneWidget);
     expect(find.text('摄像头已开'), findsOneWidget);
