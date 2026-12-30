@@ -12,8 +12,10 @@ import 'manager/group_call_recording.dart' show GroupCallRecordingHandler;
 import 'state/group_call_metadata.dart'
     show EndGroupCallIfLastConnected, GroupCallStartedHandler;
 import 'manager/group_call_attendance_tracker.dart' show GroupCallAttendanceHandler;
+import 'manager/outgoing_call_status.dart' show OutgoingCallStatus;
 
 export 'manager/group_call_recording.dart' show GroupCallRecordingHandler;
+export 'manager/outgoing_call_status.dart' show OutgoingCallDecision, OutgoingCallStatus;
 
 /// 当前已选联系人的通话资料；本人、呼叫中和通话中的联系人锁定。
 typedef GroupCallPickerContact = ({
@@ -220,6 +222,9 @@ abstract class TUICallKit {
 
   /// 注册群通话和临时多人发起通知发布器，随宿主登录装配和清除。
   void setGroupCallStartedHandler(GroupCallStartedHandler? handler);
+
+  /// 按宿主登录会话接入主叫准备和接通绑定，退出时传空值撤销旧请求。
+  void setOutgoingCallStatus(OutgoingCallStatus? status);
 
   /// 注册 Android 和 iOS 最后离会时的原场次关闭请求，null 清除会话绑定。
   void setEndGroupCallIfLastConnected(EndGroupCallIfLastConnected? handler);

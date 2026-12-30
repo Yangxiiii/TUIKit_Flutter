@@ -962,6 +962,8 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
         result.groupId,
         result.video ? CallMediaType.video : CallMediaType.audio,
         selectedUserIds: _retryInvitees,
+        // 状态查询期间结果页可能已到期，不能再清理或提交旧名单。
+        isCurrent: () => mounted && _call?.id == result.id && _call?.unanswered == true,
       );
     } catch (error) {
       if (mounted && _call?.id == result.id && _call?.unanswered == true) {

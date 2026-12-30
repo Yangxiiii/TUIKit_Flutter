@@ -566,10 +566,10 @@ function fixture({ acceptUpdatesStatus = true, onAccept, onJoin, authorize = asy
         method: 'harmonyCalls', argument: key => args[key],
       }, { success: resolve, error: (code, message) => resolve({ code, message }) }));
     },
-    authorizeOutgoing: (mediaType, authorize) => {
+    authorizeOutgoing: (mediaType, authorize, checkOnly) => {
       modules.Permission.Permission.hasPermission = authorize;
       return new Promise((success, error) => plugin.onMethodCall({
-        method: 'harmonyAuthorizeOutgoingMedia', argument: () => mediaType,
+        method: 'harmonyAuthorizeOutgoingMedia', argument: key => ({ mediaType, checkOnly })[key],
       }, { success, error }));
     },
     logout: () => new Promise((success, error) => plugin.onMethodCall({ method: 'harmonyLogout' }, { success, error })),
@@ -788,6 +788,24 @@ test('鸿蒙准备页权限通道只申请所选媒体的设备权限', async ()
   assert.deepEqual(f.ops, []);
 });
 
+test('鸿蒙清理账号前只读复核忙线，保留本机已挂断但未回包时的重拨能力', async () => {
+  const f = fixture();
+  const check = () => f.authorizeOutgoing('video', () => assert.fail('只读复核不能申请权限'), true);
+  f.state.selfInfo.status = 0;
+  assert.equal(await check(), true);
+  f.state.selfInfo.status = 1;
+  assert.equal(await check(), false);
+  f.state.selfInfo.status = 2;
+  assert.equal(await check(), false);
+  assert.deepEqual(f.ops, []);
+
+  f.state.activeCall.inviterId = 'self';
+  f.call.start('old', 1);
+  f.hangup();
+  assert.equal(await check(), true);
+  f.ack();
+});
+
 test('鸿蒙发起保留 SDK 忙线码，其他错误仍使用原有失败协议', async () => {
   const f = fixture();
   f.state.activeCall.callId = '';
@@ -916,6 +934,39 @@ test('鸿蒙被叫本机接通才升级振铃任务，旧场次和其他设备�
     assert.deepEqual(f.sessions.at(-1), [type, false]);
     f.call.end('next', media, 1, 'self');
   }
+});
+
+test('鸿蒙接通只透传当前账号的媒体房间和主叫身份，不能拿信令标识补缺失房间', () => {
+  const f = fixture();
+  const events = [];
+  f.listenToChatStatus((account, id, status, raw, details) => {
+    if (status === 'connected') events.push([account, id, details.get('roomId'), details.get('caller')]);
+  });
+  f.state.activeCall.inviterId = 'self';
+  f.state.activeCall.roomId = '00123';
+  f.status(2);
+  f.state.activeCall = { ...f.state.activeCall, callId: 'new', inviterId: 'peer', roomId: '' };
+  f.status(2);
+  // 切换账号后的旧 SDK 快照及接通早于本人状态的回调均不可触发设备绑定。
+  f.state.selfInfo.id = 'other';
+  f.status(2);
+  f.state.selfInfo = { id: 'self', status: 1 };
+  f.status(2);
+  assert.deepEqual(events, [['self', 'old', '00123', true], ['self', 'new', '', false]]);
+});
+
+test('鸿蒙原主叫主动重新加入既有群通话，只转发接通，不认作再次发起', async t => {
+  const f = fixture({ onJoin: async () => { f.state.selfInfo.status = 2; } });
+  t.after(() => f.newLogin());
+  Object.assign(f.state.activeCall, { chatGroupId: 'group', inviterId: 'self', roomId: 'room' });
+  f.state.selfInfo.status = 0;
+  const events = [];
+  f.listenToChatStatus((account, id, status, raw, details) => {
+    if (status === 'connected') events.push([id, details.get('roomId'), details.get('caller')]);
+  });
+  await f.join({ callId: 'old', mediaType: 'video' });
+  f.status(2);
+  assert.deepEqual(events, [['old', 'room', false]]);
 });
 
 test('鸿蒙将另一台设备接听及本机接通分别转发给聊天', () => {

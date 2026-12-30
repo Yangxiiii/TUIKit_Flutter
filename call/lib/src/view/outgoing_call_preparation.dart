@@ -30,11 +30,12 @@ final class OutgoingCallPreparation extends ChangeNotifier {
   /// 呼叫浮层使用同一份目标资料和当前可用的取消动作。
   OutgoingCallPreview? get preview => _preview;
 
-  /// 先完成设备授权，首帧显示联系人后再校验群权限和占用状态。
+  /// 先完成设备授权，首帧显示联系人后再清理本人状态并校验群权限和占用状态。
   Future<void> start({
     required OutgoingCallTarget target,
     required bool Function() isCurrent,
     required Future<bool> Function() authorize,
+    Future<bool> Function(bool Function() isCurrent)? prepareAccount,
     required Future<void> Function() validate,
     required Future<void> Function() submit,
     required void Function(Object) onFailure,
@@ -56,6 +57,14 @@ final class OutgoingCallPreparation extends ChangeNotifier {
       await WidgetsBinding.instance.endOfFrame;
       if (!canContinue()) return;
 
+      // 取消只能结束等待，不能中止网络回包。清理接口发送前还须调用同一轮的有效性检查。
+      if (prepareAccount != null) {
+        final ready = await Future.any([
+          prepareAccount(canContinue),
+          attempt.closed.future.then((_) => false),
+        ]);
+        if (!ready || !canContinue()) return;
+      }
       // 取消立即释放发起入口，旧校验迟到时不会影响重拨。
       await Future.any([validate(), attempt.closed.future]);
       if (!canContinue()) return;

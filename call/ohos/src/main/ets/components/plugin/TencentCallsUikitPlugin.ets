@@ -74,6 +74,7 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
     this.context = null;
   }
 
+  /** 在当前宿主内分发 Flutter 命令，宿主退出后不再执行权限检查和通话操作。 */
   onMethodCall(call: MethodCall, result: MethodResult): void {
     const context = this.context;
     if (context === null) {
@@ -227,6 +228,11 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
         void this.logout(TUICallKit.createInstance(context), result);
         return;
       case 'harmonyAuthorizeOutgoingMedia': {
+        // 清理账号状态前复核本机忙线，不触发授权弹窗。旧调用仍只申请媒体权限。
+        if (call.argument('checkOnly') === true) {
+          result.success(!TUICallKit.createInstance(context).isBusyForOutgoing());
+          return;
+        }
         // 进入 Flutter 准备页之前检查系统权限，不创建场次或初始化原生窗口。
         const media = call.argument('mediaType') as string | null;
         if (media !== 'video' && media !== 'audio') {

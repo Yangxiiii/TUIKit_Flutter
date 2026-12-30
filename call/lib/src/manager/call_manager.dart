@@ -22,6 +22,7 @@ import '../state/global_state.dart';
 import '../state/group_call_metadata.dart';
 import '../state/group_control_state.dart';
 import 'call_peer_organization.dart';
+import 'outgoing_call_status.dart';
 import 'group_control_controller.dart';
 import 'package:rtc_room_engine/rtc_room_engine.dart'
     show TUIActionCallback, TUIAudioPlaybackDevice, TUICallEngine, TUIError;
@@ -139,6 +140,24 @@ class CallManager {
 
   /// 主叫发起有效群通话或独立多人后通知宿主，入会和追加邀请不经过此回调。
   GroupCallStartedHandler? onGroupCallStarted;
+
+  /// 准备页、未接重呼及引擎接通事件共用同一份主叫绑定记录。
+  final outgoingBinding = OutgoingCallBinding();
+
+  /// 清理前复核本机 SDK，避免异步查询期间接到的来电被移出房间。
+  Future<OutgoingCallDecision> prepareOutgoingStatus(
+    String account,
+    bool Function() isCurrent,
+  ) async {
+    final status = outgoingBinding.service;
+    if (status == null) return OutgoingCallDecision.ready;
+    final epoch = _deviceEpoch;
+    return status.prepare(
+      account,
+      () => isCurrent() && epoch == _deviceEpoch && account == _accountId,
+      () async => !_isBusy,
+    );
+  }
 
   /// 当前登录会话提供的结束群通话接口，退出会话时解绑。
   EndGroupCallIfLastConnected? onEndGroupCallIfLastConnected;
@@ -529,6 +548,8 @@ class CallManager {
     final effectiveParams = _copyParams(params ?? CallParams())..timeout = 45;
     final groupId = effectiveParams.chatGroupId;
     final epoch = _deviceEpoch;
+    // 重呼名单和结果页共用原有截止时间，权限等待期间也可能关闭。
+    final previousRequest = _lastGroupRequest;
     final denied = prepared ? null : await _deniedMediaPermission(mediaType);
     // 权限弹窗期间的新来电、账号切换和结束不能被旧请求覆盖。
     if (accountId != _accountId) return _failure(-1201, 'Login changed');
@@ -541,6 +562,18 @@ class CallManager {
       }
       return _failure(-1101, 'Media permission denied');
     }
+    // 结果页重呼和旧直拨没有准备浮层，普通主叫已经检查过，不能再清理一次。
+    if (!prepared && outgoingBinding.service != null) {
+      final decision = await prepareOutgoingStatus(
+        accountId,
+        () => previousRequest == _lastGroupRequest,
+      );
+      if (decision == OutgoingCallDecision.stop) return SilentCallFailure();
+      if (decision == OutgoingCallDecision.busy || _isBusy ||
+          epoch != _deviceEpoch || accountId != _accountId) {
+        return _failure(-1203, 'Already in a call');
+      }
+    }
     if (!prepared && groupId.isNotEmpty) {
       // 选人或授权期间其他成员可能已开通话，写入本次场次前查询同一群。
       final active = await queryHasActiveGroupCall(groupId);
@@ -550,6 +583,10 @@ class CallManager {
       }
       if (active == null) return _failure(-3301, 'Group call state unavailable');
       if (active) return _failure(-1203, 'Group already has an active call');
+    }
+    // 群占用查询也会跨越结果页过期，尚未提交时不能再发起。
+    if (!prepared && previousRequest != _lastGroupRequest) {
+      return SilentCallFailure();
     }
     // 只有通过准入才开启新代次，展示快照不改变 SDK 有效会话。
     invalidateDevicePreparation();
@@ -583,7 +620,6 @@ class CallManager {
     }
     final history = GlobalState.instance.groupCallSession;
     final previousResult = history.value;
-    final previousRequest = _lastGroupRequest;
     final previousExpiration = _groupResultExpiration;
     if (isGroup) {
       _lastGroupRequest = (
@@ -604,8 +640,14 @@ class CallManager {
       _lastGroupRequest = null;
       history.clear();
     }
+    // 引擎可能在发起回执之前通知接通，先登记请求，再按本次 SDK 结果放行绑定。
+    final complete = outgoingBinding.begin(
+      accountId,
+      () => accountId == _accountId && requestEpoch == _deviceEpoch,
+    );
     final result =
         await _sdkResult(() => _store.calls(ids, mediaType, effectiveParams));
+    complete(result.errorCode == 0);
     if (accountId != _accountId || requestEpoch != _deviceEpoch) {
       return _failure(-1203, 'Call changed');
     }

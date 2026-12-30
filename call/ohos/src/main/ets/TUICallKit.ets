@@ -88,6 +88,9 @@ export abstract class TUICallKit {
 
   abstract setSelfInfo(nickname: string, avatar: string): Promise<void>;
 
+  /** 准备阶段清理服务端状态前，只读复核本机是否已有真实通话。 */
+  abstract isBusyForOutgoing(): boolean;
+
   abstract calls(
     userIdList: string[],
     mediaType: CallMediaType,
@@ -354,7 +357,7 @@ class TUICallKitImpl extends TUICallKit {
   }
 
   /** 发起检查仍兼容尚未分配场次的拨号，是否真正可呼叫由 SDK 决定。 */
-  private isBusyForOutgoing(): boolean {
+  isBusyForOutgoing(): boolean {
     const state = CallStore.shared().state;
     return state.activeCall.callId.length > 0 && state.selfInfo.status !== CallParticipantStatus.none &&
       !this.isReleasedCall();
@@ -998,8 +1001,15 @@ class TUICallKitImpl extends TUICallKit {
       state.activeCall.mediaType !== undefined && !ViewState().temporaryMulti) {
       this.emitDirectRinging(sdkCallId, state.activeCall.inviteeIds[0], state.activeCall.mediaType, true);
     }
-    // 主动加入和原生视频窗口同样通过本机 SDK 接通状态确认参会。
-    if (status === CallParticipantStatus.accept) this.emitChatCallStatus(sdkCallId, 'connected');
+    // 仅传当前账号本场的媒体房间号。原主叫主动重入仍通知接通，但不再按新呼叫绑定设备。
+    if (status === CallParticipantStatus.accept && sdkCallId && state.activeCall.callId === sdkCallId &&
+      state.selfInfo.id === LoginStore.shared().state.loginUserInfo?.userID) {
+      const active = state.activeCall;
+      this.emitChatCallStatus(sdkCallId, 'connected', '', new Map<string, Object>([
+        ['roomId', active.roomId ?? ''],
+        ['caller', active.inviterId === state.selfInfo.id && !this.isActiveGroupJoin(sdkCallId)],
+      ]));
+    }
     if (callId.length === 0 || !this.presentedIncoming || (sdkCallId.length > 0 && sdkCallId !== callId)) return;
     if (status === CallParticipantStatus.waiting) {
       if (sdkCallId === callId && state.activeCall.inviterId !== state.selfInfo.id) this.observedIncomingWaiting = true;

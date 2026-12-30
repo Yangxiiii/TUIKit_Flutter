@@ -9,6 +9,7 @@ import 'package:tuikit_atomic_x/atomicx.dart';
 import 'package:tuikit_atomic_x/base_component/utils/tui_event_bus.dart';
 
 import '../../manager/call_push_channel.dart';
+import '../../manager/outgoing_call_status.dart';
 import '../../state/group_call_metadata.dart';
 import '../../tui_call_kit.dart' show GroupMemberSubtitleLoader;
 import '../utils/error_parser.dart';
@@ -44,6 +45,27 @@ final class HarmonyCallBridge implements TUIObserver {
 
   /// 原生成功发起多人通话后，由当前宿主会话发布通话起始消息。
   GroupCallStartedHandler? onGroupCallStarted;
+
+  /// 与原生接通事件配对，只有本轮主叫成功后才允许绑定。
+  final outgoingBinding = OutgoingCallBinding();
+
+  /// 原生持有实际通话状态，清理前只检查忙线，不重新请求媒体权限。
+  Future<OutgoingCallDecision> prepareOutgoingStatus(
+    String account,
+    bool Function() isCurrent,
+  ) async {
+    final status = outgoingBinding.service;
+    if (status == null) return OutgoingCallDecision.ready;
+    final epoch = _sessionEpoch;
+    return status.prepare(
+      account,
+      () => isCurrent() && epoch == _sessionEpoch && account == _accountId,
+      () async =>
+          await _channel.invokeMethod<bool>('harmonyAuthorizeOutgoingMedia', {
+            'checkOnly': true,
+          }) == true,
+    );
+  }
 
   /// 已接入宿主界面时，聊天和联系人事件沿用呼叫页的准备状态。
   Future<void> Function(List<String>, CallMediaType, CallParams)?
@@ -226,6 +248,7 @@ final class HarmonyCallBridge implements TUIObserver {
 
   /// 立即禁止业务呼叫并解除订阅，不等待原生登录或登出的异步返回。
   void _clearLoginState() {
+    outgoingBinding.end();
     _accountId = null;
     _lastGroupCall = null;
     if (_subscribed) {
@@ -272,6 +295,7 @@ final class HarmonyCallBridge implements TUIObserver {
     String groupId,
     CallMediaType mediaType, {
     List<String>? selectedUserIds,
+    bool Function()? isCurrent,
   }) =>
       _guard.singleFlight('tim.call.admission', () async {
         final last = _lastGroupCall;
@@ -284,6 +308,7 @@ final class HarmonyCallBridge implements TUIObserver {
           selectedUserIds ?? last.ids,
           last.mediaType,
           last.params,
+          retryCurrent: () => last == _lastGroupCall && (isCurrent?.call() ?? true),
         );
       });
 
@@ -293,6 +318,7 @@ final class HarmonyCallBridge implements TUIObserver {
     CallMediaType mediaType,
     CallParams params, {
     bool prepared = false,
+    bool Function()? retryCurrent,
   }) async {
     final account = _accountId;
     final epoch = _sessionEpoch;
@@ -312,6 +338,18 @@ final class HarmonyCallBridge implements TUIObserver {
     // 有真实群标识时，即使只选中一人也仍然是群呼。
     final isTemporaryMulti = GroupCallMetadata.isTemporaryMulti(userData);
     final isGroup = groupId.isNotEmpty || ids.length > 1 || isTemporaryMulti;
+    // 重呼和旧直拨没有准备浮层。结果页超时或查询失败时静默返回，直拨仍交付失败结果。
+    if (!prepared && outgoingBinding.service != null) {
+      final decision = await prepareOutgoingStatus(
+        account,
+        retryCurrent ?? () => epoch == _sessionEpoch,
+      );
+      if (decision == OutgoingCallDecision.stop) {
+        if (retryCurrent != null) return;
+        throw PlatformException(code: 'CALL_STATUS_UNAVAILABLE');
+      }
+      if (decision == OutgoingCallDecision.busy) throw _callBusyError();
+    }
     // 保留透传原文，重呼需为新场次生成新的发起消息标识。
     final retryParams = isGroup
         ? (CallParams()
@@ -332,6 +370,7 @@ final class HarmonyCallBridge implements TUIObserver {
       }
       if (active) throw _callBusyError();
     }
+    if (retryCurrent?.call() == false) return;
     final outgoingParams = retryParams ?? params;
     final attemptId = onStarted != null && isGroup
         ? GroupCallMetadata.newAttemptId()
@@ -367,6 +406,10 @@ final class HarmonyCallBridge implements TUIObserver {
             attemptId: GroupCallMetadata.attemptId(outgoingUserData),
           );
     var submitted = false;
+    final complete = outgoingBinding.begin(
+      account,
+      () => epoch == _sessionEpoch && account == _accountId,
+    );
     try {
       await _channel.invokeMethod<void>('harmonyCalls', arguments);
       submitted = true;
@@ -384,6 +427,7 @@ final class HarmonyCallBridge implements TUIObserver {
       }
       rethrow;
     } finally {
+      complete(submitted);
       // 切号已经清空发起资料，迟到的失败不能恢复原账号的重呼参数。
       if (!submitted && epoch == _sessionEpoch) _lastGroupCall = previous;
     }

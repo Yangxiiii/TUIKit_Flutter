@@ -18,6 +18,7 @@ import 'package:tencent_chat_uikit/tencent_chat_uikit.dart'
     show CallMessageDeviceState, DirectCallHandoff, queryHasActiveGroupCall;
 import 'manager/call_duration_limit.dart';
 import 'manager/call_message_device_tracker.dart';
+import 'manager/outgoing_call_status.dart';
 import 'manager/call_push_channel.dart';
 import 'manager/group_call_participation_store.dart';
 import 'manager/call_peer_organization.dart';
@@ -210,7 +211,7 @@ class TUICallKitImpl implements TUICallKit {
       return;
     }
     if (callId.isEmpty) return;
-    if (details != null && status != 'acceptedElsewhere') {
+    if (details != null && status != 'acceptedElsewhere' && status != 'connected') {
       // 原生结束回调与窗口收起分开处理，写入失败不阻断来电清理。
       final write = _harmonyRecords!.handle(account, callId, status, userData, details);
       unawaited(write.catchError(
@@ -224,6 +225,7 @@ class TUICallKitImpl implements TUICallKit {
     }
     switch (status) {
       case 'invited':
+        _harmonyBridge.outgoingBinding.end();
         _outgoing.invalidate();
         _callMessageDeviceTracker.invited(
           callId,
@@ -232,8 +234,14 @@ class TUICallKitImpl implements TUICallKit {
         );
       case 'connected':
         _callMessageDeviceTracker.connected(callId);
+        // 旧原生事件缺少主叫身份时仍保留聊天状态，但不以被叫或重入身份绑定。
+        final roomId = details?['roomId'];
+        if (details?['caller'] == true && roomId is String) {
+          _harmonyBridge.outgoingBinding.connected(account, callId, roomId);
+        }
       case 'ended':
       case 'groupResult':
+        _harmonyBridge.outgoingBinding.end(callId);
         _callMessageDeviceTracker.ended(callId);
       case 'acceptedElsewhere':
         final revision = details?['acceptanceRevision'];
@@ -273,6 +281,18 @@ class TUICallKitImpl implements TUICallKit {
       if (Platform.isAndroid) unawaited(_finishCallIfPeerLeft(id));
     },
     onCallBegin: (callId, mediaType, info) {
+      // 接通回调提供真实媒体房号，数字房间不要使用空的字符串房号。
+      final account = LoginStore.shared.loginState.loginUserInfo?.userID;
+      final room = info.roomId;
+      if (info.role == TUICallRole.caller && account != null) {
+        CallManager.instance.outgoingBinding.connected(
+          account,
+          callId,
+          room.strRoomId.isNotEmpty
+              ? room.strRoomId
+              : room.intRoomId > 0 ? room.intRoomId.toString() : '',
+        );
+      }
       unawaited(CallManager.instance.prepareConnectedCallDevices(callId));
       _callMessageDeviceTracker.connected(callId);
       _syncGroupCall();
@@ -738,6 +758,7 @@ class TUICallKitImpl implements TUICallKit {
           KeyMetrics.instance.countUV(EventId.received);
         },
     onCallEnded: (callId, mediaType, reason, userId) {
+      CallManager.instance.outgoingBinding.end(callId);
       _endedCallRevision++;
       // SDK 调用监听器后才清空 Store。先使 Android 旧场次失效，避免清理期间再触发展示。
       if (_androidCallIdentity(callId) case final identity?) {
@@ -1164,7 +1185,7 @@ class TUICallKitImpl implements TUICallKit {
     );
   }
 
-  /// 设备授权后先展示呼叫浮层，首帧之后验证群业务权限和占用状态。
+  /// 设备授权后先展示呼叫浮层，首帧之后清理本人状态，再验证群业务权限和占用状态。
   @override
   Future<void> startOutgoingCall(
     List<String> ids,
@@ -1198,11 +1219,20 @@ class TUICallKitImpl implements TUICallKit {
         if (await harmony.authorizeOutgoingMedia(mediaType)) return true;
         throw StateError('未获得通话所需权限');
       },
-      validate: () async {
-        if (validate != null) await validate();
+      prepareAccount: (isCurrent) async {
         if (account == null || account.isEmpty) {
           throw StateError(text.callFailedToInitiateCallCheckLoginStatus);
         }
+        final decision = await (harmony != null
+            ? harmony.prepareOutgoingStatus(account, isCurrent)
+            : CallManager.instance.prepareOutgoingStatus(account, isCurrent));
+        if (decision == OutgoingCallDecision.busy) {
+          throw StateError(text.callCurrentlyOnCallCannotInitiateAnother);
+        }
+        return decision == OutgoingCallDecision.ready;
+      },
+      validate: () async {
+        if (validate != null) await validate();
         // 仅在提交前查询一次群占用；结果不明时不能发邀请。
         final groupId = request.chatGroupId;
         if (groupId.isEmpty) return;
@@ -1266,10 +1296,16 @@ class TUICallKitImpl implements TUICallKit {
     String groupId,
     CallMediaType mediaType, {
     List<String>? selectedUserIds,
+    bool Function()? isCurrent,
   }) {
     final harmony = _harmonyBridge;
     if (harmony == null) throw StateError('鸿蒙通话未初始化');
-    return harmony.retryGroupCall(groupId, mediaType, selectedUserIds: selectedUserIds);
+    return harmony.retryGroupCall(
+      groupId,
+      mediaType,
+      selectedUserIds: selectedUserIds,
+      isCurrent: isCurrent,
+    );
   }
 
   /// 加入群场次或接听本机邀请，成功接听后切换到全屏通话页。
@@ -1426,6 +1462,7 @@ class TUICallKitImpl implements TUICallKit {
 
   /// 将通话准入的已知失败映射为产品文案。
   void _showAdmissionError(CompletionHandler handler) {
+    if (handler is SilentCallFailure) return;
     if (handler.errorCode == 0 || handler.errorCode == -1101) return;
     final text = AppLocalization.of(Global.appContext());
     AppToast.show(
@@ -1504,6 +1541,13 @@ class TUICallKitImpl implements TUICallKit {
     } else {
       CallManager.instance.onGroupCallStarted = handler;
     }
+  }
+
+  /// 鸿蒙只注册原生桥对应的主叫状态，避免初始化另一套通话引擎。
+  @override
+  void setOutgoingCallStatus(OutgoingCallStatus? status) {
+    final binding = _harmonyBridge?.outgoingBinding ?? CallManager.instance.outgoingBinding;
+    binding.service = status;
   }
 
   @override

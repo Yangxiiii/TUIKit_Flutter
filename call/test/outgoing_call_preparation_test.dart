@@ -108,6 +108,72 @@ void main() {
     await tester.pumpAndSettle(const Duration(seconds: 3));
   });
 
+  testWidgets('准备页等待账号清理，失败静默收起，重试通过才校验并提交', (tester) async {
+    final preparation = (await _host(tester)).preparation;
+    final events = <String>[];
+    final first = Completer<bool>();
+    Future<void> start() => preparation.start(
+      target: _target,
+      isCurrent: () => true,
+      authorize: () async => true,
+      prepareAccount: (current) {
+        expectSync(current(), isTrue);
+        events.add('检查');
+        return first.isCompleted ? Future.value(true) : first.future;
+      },
+      validate: () async => events.add('校验'),
+      submit: () async {
+        events.add('提交');
+        preparation.handOff();
+      },
+      onFailure: (error) => fail('账号接口失败不得显示通话错误，实际为 $error'),
+    );
+    final pending = start();
+    await tester.pump();
+    await tester.pump();
+    expect(cancelButton(), findsOneWidget);
+    await start();
+    expect(events, ['检查']);
+    first.complete(false);
+    await tester.pumpAndSettle();
+    await pending;
+    expect(cancelButton(), findsNothing);
+    final retry = start();
+    await tester.pump();
+    await tester.pumpAndSettle();
+    await retry;
+    expect(events, ['检查', '检查', '校验', '提交']);
+  });
+
+  testWidgets('准备中取消后旧查询不能清理房间或提交邀请', (tester) async {
+    final preparation = (await _host(tester)).preparation;
+    final current = Completer<bool Function()>();
+    final response = Completer<bool>();
+    final pending = preparation.start(
+      target: _target,
+      isCurrent: () => true,
+      authorize: () async => true,
+      prepareAccount: (canContinue) {
+        current.complete(canContinue);
+        return response.future;
+      },
+      validate: () async => fail('取消后不继续校验'),
+      submit: () async => fail('取消后不提交'),
+      onFailure: (_) => fail('取消后不提示'),
+    );
+    await tester.pump();
+    await tester.pump();
+    final canContinue = await current.future;
+    expect(canContinue(), isTrue);
+    await tester.tap(cancelButton());
+    await tester.pumpAndSettle();
+    await pending;
+    expect(canContinue(), isFalse);
+    response.complete(true);
+    await tester.pumpAndSettle();
+    expect(cancelButton(), findsNothing);
+  });
+
   testWidgets('取消立即释放入口，迟到失败不提示且新请求只提交一次', (tester) async {
     final cancel = cancelButton();
     final preparation = (await _host(tester)).preparation;

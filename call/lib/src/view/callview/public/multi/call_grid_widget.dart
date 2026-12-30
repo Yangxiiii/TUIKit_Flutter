@@ -2,6 +2,7 @@ import 'package:app_ui/app_ui.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
 import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
+import 'package:tencent_calls_uikit/src/manager/outgoing_call_status.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart'
     hide GroupCallMember, GroupCallMemberStatus;
 
@@ -417,6 +418,8 @@ class _CallGridWidgetState extends State<CallGridWidget> {
   /// 按已保存的发起参数创建新场次，失败留在结果页而不恢复旧 callId。
   Future<void> _retry() async {
     final result = await CallManager.instance.retryGroupCall();
+    // 状态查询或清理失败只保留结果页，用户仍可在原时限内重试。
+    if (result is SilentCallFailure) return;
     if (mounted && result.errorCode != 0) {
       final text = AppLocalization.of(context);
       AppToast.show(
