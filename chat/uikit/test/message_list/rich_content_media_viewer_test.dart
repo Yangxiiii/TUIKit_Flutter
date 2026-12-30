@@ -19,7 +19,7 @@ import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/custom
 import 'package:tencent_chat_uikit/src/video_player/inline_video_player.dart';
 import 'package:tencent_chat_uikit/src/video_player/video_player_widget.dart';
 import 'package:tencent_chat_uikit/src/video_player/video_player.dart';
-import 'package:app_ui/app_ui.dart' show AppVideoLoadingIndicator;
+import 'package:app_ui/app_ui.dart' show AppDialog, AppVideoLoadingIndicator;
 
 const image1 = 'https://example.com/one.png';
 const image2 = 'https://example.com/two.png';
@@ -102,6 +102,68 @@ void main() {
         ImageElement(type: 0, imagePath: image1, fallbackImagePaths: [image2]);
     expect(ImageElement.fromMap(fallback.toMap()), fallback);
   });
+
+  for (final fromSheet in [false, true]) {
+    final source = fromSheet ? '转发浮层' : '聊天窗口';
+    testWidgets('$source · 媒体预览仅原地淡入一次，关闭后保留原入口', (tester) async {
+      // 固定图片首帧，避免网络和解码耗时干扰转场采样。
+      final cache = PaintingBinding.instance.imageCache;
+      addTearDown(cache.clear);
+      final image = (await tester.runAsync(createTestImage))!;
+      cache.putIfAbsent(
+        const CachedNetworkImageProvider(image1),
+        () =>
+            OneFrameImageStreamCompleter(Future.value(ImageInfo(image: image))),
+      );
+      await tester.pumpWidget(MaterialApp(
+        builder: AppDialog.init(),
+        navigatorObservers: [AppDialog.observer],
+        home: const Scaffold(body: Text('聊天窗口')),
+      ));
+
+      // 全局转发浮层在应用导航栈外，须通过真实入口验证外层没有附加滑入。
+      if (fromSheet) {
+        unawaited(AppDialog.showSheet<void>(child: Text(source)));
+        await tester.pumpAndSettle();
+      }
+      final origin = tester.element(find.text(source));
+      expect(Navigator.maybeOf(origin) == null, fromSheet);
+      final closed = ImageViewer.view(
+        origin,
+        imageElements: const [ImageElement(type: 0, imagePath: image1)],
+        initialIndex: 0,
+        onEventTriggered: (_, complete) => complete(null),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // 只统计仍在改变透明度的祖先，避免将已完全显示的宿主路由计入转场。
+      final viewer = find.byType(ImageViewerWidget);
+      final fades =
+          find.ancestor(of: viewer, matching: find.byType(FadeTransition));
+      Iterable<double> fading() => tester
+          .widgetList<FadeTransition>(fades)
+          .map((fade) => fade.opacity.value)
+          .where((opacity) => opacity < 1);
+      expect(fading(), [closeTo(.5, .01)]);
+      final halfway = tester.getRect(viewer);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(tester.getRect(viewer), halfway);
+      expect(fading(), isEmpty);
+
+      // 等待单击判定完成，确保只关闭媒体，外层转发内容仍可操作。
+      await tester.tap(find.bySemanticsIdentifier('tim.image_viewer.dismiss'));
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pumpAndSettle();
+      expect(viewer, findsNothing);
+      await closed;
+      expect(find.text(source).hitTestable(), findsOneWidget);
+      if (fromSheet) {
+        unawaited(AppDialog.dismiss<void>());
+        await tester.pumpAndSettle();
+      }
+    });
+  }
 
   testWidgets('选中图片已有预览地址时，等待相邻媒体期间不显示历史加载提示', (tester) async {
     final cache = PaintingBinding.instance.imageCache;

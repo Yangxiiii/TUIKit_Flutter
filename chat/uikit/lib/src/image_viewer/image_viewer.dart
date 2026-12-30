@@ -103,6 +103,7 @@ class ImageViewer {
       final media = MediaQueryData.fromView(View.of(context));
       await AppDialog.showSheet<void>(
         showCloseButton: false,
+        useMediaTransition: true,
         topRadius: 0,
         maxHeightFactor: 1,
         // 底色由预览绘制，浮层和遮罩保持透明才能随纵向滑动露出原页面。
@@ -165,8 +166,8 @@ class ImageViewer {
             child: child,
           );
         },
-        transitionDuration: const Duration(milliseconds: 200),
-        reverseTransitionDuration: const Duration(milliseconds: 200),
+        transitionDuration: AppMediaPreviewRoute.fadeDuration,
+        reverseTransitionDuration: AppMediaPreviewRoute.fadeDuration,
       ),
     );
   }
