@@ -1097,7 +1097,15 @@ class _MessageListState extends State<MessageList>
         onRecvMessageRevokedWithInfo: (id, user, reason) {
           _selectionDraft.remove(id);
           _removeRevokedMention(id);
-          _localWindow.revoke(id);
+          // 本机首屏和归档消息可能还未被 SDK 接管，群聊需同时保留实际撤回人。
+          final userId = user.userID;
+          _localWindow.revoke(
+            id,
+            revoker: _isGroupConversation && userId != null && userId.isNotEmpty
+                ? UserProfile(userID: userId, nickname: user.nickName)
+                : null,
+            reason: reason,
+          );
           if (mounted) _onMessageListStateChanged();
         },
         onRecvMessageModified: (raw) {

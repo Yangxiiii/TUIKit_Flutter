@@ -127,15 +127,14 @@ void main() {
       message.status = MessageStatus.revoked;
       await show('revoked');
       expect(find.text('个人名片'), findsNothing);
-      expect(
-          find.textContaining('撤回了一条消息', findRichText: true), findsOneWidget);
+      expect(find.text('你撤回了一条消息'), findsOneWidget);
       expect(find.textContaining('重新编辑', findRichText: true), findsNothing);
       expect(
         MessageUtil.getMessageAbstract(
           message,
           tester.element(find.byType(MessageBubble)),
         ),
-        contains('撤回了一条消息'),
+        '你撤回了一条消息',
       );
     }
   });
@@ -180,7 +179,7 @@ void main() {
     expect(find.byType(CircleAvatar), findsNothing);
   });
 
-  testWidgets('群聊撤回展示操作人、支持打开名片并保留重新编辑', (tester) async {
+  testWidgets('群聊本人撤回使用你并保留重新编辑，其他成员仍可点击实际撤回人', (tester) async {
     final own = MessageInfo(
       msgID: 'own-recall',
       conversationType: ConversationType.group,
@@ -199,20 +198,25 @@ void main() {
       revokerInfo: UserProfile(userID: 'admin', nickname: '群管理员'),
       revokeReason: '群规则',
     );
-    for (final (message, name, operatorId, withRecallScope) in [
-      (own, '张三(小张)', 'me', true),
-      (byAdmin, '群管理员', 'admin', true),
-      (byAdmin, '群管理员', 'admin', false),
+    for (final (message, viewer, name, operatorId, withRecallScope) in [
+      (own, 'me', null, 'me', true),
+      (own, 'other', '张三(小张)', 'me', true),
+      (byAdmin, 'me', '群管理员', 'admin', true),
+      (byAdmin, 'me', '群管理员', 'admin', false),
+      (byAdmin, 'admin', null, 'admin', false),
     ]) {
+      message.isSentBySelf = viewer == message.from.userID;
       final reason = message.revokeReason;
-      final expected = '$name 撤回了一条消息${reason == null ? '' : ': $reason'}';
+      final expected = name == null
+          ? '你撤回了一条消息'
+          : '$name 撤回了一条消息${reason == null ? '' : ': $reason'}';
       final opened = <String>[];
       final edits = <String>[];
-      final canReedit = identical(message, own);
+      final canReedit = identical(message, own) && viewer == 'me';
       final bubble = MessageBubble(
         message: message,
         conversationID: 'group_team',
-        isSelf: true,
+        isSelf: message.isSentBySelf,
         maxWidth: 310,
         config: ChatMessageListConfig(
           onGroupInfoOperatorTap: (_, id) => opened.add(id),
@@ -220,7 +224,7 @@ void main() {
         messageListStore: null,
       );
       await tester.pumpWidget(_host(AppUserAvatarScope(
-        accountId: 'me',
+        accountId: viewer,
         requestUsers: null,
         profiles: const {
           (userId: 'me', groupId: null): (
@@ -248,10 +252,6 @@ void main() {
               )
             : bubble,
       )));
-      final notice = find.byWidgetPredicate((widget) =>
-          widget is RichText &&
-          widget.text.toPlainText(includePlaceholders: false) == expected);
-      expect(notice, findsOneWidget);
       expect(
         MessageUtil.getMessageAbstract(
           message,
@@ -259,6 +259,28 @@ void main() {
         ),
         expected,
       );
+      final reedit =
+          find.bySemanticsIdentifier('tim.message.reedit.${message.msgID}');
+      expect(reedit, canReedit ? findsOneWidget : findsNothing);
+      if (name == null) {
+        // “你”是普通文字，不能沿用原姓名的名片点击区域。
+        expect(find.text(expected), findsOneWidget);
+        expect(
+            tester
+                .widget<MessageRecallNotice>(find.byType(MessageRecallNotice))
+                .operator,
+            isNull);
+        if (canReedit) {
+          await tester.tap(reedit);
+          expect(edits, [message.msgID]);
+        }
+        expect(opened, isEmpty);
+        continue;
+      }
+      final notice = find.byWidgetPredicate((widget) =>
+          widget is RichText &&
+          widget.text.toPlainText(includePlaceholders: false) == expected);
+      expect(notice, findsOneWidget);
       expect(find.textContaining('你撤回'), findsNothing);
       final semantics = tester
           .getSemantics(notice)
@@ -274,15 +296,6 @@ void main() {
           .single;
       await tester.tapAt(paragraph.localToGlobal(nameBox.toRect().center));
       expect(opened, [operatorId]);
-      final reedit =
-          find.bySemanticsIdentifier('tim.message.reedit.${message.msgID}');
-      if (canReedit) {
-        await tester.tap(reedit);
-        expect(edits, [message.msgID]);
-        expect(opened, [operatorId]);
-      } else {
-        expect(reedit, findsNothing);
-      }
     }
   });
 

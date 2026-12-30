@@ -1,5 +1,6 @@
 import 'package:app_core/app_core.dart' show formatPersonName;
-import 'package:app_ui/app_ui.dart' show AppChatLocalizedText, AppLocalization;
+import 'package:app_ui/app_ui.dart'
+    show AppChatLocalizedText, AppLocalization, AppUserAvatarScope;
 import 'package:flutter/widgets.dart';
 import '../chat_display_name.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
@@ -10,14 +11,16 @@ import 'utils/big_file_message.dart';
 import 'utils/oa_announcement_message.dart';
 import 'utils/rich_content_message.dart';
 
-/// 群聊正文和摘要展示实际撤回人；单聊摘要沿用紧凑格式。
+/// 群聊正文和摘要以查看者为准，离线写入时由宿主传入快照所属账号 [viewerId]。
 String chatMessageRecallText(MessageInfo message,
-    {bool compact = false, BuildContext? context}) {
+    {bool compact = false, BuildContext? context, String? viewerId}) {
   if (OaAnnouncementMessage.isRecalled(message)) {
     return OaAnnouncementMessage.recalledText;
   }
   if (message.conversationType == ConversationType.group) {
-    return chatGroupRecallPresentation(message, context: context).text;
+    return chatGroupRecallPresentation(message,
+            context: context, viewerId: viewerId)
+        .text;
   }
 
   if (message.isSentBySelf) return '你撤回了一条消息';
@@ -28,9 +31,10 @@ String chatMessageRecallText(MessageInfo message,
   return '“$displayName”${compact ? '' : ' '}撤回了一条消息';
 }
 
-/// 为群聊撤回提示提供同一撤回人的显示名称和名片目标，摘要共用完整文案。
-({String text, ({String id, String name}) operator})
-    chatGroupRecallPresentation(MessageInfo message, {BuildContext? context}) {
+/// 本人撤回只显示普通提示，其他成员看到的姓名和名片都指向实际撤回人。
+({String text, ({String id, String name})? operator})
+    chatGroupRecallPresentation(MessageInfo message,
+        {BuildContext? context, String? viewerId}) {
   // 管理员可撤回他人的消息，历史记录缺撤回人 ID 时才回退到原发送者。
   final revoker = message.revokerInfo;
   final sender = message.from;
@@ -38,13 +42,26 @@ String chatMessageRecallText(MessageInfo message,
   final operatorId =
       revokerId == null || revokerId.isEmpty ? sender.userID : revokerId;
   final isSender = operatorId == sender.userID;
+  // 身份明确时按账号比较。缺少账号或旧消息缺少身份时，只有原发送者撤回才能沿用消息方向。
+  final viewer = viewerId ??
+      (context == null ? null : AppUserAvatarScope.maybeOf(context)?.accountId);
+  final isSelf = viewer != null && viewer.isNotEmpty && operatorId.isNotEmpty
+      ? viewer == operatorId
+      : isSender && message.isSentBySelf;
+  final localizations = context == null ? null : AppLocalization.of(context);
+  if (isSelf) {
+    return (
+      text: localizations?.messageRevokedBySelf ?? '你撤回了一条消息',
+      operator: null,
+    );
+  }
+
   final revokerNickname = revoker?.nickname;
   final nickname = revokerNickname?.trim().isNotEmpty == true
       ? revokerNickname
       : (isSender ? sender.nickname : null);
   final groupNickname = isSender ? sender.nameCard : null;
   // 名片身份沿用消息携带的 ID，名称随当前群昵称规则解析。
-  final localizations = context == null ? null : AppLocalization.of(context);
   final fallback = localizations?.groupMember ?? '群成员';
   final name = context == null
       ? formatPersonName(null, nickname,

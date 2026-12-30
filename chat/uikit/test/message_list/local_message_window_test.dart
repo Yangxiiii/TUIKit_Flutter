@@ -84,6 +84,46 @@ void main() {
     expect(unidentified.status, MessageStatus.sendSuccess);
   });
 
+  test('群撤回人随首屏和归档交接，纯 ID 回调及迟到旧消息不覆盖管理员身份', () {
+    MessageInfo own() => MessageInfo(
+          msgID: 'own',
+          conversationType: ConversationType.group,
+          from: MessageSenderInfo(userID: 'me'),
+          isSentBySelf: true,
+          status: MessageStatus.sendSuccess,
+        );
+    final window = LocalMessageWindow();
+    final admin = UserProfile(userID: 'admin', nickname: '群管理员');
+    window.revoke('own');
+    window.seed([own()]);
+    expect(window.merge([]).single.status, MessageStatus.revoked);
+    window.revoke('own', revoker: admin, reason: '群规则');
+    window.revoke('own');
+    final local = window.merge([]).single;
+    final remote = window.merge([own()]).single;
+    final reopened = LocalMessageWindow()..reconcileRevocations([remote]);
+    for (final item in [
+      local,
+      remote,
+      reopened.merge([own()]).single
+    ]) {
+      expect(item.status, MessageStatus.revoked);
+      expect(item.isSentBySelf, isTrue);
+      expect(item.from.userID, 'me');
+      expect(item.revokerInfo?.userID, 'admin');
+      expect(item.revokeReason, '群规则');
+    }
+
+    // 旧 SDK 从发送人生成的回退资料不能压过后续同步的管理员身份。
+    final legacy = LocalMessageWindow();
+    MessageInfo fallback() => own()
+      ..status = MessageStatus.revoked
+      ..revokerInfo = UserProfile(userID: 'me');
+    legacy.seed([fallback()]);
+    legacy.merge([remote]);
+    expect(legacy.merge([fallback()]).single.revokerInfo?.userID, 'admin');
+  });
+
   testWidgets('头像聚合跨类型但在换人、撤回、61秒、跨日和未知时间断组', (tester) async {
     await tester.pumpWidget(const SizedBox.shrink());
     final context = tester.element(find.byType(SizedBox));

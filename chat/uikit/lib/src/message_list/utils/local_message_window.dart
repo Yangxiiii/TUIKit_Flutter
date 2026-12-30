@@ -12,11 +12,11 @@ class LocalMessageWindow {
   /// 本地读取期间可能已收到删除事件，迟到的本地结果不能重新插入这些消息。
   final Set<String> _deleted = {};
 
-  /// 当前会话已确认撤回的ID，刷新时保留，重进时从退出快照恢复。
-  final Set<String> _revoked = {};
+  /// 已撤回的消息及群聊操作人。旧回调只提供消息 ID，空值仍代表已撤回。
+  final _revoked = <String, ({UserProfile revoker, String? reason})?>{};
 
   /// 即使源消息不在当前页，已收到的撤回事实仍用于隐藏 Web 引用摘要。
-  bool isRevoked(String id) => _revoked.contains(id);
+  bool isRevoked(String id) => _revoked.containsKey(id);
 
   /// 预览可直接读取候选资源地址，SDK 接管后应恢复使用它的媒体窗口。
   bool isPending(String id) => _pending.containsKey(id);
@@ -78,24 +78,47 @@ class LocalMessageWindow {
   void reconcileRevocations(List<MessageInfo> messages) {
     // 先收集整批事实，避免同ID的旧副本排在撤回结果前面时恢复正文。
     for (final message in messages) {
-      if (message.status == MessageStatus.revoked) revoke(message.msgID);
+      if (message.status != MessageStatus.revoked) continue;
+      final revoker = message.conversationType == ConversationType.group
+          ? message.revokerInfo
+          : null;
+      // 旧 SDK 快照可能回填原发送人。仅允许实际代撤人纠正这个回退值，不能反向覆盖。
+      final known = _revoked[message.msgID];
+      final replacesSender = known?.revoker.userID == message.from.userID &&
+          revoker != null &&
+          revoker.userID != message.from.userID;
+      if (known == null || replacesSender) {
+        revoke(message.msgID, revoker: revoker, reason: message.revokeReason);
+      }
     }
     for (final message in messages) {
-      if (_revoked.contains(message.msgID) &&
-          message.status != MessageStatus.deleted) {
-        message.status = MessageStatus.revoked;
-      }
+      if (isRevoked(message.msgID)) _applyRevocation(message);
     }
   }
 
   /// 保留明确撤回事件，迟到的本地或云端普通状态不能覆盖它。
-  void revoke(String id) {
+  void revoke(String id, {UserProfile? revoker, String? reason}) {
     if (id.isEmpty) return;
-    _revoked.add(id);
-    final pending = _pending[id];
-    if (pending != null && pending.status != MessageStatus.deleted) {
-      pending.status = MessageStatus.revoked;
+    // 新旧回调顺序不固定，后到的纯 ID 通知不得清空实际撤回人。
+    if (revoker != null && revoker.userID.isNotEmpty) {
+      _revoked[id] = (revoker: revoker, reason: reason);
+    } else {
+      _revoked.putIfAbsent(id, () => null);
     }
+    final pending = _pending[id];
+    if (pending != null) _applyRevocation(pending);
+  }
+
+  /// 保持删除优先级，仅为群聊补齐回调中的操作人，不改变原发送者与消息方向。
+  void _applyRevocation(MessageInfo message) {
+    if (message.status == MessageStatus.deleted) return;
+    message.status = MessageStatus.revoked;
+    final info = _revoked[message.msgID];
+    if (info == null || message.conversationType != ConversationType.group) {
+      return;
+    }
+    message.revokerInfo = info.revoker;
+    message.revokeReason = info.reason;
   }
 
   /// 显式跳转到历史位置后，最新本地窗口不能混入新的定位结果。
