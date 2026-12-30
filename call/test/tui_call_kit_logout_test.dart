@@ -593,6 +593,109 @@ void main() {
     await kit.logoutCallOnly();
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
+  for (final (media, order) in [
+    for (final type in CallMediaType.values)
+      for (final timing in ['仅本机接通', '异端接听先到', '异端接听后到']) (type, timing),
+  ]) {
+    testWidgets(
+      '前台群来电接通后立即展开并保留本机气泡（$media，$order）',
+      (tester) async {
+        final lifecycle = AppLifecycle.instance;
+        final previous = lifecycle.currentState.value;
+        lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+        final (kit, engine, _) =
+            await _startCallee(media, status: CallParticipantStatus.waiting);
+        final mediaCode = media == CallMediaType.audio ? 1 : 2;
+        const id = 'incoming-call';
+        const attempt = '0123456789abcdef0123456789abcdef';
+        final state = CallStore.shared.state;
+        final active = state.activeCall as ValueNotifier<CallInfo>;
+        final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+        final banner = GlobalState.instance.enableIncomingBanner;
+        kit.enableIncomingBanner(true);
+        kit.setGroupCallTitle('group', '测试群');
+        active.value = _IncomingCall(media, group: 'group');
+        await tester.pumpWidget(MaterialApp(
+          navigatorObservers: [Bootloader.instance],
+          home: const Scaffold(body: Text('群聊')),
+        ));
+
+        // 桌面测试不创建原生房间。接通写入本人状态，结束沿用真实 Store 的通知和清场。
+        final messages = StreamController<String>(sync: true);
+        late String request;
+        final native = CallEngineNative.forTesting(
+          messages.stream,
+          submitSignal: (action, token) => request = token,
+        );
+        final page = engine.lastObserver!;
+        final store = _MultiDeviceCallEngine.storeObserver!;
+        final observer = TUICallObserver(
+          onCallReceived: (callId, _, _, _, info) => kit.callEventListener
+              .onCallReceived!(callId, media, info.userData),
+          onCallBegin: (_, _, _) => self.value = _Callee(CallParticipantStatus.accept),
+          onCallNotConnected: store.onCallNotConnected,
+          onCallEnd: (callId, type, reason, user, _, info) =>
+              store.onCallNotConnected!(callId, type, reason, user, info),
+        );
+        await native.addObserver(observer);
+        await native.addObserver(page);
+        addTearDown(() async {
+          await native.removeObserver(observer);
+          await native.removeObserver(page);
+          await messages.close();
+          kit.enableIncomingBanner(banner);
+          if (previous != null) lifecycle.didChangeAppLifecycleState(previous);
+        });
+        void send(String name, List<Object> data) =>
+            messages.add(jsonEncode({'callback': name, 'data': data}));
+        void otherDevice() => send('onCallNotConnected', [
+          'callee', id, 0, 'test-room', mediaCode, 2, 7, 'group',
+        ]);
+
+        // 同账号桌面在线，手机已提交接听。原生动作回执晚于接通，页面必须先交给本机。
+        send('onCallReceived', [
+          'caller', ['callee'], 'group', mediaCode, '{"oaCallAttemptId":"$attempt"}',
+          0, 'test-room', id, 2,
+        ]);
+        await tester.pump();
+        expect(find.byType(IncomingBannerContent), findsOneWidget);
+        final answer = native.accept();
+        if (order == '异端接听先到') otherDevice();
+        send('onCallBegin', [0, 'test-room', mediaCode, 2, id, 'group']);
+        if (order == '异端接听后到') otherDevice();
+        // 群语音也会预挂原生视频纹理，桌面测试在下一帧前核对真实路由与气泡状态。
+        final route = kit.pageRouter.getCurrentPageRoute();
+        final device = kit.callMessageDeviceState.value;
+        final accepted = kit.acceptedCallAttempt.value;
+        messages.add(jsonEncode({
+          'callback': 'action_callback', 'user_data': request, 'code': 0, 'message': '',
+        }));
+        await tester.idle();
+        final result = await answer;
+        expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.calling);
+        expect(kit.callMessageDeviceState.value.remoteAcceptance, isNull);
+
+        // 真实挂断仍须释放页面和本机接听状态，再检查回执到达前采集的快照。
+        send('onCallEnd', [0, 'test-room', mediaCode, 2, id, 5, 1, 'caller', 'group']);
+        expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.none);
+        expect(kit.callMessageDeviceState.value.connectedCallId, isNull);
+        await kit.logoutCallOnly();
+        await tester.pumpWidget(const SizedBox.shrink());
+        // 等待 iOS 横幅切换全屏的原有动画结束。
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(route, CallPageType.calling);
+        expect(device.connectedCallId, id);
+        expect(device.localGroupBanner?.joined, isTrue);
+        expect(device.remoteAcceptance, isNull);
+        expect(device.acceptedElsewhereAttempts, isEmpty);
+        expect(device.connectedAttempt, attempt);
+        expect(accepted, attempt);
+        expect(result.code, TUIError.success);
+      },
+      variant: const TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}),
+    );
+  }
+
   testWidgets('群聊横幅使用本机等待状态，点击接听同场 SDK 邀请', (tester) async {
     await AppServiceLocator.registerOrReplace(ActionGuard());
     const permissions = MethodChannel('atomic_x/permission');

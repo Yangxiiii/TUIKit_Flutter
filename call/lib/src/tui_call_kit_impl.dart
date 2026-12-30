@@ -2464,6 +2464,19 @@ class TUICallKitImpl implements TUICallKit {
       }
       return;
     }
+    // 安卓群来电的接通通知可能早于按钮回执。仅替换前台仍在显示的横幅，
+    // 不依赖原横幅继续挂载，也不展开用户已经缩小的通话。
+    if (defaultTargetPlatform == TargetPlatform.android &&
+        currentRoute == CallPageType.banner &&
+        AppLifecycle.instance.isForeground &&
+        activeCall.callId.isNotEmpty &&
+        activeCall.chatGroupId.isNotEmpty &&
+        self.status == CallParticipantStatus.accept &&
+        self.id == LoginStore.shared.loginState.loginUserInfo?.userID &&
+        self.id != activeCall.inviterId) {
+      pageRouter.showCallingPage(replaceIncomingBanner: true);
+      return;
+    }
     // 系统接听没有点击 App 横幅的回调，SDK 确认接通时走同一个通话页入口。
     if (defaultTargetPlatform == TargetPlatform.iOS &&
         currentRoute == CallPageType.banner &&
