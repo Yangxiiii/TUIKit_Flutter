@@ -185,11 +185,8 @@ class RichContentMarkdown extends StatelessWidget {
     final inlineParagraph = preserveWhitespace ||
         linkPreview != null ||
         (useChatBubbleStyle && hasEmoji);
-    // 富文本保留消息原始字号，仅跟随平台无障碍缩放，不叠加宿主的普通文字档位。
-    return MediaQuery(
-      data: MediaQuery.of(context).copyWith(
-        textScaler: MediaQueryData.fromView(View.of(context)).textScaler,
-      ),
+    // 富文本沿用消息原始字号，系统字号与应用内普通文字档位均不影响正文排版。
+    return MediaQuery.withNoTextScaling(
       child: _ChatMarkdownBody(
         // Markdown 会缓存相同正文的节点，排版模式、权限或接收者变化时重建。
         key: ValueKey((

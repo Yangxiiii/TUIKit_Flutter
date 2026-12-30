@@ -358,7 +358,7 @@ void main() {
     final emoji =
         find.byWidgetPredicate((w) => w is Image && w.semanticLabel == '点赞');
     for (final type in [ConversationType.group, ConversationType.c2c]) {
-      // 群聊在同一格式段内混排提及和表情，放大系统字号后仍应在窄气泡中正常换行。
+      // 群聊混排提及和表情时，系统字号变化不能改变富文本原始字号。
       final scale = type == ConversationType.group ? 1.2 : 1.0;
       tester.platformDispatcher.textScaleFactorTestValue = scale;
       final mention = type == ConversationType.group ? '@小张 ' : '';
@@ -397,7 +397,7 @@ void main() {
         bundle: _EmojiAssetBundle(),
         child: MaterialApp(
           home: Scaffold(
-            // 与聊天列表相同，窄气泡可以随系统字号向下增高并滚动。
+            // 保留窄气泡自然换行后的完整高度。
             body: SingleChildScrollView(
               child: CustomMessageWidget(
                 message: message,
@@ -427,7 +427,7 @@ void main() {
           find.byWidgetPredicate(
               (w) => w is RichText && w.text.toPlainText().contains('前')));
       _expectFormattedEmoji(paragraph.text);
-      expect(paragraph.textScaler.scale(16), closeTo(16 * scale, .001));
+      expect(paragraph.textScaler.scale(16), 16);
       if (type == ConversationType.group) {
         expect(_characterCenter(paragraph, '后').dy,
             greaterThan(_characterCenter(paragraph, '收').dy));
@@ -637,12 +637,12 @@ void main() {
     expect(find.textContaining('普通@同名', findRichText: true), findsOneWidget);
   });
 
-  testWidgets('富文本只跟随系统无障碍缩放，普通文字仍接受应用字号', (tester) async {
+  testWidgets('富文本保留原始字号，普通文字仍接受应用字号', (tester) async {
     tester.platformDispatcher.textScaleFactorTestValue = 1.2;
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
     await tester.pumpWidget(MaterialApp(
         home: MediaQuery(
-      data: const MediaQueryData(textScaler: TextScaler.linear(2)),
+      data: const MediaQueryData(textScaler: TextScaler.linear(1.5)),
       child: const Column(children: [
         Text('普通文字', style: TextStyle(fontSize: 16)),
         RichContentMarkdown(data: '富文本正文', textStyle: TextStyle(fontSize: 16)),
@@ -653,8 +653,8 @@ void main() {
     final rich = tester
         .widgetList<RichText>(find.byType(RichText))
         .singleWhere((value) => value.text.toPlainText() == '富文本正文');
-    expect(ordinary.textScaler.scale(16), 32);
-    expect(rich.textScaler.scale(16), closeTo(19.2, .001));
+    expect(ordinary.textScaler.scale(16), 24);
+    expect(rich.textScaler.scale(16), 16);
   });
 
   testWidgets('格式文字回车后编辑器、聊天和列表保留每行的嵌套样式', (tester) async {
