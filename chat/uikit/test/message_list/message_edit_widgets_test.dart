@@ -1026,10 +1026,20 @@ void main() {
     expect(opened, 1);
   });
 
-  final useActionSheet = ValueVariant({true, false});
-  testWidgets('自定义卡片菜单保留三个灰态动作及可用转发', (tester) async {
+  final cardMenu = ValueVariant({
+    for (final useSheet in [true, false])
+      for (final hidePicker in [true, false])
+        for (final size in [const Size(360, 780), const Size(840, 900)])
+          (useSheet: useSheet, hidePicker: hidePicker, size: size),
+  });
+  testWidgets('卡片菜单按策略显示表情行并保留三个灰态动作及可用转发', (tester) async {
     SharedPreferences.setMockInitialValues({});
-    final useSheet = useActionSheet.currentValue!;
+    final (:useSheet, :hidePicker, :size) = cardMenu.currentValue!;
+    tester.view.physicalSize = size;
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    late Rect sheetBounds;
     const conversationId = 'c2c_peer';
     final bubble = Center(
       child: MessageBubble(
@@ -1049,12 +1059,14 @@ void main() {
           isSupportMultiSelect: false,
           isSupportCopy: false,
           customContentBuilder: (_, __, ___) => const Text('会议录制'),
-          messageMenuPolicy: (_) =>
-              const ChatMessageMenuPolicy(disabledActions: {
-            ChatMessageMenuAction.reply,
-            ChatMessageMenuAction.multiSelect,
-            ChatMessageMenuAction.copy,
-          }),
+          messageMenuPolicy: (_) => ChatMessageMenuPolicy(
+            hideReactionPicker: hidePicker,
+            disabledActions: const {
+              ChatMessageMenuAction.reply,
+              ChatMessageMenuAction.multiSelect,
+              ChatMessageMenuAction.copy,
+            },
+          ),
         ),
       ),
     );
@@ -1063,9 +1075,13 @@ void main() {
             builder: (context) => MessageActionsScope(
               config: null,
               onMessagesChanged: (_) {},
-              showActions: (_, __, ___, items, ____) => unawaited(
-                MessageActionSheet.show(context,
-                    items: items, onBounds: (_) {}),
+              showActions: (_, __, ___, items, reaction) => unawaited(
+                MessageActionSheet.show(
+                  context,
+                  items: items,
+                  onBounds: (bounds) => sheetBounds = bounds,
+                  onReaction: reaction,
+                ),
               ),
               child: bubble,
             ),
@@ -1074,6 +1090,18 @@ void main() {
     await tester.longPress(find.text('会议录制'));
     await tester.pumpAndSettle();
 
+    final picker = useSheet
+        ? find.bySemanticsIdentifier('tim.message.reactionsMore')
+        : find.byType(ReactionEmojiPicker);
+    expect(picker, hidePicker ? findsNothing : findsOneWidget);
+    // 隐藏表情行后，首行动作上方只保留各自菜单的顶部内边距。
+    if (hidePicker) {
+      final top = useSheet
+          ? sheetBounds.top
+          : tester.getTopLeft(find.byType(MessageTooltip)).dy;
+      final first = find.bySemanticsIdentifier('tim.message.action.forward');
+      expect(tester.getTopLeft(first).dy - top, closeTo(useSheet ? 24 : 4, .1));
+    }
     for (final id in ['reply', 'multiSelect', 'copy']) {
       final action = find.bySemanticsIdentifier('tim.message.action.$id');
       expect(action, findsOneWidget);
@@ -1093,7 +1121,7 @@ void main() {
     }
     final forward = find.bySemanticsIdentifier('tim.message.action.forward');
     expect(tester.widget<Semantics>(forward).properties.enabled, isTrue);
-  }, variant: useActionSheet);
+  }, variant: cardMenu);
 
   for (final expired in [true, false]) {
     testWidgets('长按时${expired ? '已超过编辑时限' : '缺少编辑回调'}，隐藏编辑消息并保留灰态复制',

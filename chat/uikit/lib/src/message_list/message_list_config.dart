@@ -55,11 +55,17 @@ enum ChatMessageMenuAction { reply, multiSelect, copy }
 
 /// 覆盖单条消息的长按行为，其他动作仍按会话配置决定。
 final class ChatMessageMenuPolicy {
-  const ChatMessageMenuPolicy(
-      {this.hideMenu = false, this.disabledActions = const {}});
+  const ChatMessageMenuPolicy({
+    this.hideMenu = false,
+    this.hideReactionPicker = false,
+    this.disabledActions = const {},
+  });
 
   /// 隐藏菜单时，触摸与无障碍长按均不可打开菜单。
   final bool hideMenu;
+
+  /// 仅隐藏长按菜单的快捷表情和更多入口，消息上已有的回应仍可展示。
+  final bool hideReactionPicker;
 
   /// 在线菜单保留这些动作的位置、图标和文案，但不执行动作。
   final Set<ChatMessageMenuAction> disabledActions;

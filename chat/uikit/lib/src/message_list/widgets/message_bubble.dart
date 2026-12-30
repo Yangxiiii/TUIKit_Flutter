@@ -1025,15 +1025,18 @@ class _MessageBubbleState extends State<MessageBubble> {
     VoidCallback? keepTextSelection,
   ]) async {
     // 打开前复核最新卡片策略，避免复用消息行的旧回调给群公告或操作提示打开菜单。
+    final policy = _menuPolicy;
     if (widget.config.previewOnly ||
-        _menuPolicy?.hideMenu == true ||
+        policy?.hideMenu == true ||
         _groupAnnouncement != null ||
         StickyMessageEvent.fromMessage(widget.message) != null ||
         ConversationNotice.fromMessage(widget.message) != null) {
       return;
     }
+    // 底部面板和浮动菜单共用此条件，隐藏时不传回调，表情行也不占位。
     final canReact = widget.messageListStore != null &&
         widget.config.isSupportReaction &&
+        policy?.hideReactionPicker != true &&
         widget.message.status != MessageStatus.violation;
     // 只有可用的复制动作才读取选区，灰态动作不能通过选区重新获得回调。
     final menuItems = [
