@@ -1,7 +1,9 @@
 import 'package:atomic_x_core/atomicxcore.dart';
 
 import '../../message_input/chat_media_sender.dart';
+import '../../message_input/pending_rich_content_message.dart';
 import 'big_file_message.dart';
+import 'rich_content_message.dart';
 
 /// 保留当前消息窗口内的上传气泡位置，让 SDK 正式消息在原位接管。
 final class UploadMessageOrder {
@@ -11,8 +13,8 @@ final class UploadMessageOrder {
   /// 正式消息更新或撤回后，即使不再携带扩展字段也能找到原占位。
   final _sdkToSlot = <String, String>{};
 
-  /// 暂存排队占位，删除通知抵达后仍能读取 SDK 刚绑定的消息 ID。
-  final _queued = <String, QueuedMediaMessage>{};
+  /// 暂存媒体及富文本任务，删除通知先到时仍能读取刚绑定的 SDK 消息 ID。
+  final _queued = <String, MessageInfo>{};
 
   /// 上一次展示顺序，用于找到同秒消息和上传气泡原来的相邻位置。
   List<String> _previousKeys = const [];
@@ -26,28 +28,33 @@ final class UploadMessageOrder {
   List<MessageInfo> apply(List<MessageInfo> newestFirst) {
     // 先登记窗口内的占位，正式消息可能已被 SDK 追加到占位之前。
     for (final message in newestFirst) {
-      if (message is QueuedMediaMessage) {
-        _queued.putIfAbsent(message.msgID, () => message);
+      if (!message.isSentBySelf) continue;
+      final rich = message.messagePayload is PendingRichContentMessage;
+      if (!rich &&
+          !message.msgID.startsWith('oa_upload_') &&
+          !message.msgID.startsWith('album_')) {
+        continue;
       }
-      if (message.isSentBySelf &&
-          (message.msgID.startsWith('oa_upload_') ||
-              message.msgID.startsWith('album_'))) {
-        _slots.putIfAbsent(message.msgID,
-            () => (timestamp: message.timestamp ?? 0, sdkId: null));
+      final slot = _slots.putIfAbsent(message.msgID,
+          () => (timestamp: message.timestamp ?? 0, sdkId: null));
+      if (slot.sdkId == null && (rich || message is QueuedMediaMessage)) {
+        _queued[message.msgID] = message;
       }
     }
     if (_slots.isEmpty) return newestFirst;
 
-    // 原生媒体和历史转发可以乱序回执，仍按本地占位绑定的 SDK ID 接管。
+    // 原生媒体、历史转发及富文本可以乱序回执，优先使用发送任务确认的 SDK ID。
     _queued.removeWhere((key, message) {
-      final sdkId = message.sdkMessageId;
-      if (sdkId == null) return false;
+      final sdkId = message is QueuedMediaMessage
+          ? message.sdkMessageId
+          : RichContentOutbox.sdkMessageId(message);
+      if (sdkId == null || sdkId.isEmpty) return false;
       _slots[key] = (timestamp: _slots[key]!.timestamp, sdkId: sdkId);
       _sdkToSlot[sdkId] = key;
       return true;
     });
 
-    // 直传消息的扩展字段携带原占位 ID；绑定一次，避免后续转发被当成同一条消息。
+    // SDK 开始通知可能先于任务回调，按同类消息的扩展字段接管一次。
     final byKey = <String, MessageInfo>{};
     for (final message in newestFirst) {
       final boundSlot = _sdkToSlot[message.msgID];
@@ -64,7 +71,8 @@ final class UploadMessageOrder {
           slot != null &&
           slot.sdkId == null &&
           payload is CustomMessagePayload &&
-          BigFileMessage.tryParse(payload.customData) != null) {
+          _matchesUpload(uploadId, message, payload)) {
+        _queued.remove(uploadId);
         _slots[uploadId] = (timestamp: slot.timestamp, sdkId: message.msgID);
         _sdkToSlot[message.msgID] = uploadId;
         byKey[uploadId] = message;
@@ -106,5 +114,15 @@ final class UploadMessageOrder {
     _sdkToSlot.removeWhere((_, key) => !_slots.containsKey(key));
     _queued.removeWhere((key, _) => !_slots.containsKey(key));
     return [for (final key in _previousKeys) byKey[key]!];
+  }
+
+  /// 转发会复制原扩展，不能抢占尚未完成的发送任务；文件和富文本只认各自的协议。
+  bool _matchesUpload(
+      String uploadId, MessageInfo message, CustomMessagePayload payload) {
+    // ignore: invalid_use_of_internal_member
+    if (message.rawMessage?.isForwardMessage == true) return false;
+    return _queued[uploadId]?.messagePayload is PendingRichContentMessage
+        ? RichContentMessage.tryParse(payload.customData) != null
+        : BigFileMessage.tryParse(payload.customData) != null;
   }
 }

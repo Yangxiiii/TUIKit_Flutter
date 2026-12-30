@@ -15,6 +15,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tencent_chat_uikit/src/message_input/message_input_config.dart';
 import 'package:tencent_chat_uikit/src/message_input/pending_rich_content_message.dart';
 import 'package:tencent_chat_uikit/src/message_input/rich_content_draft.dart';
+import 'package:tencent_chat_uikit/src/message_input/widget/rich_content_send_status.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/message_resender.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_status_mixin.dart';
@@ -93,6 +94,10 @@ void main() {
     expect(identical(first, task.send()), isTrue);
     await tester.pump();
     expect(rows.messages.values.single, same(task.message));
+    // 列表重建和回复详情均按当前会话及引用目标识别同一个本地气泡。
+    expect(task.message.conversationType, ConversationType.c2c);
+    expect(task.message.to, 'peer');
+    expect(task.message.quoteInfo?.msgID, 'quoted');
     expect(input.payloads, isEmpty);
     expect(task.customData, isEmpty);
     await tester.pumpWidget(MaterialApp(
@@ -234,6 +239,71 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('图文气泡从详情点击失败图标，取消保留原行，确认才重试上传', (tester) async {
+    final input = _Input();
+    final upload = Completer<String>();
+    var attempts = 0;
+    final task = PendingRichContentMessage(
+      draft: const RichContentDraft(blocks: [
+        RichContentDraftTextBlock(0, '图文回复'),
+        RichContentDraftAttachmentBlock(1,
+            attachment: RichContentLocalAttachment(
+              type: RichContentAttachmentType.image,
+              localPath: '/tmp/image.png',
+              fileName: 'image.png',
+              fileSize: 1,
+              mimeType: 'image/png',
+              width: 120,
+              height: 60,
+            )),
+      ]),
+      conversationID: 'c2c_peer',
+      option: SendMessageOption(quotedMessage: MessageInfo(msgID: 'source')),
+      guard: ActionGuard(),
+      store: input,
+      uploader: (_) {
+        if (++attempts == 1) throw StateError('模拟上传失败');
+        return upload.future;
+      },
+    );
+    await task.send();
+    await tester.pumpWidget(MaterialApp(
+      theme: AppThemeFactory.create(
+          const AppNormalColorScheme(), Brightness.light),
+      navigatorObservers: [AppDialog.observer],
+      builder: AppDialog.init(),
+      home: Scaffold(
+          body: Center(
+              child: ListenableBuilder(
+        listenable: RichContentOutbox.changes,
+        builder: (_, __) =>
+            RichContentSendStatus(message: task.message, canRetry: true),
+      ))),
+    ));
+    Finder control(String suffix) => find.byWidgetPredicate((w) =>
+        w is Semantics &&
+        w.properties.identifier == 'tim.message.retry.$suffix');
+    for (final action in ['cancel', 'confirm']) {
+      expect(attempts, 1);
+      await tester.tap(control(task.message.msgID));
+      await tester.pumpAndSettle();
+      await tester.tap(control('confirm.$action'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      // 弹窗退场后才提交确认结果，下一帧渲染更新后的气泡状态。
+      await tester.pump();
+    }
+    expect(attempts, 2);
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(input.payloads, isEmpty);
+    upload.complete('https://example.com/image.png');
+    await tester.pump();
+    expect(input.options.single!.quotedMessage!.msgID, 'source');
+    input.complete();
+    await tester.pump();
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   test('视频上传失败保留原气泡，重复重试合并且复用已上传封面', () async {
     final directory = await Directory.systemTemp.createTemp('pending_cover_');
     addTearDown(() => directory.deleteSync(recursive: true));
@@ -343,6 +413,20 @@ void main() {
     expect(rows.messages.values.single, same(input.actual));
     expect(input.actual!.status, MessageStatus.sendFail);
     expect(rows.messages.containsKey(task.message.msgID), isFalse);
+    // 迟到成功只更新当前会话的同一消息，不能再通过详情的旧确认框重复发送。
+    final actual = input.actual!..status = MessageStatus.sendSuccess;
+    final account = LoginStore.shared.loginState.loginUserInfo?.userID ?? '';
+    RichContentOutbox.reconcile(
+        accountId: account, conversationID: 'c2c_other', messages: [actual]);
+    await Future<void>.value();
+    expect(task.message.status, MessageStatus.sendFail);
+    RichContentOutbox.reconcile(
+        accountId: account, conversationID: 'c2c_peer', messages: [actual]);
+    await Future<void>.value();
+    expect(task.message.status, MessageStatus.sendSuccess);
+    expect(RichContentOutbox.submittedTask('c2c_peer', actual.msgID), isNull);
+    await task.retrySubmitted(actual.msgID, () async => fail('已送达的消息不能删除'));
+    expect(input.payloads, hasLength(2));
   });
 }
 

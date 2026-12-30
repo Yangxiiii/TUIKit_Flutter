@@ -35,6 +35,10 @@ export 'src/message_list/utils/rich_content_media_viewer.dart'
     show showRichContentMediaViewer;
 export 'src/video_player/video_player.dart' show canPlayLocalVideo;
 export 'src/message_input/message_input.dart';
+export 'src/message_input/pending_rich_content_message.dart'
+    show RichContentOutbox;
+export 'src/message_input/widget/rich_content_send_status.dart'
+    show RichContentSendStatus;
 export 'src/message_input/widget/call_selection_sheet.dart';
 export 'src/message_input/message_text.dart'
     show messageTextByteCount, messageTextByteLimit;

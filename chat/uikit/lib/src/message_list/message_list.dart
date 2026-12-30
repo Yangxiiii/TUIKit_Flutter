@@ -2,6 +2,7 @@ import 'package:app_ui/app_ui.dart';
 import 'dart:async';
 
 import '../message_input/offline_failed_message.dart';
+import '../message_input/pending_rich_content_message.dart';
 import '../navigation/chat_entry_trace.dart';
 import 'utils/calling_message_data_provider.dart';
 import 'utils/chat_message_visibility.dart';
@@ -547,8 +548,8 @@ class _MessageListState extends State<MessageList>
     final visible = <MessageInfo>[];
     final seen = <String>{};
     for (final message in messages) {
-      // 在线会控不占消息行，历史恢复与离线输入也统一过滤。
-      if (message is OfflineFailedMessage ||
+      // 临时行只从本机任务补回，丢弃 SDK 或旧窗口中已交接、已过期的副本。
+      if (!canRestoreChatMessage(message) ||
           !ChatMessageVisibility.acceptsSource(message,
               hiddenMessageIds: widget.config.hiddenMessageIDs,
               hideDeleted: widget.offlineMessages != null)) {
@@ -565,6 +566,16 @@ class _MessageListState extends State<MessageList>
           ConversationNotice.fromMessage(message)?.isWindowShake == true) {
         visible.add(message);
       }
+    }
+    // 任务从新到旧返回。同秒按提交顺序插入，已展示过的行由上传排序恢复相邻位置。
+    for (final pending in _pendingRichMessages.reversed) {
+      if (widget.config.hiddenMessageIDs.contains(pending.msgID) ||
+          !seen.add(pending.msgID)) {
+        continue;
+      }
+      final index = visible.indexWhere(
+          (message) => (message.timestamp ?? 0) <= (pending.timestamp ?? 0));
+      visible.insert(index < 0 ? visible.length : index, pending);
     }
     if (widget.offlineMessages == null && _navigationState is _NavIdle) {
       for (final transfer in widget.config.fileTransfers.values) {
@@ -596,6 +607,35 @@ class _MessageListState extends State<MessageList>
     }
     return _callOrder.apply(
         source, rows, viewer, _uploadMessageOrder.displayTimestamp);
+  }
+
+  /// 只给本账号当前聊天补回未交接的任务，独立选择页和历史定位不混入最新气泡。
+  bool get _showsRichTasks =>
+      widget.offlineMessages == null &&
+      widget.initialSelection == null &&
+      (!_isInitialLoad || widget.locateMessage == null) &&
+      (_navigationState is _NavIdle ||
+          _navigationState is _NavToLoadedMessage ||
+          _navigationState is _NavReloadingLatest);
+
+  /// 未交接的任务按提交时间从新到旧返回，账号切换后旧会话不再接收更新。
+  List<MessageInfo> get _pendingRichMessages => _showsRichTasks
+      ? RichContentOutbox.messages(
+          accountId: _viewerId, conversationID: widget.conversationID)
+      : const [];
+
+  /// SDK 刷新会清空临时行，失败更新也可能不再触发 SDK 列表通知。
+  /// 交接与本轮 SDK 事件共用同一个窗口更新入口，只有首次插入才跟随滚动。
+  void _onRichContentChanged() {
+    scheduleMicrotask(() {
+      if (!mounted || !_showsRichTasks) return;
+      if (_pendingRichMessages.isEmpty &&
+          !_messages.any((message) =>
+              message.messagePayload is PendingRichContentMessage)) {
+        return;
+      }
+      _onMessageListStateChanged();
+    });
   }
 
   /// 振铃和接通可能在两次 IM 回包之间完成，按会话监听本机预览。
@@ -1089,6 +1129,11 @@ class _MessageListState extends State<MessageList>
 
     _messageListStore =
         MessageListStore.create(conversationID: widget.conversationID);
+    RichContentOutbox.changes.addListener(_onRichContentChanged);
+    // 重新进入时即使首轮 SDK 查询失败，也能继续看到上传或重试入口。
+    if (_messages.isEmpty && _pendingRichMessages.isNotEmpty) {
+      _messages = _visibleMessages(const []);
+    }
     _messageListStore.state.messageList
         .addListener(_messageListStateChangedListener);
     _messageEventSubscription =
@@ -1224,6 +1269,7 @@ class _MessageListState extends State<MessageList>
         .removeListener(_scrollListenerCallback);
     _asrDisplayManager.dispose();
     _translationDisplayManager.dispose();
+    RichContentOutbox.changes.removeListener(_onRichContentChanged);
     unawaited(_groupCallAttributes?.dispose());
     if (widget.offlineMessages != null) {
       super.dispose();
@@ -1591,16 +1637,19 @@ class _MessageListState extends State<MessageList>
     }
 
     if (!_canApplyInitialLoad) return;
+    // 临时任务不是 SDK 回包，不能仅凭同一条占位解锁本机历史的已读回执。
     final sdkMessages =
-        _visibleMessages(_messageListStore.state.messageList.value);
+        _visibleMessages(_messageListStore.state.messageList.value.reversed)
+            .where(canRestoreChatMessage);
+    final displayed = _messages.where(canRestoreChatMessage);
     // 本机候选不能凭空解锁回执；SDK 空窗口沿用原有“无消息可读”的边界。
     final bool initialRenderComplete;
     if (widget.localMessagesLoader == null) {
-      initialRenderComplete = _messages.length == sdkMessages.length;
+      initialRenderComplete = displayed.length == sdkMessages.length;
     } else if (sdkMessages.isEmpty) {
-      initialRenderComplete = _messages.isEmpty;
+      initialRenderComplete = displayed.isEmpty;
     } else {
-      final displayedIds = _messages.map((message) => message.msgID).toSet();
+      final displayedIds = displayed.map((message) => message.msgID).toSet();
       initialRenderComplete =
           sdkMessages.every((message) => displayedIds.contains(message.msgID));
     }
@@ -1737,6 +1786,11 @@ class _MessageListState extends State<MessageList>
     if (_navigationState is! _NavIdle && !locatingLoaded && !_archiveLoaded) {
       _localWindow.clear();
     }
+    RichContentOutbox.reconcile(
+      accountId: _viewerId,
+      conversationID: widget.conversationID,
+      messages: state.messageList.value,
+    );
     final visibleWindow = _visibleMessages(
       widget.localMessagesLoader == null && !_archiveLoaded
           ? state.messageList.value.reversed
@@ -2379,10 +2433,9 @@ class _MessageListState extends State<MessageList>
       _windowNotificationScheduled = false;
       if (!mounted) return;
       MessageActionsScope.maybeOf(context)?.onMessagesChanged(_messages);
-      // 临时失败行没有 SDK 身份，不进入宿主的离线历史快照。
-      widget.onMessagesChanged?.call(_messages
-          .where((message) => message is! OfflineFailedMessage)
-          .toList());
+      // 临时上传和失败行没有 SDK 身份，不进入宿主的离线历史快照。
+      widget.onMessagesChanged
+          ?.call(_messages.where(canRestoreChatMessage).toList());
     });
   }
 
@@ -4500,11 +4553,10 @@ class _MessageListState extends State<MessageList>
           text: _atomicLocale.confirm,
           type: TextColorPreset.red,
           onClick: () async {
-            // 即使旧选择集合保留了操作提示，也不能把它提交给SDK删除。
+            // 旧选择集合也要重新校验，临时上传和操作提示不能提交给 SDK 删除。
             final messagesToDelete = _messages
                 .where((message) => _selectedMessageIDs.contains(message.msgID))
-                .where((message) =>
-                    StickyMessageEvent.fromMessage(message) == null)
+                .where(canSelectChatMessage)
                 .toList();
             final localDelete = widget.config.localDeleteHandler;
             if (localDelete != null) {

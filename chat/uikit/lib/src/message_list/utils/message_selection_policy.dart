@@ -1,14 +1,16 @@
 import 'package:atomic_x_core/atomicxcore.dart';
 
+import '../../message_input/pending_rich_content_message.dart';
 import 'sticky_message_event.dart';
 import 'conversation_notice.dart';
 
 /// 产品多选消息上限；合并与逐条共享同一选择集合，不采用SDK默认转发30条限制。
 const chatMessageSelectionLimit = 100;
 
-/// 语音等内容可选择后统一询问转发资格，撤回、删除及系统操作提醒不能进入集合。
+/// 语音等内容可选择后统一询问转发资格，临时富文本、撤回、删除及操作提醒不能进入集合。
 bool canSelectChatMessage(MessageInfo message) =>
     message.msgID.isNotEmpty &&
+    message.messagePayload is! PendingRichContentMessage &&
     message.status != MessageStatus.revoked &&
     message.status != MessageStatus.deleted &&
     message.messageType != MessageType.tips &&

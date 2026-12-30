@@ -7,7 +7,6 @@ import 'mention/mention_text_editing_controller.dart';
 import 'chat_media_sender.dart';
 import 'chat_send_timeout.dart';
 import 'rich_content_album_picker.dart';
-import 'rich_content_attachment_upload.dart';
 import 'rich_content_media_preparation.dart';
 import 'widget/call_selection_sheet.dart';
 import '../message_list/message_reply_config.dart';
@@ -115,7 +114,7 @@ class MessageInput extends StatefulWidget {
   /// 当前原消息已确认的直接回复数，批量发送还需计入正在提交的条数。
   final int fixedReplyCount;
 
-  /// 详情页接收当前原消息的成功回执，普通聊天页仍负责登记本机撤回凭据。
+  /// 详情页接收带正式标识、正文和原文引用的成功回执，普通聊天页仍负责登记本机撤回凭据。
   final ValueChanged<MessageInfo>? onFixedReplySent;
 
   /// 覆盖空闲、聚焦和展开正文的完整占位文案，不进入消息和离线推送。
@@ -371,9 +370,6 @@ class MessageInputState extends State<MessageInput>
   /// 登录后允许相册结果跨页面交接，未登录时仅回填当前编辑器。
   RichContentMediaPreparation? _mediaPreparation;
 
-  /// 按附件实例记录正在上传的草稿块，避免编辑、收起和重开重复上传。
-  final _richContentUploads = Set<RichContentLocalAttachment>.identity();
-
   /// 普通输入框内附件令牌对应的富文本草稿块。
   final Map<int, RichContentDraftAttachmentBlock>
       _inlineRichContentAttachments = {};
@@ -407,6 +403,15 @@ class MessageInputState extends State<MessageInput>
 
   /// 持有本输入实例的成功通知订阅；销毁时只取消自身，不清空全局通知。
   StreamSubscription<MessageSendEventData>? _localSendSubscription;
+
+  /// 群图文代发只有回查结果，没有 SDK 成功通知。重新进入详情也要接到本次回复。
+  static final _richReplies = StreamController<
+      ({String account, String conversation, MessageInfo message})>.broadcast();
+
+  /// 详情销毁时移除订阅，回查结果只交给当前账号和对应原文。
+  StreamSubscription<
+          ({String account, String conversation, MessageInfo message})>?
+      _richReplySubscription;
 
   /// 原生提及由本次发送的最终回包登记。弱关联只过滤同一对象的广播，不影响失败重发。
   static final _directMentionReceipts = Expando<bool>();
@@ -454,6 +459,21 @@ class MessageInputState extends State<MessageInput>
     _titleFocusNode.addListener(_onTitleFocusChanged);
     _extractGroupID();
     if (widget.sdkAvailable) _connectDraftStore();
+    if (widget.fixedReplyTarget != null) {
+      _richReplySubscription = _richReplies.stream.listen((receipt) {
+        if (!mounted ||
+            widget.conversationID != receipt.conversation ||
+            LoginStore.shared.loginState.loginUserInfo?.userID !=
+                receipt.account) {
+          return;
+        }
+        final target = widget.fixedReplyTarget;
+        if (target != null) {
+          _notifyFixedReply(receipt.message, target,
+              richMentionAccount: receipt.account);
+        }
+      });
+    }
     _localSendSubscription =
         notificationCenter.addListener<MessageSendEventData>(
       MessageSendNotifyKey.messageSendSuccess,
@@ -466,13 +486,29 @@ class MessageInputState extends State<MessageInput>
           final target = widget.fixedReplyTarget;
           if (target == null) {
             widget.onLocalMessageSent?.call(message);
-          } else if (message.quoteInfo?.msgID == target.msgID) {
-            // 同一会话下的聊天页也收到广播，详情页只刷新命中当前原文的回复。
-            widget.onFixedReplySent?.call(message);
+          } else {
+            _notifyFixedReply(message, target);
           }
         }
       },
     );
+  }
+
+  /// 复用宿主的跨端引用解析，仅将当前原文的成功回复交给详情页。
+  void _notifyFixedReply(MessageInfo message, MessageInfo target,
+      {String? richMentionAccount}) {
+    if (widget.onFixedReplySent == null) return;
+    // 聊天页也会接收同一对象，不能在共享消息上覆盖同步标识和引用。
+    final receipt = _sentReceipt(message, widget.conversationID,
+        mentionAccount: richMentionAccount);
+    if (receipt == null) return;
+    // 部分成功回包只携带云引用，宿主已有解析规则，不能按会话推断回复归属。
+    final quote = widget.replyConfig
+            ?.project([receipt], (_) => false).quotes[receipt.msgID] ??
+        receipt.quoteInfo;
+    if (quote?.msgID != target.msgID) return;
+    receipt.quoteInfo = quote;
+    widget.onFixedReplySent?.call(receipt);
   }
 
   /// 保留离线启动后已编辑的正文，SDK 草稿到达时不能覆盖它。
@@ -1079,6 +1115,7 @@ class MessageInputState extends State<MessageInput>
     _isWaitingToStartRecord = false;
     _keyboardPanel?.dispose();
     unawaited(_localSendSubscription?.cancel());
+    unawaited(_richReplySubscription?.cancel());
     _removeRecordOverlay();
     _textEditingController.removeListener(_onTextChanged);
     _textEditingFocusNode.removeListener(_onFocusChanged);
@@ -1259,7 +1296,6 @@ class MessageInputState extends State<MessageInput>
         : hasText && messageTextByteCount(text) > messageTextByteLimit;
     _updateTextLimitFeedback(exceeded,
         edited: textChanged && !fromEditorHandoff);
-    if (_inlineRichContentEnabled) _queueRichContentUploads(_richContentDraft);
     final canSend = _inlineRichContentEnabled
         ? _canSubmitRichContentDraft(_richContentDraft)
         : hasText && !exceeded;
@@ -1833,11 +1869,10 @@ class MessageInputState extends State<MessageInput>
     }
     _richContentDraft = draft;
     _updateTextLimitFeedback(draft.isOverByteLimit, edited: edited);
-    _queueRichContentUploads(draft);
     _scheduleDraftSave();
   }
 
-  /// 合并本地处理和上传结果，收起或重开编辑器时仍保留用户的编辑。
+  /// 合并本地处理结果，收起或重开编辑器时仍保留用户的编辑。
   void _acceptPreparedRichContentMedia(RichContentDraftAttachmentBlock original,
       RichContentDraftAttachmentBlock result) {
     if (!mounted) return;
@@ -1860,84 +1895,7 @@ class MessageInputState extends State<MessageInput>
       _showSendButton = _canSubmitRichContentDraft(_richContentDraft);
     });
     _updateTextLimitFeedback(_richContentDraft.isOverByteLimit);
-    _queueRichContentUploads(_richContentDraft);
     _scheduleDraftSave();
-  }
-
-  /// 图文附件完成本地处理后预上传；纯媒体由独立消息的发送通道上传。
-  void _queueRichContentUploads(RichContentDraft draft,
-      {bool retryFailed = false}) {
-    final uploader = widget.config.richContentAttachmentUploader;
-    if (uploader == null || draft.isMediaOnly || _offlineSubmission) return;
-    final conversation = widget.conversationID;
-    final account = LoginStore.shared.loginState.loginUserInfo?.userID;
-    for (final block
-        in draft.blocks.whereType<RichContentDraftAttachmentBlock>()) {
-      final attachment = block.attachment;
-      if ((block.status != RichContentAttachmentStatus.pending &&
-              !(retryFailed &&
-                  block.status == RichContentAttachmentStatus.failed)) ||
-          attachment.localPath.isEmpty ||
-          !attachment.hasRequiredDimensions ||
-          !_richContentUploads.add(attachment)) {
-        continue;
-      }
-      // 延到微任务以免在编辑器回调内递归更新。
-      unawaited(Future<void>.microtask(
-        () => _uploadRichDraftBlock(block, uploader, conversation, account),
-      ));
-    }
-  }
-
-  /// 将封面和附件的远端地址写回当前草稿；切换账号、会话或删除附件后丢弃迟到结果。
-  Future<void> _uploadRichDraftBlock(
-    RichContentDraftAttachmentBlock block,
-    RichContentAttachmentUploader uploader,
-    String conversation,
-    String? account,
-  ) async {
-    final attachment = block.attachment;
-    bool isCurrent() =>
-        mounted &&
-        widget.conversationID == conversation &&
-        LoginStore.shared.loginState.loginUserInfo?.userID == account &&
-        _richContentDraft.blocks
-            .whereType<RichContentDraftAttachmentBlock>()
-            .any(
-              (current) =>
-                  current.id == block.id &&
-                  identical(current.attachment, attachment),
-            );
-
-    var latest = block.copyWith(status: RichContentAttachmentStatus.uploading);
-    try {
-      // 微任务开始前用户可能删掉标题或正文，此时无需再上传富文本附件。
-      if (!isCurrent() || _richContentDraft.isMediaOnly) return;
-      _acceptPreparedRichContentMedia(block, latest);
-      await uploadRichContentAttachment(
-        latest,
-        uploader,
-        checkCurrent: () {
-          if (!isCurrent()) throw StateError('附件已离开当前草稿');
-        },
-        onProgress: (result) {
-          latest = result;
-          _acceptPreparedRichContentMedia(block, result);
-        },
-      );
-    } on Object catch (_) {
-      if (!mounted || !isCurrent()) return;
-      // 保留已上传的封面和本地草稿，用户可以再次点击发送重试上传。
-      _acceptPreparedRichContentMedia(
-        block,
-        latest.copyWith(status: RichContentAttachmentStatus.failed),
-      );
-      if (!_richContentDraft.isMediaOnly) {
-        Toast.error(context, '附件上传失败，请点击发送重试');
-      }
-    } finally {
-      _richContentUploads.remove(attachment);
-    }
   }
 
   /// 收起时向普通输入交接草稿和选区，iOS 系统键盘已显示时同时交接焦点。
@@ -2102,7 +2060,7 @@ class MessageInputState extends State<MessageInput>
     });
   }
 
-  /// 使用过滤后的正文发送；纯媒体后台逐条发送，图文等全部附件就绪后提交。
+  /// 纯媒体逐条发送，含本地附件的图文由一个气泡接管整份草稿。
   Future<bool> _sendRichContentDraft(RichContentDraft draft) =>
       _runTextSend(() async {
         if (widget.sendMuted ||
@@ -2115,13 +2073,9 @@ class MessageInputState extends State<MessageInput>
         if (outgoing.isMediaOnly) {
           return _queueSeparateRichContentMedia(draft);
         }
-        // 只有图文消息需要等远端地址，失败时保留草稿供重试。
+        // 本地准备及长度校验通过后即可提交，上传和 SDK 投递均不占用输入框。
         if (!outgoing.canSend) {
-          if (_offlineSubmission && outgoing.canSubmit) {
-            return _recordOfflineRichContent(outgoing, draft);
-          }
-          _queueRichContentUploads(draft, retryFailed: true);
-          return false;
+          return _queueRichContent(outgoing, draft);
         }
         // 表情与富文本分别使用实际计数时选定的消息体。
         final mentions = outgoing.messageMentions;
@@ -2143,42 +2097,76 @@ class MessageInputState extends State<MessageInput>
         return result.isSuccess;
       });
 
-  /// 图文还没有远端附件地址时冻结本机草稿，只有手动重发才开始上传。
-  bool _recordOfflineRichContent(
-      RichContentDraft outgoing, RichContentDraft original) {
+  /// 冻结本次提交的正文、提及、引用和推送。只有成功登记本地行才能清理这份输入。
+  bool _queueRichContent(RichContentDraft outgoing, RichContentDraft original) {
+    if (!outgoing.canSubmit || !_canSubmitReplies(1)) return false;
     final quote = widget.fixedReplyTarget ?? _quotedMessage;
+    final mentions = outgoing.messageMentions;
+    final conversation = widget.conversationID;
+    final owner = WeakReference(this);
+    // 此时还没有远端地址，通知只使用可见摘要，不能用本地路径拼接自定义载荷。
     final option = _createSendOption(
-      MessageInfo(messageType: MessageType.custom),
+      MessageInfo(
+        messageType: MessageType.text,
+        messagePayload: TextMessagePayload(text: outgoing.plainTextPreview),
+        atUserList: MessageMentions.targets(mentions),
+      ),
       quotedMessage: quote,
     );
-    PendingRichContentMessage createTask() => PendingRichContentMessage(
-          draft: outgoing,
-          conversationID: widget.conversationID,
-          option: option,
-          guard: _textSendGuard,
-          store: _messageInputStore,
-          uploader: widget.config.richContentAttachmentUploader,
-          mediaSender: widget.config.mediaSender,
-        );
-    // 首次点击重发才创建上传任务，失败后继续复用已经完成的附件阶段。
-    PendingRichContentMessage? onlineTask;
-    final recorded =
-        _recordOfflineFailure(createTask().message, (handOff) async {
-      final result = await (onlineTask ??= createTask()).send(
-        showLocalMessage: false,
-        onHandedOff: handOff,
+
+    PendingRichContentMessage createTask() {
+      final sendMention = _isGroupChat && mentions.isNotEmpty
+          ? _richMentionDelivery(mentions, option)
+          : null;
+      return PendingRichContentMessage(
+        draft: outgoing,
+        conversationID: conversation,
+        option: option,
+        guard: _textSendGuard,
+        store: _messageInputStore,
+        uploader: widget.config.richContentAttachmentUploader,
+        mediaSender: widget.config.mediaSender,
+        searchText:
+            _trimPushDescription(outgoing.localPreview.plainTextPreview),
+        sendMention: sendMention,
+        canSend: () {
+          final input = owner.target;
+          if (input == null || !input.mounted) return true;
+          return input.widget.conversationID == conversation &&
+              input.widget.sdkAvailable &&
+              !input.widget.sendMuted &&
+              !input.widget.readOnly &&
+              !input.widget.connectionUnavailable;
+        },
       );
-      if (!result.isSuccess && mounted)
-        Toast.error(context, atomicLocale.sendMessageFail);
-      return result.isSuccess;
-    });
-    if (recorded) {
-      _clearSentRichContentDraft(original);
-      if (quote != null && identical(_quotedMessage, quote)) {
-        clearQuotedMessage(submittedBody: true);
-      }
     }
-    return recorded;
+
+    if (_offlineSubmission) {
+      // 已知离线时只登记失败行，用户确认重发才读取恢复后的上传及群提及配置。
+      PendingRichContentMessage? onlineTask;
+      final recorded =
+          _recordOfflineFailure(createTask().message, (handOff) async {
+        final result = await (onlineTask ??= createTask()).send(
+          showLocalMessage: false,
+          onHandedOff: handOff,
+        );
+        return result.isSuccess;
+      });
+      if (!recorded) return false;
+    } else {
+      if (!widget.sdkAvailable ||
+          widget.config.richContentAttachmentUploader == null) {
+        return false;
+      }
+      final task = createTask();
+      // 已通过固定回复资格校验，名额持续占用到投递结束，失败不增加回复数。
+      unawaited(_trackReply(task.send));
+    }
+    _clearSentRichContentDraft(original);
+    if (quote != null && identical(_quotedMessage, quote)) {
+      clearQuotedMessage(submittedBody: true);
+    }
+    return true;
   }
 
   /// 按正文顺序收集独立媒体；整批登记后即可清空编辑器，上传在后台继续。
@@ -2674,11 +2662,18 @@ class MessageInputState extends State<MessageInput>
       Future<CompletionHandler> Function() send,
       [MessageInfo? placeholder]) async {
     if (widget.fixedReplyTarget == null) return send();
-    final before = widget.fixedReplyCount;
     if (!_canSubmitReplies(1)) {
       if (placeholder != null) _removePlaceholderMessage(placeholder);
       return null;
     }
+    return _trackReply(send);
+  }
+
+  /// 上传可以晚于编辑器关闭才结束，只有正式成功且尚未渲染的回复需要保留计数。
+  Future<CompletionHandler> _trackReply(
+      Future<CompletionHandler> Function() send) async {
+    if (widget.fixedReplyTarget == null) return send();
+    final before = widget.fixedReplyCount;
     _pendingFixedReplies++;
     try {
       final result = await send();
@@ -2702,28 +2697,71 @@ class MessageInputState extends State<MessageInput>
         messagePayload: source.messagePayload,
       );
 
+  /// 带附件的群提及可能在输入区关闭后才提交，冻结发送入口和回复目标，不能再补发 SDK 消息。
+  RichMentionDelivery _richMentionDelivery(
+      List<Map<String, Object>> mentions, SendMessageOption option) {
+    final sender = widget.config.richMentionSender;
+    final bind = widget.replyConfig?.sendMentionReply;
+    final record = widget.onLocalMessageSent;
+    final conversation = widget.conversationID;
+    final account = LoginStore.shared.loginState.loginUserInfo?.userID;
+    final quote = option.quotedMessage;
+    return (payload, handOff) {
+      Future<CompletionHandler> deliver() async {
+        if (sender == null) return CompletionHandler()..errorCode = -1;
+        final sent = await sender(payload, mentions, quote);
+        if (LoginStore.shared.loginState.loginUserInfo?.userID != account) {
+          return CompletionHandler()..errorCode = -1;
+        }
+        // 代发回查已取得真实消息，先发布再交接，列表与回复详情都使用同一消息标识。
+        notificationCenter.post(
+          MessageSendNotifyKey.messageSendBegin,
+          MessageSendEventData(conversationID: conversation, message: sent),
+        );
+        handOff(sent);
+        if (quote != null && account != null) {
+          _richReplies.add(
+              (account: account, conversation: conversation, message: sent));
+        }
+        // 真实群消息已确认，凭据登记失败也不能引导用户再次投递。
+        try {
+          record?.call(sent);
+        } on Object {
+          debugPrint('群图文已送达，本机凭据登记失败');
+        }
+        return CompletionHandler();
+      }
+
+      return quote == null || bind == null
+          ? deliver()
+          : bind(quote.msgID, deliver);
+    };
+  }
+
   /// 以已校验定位选择发送通道，业务代发永远不回落到 SDK 再发一次。
   Future<CompletionHandler> _sendMentionMessage(MessageInfo message,
       SendMessageOption option, List<Map<String, Object>> mentions) async {
     // 本机凭据绑定提交时的账号和会话。网络回包可能晚于输入框销毁或会话切换。
     final record = widget.onLocalMessageSent;
     final refresh = widget.onFixedReplySent;
-    // 原生提及和富文本代发均按真实回包登记，避免用创建中的临时标识刷新详情。
-    void delivered(MessageInfo sent) {
-      record?.call(sent);
-      if (mounted) refresh?.call(sent);
-    }
-
-    final onSent = record == null && refresh == null ? null : delivered;
     final payload = message.messagePayload;
     if (payload is CustomMessagePayload) {
       final sender = widget.config.richMentionSender;
       if (sender != null) {
         final conversation = widget.conversationID;
+        final account = LoginStore.shared.loginState.loginUserInfo?.userID;
         final sent = await sender(payload, mentions, option.quotedMessage);
         // 代发服务已用群、序号和发送键确认真实消息，页面是否可见只影响列表更新。
-        onSent?.call(sent);
+        record?.call(sent);
         if (mounted && widget.conversationID == conversation) {
+          // 富文本代发从历史回查，原文标识可能只在云端附加字段中。
+          final target = widget.fixedReplyTarget;
+          if (target != null &&
+              target.msgID == option.quotedMessage?.msgID &&
+              account != null &&
+              LoginStore.shared.loginState.loginUserInfo?.userID == account) {
+            _notifyFixedReply(sent, target, richMentionAccount: account);
+          }
           // 真实消息 ID 由 SDK 提供，同一 ID 已实时回流时列表会去重。
           notificationCenter.post(
             MessageSendNotifyKey.messageSendBegin,
@@ -2791,61 +2829,103 @@ class MessageInputState extends State<MessageInput>
     message.needReadReceipt = option.needReadReceipt;
     message.offlinePushInfo = option.offlinePushInfo;
     final input = _messageInputStore as MessageInputStoreImpl;
-    if (onSent != null) _directMentionReceipts[message] = true;
+    final observe = record != null || refresh != null;
+    if (observe) _directMentionReceipts[message] = true;
     final result =
         // ignore: invalid_use_of_internal_member
         await input.sendMessageInternal(message, quotedRawMessage: quoted);
     if (result.isSuccess &&
-        onSent != null &&
+        observe &&
         LoginStore.shared.loginState.loginUserInfo?.userID == account) {
-      final receipt = _mentionReceipt(message, raw, account, conversation);
-      if (receipt != null) onSent(receipt);
+      final receipt = _sentReceipt(message, conversation,
+          created: raw, mentionAccount: account);
+      if (receipt != null) {
+        // 登记不依赖输入框是否仍在，刷新详情则必须仍属于提交时的会话和原文。
+        record?.call(receipt);
+        if (mounted &&
+            widget.conversationID == conversation &&
+            widget.fixedReplyTarget?.msgID == receipt.quoteInfo?.msgID) {
+          refresh?.call(receipt);
+        }
+      }
     }
     return result;
   }
 
-  /// 仅从本次成功发送取得正式标识，不修改列表持有的对象，也不将创建时的临时标识用于撤回。
-  MessageInfo? _mentionReceipt(MessageInfo message, V2TimMessage created,
-      String account, String conversation) {
+  /// 从本次成功发送取得正式标识和消息快照，提及回包还需核对发起账号。
+  MessageInfo? _sentReceipt(MessageInfo message, String conversation,
+      {V2TimMessage? created, String? mentionAccount}) {
     final group = ChatUtil.getGroupID(conversation);
-    if (group.isEmpty ||
-        message.to != group ||
-        message.from.userID != account ||
-        !message.isSentBySelf ||
+    final peer = ChatUtil.getUserID(conversation);
+    if ((mentionAccount != null &&
+            (group.isEmpty ||
+                mentionAccount.isEmpty ||
+                message.from.userID != mentionAccount)) ||
+        message.to != (group.isEmpty ? peer : group) ||
         message.status != MessageStatus.sendSuccess) {
       return null;
     }
     // AtomicX 把同步标识写入界面消息，成功回包则替换内部原始消息。无回包时仅用同步标识。
     // ignore: invalid_use_of_internal_member
     final delivered = message.rawMessage;
-    final confirmed = delivered != null && !identical(delivered, created);
-    if (confirmed &&
-        (delivered.groupID != null && delivered.groupID != group ||
-            delivered.sender != null && delivered.sender != account ||
+    // 稀疏回包可能省略对端或用零表示未知状态，不能覆盖明确的失败、撤回或身份冲突。
+    if (delivered != null &&
+        (delivered.groupID?.isNotEmpty == true && delivered.groupID != group ||
+            delivered.userID?.isNotEmpty == true && delivered.userID != peer ||
+            delivered.sender?.isNotEmpty == true &&
+                message.from.userID.isNotEmpty &&
+                delivered.sender != message.from.userID ||
             delivered.isSelf == false ||
             delivered.hasRiskContent == true ||
-            delivered.status != null &&
+            (delivered.status ?? 0) != 0 &&
                 delivered.status !=
                     sdk_status.MessageStatus.V2TIM_MSG_STATUS_SEND_SUCC)) {
       return null;
     }
+    // 只有富文本代发按本次发送键回查出的群消息可补全缺失的本人方向，普通广播不能推断。
+    if (!message.isSentBySelf &&
+        (mentionAccount == null ||
+            created != null ||
+            message.messagePayload is! CustomMessagePayload ||
+            delivered == null ||
+            delivered.isSelf != null ||
+            delivered.sender != mentionAccount ||
+            delivered.groupID != group ||
+            delivered.msgID != message.msgID ||
+            delivered.status !=
+                sdk_status.MessageStatus.V2TIM_MSG_STATUS_SEND_SUCC ||
+            (message.sequence ?? 0) <= 0 ||
+            int.tryParse(delivered.seq ?? '') != message.sequence)) {
+      return null;
+    }
+    final confirmed = delivered != null && !identical(delivered, created);
     final id = [if (confirmed) delivered.msgID, message.msgID]
         .whereType<String>()
         .where((id) =>
             id.trim().isNotEmpty && !id.startsWith(V2TimMessage.createIDPrefix))
         .firstOrNull;
     if (id == null) return null;
-    if (id == message.msgID) return message;
-    // 只交付本机凭据所需字段，原文和提及位置仍由撤回前的 SDK 查询提供。
+    // 成功回包可能只补齐服务器时间和标识，正文与原文引用继续使用本次提交的内容。
     return MessageInfo(
       msgID: id,
-      from: message.from,
-      to: group,
+      timestamp: (delivered?.timestamp ?? 0) > 0
+          ? delivered!.timestamp
+          : message.timestamp,
+      sequence: int.tryParse(delivered?.seq ?? '') ?? message.sequence,
+      from: message.from.userID.isEmpty && delivered?.sender != null
+          ? MessageSenderInfo(userID: delivered!.sender!)
+          : message.from,
+      to: message.to,
       isSentBySelf: true,
-      conversationType: ConversationType.group,
+      conversationType: message.conversationType,
       status: MessageStatus.sendSuccess,
       messageType: message.messageType,
+      messagePayload: message.messagePayload,
+      needReadReceipt: message.needReadReceipt,
+      readReceiptInfo: message.readReceiptInfo,
+      quoteInfo: message.quoteInfo,
       atUserList: message.atUserList,
+      rawMessage: delivered,
     );
   }
 

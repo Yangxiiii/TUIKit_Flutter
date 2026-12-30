@@ -495,7 +495,7 @@ final class RichContentEditorSheet extends StatefulWidget {
   /// 上次收起时保存的富文本草稿。
   final RichContentDraft initialDraft;
 
-  /// 宿主是否支持编辑期间上传本地附件及失败重试；远端草稿不依赖此能力。
+  /// 宿主是否能在提交后上传本地附件，已有远端地址的草稿不依赖此能力。
   final bool canUploadAttachments;
 
   /// 已准备的本地附件在离线时也能交给输入栏创建失败气泡。
@@ -707,7 +707,7 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
   /// 外部共享工具条当前的格式选中集合。
   Set<String> get activeFormats => Set.unmodifiable(_activeFormats);
 
-  /// 纯媒体在本地准备后可发送，图文消息的失败附件可点击发送重试上传。
+  /// 本地媒体准备好后允许提交，网络上传与失败重试交给气泡。
   bool get canSend {
     if (_isSending) return false;
     final draft = _buildDraft();
@@ -1355,7 +1355,7 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
     return prepared.status != RichContentAttachmentStatus.preparationFailed;
   }
 
-  /// 只更新仍在正文中的同一附件，避免处理或上传结果复活已删除的块。
+  /// 只更新仍在正文中的同一附件，避免本地处理结果复活已删除的块。
   void applyPreparedMedia(RichContentDraftAttachmentBlock original,
       RichContentDraftAttachmentBlock result) {
     if (!mounted) return;

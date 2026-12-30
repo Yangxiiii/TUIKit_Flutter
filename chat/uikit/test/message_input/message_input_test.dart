@@ -19,6 +19,8 @@ import 'package:tencent_chat_uikit/src/message_input/chat_media_sender.dart'
     show ChatFileIconBuilder;
 import 'package:tencent_chat_uikit/src/third_party/extended_text_field/extended_text_field.dart';
 import 'package:tencent_chat_uikit/src/message_input/rich_content_draft.dart';
+import 'package:tencent_chat_uikit/src/message_input/offline_failed_message.dart';
+import 'package:tencent_chat_uikit/src/message_input/pending_rich_content_message.dart';
 import 'package:tencent_chat_uikit/src/message_input/message_clipboard.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/rich_content_editor_sheet.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/voice_record_preview.dart';
@@ -113,6 +115,10 @@ void main() {
           ValueChanged<MessageInfo>? onFixedReplySent,
           String? placeholder,
           ValueChanged<MessageInfo>? onLocalMessageSent,
+          bool connectionUnavailable = false,
+          String? offlineAccountId,
+          ValueChanged<OfflineFailedMessage>? onOfflineFailure,
+          ValueChanged<String>? onOfflineFailureHandedOff,
           ChatRichMentionSender? richMentionSender,
           ChatMentionPicker? mentionPicker,
           ChatMorePanelBuilder? morePanelBuilder,
@@ -142,6 +148,10 @@ void main() {
                 conversationID: conversationID,
                 fileIconBuilder: fileIconBuilder,
                 sendMuted: sendMuted,
+                connectionUnavailable: connectionUnavailable,
+                offlineAccountId: offlineAccountId,
+                onOfflineFailure: onOfflineFailure,
+                onOfflineFailureHandedOff: onOfflineFailureHandedOff,
                 replyConfig: replyConfig,
                 fixedReplyTarget: fixedReplyTarget,
                 fixedReplyCount: fixedReplyCount,
@@ -1130,6 +1140,322 @@ void main() {
           messageType: MessageType.text,
           messagePayload: TextMessagePayload(text: '详情原文'),
         );
+
+    for (final closeInput in [false, true]) {
+      testWidgets('图文气泡群回复上传中${closeInput ? '关闭' : '保留'}输入框，保留引用和手动提及，只走一次业务代发',
+          (tester) async {
+        final store = LoginStore.shared;
+        final previous = store.loginState.loginUserInfo;
+        await store.setSelfInfo(userInfo: UserProfile(userID: 'sender'));
+        addTearDown(() async {
+          await store.setSelfInfo(
+              userInfo: previous ?? UserProfile(userID: ''));
+        });
+        final path = await createPreview(tester);
+        final bubbles = _SendingBubbles(conversationID: 'group_test');
+        final source = originalMessage();
+        final image = Completer<String>();
+        final sources = <String>[];
+        final mentions = <Map<String, Object>>[];
+        final submitted = <CustomMessagePayload>[];
+        final recorded = <MessageInfo>[];
+        final replies = <MessageInfo>[];
+        final reopened = <MessageInfo>[];
+        await mount(tester,
+            conversationID: 'group_test',
+            fixedReplyTarget: source,
+            uploader: (_) => image.future,
+            onLocalMessageSent: recorded.add,
+            onFixedReplySent: replies.add,
+            mentionPicker: (_) async =>
+                [MentionInfo(userID: 'wang', displayName: '小王', startIndex: 0)],
+            replyConfig: ChatMessageReplyConfig(
+              project: (_, __) => (quotes: {}, replies: {}),
+              openDetails: (_, __, ___, ____) {},
+              sendError: (_) => (message: '发送失败', reset: false),
+              canStart: (_, __, ___) => true,
+              contentTooLongMessage: '回复内容超长',
+              sendMentionReply: (id, send) {
+                sources.add(id);
+                return send();
+              },
+            ),
+            richMentionSender: (payload, members, quote) async {
+              submitted.add(payload);
+              mentions.addAll(members);
+              return MessageInfo(
+                msgID: 'actual',
+                isSentBySelf: true,
+                from: MessageSenderInfo(userID: 'sender'),
+                conversationType: ConversationType.group,
+                to: 'test',
+                messageType: MessageType.custom,
+                messagePayload: payload,
+                status: MessageStatus.sendSuccess,
+                quoteInfo: MessageQuoteInfo(msgID: quote!.msgID),
+              );
+            });
+        await precacheEditorPreview(tester, path);
+        await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+        await tester.pumpAndSettle();
+        final editor = tester.state<RichContentEditorSheetState>(
+            find.byType(RichContentEditorSheet));
+        await editor.insertMention();
+        await editor.insertProcessedMedia(
+            AlbumMedia(id: 1, mediaType: AlbumMediaType.image, mediaPath: path),
+            readSize: (_) async => const ImageSize(120, 60));
+        await tester.pump();
+        sendButton(tester).onPressed!();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        // 只让气泡展示本地预览，收到业务回查前不能登记本机凭据或增加回复数。
+        expect(bubbles.shown.single.status, MessageStatus.sending);
+        expect(bubbles.shown.single.quoteInfo?.msgID, source.msgID);
+        expect(bubbles.shown.single.atUserList, ['wang']);
+        expect(submitted, isEmpty);
+        expect(replies, isEmpty);
+        expect(recorded, isEmpty);
+        // 页面退出后仍按提交时的原文代发，回执只交给仍在展示的详情页。
+        if (closeInput) {
+          await tester.pumpWidget(const SizedBox.shrink());
+          await mount(tester,
+              conversationID: 'group_test',
+              fixedReplyTarget: source,
+              onFixedReplySent: reopened.add);
+        }
+        image.complete('https://example.com/answer.png');
+        await tester.pumpAndSettle();
+        expect(sources, [source.msgID]);
+        expect(mentions.single['userID'], 'wang');
+        final content =
+            RichContentMessage.tryParse(submitted.single.customData)!;
+        expect(content.plainTextPreview, contains('@小王'));
+        expect(content.blocks.whereType<RichImageBlock>().single.url,
+            'https://example.com/answer.png');
+        expect(sdk.messages.created, 0);
+        expect(sdk.messages.mentionMessages, isEmpty);
+        if (closeInput) {
+          expect(replies, isEmpty);
+          expect(reopened.single.msgID, 'actual');
+        } else {
+          expect(replies.single.msgID, 'actual');
+        }
+        expect(recorded.single.msgID, 'actual');
+        expect(recorded.single.quoteInfo?.msgID, source.msgID);
+        expect(bubbles.shown.single.msgID, 'actual');
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+
+    testWidgets('回复详情回执在群提及最终确认时保留正文、原文和正式标识', (tester) async {
+      final store = LoginStore.shared;
+      final previous = store.loginState.loginUserInfo;
+      await store.setSelfInfo(userInfo: UserProfile(userID: 'sender'));
+      addTearDown(() async {
+        await store.setSelfInfo(userInfo: previous ?? UserProfile(userID: ''));
+      });
+      final source = originalMessage();
+      final replies = <MessageInfo>[];
+      final recorded = <MessageInfo>[];
+      await mount(tester,
+          conversationID: 'group_test',
+          fixedReplyTarget: source,
+          onFixedReplySent: replies.add,
+          onLocalMessageSent: recorded.add);
+      final input = tester.state<MessageInputState>(find.byType(MessageInput));
+      input.insertMention(userID: 'member', displayName: '小张');
+      await tester.pump();
+      // 发送时尚无正式标识，最终确认只补全标识和发送时间，正文来自原提交。
+      sdk.messages.mentionDraft = V2TimMessage.fromJson({
+        'elem_type': 1,
+        'message_msg_id': '${V2TimMessage.createIDPrefix}1',
+        'message_risk_type_identified': 0,
+      });
+      sendButton(tester).onPressed!();
+      await tester.pump();
+      expect(replies, isEmpty);
+      sdk.messages.pending.single.complete(V2TimValueCallback<V2TimMessage>(
+        code: 0,
+        desc: '',
+        data: V2TimMessage.fromJson({
+          'elem_type': 1,
+          'message_msg_id': 'confirmed',
+          'message_sender': 'sender',
+          'message_conv_type': 2,
+          'message_conv_id': 'test',
+          'message_status': 2,
+          'message_server_time': 1700000001,
+          'message_is_from_self': true,
+          'message_risk_type_identified': 0,
+        }),
+      ));
+      await tester.pumpAndSettle();
+      expect(recorded.single.msgID, 'confirmed');
+      final reply = replies.single;
+      expect(reply.msgID, 'confirmed');
+      expect(reply.quoteInfo?.msgID, source.msgID);
+      expect((reply.messagePayload as TextMessagePayload).text,
+          sdk.messages.mentionMessages.single.text);
+      expect(reply.atUserList, ['member']);
+      expect(reply.timestamp, 1700000001);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets('回复详情回执只接纳当前原文的云引用，使用正式标识且不修改聊天消息', (tester) async {
+      final source = originalMessage(group: false);
+      final replies = <MessageInfo>[];
+      const cloud = '{"messageReply":{"version":1,"messageID":"original"}}';
+      await mount(tester,
+          conversationID: 'c2c_zhang',
+          fixedReplyTarget: source,
+          onFixedReplySent: replies.add,
+          replyConfig: ChatMessageReplyConfig(
+            // 由宿主判定云端引用归属，详情输入不另行解析业务载荷。
+            project: (window, _) {
+              final child = window.last;
+              final matches =
+                  ChatMessageReplyConfig.cloudDataOf(child) == cloud;
+              return (
+                quotes: {
+                  child.msgID: MessageQuoteInfo(
+                      msgID: matches ? source.msgID : 'other-source')
+                },
+                replies: {},
+              );
+            },
+            openDetails: (_, __, ___, ____) {},
+            sendError: (_) => (message: '发送失败', reset: false),
+            canStart: (_, __, ___) => true,
+            contentTooLongMessage: '回复内容超长',
+          ));
+
+      // 模拟聊天窗口与详情页收到同一个可变对象，正式回包未携带原生引用。
+      MessageInfo publish(String data,
+          {String user = 'zhang',
+          String sender = 'sender',
+          int? status = 2,
+          int risk = 0}) {
+        final sent = MessageInfo(
+          msgID: 'synced',
+          status: MessageStatus.sendSuccess,
+          from: MessageSenderInfo(userID: 'sender'),
+          to: 'zhang',
+          isSentBySelf: true,
+          conversationType: ConversationType.c2c,
+          messageType: MessageType.text,
+          messagePayload: TextMessagePayload(text: '新回复'),
+          rawMessage: V2TimMessage.fromJson({
+            'elem_type': 1,
+            'message_msg_id': 'confirmed',
+            'message_sender': sender,
+            'message_conv_type': 1,
+            'message_conv_id': user,
+            if (status != null) 'message_status': status,
+            'message_is_from_self': true,
+            'message_risk_type_identified': risk,
+            'message_cloud_custom_str': data,
+          }),
+        );
+        notificationCenter.post(
+          MessageSendNotifyKey.messageSendSuccess,
+          MessageSendEventData(conversationID: 'c2c_zhang', message: sent),
+        );
+        return sent;
+      }
+
+      publish('{}');
+      publish(cloud, user: 'other');
+      publish(cloud, sender: 'other');
+      publish(cloud, risk: 2);
+      // 成功通知不能覆盖明确的失败、删除或撤回状态。
+      for (final status in [3, 4, 6]) {
+        publish(cloud, status: status);
+      }
+      final sent = publish(cloud, user: '', status: 0);
+      await tester.pumpAndSettle();
+      expect(replies.single.msgID, 'confirmed');
+      expect(replies.single.quoteInfo?.msgID, source.msgID);
+      expect((replies.single.messagePayload as TextMessagePayload).text, '新回复');
+      expect(sent.msgID, 'synced');
+      expect(sent.quoteInfo, isNull);
+      replies.clear();
+      publish(cloud, status: null);
+      await tester.pumpAndSettle();
+      expect(replies.single.msgID, 'confirmed');
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    for (final (scenario, self, sender, sequence, accepted) in [
+      ('回查确认本人', null, 'sender', 12, true),
+      ('原包否认本人', false, 'sender', 12, false),
+      ('发送账号不符', null, 'other', 12, false),
+      ('无有效群序号', null, 'sender', 0, false),
+    ]) {
+      testWidgets('回复详情回执核对富文本提及代发身份，$scenario', (tester) async {
+        final store = LoginStore.shared;
+        final previous = store.loginState.loginUserInfo;
+        await store.setSelfInfo(userInfo: UserProfile(userID: 'sender'));
+        addTearDown(() async {
+          await store.setSelfInfo(
+              userInfo: previous ?? UserProfile(userID: ''));
+        });
+        final source = originalMessage();
+        final replies = <MessageInfo>[];
+        final recorded = <MessageInfo>[];
+        await mount(tester,
+            conversationID: 'group_test',
+            fixedReplyTarget: source,
+            onFixedReplySent: replies.add,
+            onLocalMessageSent: recorded.add,
+            richMentionSender: (payload, _, quoted) async {
+          // 代发回查未给出本人方向时，转换器会把界面消息的方向设为否。
+          final raw = V2TimMessage.fromJson({
+            'message_msg_id': 'rich',
+            'message_sender': sender,
+            'message_conv_type': 2,
+            'message_conv_id': 'test',
+            'message_seq': sequence,
+            'message_status': 2,
+            if (self != null) 'message_is_from_self': self,
+            'message_risk_type_identified': 0,
+          });
+          return MessageInfo(
+            msgID: 'rich',
+            from: MessageSenderInfo(userID: sender),
+            to: 'test',
+            sequence: sequence,
+            conversationType: ConversationType.group,
+            messageType: MessageType.custom,
+            messagePayload: payload,
+            status: MessageStatus.sendSuccess,
+            quoteInfo: MessageQuoteInfo(msgID: quoted!.msgID),
+            rawMessage: raw,
+          );
+        });
+        final input =
+            tester.state<MessageInputState>(find.byType(MessageInput));
+        input.restoreRecalledDraft(ChatMessageRecallDraft(
+          richContent: const RichContentMessage([
+            RichTextBlock('**标题**\n\n@小张 请确认', title: true),
+          ]).toCustomData(),
+          cloudCustomData: '''
+{"messageMentions":{"version":1,"items":[
+{"kind":"user","userID":"zhang","displayName":"小张","blockIndex":0,"start":8,"length":3}]}}
+''',
+        ));
+        await tester.pump();
+        sendButton(tester).onPressed!();
+        await tester.pumpAndSettle();
+        expect(recorded.single.isSentBySelf, isFalse);
+        if (accepted) {
+          expect(replies.single.isSentBySelf, isTrue);
+          expect(replies.single.quoteInfo?.msgID, source.msgID);
+        } else {
+          expect(replies, isEmpty);
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
 
     for (final detail in [false, true]) {
       testWidgets('${detail ? '回复详情隐藏' : '普通聊天和长按回复保留'}加号入口', (tester) async {
@@ -2921,8 +3247,9 @@ void main() {
         }));
   }
 
-  testWidgets('提前上传图和视频，返回的远端地址超限时保留草稿并禁发', (tester) async {
+  testWidgets('图文气泡提交后再上传图片、视频封面和视频，成功后原位交给 SDK', (tester) async {
     final path = await createPreview(tester);
+    final bubbles = _SendingBubbles();
     final imageUrl = 'https://example.com/${'x' * 550}.png';
     final coverUrl = Completer<String>();
     final imageUpload = Completer<String>();
@@ -2935,7 +3262,7 @@ void main() {
       return imageUpload.future;
     });
     await precacheEditorPreview(tester, path);
-    sdk.conversations.completeDraft('a' * 9750);
+    sdk.conversations.completeDraft('正文');
     await tester.pump();
     await tester.tap(find.byKey(const Key('open_rich_content_editor')));
     await tester.pumpAndSettle();
@@ -2953,7 +3280,26 @@ void main() {
             duration: 232999),
         readSize: (_) async => const ImageSize(120, 60));
     await tester.pump();
-    // 给真实文件读取和模拟时钟内的上传回调各自推进的机会，直到封面上传开始。
+    // 编辑、收起都不预传，点击后只发布一条包含全部附件的图文气泡。
+    expect(uploads, isEmpty);
+    expect(editor.canSend, isTrue);
+    await tester.tap(find.byTooltip('收起富文本编辑器'));
+    await tester.pumpAndSettle();
+    expect(uploads, isEmpty);
+    sendButton(tester).onPressed!();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final local = bubbles.shown.single;
+    expect(local.status, MessageStatus.sending);
+    final preview =
+        (local.messagePayload as PendingRichContentMessage).draft.localPreview;
+    expect(preview.plainTextPreview, '正文');
+    expect(preview.mediaBlocks, hasLength(2));
+    expect(uploads, hasLength(1));
+    expect(sdk.messages.created, 0);
+    imageUpload.complete(imageUrl);
+    await tester.pump();
+    // 视频封面长度从文件异步读取，等待真实文件系统和测试时钟都处理完回调。
     final waitForCover = Stopwatch()..start();
     while (uploads.length < 2 &&
         waitForCover.elapsed < const Duration(seconds: 5)) {
@@ -2962,34 +3308,15 @@ void main() {
       await tester.pump();
     }
     expect(uploads, hasLength(2));
-    expect(editor.canSend, isFalse);
+    expect(bubbles.shown.single.msgID, local.msgID);
     expect(find.text('输入内容过长'), findsNothing);
 
     coverUrl.complete('https://example.com/cover.png');
     await tester.pump();
     expect(uploads.last.isVideo, isTrue);
+    expect(sdk.messages.created, 0);
+    expect(bubbles.shown.single.status, MessageStatus.sending);
     videoUrl.complete('https://example.com/video.mp4');
-    await tester.pump();
-    expect(sdk.messages.created, 0);
-    expect(find.text('输入内容过长'), findsNothing);
-
-    // 上传结果跨展开、收起边界后仍更新当前输入，不发布未校验的气泡。
-    await tester.tap(find.byTooltip('收起富文本编辑器'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(sendButton(tester).onPressed, isNull);
-    imageUpload.complete(imageUrl);
-    await tester.pump();
-    await tester.pumpAndSettle();
-    expect(find.text('输入内容过长'), findsOneWidget);
-    expect(sendButton(tester).onPressed, isNull);
-    expect(sdk.messages.created, 0);
-    final field = tester.widget<ExtendedTextField>(
-        find.byKey(const Key('message_input_text_field')));
-    expect(field.controller!.text, contains('a' * 9750));
-    await enter(tester, field.controller!.text.replaceFirst('a' * 9750, '正文'));
-    expect(sendButton(tester).onPressed, isNotNull);
-    sendButton(tester).onPressed!();
     await tester.pump();
     expect(sdk.messages.created, 1);
     expect(uploads, hasLength(3));
@@ -2998,6 +3325,8 @@ void main() {
     expect(sdk.messages.pushDescriptions.single, isNotEmpty);
     expect(sdk.messages.pushDescriptions.single, isNot(contains('oarich')));
     final customData = sdk.messages.customData.single;
+    expect(customData, isNot(contains(path)));
+    expect(customData, isNot(contains('/tmp/video.mp4')));
     final blocks = jsonDecode(customData)['payload']['blocks'] as List;
     final videoData = blocks.singleWhere(
         (block) => block['url'] == 'https://example.com/video.mp4');
@@ -3012,20 +3341,136 @@ void main() {
     expect(video.videoDuration, 232);
     expect((image.width, image.height), (120, 60));
     expect((video.width, video.height), (120, 60));
+    sdk.messages.publishNextMessageId();
+    await tester.pump();
+    expect(bubbles.shown.single.msgID, 'test_1');
+    expect(bubbles.shown.single.status, MessageStatus.sending);
     sdk.messages.completeSend();
     await tester.pump(const Duration(seconds: 4));
+    expect(bubbles.shown.single.status, MessageStatus.sendSuccess);
     await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('上传失败保留富文本，重试取得地址后才允许发送', (tester) async {
+  testWidgets('图文气泡在远端地址导致超限时标记失败，禁止向 SDK 提交', (tester) async {
     final path = await createPreview(tester);
-    var attempts = 0;
-    final retry = Completer<String>();
-    await mount(tester, uploader: (_) async {
-      if (++attempts == 1) throw StateError('模拟上传失败');
-      return retry.future;
+    final bubbles = _SendingBubbles();
+    final image = Completer<String>();
+    await mount(tester, uploader: (_) => image.future);
+    await precacheEditorPreview(tester, path);
+    sdk.conversations.completeDraft('a' * 9750);
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+    await tester.pumpAndSettle();
+    final editor = tester.state<RichContentEditorSheetState>(
+        find.byType(RichContentEditorSheet));
+    await editor.insertProcessedMedia(
+        AlbumMedia(id: 1, mediaType: AlbumMediaType.image, mediaPath: path),
+        readSize: (_) async => const ImageSize(120, 60));
+    await tester.pump();
+    expect(editor.canSend, isTrue);
+    sendButton(tester).onPressed!();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    final placeholder = bubbles.shown.single;
+    expect(placeholder.status, MessageStatus.sending);
+    image.complete('https://example.com/${'x' * 550}.png');
+    await tester.pump();
+    expect(bubbles.shown.single.msgID, placeholder.msgID);
+    expect(bubbles.shown.single.status, MessageStatus.sendFail);
+    final task =
+        bubbles.shown.single.messagePayload as PendingRichContentMessage;
+    expect(task.draft.isOverByteLimit, isTrue);
+    expect(task.draft.localPreview.plainTextPreview, 'a' * 9750);
+    expect(sdk.messages.created, 0);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 4));
+  });
+
+  testWidgets('图文气泡离线提交只登记失败行，恢复后手动重试并在正式消息创建时交接', (tester) async {
+    final store = LoginStore.shared;
+    final previous = store.loginState.loginUserInfo;
+    await store.setSelfInfo(userInfo: UserProfile(userID: 'sender'));
+    addTearDown(() async {
+      await store.setSelfInfo(userInfo: previous ?? UserProfile(userID: ''));
     });
+    final path = await createPreview(tester);
+    final bubbles = _SendingBubbles();
+    final failures = <OfflineFailedMessage>[];
+    final removed = <String>[];
+    final uploaded = <String>[];
+    final image = Completer<String>();
+    Future<void> showInput({required bool offline}) => mount(tester,
+            connectionUnavailable: offline,
+            offlineAccountId: 'sender',
+            onOfflineFailure: failures.add,
+            onOfflineFailureHandedOff: removed.add, uploader: (attachment) {
+          uploaded.add(attachment.localPath);
+          return image.future;
+        });
+
+    await showInput(offline: true);
+    await precacheEditorPreview(tester, path);
+    sdk.conversations.completeDraft('离线正文');
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+    await tester.pumpAndSettle();
+    final editor = tester.state<RichContentEditorSheetState>(
+        find.byType(RichContentEditorSheet));
+    await editor.insertProcessedMedia(
+        AlbumMedia(id: 1, mediaType: AlbumMediaType.image, mediaPath: path),
+        readSize: (_) async => const ImageSize(120, 60));
+    await tester.pump();
+    sendButton(tester).onPressed!();
+    await tester.pumpAndSettle();
+    final failed = failures.single;
+    expect(failed.status, MessageStatus.sendFail);
+    final pending = failed.messagePayload as PendingRichContentMessage;
+    expect(pending.draft.localPreview.plainTextPreview, '离线正文');
+    expect(find.byType(RichContentEditorSheet), findsNothing);
+    expect(uploaded, isEmpty);
+    expect(bubbles.shown, isEmpty);
+    expect(sdk.messages.created, 0);
+
+    // 恢复网络不自动重发，连续重试也仅上传一份且不新增占位气泡。
+    await showInput(offline: false);
+    await tester.pumpAndSettle();
+    expect(uploaded, isEmpty);
+    expect(removed, isEmpty);
+    final retries = Future.wait([failed.retry(), failed.retry()]);
+    await tester.pump();
+    expect(uploaded, [path]);
+    expect(bubbles.shown, isEmpty);
+    expect(sdk.messages.created, 0);
+    image.complete('https://example.com/offline.png');
+    await tester.pump();
+    expect(sdk.messages.customData.single, contains('离线正文'));
+    expect(sdk.messages.customData.single,
+        contains('https://example.com/offline.png'));
+    expect(sdk.messages.customData.single, isNot(contains(path)));
+    expect(removed, isEmpty);
+    sdk.messages.publishNextMessageId();
+    await tester.pump();
+    expect(removed, [failed.msgID]);
+    expect(bubbles.shown.single.msgID, 'test_1');
+    sdk.messages.completeSend();
+    await tester.pump(const Duration(seconds: 4));
+    await retries;
+    expect(removed, [failed.msgID]);
+    expect(failures, hasLength(1));
+    expect(bubbles.shown.single.status, MessageStatus.sendSuccess);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('图文气泡上传失败保留本地预览，原位重试自动投递并保留下一份草稿', (tester) async {
+    final path = await createPreview(tester);
+    final bubbles = _SendingBubbles();
+    var attempts = 0;
+    final first = Completer<String>();
+    final retry = Completer<String>();
+    await mount(tester,
+        uploader: (_) => ++attempts == 1 ? first.future : retry.future);
+    await precacheEditorPreview(tester, path);
     sdk.conversations.completeDraft('正文');
     await tester.pump();
     await tester.tap(find.byKey(const Key('open_rich_content_editor')));
@@ -3036,24 +3481,60 @@ void main() {
         AlbumMedia(id: 1, mediaType: AlbumMediaType.image, mediaPath: path),
         readSize: (_) async => const ImageSize(120, 60));
     await tester.pump();
-    expect(attempts, 1);
+    expect(attempts, 0);
     expect(editor.canSend, isTrue);
-    await editor.send();
+    sendButton(tester).onPressed!();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byType(RichContentEditorSheet), findsNothing);
+    final field = tester.widget<ExtendedTextField>(
+        find.byKey(const Key('message_input_text_field')));
+    expect(field.controller!.text, isEmpty);
+    expect(attempts, 1);
+    final local = bubbles.shown.single;
+    expect(local.status, MessageStatus.sending);
+    await enter(tester, '下一份草稿');
+    first.completeError(StateError('模拟上传失败'));
+    await tester.pump();
+    expect(bubbles.shown.single.msgID, local.msgID);
+    expect(bubbles.shown.single.status, MessageStatus.sendFail);
+    final pending = local.messagePayload as PendingRichContentMessage;
+    expect(pending.draft.localPreview.plainTextPreview, '正文');
+    expect(
+        pending.draft.localPreview.blocks
+            .whereType<RichImageBlock>()
+            .single
+            .url,
+        Uri.file(path).toString());
+    expect(find.text('附件上传失败，请点击发送重试'), findsNothing);
+    expect(field.controller!.text, '下一份草稿');
+    // 由失败气泡的重发入口继续同一份任务，成功后不再需要点击输入区的发送。
+    final result =
+        MessageResender.resend(message: local, conversationID: 'c2c_test');
     await tester.pump();
     expect(attempts, 2);
-    expect(editor.canSend, isFalse);
+    expect(bubbles.shown.single.msgID, local.msgID);
+    expect(bubbles.shown.single.status, MessageStatus.sending);
     expect(sdk.messages.created, 0);
     retry.complete('https://example.com/image.png');
     await tester.pump();
-    expect(editor.canSend, isTrue);
-    expect(sdk.messages.created, 0);
-    unawaited(editor.send());
-    await tester.pump();
     expect(sdk.messages.created, 1);
+    expect(sdk.messages.customData.single, contains('正文'));
+    expect(sdk.messages.customData.single, isNot(contains('下一份草稿')));
+    sdk.messages.publishNextMessageId();
+    await tester.pump();
     sdk.messages.completeSend();
     await tester.pump(const Duration(seconds: 4));
+    await result;
+    expect(bubbles.shown.single.status, MessageStatus.sendSuccess);
+    expect(field.controller!.text, '下一份草稿');
     await tester.pumpWidget(const SizedBox.shrink());
-  });
+  },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+        TargetPlatform.ohos,
+      }));
 
   for (final expanded in [true, false]) {
     testWidgets('${expanded ? '展开' : '收起'}编辑器同时显示纯媒体气泡，乱序回包也在原位交接',
@@ -4286,10 +4767,10 @@ void main() {
 
 /// 以列表相同的通知与排序投影观察占位和正式气泡的交接。
 final class _SendingBubbles {
-  _SendingBubbles() {
+  _SendingBubbles({String conversationID = 'c2c_test'}) {
     final begin = notificationCenter.addListener<MessageSendEventData>(
         MessageSendNotifyKey.messageSendBegin, (event) {
-      if (event.conversationID != 'c2c_test') return;
+      if (event.conversationID != conversationID) return;
       final message = event.message as MessageInfo;
       _messages.removeWhere((item) => item.msgID == message.msgID);
       _messages.insert(0, message);
@@ -4440,8 +4921,12 @@ final class _Messages implements V2TIMMessageManager {
           code: 0,
           desc: '',
           data: V2TimMsgCreateInfoResult(
-            messageInfo: _Message('forward_${source.msgID}')
-              ..isForwardMessage = true,
+            // 历史附件的成功通知也会核对回包身份及时间，使用真实 SDK 的稀疏消息。
+            messageInfo: V2TimMessage.fromJson({
+              'message_msg_id': 'forward_${source.msgID}',
+              'message_is_forward_message': true,
+              'message_risk_type_identified': 0,
+            }),
           ),
         ));
       case #createTextAtMessage:

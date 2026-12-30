@@ -396,7 +396,8 @@ void main() {
         await tester.pumpAndSettle();
       }
       final normalInput = find.byKey(const Key('message_input_text_field'));
-      if (Theme.of(tester.element(normalInput)).platform == TargetPlatform.iOS) {
+      if (Theme.of(tester.element(normalInput)).platform ==
+          TargetPlatform.iOS) {
         await tester.tap(normalInput);
         await tester.pumpAndSettle();
         await tester.testTextInput.receiveAction(TextInputAction.send);
@@ -920,30 +921,41 @@ void main() {
     final editor = key.currentState!;
     // 已确认但尚未处理完成的图片也已经占用发送名额。
     for (var id = 1; id <= 5; id++) {
-      expect(editor.beginMediaPreparation(
-          AlbumMedia(id: id, mediaType: AlbumMediaType.image)), isNotNull);
+      expect(
+          editor.beginMediaPreparation(
+              AlbumMedia(id: id, mediaType: AlbumMediaType.image)),
+          isNotNull);
     }
     await editor.pickAlbumMedia();
     expect(limits, [4]);
-    expect(editor.beginMediaPreparation(
-        AlbumMedia(id: 6, mediaType: AlbumMediaType.video)), isNotNull);
+    expect(
+        editor.beginMediaPreparation(
+            AlbumMedia(id: 6, mediaType: AlbumMediaType.video)),
+        isNotNull);
     await editor.pickAlbumMedia();
     expect(limits, [4, 3]);
     for (var id = 7; id <= 9; id++) {
-      expect(editor.beginMediaPreparation(
-          AlbumMedia(id: id, mediaType: AlbumMediaType.video)), isNotNull);
+      expect(
+          editor.beginMediaPreparation(
+              AlbumMedia(id: id, mediaType: AlbumMediaType.video)),
+          isNotNull);
     }
-    expect(editor.beginMediaPreparation(
-        AlbumMedia(id: 10, mediaType: AlbumMediaType.image)), isNull);
-    expect(editor.beginMediaPreparation(
-        AlbumMedia(id: 11, mediaType: AlbumMediaType.video)), isNull);
+    expect(
+        editor.beginMediaPreparation(
+            AlbumMedia(id: 10, mediaType: AlbumMediaType.image)),
+        isNull);
+    expect(
+        editor.beginMediaPreparation(
+            AlbumMedia(id: 11, mediaType: AlbumMediaType.video)),
+        isNull);
     await editor.pickAlbumMedia();
     expect(limits, [4, 3]);
 
     await tester.pump();
     final controller =
         tester.widget<ExtendedTextField>(_richBodyFields()).controller!;
-    final token = richContentAttachmentTokenPattern.allMatches(controller.text).last;
+    final token =
+        richContentAttachmentTokenPattern.allMatches(controller.text).last;
     controller.value = TextEditingValue(
       text: controller.text.replaceRange(token.start, token.end, ''),
       selection: TextSelection.collapsed(offset: token.start),
@@ -954,34 +966,38 @@ void main() {
 
   test('富文本发送合计校验图片和视频，普通文件不占媒体额度', () {
     RichContentDraft draftWith(int count) => RichContentDraft(blocks: [
-      for (var index = 0; index < count; index++)
-        RichContentDraftAttachmentBlock(
-          index,
-          attachment: RichContentLocalAttachment(
-            type: index.isEven ? RichContentAttachmentType.image : RichContentAttachmentType.file,
-            localPath: '',
-            fileName: index.isEven ? 'image.jpg' : 'video.mp4',
-            fileSize: 1,
-            mimeType: index.isEven ? 'image/jpeg' : 'video/mp4',
-            width: 120,
-            height: 60,
+          for (var index = 0; index < count; index++)
+            RichContentDraftAttachmentBlock(
+              index,
+              attachment: RichContentLocalAttachment(
+                type: index.isEven
+                    ? RichContentAttachmentType.image
+                    : RichContentAttachmentType.file,
+                localPath: '',
+                fileName: index.isEven ? 'image.jpg' : 'video.mp4',
+                fileSize: 1,
+                mimeType: index.isEven ? 'image/jpeg' : 'video/mp4',
+                width: 120,
+                height: 60,
+              ),
+              remoteUrl: 'https://example.com/item',
+              thumbnailUrl:
+                  index.isEven ? null : 'https://example.com/cover.jpg',
+              status: RichContentAttachmentStatus.uploaded,
+            ),
+          const RichContentDraftAttachmentBlock(
+            20,
+            attachment: RichContentLocalAttachment(
+              type: RichContentAttachmentType.file,
+              localPath: '',
+              fileName: '普通文件.txt',
+              fileSize: 1,
+              mimeType: 'text/plain',
+            ),
+            remoteUrl: 'https://example.com/file.txt',
+            status: RichContentAttachmentStatus.uploaded,
           ),
-          remoteUrl: 'https://example.com/item',
-          thumbnailUrl: index.isEven ? null : 'https://example.com/cover.jpg',
-          status: RichContentAttachmentStatus.uploaded,
-        ),
-      const RichContentDraftAttachmentBlock(20,
-        attachment: RichContentLocalAttachment(
-          type: RichContentAttachmentType.file,
-          localPath: '',
-          fileName: '普通文件.txt',
-          fileSize: 1,
-          mimeType: 'text/plain',
-        ),
-        remoteUrl: 'https://example.com/file.txt',
-        status: RichContentAttachmentStatus.uploaded,
-      ),
-    ]);
+        ]);
 
     final full = draftWith(9);
     expect(full.mediaCount, 9);
@@ -1065,8 +1081,8 @@ void main() {
         File('${directory.path}/video_$id.mp4')..writeAsStringSync('已导出'),
     ];
     RichContentDraft? sent;
-    await tester.pumpWidget(_testApp(const RichContentDraft(),
-        editorKey: key, onSend: (draft) async {
+    await tester.pumpWidget(_testApp(const RichContentDraft(), editorKey: key,
+        onSend: (draft) async {
       sent = draft;
       return false;
     }));
@@ -1176,7 +1192,9 @@ void main() {
             .whereType<RichContentDraftAttachmentBlock>()
             .map((block) => block.id),
         [first.id, second.id]);
-    expect(key.currentState!.canSend, isFalse);
+    // 本地准备全部完成即可提交，正式负载仍须等待气泡上传。
+    expect(key.currentState!.canSend, isTrue);
+    expect(current!.canSend, isFalse);
     expect(pendingVideo, findsNothing);
     expect(find.byType(RichContentVideoPreview), findsOneWidget);
     expect(tester.takeException(), isNull);
@@ -1843,7 +1861,8 @@ void main() {
     await tester.pump();
     expect(field.controller!.text, original);
     expect(await editorKey.currentState!.insertProcessedMedia(media), isFalse);
-    expect(editorKey.currentState!.canSend, isFalse);
+    expect(editorKey.currentState!.canSend, isTrue);
+    expect(current!.canSend, isFalse);
     expect(current!.blocks, hasLength(3));
     expect((current!.blocks.first as RichContentDraftTextBlock).text, '前\n');
     expect((current!.blocks.last as RichContentDraftTextBlock).text, '\n后');
@@ -2846,7 +2865,7 @@ void main() {
     expect(sendButton.onPressed, isNotNull);
   });
 
-  testWidgets('存在未上传附件时发送按钮保持禁用', (tester) async {
+  testWidgets('图文气泡仅在宿主能接管本地附件时允许提交，等待上传的附件不丢失', (tester) async {
     const attachment = RichContentLocalAttachment(
       type: RichContentAttachmentType.file,
       localPath: '/tmp/test.pdf',
@@ -2854,26 +2873,37 @@ void main() {
       fileSize: 12,
       mimeType: 'application/pdf',
     );
-    await tester.pumpWidget(
-      _testApp(
-        const RichContentDraft(
-          blocks: [
-            RichContentDraftTextBlock(1, '正文'),
-            RichContentDraftAttachmentBlock(2, attachment: attachment),
-          ],
-        ),
-        onSend: (_) async => true,
-      ),
+    const draft = RichContentDraft(
+      blocks: [
+        RichContentDraftTextBlock(1, '正文'),
+        RichContentDraftAttachmentBlock(2, attachment: attachment),
+      ],
     );
-
-    expect(find.text('等待上传'), findsOneWidget);
-    final sendButton = tester.widget<IconButton>(
-      find.ancestor(
-        of: find.byTooltip('发送富文本消息'),
-        matching: find.byType(IconButton),
-      ),
+    final sent = <RichContentDraft>[];
+    final sendButton = find.ancestor(
+      of: find.byTooltip('发送富文本消息'),
+      matching: find.byType(IconButton),
     );
-    expect(sendButton.onPressed, isNull);
+    // 无上传能力的独立编辑器不能放行。本地文件已准备好且宿主可接管时直接交付草稿。
+    for (final canUpload in [false, true]) {
+      await tester.pumpWidget(_testApp(draft, canUploadAttachments: canUpload,
+          onSend: (current) async {
+        sent.add(current);
+        return false;
+      }));
+      await tester.pumpAndSettle();
+      expect(find.text('等待上传'), findsOneWidget);
+      expect(tester.widget<IconButton>(sendButton).onPressed,
+          canUpload ? isNotNull : isNull);
+    }
+    await tester.tap(sendButton);
+    await tester.pump();
+    expect(
+        sent.single.blocks
+            .whereType<RichContentDraftAttachmentBlock>()
+            .single
+            .attachment,
+        same(attachment));
   });
 
   testWidgets('图片单行排版且尺寸不随编辑器高度变化', (tester) async {

@@ -1,5 +1,8 @@
+import 'package:app_core/app_core.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
+import 'package:tencent_chat_uikit/src/message_input/pending_rich_content_message.dart';
+import 'package:tencent_chat_uikit/src/message_input/rich_content_draft.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/message_selection_policy.dart';
 
 MessageInfo _message(String id,
@@ -8,6 +11,28 @@ MessageInfo _message(String id,
     MessageInfo(msgID: id, status: status, messageType: type);
 
 void main() {
+  test('富文本上传和失败占位均不参与多选，接管后的正式消息可选', () {
+    final local = PendingRichContentMessage(
+      draft:
+          const RichContentDraft(blocks: [RichContentDraftTextBlock(1, '正文')]),
+      conversationID: 'c2c_peer',
+      option: SendMessageOption(),
+      guard: ActionGuard(),
+      store: MessageInputStore.create(conversationID: 'c2c_peer'),
+    ).message;
+    final sent = _message('sdk', type: MessageType.custom)
+      ..messagePayload =
+          CustomMessagePayload(customData: '正文', extensionInfo: local.msgID);
+    // 临时标识不能被单选、选择以下或窗口恢复带入 SDK 批量删除。
+    for (final status in [MessageStatus.sending, MessageStatus.sendFail]) {
+      local.status = status;
+      expect(toggleChatMessageSelection({}, local).ids, isEmpty);
+      expect(selectChatMessagesBelow({}, [local, sent]).ids, {'sdk'});
+      expect(retainSelectableChatMessages({local.msgID, 'sdk'}, [local, sent]),
+          {'sdk'});
+    }
+  });
+
   test('100条允许，第101条拒绝，满选仍可反选后再选', () {
     var ids = <String>{};
     for (var i = 0; i < 100; i++)

@@ -453,29 +453,15 @@ final class RichContentDraft {
               (block.attachment.hasRequiredDimensions &&
                   block.attachment.localPath.isNotEmpty)));
 
-  /// 纯媒体在本地准备好或只有有效远端地址时可发；图文仍校验上传状态和字节上限。
+  /// 图文本地处理完成后即可交给气泡上传，纯媒体沿用独立消息的提交条件。
   bool canSendFromEditor({required bool canUploadAttachments}) {
     if (!isMediaOnly) {
-      return canSend || (canUploadAttachments && canRetryUploads);
+      return canSend || (canUploadAttachments && canSubmit);
     }
     return mediaCount <= maxMedia &&
         blocks.whereType<RichContentDraftAttachmentBlock>().every(
               (block) => block.hasPreparedLocalMedia || block.isReadyToSend,
             );
-  }
-
-  /// 上传失败时允许用户重试；未完成的附件仍禁止实际发送。
-  bool get canRetryUploads {
-    final attachments = blocks.whereType<RichContentDraftAttachmentBlock>();
-    return attachments.any(
-          (block) => block.status == RichContentAttachmentStatus.failed,
-        ) &&
-        attachments.every(
-          (block) =>
-              block.isReadyToSend ||
-              block.status == RichContentAttachmentStatus.failed,
-        ) &&
-        canSubmit;
   }
 
   /// 比较用户编辑的内容与附件身份，忽略上传状态及视频信息校正。

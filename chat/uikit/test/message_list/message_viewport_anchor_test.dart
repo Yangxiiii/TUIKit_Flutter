@@ -1,9 +1,47 @@
+import 'package:app_core/app_core.dart';
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tencent_chat_uikit/src/message_input/pending_rich_content_message.dart';
+import 'package:tencent_chat_uikit/src/message_input/rich_content_draft.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/message_viewport_anchor.dart';
 import 'package:tencent_chat_uikit/src/third_party/scrollable_positioned_list/scrollable_positioned_list.dart';
 
 void main() {
+  test('富文本上传任务不能写入退出快照或用作 SDK 历史游标', () {
+    final local = PendingRichContentMessage(
+      draft:
+          const RichContentDraft(blocks: [RichContentDraftTextBlock(1, '正文')]),
+      conversationID: 'c2c_peer',
+      option: SendMessageOption(),
+      guard: ActionGuard(),
+      store: MessageInputStore.create(conversationID: 'c2c_peer'),
+    ).message;
+    final sent = MessageInfo(msgID: 'sdk');
+    final messages = [local, sent];
+    final anchor = selectMessageViewportAnchor(
+      messages: messages,
+      positions: const [
+        ItemPosition(index: 0, itemLeadingEdge: 0, itemTrailingEdge: 0.4),
+        ItemPosition(index: 1, itemLeadingEdge: 0.4, itemTrailingEdge: 0.8),
+      ],
+    );
+    expect(anchor?.message, sent);
+    expect(
+        createMessageViewportSnapshot(
+          messages: messages,
+          anchor: anchor!,
+          messagesPerSide: 2,
+        )?.messages,
+        [sent]);
+    expect(
+        createMessageViewportSnapshot(
+          messages: messages,
+          anchor: MessageViewportAnchor(message: local, alignment: 0),
+          messagesPerSide: 2,
+        ),
+        isNull);
+  });
+
   test('历史分页窗口底部不等于会话最新位置', () {
     expect(
       isAtConversationLatest(

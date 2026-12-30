@@ -22,6 +22,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_action_sheet.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_actions_scope.dart';
 import 'package:tencent_chat_uikit/src/message_input/mention/mention_text_editing_controller.dart';
+import 'package:tencent_chat_uikit/src/message_input/pending_rich_content_message.dart';
+import 'package:tencent_chat_uikit/src/message_input/rich_content_draft.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/message_edit_composer.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/quote_preview_bar.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/rich_content_editor_sheet.dart';
@@ -2551,6 +2553,75 @@ void main() {
       await tester.pumpAndSettle();
     }
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('富文本上传跨窗口刷新保留同一气泡，失败后重进只显示本会话重试入口', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _BannerSdk();
+    sdk.messages.chronologicalHistory = [];
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() async {
+      await LoginStore.shared.logout();
+      TencentImSDKPlugin.v2TIMManager = original;
+    });
+    await LoginStore.shared
+        .login(sdkAppID: 1, userID: 'guest', userSig: '测试签名');
+    const conversation = 'c2c_visual';
+    final result = Completer<CompletionHandler>();
+    final task = PendingRichContentMessage(
+      draft: const RichContentDraft(
+          blocks: [RichContentDraftTextBlock(1, '待发送正文')]),
+      conversationID: conversation,
+      option: SendMessageOption(),
+      guard: ActionGuard(),
+      store: MessageInputStore.create(conversationID: conversation),
+      mediaSender: (_) => result.future,
+    );
+    final row = find.byWidgetPredicate((widget) =>
+        widget is MessageItem && widget.message.msgID == task.message.msgID);
+    final retry =
+        find.bySemanticsIdentifier('tim.message.retry.${task.message.msgID}');
+    final snapshots = <List<MessageInfo>>[];
+    Future<void> show(String id) async {
+      // 每次都从空 SDK 历史重新进入，不能依赖上一个列表的视口快照。
+      await tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+              body: Column(children: [
+        MessageList(
+          key: UniqueKey(),
+          conversationID: id,
+          startAtLatest: true,
+          onMessagesChanged: snapshots.add,
+        ),
+      ]))));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+    }
+
+    await show(conversation);
+    final sent = task.send();
+    // 先投递 SDK 异步通知，再布局同一轮发布的任务。
+    await tester.pump();
+    await tester.pump();
+    expect(row, findsOneWidget);
+    await show('c2c_other');
+    expect(row, findsNothing);
+    await show(conversation);
+    expect(row, findsOneWidget);
+    expect(retry, findsNothing);
+    result.complete(CompletionHandler()..errorCode = -1);
+    await tester.pump();
+    expect((await sent).isSuccess, isFalse);
+    await tester.pump();
+    expect(retry, findsOneWidget);
+    await show(conversation);
+    expect(row, findsOneWidget);
+    expect(retry, findsOneWidget);
+    expect(snapshots, isNotEmpty);
+    expect(snapshots.expand((window) => window), isEmpty);
+    expect(sdk.messages.deleteCalls, 0);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('较早的文件上传完成后仍显示在后来发送的文件上方', (tester) async {

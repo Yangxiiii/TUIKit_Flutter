@@ -1,6 +1,12 @@
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:tencent_chat_uikit/src/third_party/scrollable_positioned_list/scrollable_positioned_list.dart';
 import '../../message_input/offline_failed_message.dart';
+import '../../message_input/pending_rich_content_message.dart';
+
+/// 离线失败行和本机富文本任务没有 SDK 游标，均不能进入视口快照或离线历史。
+bool canRestoreChatMessage(MessageInfo message) =>
+    message is! OfflineFailedMessage &&
+    message.messagePayload is! PendingRichContentMessage;
 
 /// 用稳定消息标识保存会话离开前的视口位置。
 class MessageViewportAnchor {
@@ -88,6 +94,7 @@ MessageViewportSnapshot? createMessageViewportSnapshot({
   int? viewedUnreadMinSequence,
   int? viewedUnreadMaxSequence,
 }) {
+  if (!canRestoreChatMessage(anchor.message)) return null;
   final anchorIndex = messages.indexWhere(
     (message) => message.msgID == anchor.message.msgID,
   );
@@ -98,9 +105,8 @@ MessageViewportSnapshot? createMessageViewportSnapshot({
   final requestedEnd = anchorIndex + messagesPerSide + 1;
   final end = requestedEnd < messages.length ? requestedEnd : messages.length;
   return (
-    messages: List<MessageInfo>.unmodifiable(messages
-        .sublist(start, end)
-        .where((message) => message is! OfflineFailedMessage)),
+    messages: List<MessageInfo>.unmodifiable(
+        messages.sublist(start, end).where(canRestoreChatMessage)),
     anchor: anchor,
     unreadAboveCount: unreadAboveCount,
     unreadBelowCount: unreadBelowCount,
@@ -115,12 +121,12 @@ MessageViewportAnchor? selectMessageViewportAnchor({
   required List<MessageInfo> messages,
   required Iterable<ItemPosition> positions,
 }) {
-  // 本机失败行没有 SDK 游标，不能作为离线或重连时的历史锚点。
+  // 本机临时行没有 SDK 游标，不能作为离线或重连时的历史锚点。
   final visible = positions
       .where((position) =>
           position.index >= 0 &&
           position.index < messages.length &&
-          messages[position.index] is! OfflineFailedMessage &&
+          canRestoreChatMessage(messages[position.index]) &&
           messages[position.index].msgID.isNotEmpty &&
           position.itemTrailingEdge > 0 &&
           position.itemLeadingEdge < 1)

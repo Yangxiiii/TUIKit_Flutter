@@ -38,6 +38,22 @@ class MessageResender {
         !ChatSendTimeout.wasConfirmed(rawMessage) &&
         (!ChatSendTimeout.needsReconciliation(rawMessage) ||
             await _canRetryAfterTimeout(message.msgID, rawMessage!));
+    // 图文可能在上传成功后才由 SDK 返回失败。复用已有超时对账，再用原任务的引用和远端地址重发。
+    final task = RichContentOutbox.submittedTask(conversationID, message.msgID);
+    if (task != null) {
+      await task.retrySubmitted(message.msgID, () async {
+        if (!await canRetry()) {
+          if (ChatSendTimeout.wasConfirmed(rawMessage)) {
+            task.confirmSubmitted(message.msgID);
+          }
+          return false;
+        }
+        final result = await MessageActionStore.create(message).delete();
+        if (!result.isSuccess) throw StateError('重发前删除失败消息失败');
+        return true;
+      });
+      return;
+    }
     if (rawMessage != null &&
         (OaStickerMessage.fromMessage(message) != null ||
             _isBigFile(message.messagePayload) ||
