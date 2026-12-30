@@ -17,6 +17,7 @@ import 'package:tencent_chat_uikit/src/message_list/widgets/message_actions_scop
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_attachments.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_bubble.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_item.dart';
+import 'package:tencent_chat_uikit/src/message_list/widgets/message_reaction_bar.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_read_receipt_view.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_tooltip.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/sound_message_widget.dart';
@@ -86,8 +87,80 @@ List<MethodCall> _recordPlayback() {
   return calls;
 }
 
+/// 在同一个测试时钟内复用原生播放通道，验证聊天气泡变化不会打断正在播放的语音。
+Future<void> _checkReactionsDuringPlayback(
+    WidgetTester tester, List<MethodCall> calls, File file) async {
+  calls.clear();
+  final message = _voice(2);
+  (message.messagePayload as AudioMessagePayload).audioPath = file.path;
+  final store = MessageListStore.create(conversationID: 'c2c_peer');
+  final player = find.byType(SoundMessageWidget);
+  final voice = find.bySemanticsIdentifier('chat.voice.bubble.voice');
+  var taps = 0;
+
+  // 用宽于短语音的回复模拟多人回应，检查播放热区不会扩展到下方。
+  Future<void> show(int count) => tester.pumpWidget(_host(MessageBubble(
+        message: message,
+        conversationID: 'c2c_peer',
+        isSelf: false,
+        maxWidth: 320,
+        config: const ChatMessageListConfig(),
+        messageListStore: store,
+        reactionBar: count == 0
+            ? null
+            : ChatMessageReactionList(entries: [
+                for (var i = 0; i < count; i++)
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => taps++,
+                    child: SizedBox(width: 210, child: Text('回复$i')),
+                  ),
+              ]),
+      )));
+  await show(0);
+  final state = tester.state(player);
+  final size = tester.getSize(voice);
+  await tester.tap(voice);
+  await tester.pumpAndSettle();
+  expect(calls.map((call) => call.method), ['play']);
+
+  // 首次出现和最后一次移除都会改变外框，不能释放当前正在播放的音源。
+  for (final count in [1, 2, 0]) {
+    await show(count);
+    expect(tester.state(player), same(state));
+    expect(tester.getSize(voice), size);
+    // 最后一条回应消失后，独立语音条应重新使用自己的默认底色。
+    expect(
+        tester.widget<SoundMessageWidget>(player).bubbleColor,
+        count == 0
+            ? null
+            : tester
+                .element(voice)
+                .appColors
+                .chatMessageReactionBackground(isSelf: false));
+    expect(
+        find.bySemanticsIdentifier('chat.voice.unheard.voice'), findsNothing);
+    if (count != 0) {
+      final reaction = find.text('回复0');
+      expect(
+          tester.getTopLeft(reaction).dy, tester.getBottomLeft(voice).dy + 8);
+      await tester.tap(reaction);
+      await tester.pump();
+    }
+  }
+  expect(taps, 2);
+  expect(find.byType(ChatMessageReactionList), findsNothing);
+  expect(calls.map((call) => call.method), ['play']);
+  await tester.tap(voice);
+  await tester.pumpAndSettle();
+  expect(calls.last.method, 'pause');
+  await tester.pumpWidget(const SizedBox());
+  await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+  await tester.pump();
+}
+
 void main() {
-  testWidgets('合并预览支持暂停、续播、切换、退出停止且不清除来源未播放标记', (tester) async {
+  testWidgets('合并预览支持暂停、续播、切换、退出停止，聊天中增删表情回复不中断播放', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final calls = _recordPlayback();
     final dir = Directory.systemTemp.createTempSync('record-voice-');
@@ -163,6 +236,202 @@ void main() {
     await tester.runAsync(() => Future<void>.delayed(Duration.zero));
     await tester.pump();
     expect(state.isExpired('voice'), isTrue);
+
+    // 播放队列跨气泡共享，沿用同一时钟和本地文件验证普通聊天。
+    await _checkReactionsDuringPlayback(tester, calls, file);
+  });
+
+  testWidgets('窄屏下语音回复只使用一层普通气泡，保留红点和转文字', (tester) async {
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final message = _voice(60, conversation: ConversationType.group);
+    final store = MessageListStore.create(conversationID: 'group_g');
+    const config = ChatMessageListConfig(textBubbleCornerRadius: 9);
+    Finder control(String id) => find.byWidgetPredicate(
+        (w) => w is Semantics && w.properties.identifier == id);
+    final voice = control('chat.voice.bubble.voice');
+    final unheard = control('chat.voice.unheard.voice');
+    final frame = find.ancestor(
+      of: voice,
+      matching: find.byWidgetPredicate((w) =>
+          w is DecoratedBox &&
+          w.decoration is BoxDecoration &&
+          (w.decoration as BoxDecoration).borderRadius ==
+              BorderRadius.circular(config.textBubbleCornerRadius)),
+    );
+    // 预留群头像列，逐步缩小可用宽度，核对普通气泡和已有引用外框。
+    Size? originalSize;
+    for (final (quoted, reacted, width) in [
+      (false, false, 280.0),
+      (false, true, 280.0),
+      (false, true, 260.0),
+      (true, true, 280.0),
+      (true, true, 260.0),
+      (true, false, 280.0),
+    ]) {
+      await tester.pumpWidget(_host(MediaQuery(
+        data: const MediaQueryData(textScaler: TextScaler.linear(1.25)),
+        child: Padding(
+          padding: EdgeInsets.only(left: 320 - width),
+          child: MessageBubble(
+            message: message,
+            conversationID: 'group_g',
+            isSelf: false,
+            maxWidth: width,
+            config: config,
+            messageListStore: store,
+            replyQuote: quoted ? MessageQuoteInfo(msgID: 'source') : null,
+            reactionBar: reacted
+                ? const ChatMessageReactionList(entries: [Text('表情回复')])
+                : null,
+          ),
+        ),
+      )));
+      expect(tester.takeException(), isNull);
+      // 引用摘要自带外框，即便没有表情，语音条也要保留回应底色。
+      final hasFrame = quoted || reacted;
+      expect(frame, hasFrame ? findsOneWidget : findsNothing);
+      final colors = tester.element(voice).appColors;
+      final body = tester.widget<Container>(
+          find.descendant(of: voice, matching: find.byType(Container)).first);
+      expect(
+          (body.decoration as BoxDecoration).color,
+          hasFrame
+              ? colors.chatMessageReactionBackground(isSelf: false)
+              : colors.chatIncomingBubble);
+      expect(find.text('表情回复'), reacted ? findsOneWidget : findsNothing);
+      // 红点保留在播放区域与转换入口之间，不得滑到回复下方。
+      expect(unheard, findsOneWidget);
+      expect(tester.getCenter(unheard).dy, tester.getCenter(voice).dy);
+      expect(tester.getRect(unheard).left,
+          greaterThan(tester.getRect(voice).right));
+      expect(find.text('转文字').hitTestable(), findsOneWidget);
+      originalSize ??= tester.getSize(voice);
+      if (hasFrame) {
+        // 播放器仍按原尺寸布局，整行放不下时仅缩放显示，胶囊不随之缩小。
+        final outer = tester.getRect(frame);
+        final player = tester.getRect(voice);
+        final end = tester.getRect(control('chat.voice.convert.voice')).right;
+        expect(tester.getSize(voice), originalSize);
+        final row = tester.getSize(find.byType(SoundMessageWidget));
+        final scale = ((width - 20) / row.width).clamp(0.0, 1.0);
+        expect(player.width, closeTo(originalSize.width * scale, 0.01));
+        expect(player.height, closeTo(originalSize.height * scale, 0.01));
+        expect(player.left - outer.left, closeTo(10, 0.01));
+        expect(outer.right - end, closeTo(10, 0.01));
+        if (!quoted) expect(player.top - outer.top, 10);
+        if (reacted) {
+          final reaction = tester.getRect(find.text('表情回复'));
+          expect(reaction.left, closeTo(player.left, 0.01));
+          expect(reaction.top - player.bottom, closeTo(8, 0.01));
+          expect(outer.bottom - reaction.bottom, closeTo(10, 0.01));
+        } else {
+          expect(outer.bottom - player.bottom, 10);
+        }
+      }
+    }
+
+    // 双头像进一步挤压正文，旧引用还限制了外框宽度。按实际绘制坐标核对缩放后的点击区。
+    for (final legacyQuote in [false, true]) {
+      final incoming = MessageInfo(
+        msgID: 'voice',
+        conversationType: ConversationType.group,
+        messageType: MessageType.audio,
+        status: MessageStatus.sendSuccess,
+        messagePayload: AudioMessagePayload(audioDuration: 60),
+        quoteInfo: legacyQuote ? MessageQuoteInfo(msgID: 'source') : null,
+        reactionList: [MessageReaction(reactionID: 'like', totalUserCount: 2)],
+      );
+      await tester.pumpWidget(_host(MediaQuery(
+        data: const MediaQueryData(textScaler: TextScaler.linear(1.25)),
+        child: MessageItem(
+          message: incoming,
+          conversationID: 'group_g',
+          isGroup: true,
+          isHighlighted: false,
+          maxWidth: 288,
+          horizontalPadding: 16,
+          messageListStore: store,
+          config: const ChatMessageListConfig(
+            alignment: 'two-sided',
+            isShowLeftAvatar: true,
+            isShowRightAvatar: true,
+            textBubbleCornerRadius: 9,
+          ),
+        ),
+      )));
+      expect(tester.takeException(), isNull);
+      final outer = tester.getRect(frame);
+      final player = tester.getRect(voice);
+      final convert = control('chat.voice.convert.voice');
+      final reaction = control('tim.reaction.native.voice.emoji.like');
+      expect(outer.width, closeTo(legacyQuote ? 288 * 0.7 : 208, 0.01));
+      expect(player.left - outer.left, closeTo(10, 0.01));
+      expect(outer.right - tester.getRect(convert).right, closeTo(10, 0.01));
+      expect(tester.getCenter(unheard).dy, closeTo(player.center.dy, 0.01));
+      expect(tester.getRect(reaction).left, closeTo(player.left, 0.01));
+      expect(tester.getRect(reaction).top - player.bottom, closeTo(8, 0.01));
+      expect(voice.hitTestable(), findsOneWidget);
+      expect(convert.hitTestable(), findsOneWidget);
+      expect(reaction.hitTestable(), findsOneWidget);
+    }
+  },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+        TargetPlatform.ohos,
+      }));
+
+  testWidgets('语音回应逐条跟随实际气泡方向，兼容引用和回复详情的对齐设置', (tester) async {
+    // 固定收发身份时切换方向，验证列表配置及回复详情的优先级。
+    const replies = ChatMessageReactionList(entries: [
+      SizedBox(width: 48, height: 22),
+      SizedBox(width: 128, height: 22),
+    ]);
+    final message = _voice(2)..isSentBySelf = true;
+    for (final (alignment, quoted, detail, right) in [
+      ('left', false, false, false),
+      ('right', false, false, true),
+      ('left', true, false, false),
+      ('two-sided', true, false, true),
+      ('right', false, true, false),
+    ]) {
+      await tester.pumpWidget(_host(MessageBubble(
+        message: message,
+        conversationID: 'c2c_peer',
+        isSelf: true,
+        maxWidth: 320,
+        config: ChatMessageListConfig(alignment: alignment),
+        messageListStore: null,
+        replyDetail: detail ? (receipt: null) : null,
+        replyQuote: quoted
+            ? MessageQuoteInfo(
+                msgID: 'source',
+                status: MessageStatus.sendSuccess,
+                messageType: MessageType.text,
+                messagePayload: TextMessagePayload(text: '比语音和全部表情回复都宽的引用原文'),
+              )
+            : null,
+        reactionBar: replies,
+      )));
+      expect(tester.takeException(), isNull);
+      final frame = tester.getRect(find.byType(MessageBubble));
+      final voice = tester.getRect(find.byType(SoundMessageWidget));
+      final chips = find.descendant(
+          of: find.byWidget(replies), matching: find.byType(SizedBox));
+      expect(chips, findsNWidgets(2));
+      // 既要对齐语音和整组回应，也要让较短的那条跟随同一边缘。
+      for (final item in [
+        voice,
+        tester.getRect(chips.first),
+        tester.getRect(chips.last)
+      ]) {
+        expect(right ? frame.right - item.right : item.left - frame.left, 10);
+      }
+      expect(tester.getTopLeft(chips.first).dy - voice.bottom, 8);
+      expect(frame.bottom - tester.getBottomLeft(chips.last).dy, 10);
+    }
   });
 
   testWidgets('普通只读聊天仍拦截语音点击', (tester) async {

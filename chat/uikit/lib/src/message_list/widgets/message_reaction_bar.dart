@@ -28,7 +28,23 @@ final class ChatCardReactionFooter extends InheritedWidget {
   bool updateShouldNotify(ChatCardReactionFooter oldWidget) => false;
 }
 
-/// 逐行排列业务与原生回应，卡片内的留白交由底部区域处理。
+/// 仅向语音下方的业务和原生回应传递气泡方向，姓名与图标仍沿用原阅读顺序。
+final class ChatVoiceReactionLayout extends InheritedWidget {
+  const ChatVoiceReactionLayout({
+    super.key,
+    required this.alignment,
+    required super.child,
+  });
+
+  /// 每条回应与语音行共用的起边或末边，由实际消息布局决定。
+  final CrossAxisAlignment alignment;
+
+  @override
+  bool updateShouldNotify(ChatVoiceReactionLayout oldWidget) =>
+      alignment != oldWidget.alignment;
+}
+
+/// 逐行排列业务与原生回应，语音和卡片的底部留白交由各自的外框处理。
 final class ChatMessageReactionList extends StatelessWidget {
   const ChatMessageReactionList({super.key, required this.entries});
 
@@ -38,11 +54,15 @@ final class ChatMessageReactionList extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final inCard = ChatCardReactionFooter.contains(context);
+    final voice =
+        context.dependOnInheritedWidgetOfExactType<ChatVoiceReactionLayout>();
     return Padding(
-      padding: inCard ? EdgeInsets.zero : const EdgeInsets.only(bottom: 10),
+      padding: inCard || voice != null
+          ? EdgeInsets.zero
+          : const EdgeInsets.only(bottom: 10),
       child: Column(
         mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: voice?.alignment ?? CrossAxisAlignment.start,
         spacing: inCard ? 4 : 10,
         children: entries,
       ),

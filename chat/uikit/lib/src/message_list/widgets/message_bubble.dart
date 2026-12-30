@@ -325,6 +325,9 @@ class _MessageBubbleState extends State<MessageBubble> {
       widget.conversationID.startsWith('group_');
 
   final GlobalKey _messageKey = GlobalKey();
+
+  /// 增删外层回应气泡时保留播放器状态，长按定位仍使用语音条自身的锚点。
+  late final GlobalKey _voicePlayerKey = GlobalKey();
   SuperTooltip? tooltip;
 
   late AppLocalizedText atomicLocal;
@@ -418,14 +421,17 @@ class _MessageBubbleState extends State<MessageBubble> {
         isMedia &&
         (type != MessageType.image ||
             widget.config.stickerImageExtent?.call(widget.message) == null);
-    final reactionBar = widget.reactionBar == null
-        ? null
-        : Padding(
-            // 回应胶囊从正文起点开始，收发两侧使用相同的内边距。
-            padding: EdgeInsets.symmetric(
-                horizontal: isFile || (isMedia && !padQuotedMedia) ? 10 : 14),
-            child: widget.reactionBar!,
-          );
+    // 语音行和回应共用外框内距，其他消息保留各自的正文起点。
+    final isVoice = type == MessageType.audio;
+    final reactionBar = switch (widget.reactionBar) {
+      null => null,
+      final bar when isVoice => bar,
+      final bar => Padding(
+          padding: EdgeInsets.symmetric(
+              horizontal: isFile || (isMedia && !padQuotedMedia) ? 10 : 14),
+          child: bar,
+        ),
+    };
     final bodyReactionBar = quoteInfo == null ? reactionBar : null;
 
     // 文本和通话记录在原背景内追加回应，媒体和卡片由外层气泡承载。
@@ -587,12 +593,17 @@ class _MessageBubbleState extends State<MessageBubble> {
       case MessageType.audio:
         bodyContainsReactions = true;
         messageWidget = SoundMessageWidget(
+          key: _voicePlayerKey,
           message: widget.message,
+          // 引用或表情回复已有外框时，语音条与回应胶囊同色。独立语音仍用默认底色。
+          bubbleColor: quoteInfo != null || reactionBar != null
+              ? context.appColors
+                  .chatMessageReactionBackground(isSelf: widget.isSelf)
+              : null,
           // 回复详情的原消息与回复均靠左，不能沿用来源会话的左右布局。
           isRightAligned: widget.replyDetail == null ? null : false,
           conversationID: widget.conversationID,
           asrDisplayManager: widget.asrDisplayManager,
-          reactionBar: bodyReactionBar,
           onConvertToText:
               widget.config.previewOnly ? null : _handleConvertVoiceToText,
           isSelf: widget.isSelf,
@@ -603,6 +614,11 @@ class _MessageBubbleState extends State<MessageBubble> {
           isInMergedDetailView: widget.isInMergedDetailView,
           bubbleKey: _messageKey,
         );
+        // 普通消息外框包住完整语音行和回应，保留离线点击限制。带引用时由引用外框统一承载。
+        if (bodyReactionBar != null) {
+          messageWidget = backgroundBuilder(
+              _buildFramedVoice(messageWidget, bodyReactionBar));
+        }
         break;
 
       case MessageType.file:
@@ -807,14 +823,18 @@ class _MessageBubbleState extends State<MessageBubble> {
       );
       final colorsTheme = SemanticColorScheme.of(context);
       final columnChild = Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment:
+            isVoice ? _voiceAlignment : CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
           // 撤回或删除的引用即使没有定位回调也会弹提示，只读时一起隔离。
           IgnorePointer(
               ignoring: widget.config.previewOnly, child: quotePreview),
+          // 引用外框只放一组语音和回应，摘要保持在语音留白之外。
+          if (isVoice)
+            _buildFramedVoice(messageWidget, reactionBar)
           // 在引用外框的宽度限制内留白，避免窄屏缩略图将气泡撑宽。
-          if (padQuotedMedia)
+          else if (padQuotedMedia)
             Padding(
               padding: EdgeInsets.symmetric(
                 horizontal: 14,
@@ -824,7 +844,8 @@ class _MessageBubbleState extends State<MessageBubble> {
             )
           else
             messageWidget,
-          if (reactionBar != null && !cardContainsReactions) reactionBar,
+          if (reactionBar != null && !cardContainsReactions && !isVoice)
+            reactionBar,
         ],
       );
       final bubbleContainer = Container(
@@ -863,6 +884,35 @@ class _MessageBubbleState extends State<MessageBubble> {
           : 'tim.${widget.isInMergedDetailView ? 'record' : 'chat'}.message.${Uri.encodeComponent(widget.message.msgID)}',
       onLongPress: bubbleLongPress,
       child: messageWidget,
+    );
+  }
+
+  /// 回复详情统一靠左，普通聊天按列表配置确定方向，双侧布局才区分发送者。
+  CrossAxisAlignment get _voiceAlignment {
+    if (widget.replyDetail != null) return CrossAxisAlignment.start;
+    return switch (widget.config.alignment) {
+      AppBuilder.MESSAGE_ALIGNMENT_LEFT => CrossAxisAlignment.start,
+      AppBuilder.MESSAGE_ALIGNMENT_RIGHT => CrossAxisAlignment.end,
+      _ => widget.isSelf ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+    };
+  }
+
+  /// 已有引用或回应外框时，完整语音行和每条回应共用内距，播放热区仍由语音条控制。
+  Widget _buildFramedVoice(Widget voice, Widget? reactions) {
+    final alignment = _voiceAlignment;
+    return Padding(
+      padding: const EdgeInsets.all(10),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: alignment,
+        spacing: 8,
+        children: [
+          // 仅在窄屏或旧引用放不下整行时等比缩小，红点和转文字不挤占外框留白。
+          FittedBox(fit: BoxFit.scaleDown, child: voice),
+          if (reactions != null)
+            ChatVoiceReactionLayout(alignment: alignment, child: reactions),
+        ],
+      ),
     );
   }
 
