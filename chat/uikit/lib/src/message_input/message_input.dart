@@ -221,12 +221,13 @@ class MessageInputState extends State<MessageInput>
           ? _textEditingFocusNode
           : null;
 
+  /// 普通输入框创建后才会获得焦点，构建时按面板状态判断是否使用系统键盘。
+  bool get _canUseInlineKeyboard =>
+      !_isRichContentEditorOpen && !_showEmojiPanel && !_showMorePanel;
+
   /// 仅普通输入接收系统键盘时为真，展开编辑器或自定义面板各自处理布局。
   bool get hasSystemInputFocus =>
-      _focusedInlineField != null &&
-      !_isRichContentEditorOpen &&
-      !_showEmojiPanel &&
-      !_showMorePanel;
+      _focusedInlineField != null && _canUseInlineKeyboard;
 
   /// 供独立挂载使用的表情面板，由输入工具栏统一发送。
   Widget stickerWidget = Container();
@@ -4340,7 +4341,7 @@ class MessageInputState extends State<MessageInput>
     if (_inputMode == _InputMode.idle && reply == null && !showTitle) {
       return _buildIdleInputArea(colorsTheme);
     }
-    return Container(
+    final input = Container(
       constraints: const BoxConstraints(minHeight: 44),
       decoration: BoxDecoration(
         color: colorsTheme.bgColorOperate,
@@ -4355,6 +4356,18 @@ class MessageInputState extends State<MessageInput>
           if (reply != null) _buildQuoteBlock(reply),
           _buildInputTextField(colorsTheme: colorsTheme),
         ],
+      ),
+    );
+    // 框内留白与正文共用点击区域，拦住聊天页的收起手势，保留当前字段和选区。
+    // 表情或更多面板打开时，留白仍由聊天页处理。
+    return TextFieldTapRegion(
+      groupId: _keyboardFocusGroup,
+      enabled: _canUseInlineKeyboard,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        excludeFromSemantics: true,
+        onTap: _canUseInlineKeyboard ? () {} : null,
+        child: input,
       ),
     );
   }

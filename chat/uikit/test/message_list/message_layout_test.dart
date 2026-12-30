@@ -6665,6 +6665,78 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  for (final group in [false, true]) {
+    testWidgets('${group ? '群聊' : '单聊'}普通输入框留白保留键盘，点消息区仍可收起', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final original = TencentImSDKPlugin.v2TIMManager;
+      TencentImSDKPlugin.v2TIMManager = _Sdk('/layout');
+      addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+
+      // 用完整聊天页覆盖包围列表和输入栏的收起手势。
+      await tester.pumpWidget(ProviderScope(
+        child: MaterialApp(
+          home: ChatPage(
+            conversation: ConversationInfo(
+              conversationID: group ? 'group_visual' : 'c2c_visual',
+              type: group ? ConversationType.group : ConversationType.c2c,
+            ),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsIdentifier('tim.input.text'));
+      await tester.pumpAndSettle();
+      final input = find.byKey(const Key('message_input_text_field'));
+      final field = tester.widget<ExtendedTextField>(input);
+      final keyboard = tester.testTextInput;
+      expect(find.bySemanticsIdentifier('tim.input.text'), findsOneWidget);
+      expect(keyboard.isVisible, isTrue);
+
+      for (final text in ['', '前后', '第一行\n第二行\n第三行']) {
+        if (text.isNotEmpty) {
+          keyboard.updateEditingValue(TextEditingValue(
+            text: text,
+            selection: const TextSelection.collapsed(offset: 1),
+          ));
+          await tester.pumpAndSettle();
+        }
+        final value = field.controller!.value;
+        final rect = tester.getRect(input);
+        final expand =
+            tester.getRect(find.bySemanticsIdentifier('tim.input.expand'));
+        // 上下内边距各为 10，多行时展开按钮下方也属于框内留白。
+        final top = rect.topCenter - const Offset(0, 5);
+        final bottom = rect.bottomCenter + const Offset(0, 5);
+        final belowExpand = expand.bottomCenter + const Offset(0, 5);
+        keyboard.log.clear();
+        for (final (point, kind) in [
+          (top, ui.PointerDeviceKind.touch),
+          (bottom, ui.PointerDeviceKind.touch),
+          (top, ui.PointerDeviceKind.mouse),
+          if (text.contains('\n')) (belowExpand, ui.PointerDeviceKind.touch),
+        ]) {
+          await tester.tapAt(point, kind: kind);
+          await tester.pumpAndSettle();
+          expect(field.focusNode!.hasFocus, isTrue, reason: '$kind 点击 $point');
+          expect(keyboard.isVisible, isTrue);
+          expect(field.controller!.value, value);
+        }
+        // 即使最终仍显示键盘，也不能先断开再重连，避免打断输入法组词。
+        final calls = keyboard.log.map((call) => call.method);
+        expect(calls, isNot(contains('TextInput.hide')));
+        expect(calls, isNot(contains('TextInput.clearClient')));
+      }
+
+      await tester.tap(find.byType(MessageList));
+      await tester.pumpAndSettle();
+      expect(field.focusNode!.hasFocus, isFalse);
+      expect(keyboard.isVisible, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+        variant: const TargetPlatformVariant(
+            {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.ohos}));
+  }
+
   for (final expanded in [false, true]) {
     final editor = expanded ? '展开编辑器' : '普通输入框';
     testWidgets('$editor点击置灰发送按钮保留输入焦点和键盘', (tester) async {

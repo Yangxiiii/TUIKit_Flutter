@@ -5,6 +5,7 @@ import 'package:tuikit_atomic_x/base_component/base_component.dart'
     show SemanticColorScheme;
 import '../../emoji_picker/emoji_picker.dart';
 import '../../third_party/extended_text_field/extended_text_field.dart';
+import '../input_keyboard_panel.dart';
 import '../mention/mention_text_editing_controller.dart';
 import '../mention/message_mentions.dart';
 import '../rich_content_draft.dart';
@@ -57,6 +58,9 @@ class _MessageEditComposerState extends State<MessageEditComposer> {
   final FocusNode _focus = FocusNode();
   final GlobalKey _bounds = GlobalKey();
 
+  /// 本次编辑独占键盘占位与过渡请求，不借用仍挂载的普通输入框状态。
+  InputKeyboardPanel? _keyboardPanel;
+
   /// 原消息保存期间冻结正文与工具栏，避免重复提交。
   bool _saving = false;
 
@@ -81,6 +85,7 @@ class _MessageEditComposerState extends State<MessageEditComposer> {
     }
     _previous = _text.value;
     _text.addListener(_syncSelection);
+    _focus.addListener(_onFocusChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         _focus.requestFocus();
@@ -89,10 +94,52 @@ class _MessageEditComposerState extends State<MessageEditComposer> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _keyboardPanel ??= InputKeyboardPanel(
+        view: View.of(context),
+        onChanged: () {
+          if (mounted) setState(() {});
+        });
+  }
+
+  @override
   void dispose() {
+    _focus.removeListener(_onFocusChanged);
+    _keyboardPanel?.dispose();
     _text.dispose();
     _focus.dispose();
     super.dispose();
+  }
+
+  /// 系统隐藏键盘时可能断开输入连接，表情和切回阶段都要保留正文选区。
+  ExtendedKeyboardMode get _keyboardMode => _emojis
+      ? ExtendedKeyboardMode.custom
+      : _keyboardPanel!.returningToSystem
+          ? ExtendedKeyboardMode.returningToSystem
+          : ExtendedKeyboardMode.system;
+
+  /// 点击列表等真正失焦时清除占位，并撤销尚未送达的键盘请求。
+  void _onFocusChanged() {
+    if (_focus.hasFocus) return;
+    final panel = _keyboardPanel!;
+    final wasVisible = panel.hasReservedSpace;
+    panel.clear();
+    if (wasVisible) setState(() => _emojis = false);
+  }
+
+  /// 切换面板时保留焦点，点正文与点键盘图标共用系统输入连接的恢复逻辑。
+  void _showEmojiPanel(bool show) {
+    if (_saving || show == _emojis) return;
+    final panel = _keyboardPanel!;
+    setState(() => _emojis = show);
+    if (show) {
+      // 系统键盘升起途中反向切换，沿用上次完整高度，避免面板缩到动画中间值。
+      panel.showEmoji(_focus,
+          previousHeight: panel.returningToSystem ? panel.height : null);
+    } else {
+      panel.showSystem(_focus);
+    }
   }
 
   /// 选区移动或退格时同步按钮，正文变化时同时刷新提及高亮和保存状态。
@@ -171,10 +218,14 @@ class _MessageEditComposerState extends State<MessageEditComposer> {
 
   /// 为编辑工具、取消和确认提供稳定语义标识，禁用态不触发业务回调。
   Widget _button(String id, IconData icon, VoidCallback? action,
-      {bool filled = false, bool cancel = false, bool? selected}) {
+      {bool filled = false,
+      bool cancel = false,
+      bool? selected,
+      String? label}) {
     final colors = context.appColors;
     return Semantics(
         identifier: 'tim.message.$id',
+        label: label,
         button: true,
         enabled: action != null,
         selected: selected,
@@ -216,6 +267,8 @@ class _MessageEditComposerState extends State<MessageEditComposer> {
                 controller: _text,
                 inputFormatters: [_formatter],
                 focusNode: _focus,
+                keyboardMode: _keyboardMode,
+                onTap: () => _showEmojiPanel(false),
                 readOnly: _saving,
                 minLines: _expanded ? 6 : 1,
                 maxLines: _expanded ? 10 : 6,
@@ -261,17 +314,9 @@ class _MessageEditComposerState extends State<MessageEditComposer> {
           child: Row(children: [
             _button(
                 'editEmoji',
-                AppIcons.emoji,
-                _saving
-                    ? null
-                    : () {
-                        setState(() => _emojis = !_emojis);
-                        if (_emojis) {
-                          _focus.unfocus();
-                        } else {
-                          _focus.requestFocus();
-                        }
-                      }),
+                _emojis ? AppIcons.inputKeyboard : AppIcons.emoji,
+                _saving ? null : () => _showEmojiPanel(!_emojis),
+                label: _emojis ? '显示键盘' : '表情'),
             _button(
                 'editFormat', AppIcons.format, _saving ? null : _toggleToolbar),
             const Spacer(),
@@ -281,6 +326,31 @@ class _MessageEditComposerState extends State<MessageEditComposer> {
             _button('editSave', AppIcons.check, canSave ? _save : null,
                 filled: true),
           ])));
+
+  /// 聊天页已避让系统键盘，只在剩余高度内显示完整布局的表情面板。
+  Widget _buildEmojiPanel() {
+    final panel = _keyboardPanel!;
+    return SizedBox(
+      height: panel.remainingHeight,
+      child: ClipRect(
+        child: OverflowBox(
+          alignment: Alignment.topCenter,
+          minHeight: panel.height,
+          maxHeight: panel.height,
+          // 切回键盘时面板仅作过渡，保存期间也不接受新点击。
+          child: IgnorePointer(
+            ignoring: !_emojis || _saving,
+            child: EmojiPicker(onEmojiClick: (data) {
+              // 多指操作时，已开始的手势可能晚于保存或切换完成。
+              if (!_emojis || _saving) return;
+              final value = data['name'];
+              if (value is String) _insert(value);
+            }),
+          ),
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -296,38 +366,39 @@ class _MessageEditComposerState extends State<MessageEditComposer> {
     });
     final colors = context.appColors;
     final canSave = !_saving && _text.text.trim().isNotEmpty;
-    return ClipRect(
-        child: BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 40, sigmaY: 40),
-            child: Material(
-                key: _bounds,
-                color: colors.chatInputBackground.withValues(alpha: 0.85),
-                child: Column(mainAxisSize: MainAxisSize.min, children: [
-                  _buildInputRow(),
-                  _buildToolbar(canSave),
-                  // 格式与表情只展开当前编辑视图，不改动普通输入区的面板状态。
-                  if (_formats)
-                    SizedBox(
-                        height: 44,
-                        child: Row(children: [
-                          for (final format in [
-                            ('editBold', AppIcons.bold, '**'),
-                            ('editItalic', AppIcons.tilt, '*'),
-                            ('editStrike', AppIcons.strikethrough, '~~'),
-                          ])
-                            _button(format.$1, format.$2,
-                                _saving ? null : () => _toggleFormat(format.$3),
-                                selected: _activeFormats.contains(format.$3)),
-                        ])),
-                  if (_emojis)
-                    SizedBox(
-                        height: 280,
-                        child: EmojiPicker(onEmojiClick: (data) {
-                          final value = data['name'];
-                          if (value is String) {
-                            _insert(value);
-                          }
-                        })),
-                ]))));
+    // 工具栏与表情属于编辑区，鼠标或触笔点击也应保留正文焦点。
+    return TextFieldTapRegion(
+        child: ClipRect(
+            child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 40, sigmaY: 40),
+                child: Material(
+                    key: _bounds,
+                    color: colors.chatInputBackground.withValues(alpha: 0.85),
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      _buildInputRow(),
+                      _buildToolbar(canSave),
+                      // 格式与表情只展开当前编辑视图，不改动普通输入区的面板状态。
+                      if (_formats)
+                        SizedBox(
+                            height: 44,
+                            child: Row(children: [
+                              for (final format in [
+                                ('editBold', AppIcons.bold, '**'),
+                                ('editItalic', AppIcons.tilt, '*'),
+                                ('editUnderline', AppIcons.underline, '~'),
+                                ('editStrike', AppIcons.strikethrough, '~~'),
+                              ])
+                                _button(
+                                    format.$1,
+                                    format.$2,
+                                    _saving
+                                        ? null
+                                        : () => _toggleFormat(format.$3),
+                                    selected:
+                                        _activeFormats.contains(format.$3)),
+                            ])),
+                      if (_emojis || _keyboardPanel!.returningToSystem)
+                        _buildEmojiPanel(),
+                    ])))));
   }
 }

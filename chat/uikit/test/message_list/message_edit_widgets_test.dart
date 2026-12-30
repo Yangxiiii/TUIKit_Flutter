@@ -221,20 +221,34 @@ void main() {
         {String text = '测试消息', String? cloud}) async {
       saved = null;
       items = [];
-      await tester.pumpWidget(_host(Align(
-        alignment: Alignment.bottomCenter,
-        child: MessageEditComposer(
-          key: UniqueKey(),
-          text: text,
-          cloudCustomData: cloud,
-          onCancel: () {},
-          onBounds: (_) {},
-          onSave: (value, mentions) async {
-            saved = value;
-            items = mentions;
-            return null;
-          },
-        ),
+      final composer = MessageEditComposer(
+        key: UniqueKey(),
+        text: text,
+        cloudCustomData: cloud,
+        onCancel: () {},
+        onBounds: (_) {},
+        onSave: (value, mentions) async {
+          saved = value;
+          items = mentions;
+          return null;
+        },
+      );
+      // 聊天页已按系统键盘高度上移编辑框，列表空白只负责释放焦点。
+      await tester.pumpWidget(_host(Builder(
+        builder: (context) => Stack(children: [
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => FocusScope.of(context).unfocus(),
+            ),
+          ),
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: MediaQuery.viewInsetsOf(context).bottom,
+            child: composer,
+          ),
+        ]),
       )));
       await tester.pumpAndSettle();
       return tester
@@ -242,8 +256,142 @@ void main() {
           .controller!;
     }
 
-    for (final format
-        in {'Bold': '**', 'Italic': '*', 'Strike': '~~'}.entries) {
+    testWidgets('编辑时表情和键盘共用高度，断开输入连接后仍可连续插入并切回', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      addTearDown(tester.view.reset);
+      SharedPreferences.setMockInitialValues({});
+      const code = '[ZDEmoji_Like]';
+      EmojiManager.configure(assetPackage: 'feature_tim', emojis: const [
+        EmojiPickerModelItem(
+            name: code,
+            label: '点赞',
+            path: 'assets/images/zd_emoji/zd_emoji_like.png'),
+      ]);
+      addTearDown(() =>
+          EmojiManager.configure(emojis: [], assetPackage: 'feature_tim'));
+      final input = await open(tester, text: '前中后');
+      final focus = tester
+          .widget<ExtendedTextField>(find.byType(ExtendedTextField))
+          .focusNode!;
+      const selection = TextSelection(baseOffset: 1, extentOffset: 2);
+      input.selection = selection;
+      tester.view.viewInsets = const FakeViewPadding(bottom: 320);
+      await tester.pumpAndSettle();
+      final button = find.bySemanticsIdentifier('tim.message.editEmoji');
+      final top = tester.getTopLeft(button).dy;
+
+      // 系统键盘逐帧收起，表情面板只补上腾出的高度。
+      tester.testTextInput.log.clear();
+      await tap(tester, 'Emoji');
+      expect(focus.hasFocus, isTrue);
+      expect(input.selection, selection);
+      expect(find.byIcon(AppIcons.inputKeyboard), findsOneWidget);
+      for (final inset in [320.0, 170.0, 0.0]) {
+        tester.view.viewInsets = FakeViewPadding(bottom: inset);
+        await tester.pump();
+        expect(tester.getTopLeft(button).dy, closeTo(top, .01));
+      }
+      expect(tester.getSize(find.byType(EmojiPicker)).height, 320);
+
+      // 部分输入法隐藏后会断开客户端，表情仍替换原选区，后续插入紧跟光标。
+      tester
+          .state<ExtendedEditableTextState>(find.byType(ExtendedEditableText))
+          .connectionClosed();
+      await tester.pump();
+      final emoji = find.bySemanticsIdentifier('tim.emoji.insert.$code');
+      for (var i = 0; i < 2; i++) {
+        await tester.tap(emoji);
+        await tester.pumpAndSettle();
+      }
+      expect(input.text, '前$code$code后');
+      final caret = TextSelection.collapsed(offset: 1 + code.length * 2);
+      expect(input.selection, caret);
+      final calls = tester.testTextInput.log.map((call) => call.method);
+      expect(calls, contains('TextInput.hide'));
+      expect(calls, isNot(contains('TextInput.show')));
+      expect(calls, isNot(contains('TextInput.clearClient')));
+
+      // 键盘完全接管之前保持原面板占位，切回后焦点和光标不变。
+      await tap(tester, 'Emoji');
+      expect(find.byIcon(AppIcons.emoji), findsOneWidget);
+      for (final inset in [100.0, 220.0, 320.0]) {
+        tester.view.viewInsets = FakeViewPadding(bottom: inset);
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(tester.getTopLeft(button).dy, closeTo(top, .01));
+      }
+      expect(calls, contains('TextInput.show'));
+      expect(find.byType(EmojiPicker), findsNothing);
+      expect(focus.hasFocus, isTrue);
+      expect(input.selection, caret);
+      await tap(tester, 'Save');
+      expect(saved, input.text);
+    }, variant: platforms);
+
+    testWidgets('编辑时点正文切回键盘，点列表空白收起表情并保留格式', (tester) async {
+      addTearDown(tester.view.reset);
+      tester.view.devicePixelRatio = 1;
+      final input = await open(tester);
+      await tap(tester, 'Expand');
+      await tap(tester, 'Format');
+      input.selection = const TextSelection(baseOffset: 0, extentOffset: 2);
+      await tap(tester, 'Underline');
+      await tap(tester, 'Emoji');
+      await tester.tap(find.byType(ExtendedTextField));
+      await tester.pump();
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      await tester.pumpAndSettle();
+      expect(find.byType(EmojiPicker), findsNothing);
+      expect(find.byIcon(AppIcons.emoji), findsOneWidget);
+      expect(tester.testTextInput.isVisible, isTrue);
+
+      // 展开状态点击列表空白只收起面板，不退出编辑或清除下划线。
+      await tap(tester, 'Emoji');
+      tester.view.viewInsets = FakeViewPadding.zero;
+      await tester.pumpAndSettle();
+      expect(find.byType(EmojiPicker), findsOneWidget);
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+      expect(find.byType(EmojiPicker), findsNothing);
+      expect(input.text, '~测试~消息');
+      expect(saved, isNull);
+    }, variant: platforms);
+
+    testWidgets('编辑时快速切回表情保留完整面板高度，较矮的键盘接管后释放占位', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await open(tester);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 320);
+      await tester.pumpAndSettle();
+      await tap(tester, 'Emoji');
+      tester.view.viewInsets = FakeViewPadding.zero;
+      await tester.pump();
+
+      // 系统键盘还没升到目标高度就再次打开表情，不能把动画中间值记为面板高度。
+      await tap(tester, 'Emoji');
+      tester.view.viewInsets = const FakeViewPadding(bottom: 120);
+      await tester.pump(const Duration(milliseconds: 16));
+      await tap(tester, 'Emoji');
+      tester.view.viewInsets = FakeViewPadding.zero;
+      await tester.pumpAndSettle();
+      expect(tester.getSize(find.byType(EmojiPicker)).height, 320);
+
+      await tap(tester, 'Emoji');
+      tester.view.viewInsets = const FakeViewPadding(bottom: 240);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(EmojiPicker), findsNothing);
+      await tap(tester, 'Emoji');
+      tester.view.viewInsets = FakeViewPadding.zero;
+      await tester.pumpAndSettle();
+      expect(tester.getSize(find.byType(EmojiPicker)).height, 240);
+    }, variant: platforms);
+
+    for (final format in {
+      'Bold': '**',
+      'Italic': '*',
+      'Underline': '~',
+      'Strike': '~~',
+    }.entries) {
       testWidgets('选区套用和撤销 ${format.key} 不丢字，保存保留格式', (tester) async {
         final input = await open(tester);
         input.selection = const TextSelection(baseOffset: 0, extentOffset: 2);
@@ -259,6 +407,55 @@ void main() {
         expect(input.text, '测试消息');
       }, variant: platforms);
     }
+
+    testWidgets('窄屏光标切换下划线，只改变后续输入', (tester) async {
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final input = await open(tester);
+      await tap(tester, 'Format');
+      expect(find.byIcon(AppIcons.underline), findsOneWidget);
+      await tap(tester, 'Underline');
+      expect(input.text, '测试消息');
+      tester.testTextInput.enterText('测试消息甲');
+      await tester.pump();
+      expect(input.text, '测试消息~甲~');
+      await tap(tester, 'Underline');
+      tester.testTextInput.enterText('测试消息~甲~乙');
+      await tester.pump();
+      await tap(tester, 'Save');
+      expect(saved, '测试消息~甲~乙');
+    }, variant: platforms);
+
+    testWidgets('下划线与删除线叠加后重新编辑，反向选中可单独取消下划线', (tester) async {
+      bool selected(String name) => tester
+          .widget<Semantics>(
+              find.bySemanticsIdentifier('tim.message.edit$name'))
+          .properties
+          .selected!;
+
+      final input = await open(tester, text: '~~测试~~消息');
+      input.selection = const TextSelection(baseOffset: 4, extentOffset: 2);
+      await tap(tester, 'Format');
+      expect(selected('Underline'), isFalse);
+      await tap(tester, 'Underline');
+      await tap(tester, 'Save');
+      expect(saved, '~~~测试~~~消息');
+
+      // 重新打开时从原文恢复两种格式，不能依赖上一次编辑的按钮状态。
+      final reopened = await open(tester, text: saved!);
+      reopened.selection = const TextSelection(baseOffset: 5, extentOffset: 3);
+      await tap(tester, 'Format');
+      expect(selected('Underline'), isTrue);
+      expect(selected('Strike'), isTrue);
+      await tap(tester, 'Underline');
+      expect(selected('Underline'), isFalse);
+      expect(selected('Strike'), isTrue);
+      expect(reopened.selection,
+          const TextSelection(baseOffset: 4, extentOffset: 2));
+      await tap(tester, 'Save');
+      expect(saved, '~~测试~~消息');
+    }, variant: platforms);
 
     testWidgets('编辑框收起和展开时均无喇叭和提及按钮，输入框和工具栏不留空位', (tester) async {
       await open(tester);
@@ -375,12 +572,18 @@ void main() {
     await tester.pump();
     tester.testTextInput.enterText('保留这段修改');
     await tester.pump();
+    await tester.tap(find.bySemanticsIdentifier('tim.message.editEmoji'));
+    await tester.pumpAndSettle();
+    final insert =
+        tester.widget<EmojiPicker>(find.byType(EmojiPicker)).onEmojiClick!;
     final confirm = find.byWidgetPredicate((w) =>
         w is Semantics && w.properties.identifier == 'tim.message.editSave');
     await tester.tap(confirm);
     await tester.tap(confirm);
     await tester.pump();
     expect(calls, 1);
+    // 已按下的表情可能在另一根手指确认保存后才完成点击。
+    insert({'name': '[ZDEmoji_Like]'});
     gate.complete('编辑内容保存失败，请稍后重试');
     await tester.pump();
     expect(
