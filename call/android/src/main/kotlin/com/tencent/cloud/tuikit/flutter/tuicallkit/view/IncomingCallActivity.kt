@@ -1,8 +1,10 @@
 package com.tencent.cloud.tuikit.flutter.tuicallkit.view
 
 import android.app.Activity
-import android.content.res.ColorStateList
+import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.RenderEffect
 import android.graphics.Shader
@@ -57,6 +59,12 @@ class IncomingCallActivity : Activity() {
 
     private val incomingNotification: NotificationView
         get() = NotificationView.getInstance(applicationContext)
+
+    /** 仅固定锁屏窗口的字号，让来电布局与接通后动态生成的按钮使用同一倍率。 */
+    override fun attachBaseContext(newBase: Context) {
+        val fontConfig = Configuration().apply { fontScale = 1f }
+        super.attachBaseContext(newBase.createConfigurationContext(fontConfig))
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
