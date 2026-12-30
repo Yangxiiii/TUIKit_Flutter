@@ -1580,6 +1580,12 @@ class TUICallKitImpl implements TUICallKit {
     final result = await TUICallEngine.instance.init(sdkAppId, userId, userSig);
     // 登出后迟到的成功回包不能重新绑定旧账号的存储和监听。
     if (result.code == TUIError.success && epoch == _callSessionEpoch) {
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        // 正常挂断只结束场次。同账号重新登录后也要丢弃旧会话的播放回执。
+        TUICallKitPlatform.instance.onAndroidRemotePlaybackChanged = () {
+          if (epoch == _callSessionEpoch) restoreAndroidCallCallbacks(userId);
+        };
+      }
       _restoreGroupParticipation(sdkAppId, userId);
       await _attachCallSession();
     }
@@ -1793,6 +1799,9 @@ class TUICallKitImpl implements TUICallKit {
 
     // 先作废在途接听与权限回调，防止失效后重新开麦或恢复通话页面。
     _callSessionEpoch++;
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      TUICallKitPlatform.instance.onAndroidRemotePlaybackChanged = null;
+    }
     _outgoing.invalidate();
     _sessionCall = null;
     _updatePhoneObservation();

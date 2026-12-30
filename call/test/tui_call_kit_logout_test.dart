@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:app_core/app_core.dart';
 import 'package:app_service/app_service.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,6 +11,7 @@ import 'package:rtc_room_engine/rtc_room_engine.dart';
 import 'package:rtc_room_engine_impl/bindings/tui_call_engine_native.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tencent_calls_uikit/src/bridge/bootloader/bootloader.dart';
+import 'package:tencent_calls_uikit/src/common/platform/call_kit_platform_interface.dart';
 import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
 import 'package:tencent_calls_uikit/src/feature/calling_bell_feature.dart';
 import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
@@ -92,7 +94,8 @@ void main() {
         return null;
       });
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-      final (kit, engine, _) = await _startCallee(media);
+      final restored = <String>[];
+      final (kit, engine, _) = await _startCallee(media, onRestore: restored.add);
       final state = CallStore.shared.state;
       final active = state.activeCall as ValueNotifier<CallInfo>;
       final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
@@ -104,6 +107,13 @@ void main() {
       final native = CallEngineNative.forTesting(messages.stream);
       final store = _MultiDeviceCallEngine.storeObserver!;
       final observer = TUICallObserver(
+        onCallReceived: (id, _, _, _, info) {
+          // 按照通话 Store 的顺序先写入邀请与等待状态，再通知页面。
+          active.value = _IncomingCall(media, id: id);
+          self.value = _Callee(CallParticipantStatus.waiting);
+          kit.callEventListener.onCallReceived!(id, media, info.userData);
+        },
+        onCallNotConnected: store.onCallNotConnected,
         onCallEnd: (id, type, reason, user, seconds, info) =>
             store.onCallNotConnected!(id, type, reason, user, info),
       );
@@ -118,6 +128,8 @@ void main() {
       ));
       kit.pageRouter.showCallingPage();
       expect(kit.pageRouter.getCurrentPageRoute(), isNot(CallPageType.none));
+      await tester.idle();
+      restored.clear();
       muted.clear();
       final leaving = CallManager.instance.hangup();
       expect(active.value.mediaType, isNull);
@@ -129,7 +141,38 @@ void main() {
       expect(engine.operations.where((op) => op == 'hangup'), hasLength(1));
       expect(muted, [true]);
       await tester.pump();
+      // 不切换前后台，也不等待挂断信令，原生停播回执即触发恢复。
+      final android = defaultTargetPlatform == TargetPlatform.android;
+      expect(restored, android ? ['callee'] : isEmpty);
       expect(find.byType(CallView), findsNothing);
+
+      if (android) {
+        // 原生端口恢复要求挂断后登录和通话 Store 仍属于同一用户。
+        final login = LoginStore.shared.loginState;
+        expect(login.loginStatus, LoginStatus.logined);
+        expect(login.loginUserInfo?.userID, restored.single);
+        expect(self.value.id, restored.single);
+        final banner = GlobalState.instance.enableIncomingBanner;
+        kit.enableIncomingBanner(true);
+        addTearDown(() => kit.enableIncomingBanner(banner));
+        final type = media == CallMediaType.audio ? 1 : 2;
+        // 同一主叫连续回拨，上一通被取消后新邀请仍应独立展示。
+        for (final id in ['redial-1', 'redial-2']) {
+          messages.add(jsonEncode({
+            'callback': 'onCallReceived',
+            'data': ['caller', ['callee'], '', type, '', 0, 'room', id, 2],
+          }));
+          await tester.pump();
+          expect(active.value.callId, id);
+          expect(find.byType(IncomingBannerContent), findsOneWidget);
+          messages.add(jsonEncode({
+            'callback': 'onCallNotConnected',
+            'data': ['caller', id, 0, 'room', type, 2, 2, ''],
+          }));
+          await tester.pump();
+          expect(find.byType(IncomingBannerContent), findsNothing);
+        }
+      }
 
       // 引擎复用时恢复声音，旧信令的成功不能清掉更新后的场次。
       active.value = _OutgoingGroupCall('next', '', ['peer'], mediaType: media);
@@ -140,11 +183,61 @@ void main() {
       await tester.idle();
       expect(active.value.callId, 'next');
       expect(self.value.status, CallParticipantStatus.accept);
+      expect(restored, android ? ['callee', 'callee'] : isEmpty);
       await kit.logoutCallOnly();
     }, variant: const TargetPlatformVariant({
       TargetPlatform.android,
       TargetPlatform.iOS,
     }));
+  }
+
+  for (final account in ['callee', 'other']) {
+    testWidgets(
+      '安卓重新登录（$account）后丢弃旧会话的停播回执',
+      (tester) async {
+        const channel = MethodChannel('tencent_calls_uikit');
+        final messenger = tester.binding.defaultBinaryMessenger;
+        final pending = Completer<void>();
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'setRemoteCallMuted' && call.arguments == true) {
+            await pending.future;
+          }
+          return null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        final restored = <String>[];
+        final (kit, _, _) = await _startCallee(
+          CallMediaType.audio,
+          status: CallParticipantStatus.waiting,
+          onRestore: restored.add,
+        );
+        TUICallKitPlatform.instance.setRemoteCallMuted(true);
+        await kit.logoutCallOnly();
+        expect(
+          TUICallKitPlatform.instance.onAndroidRemotePlaybackChanged,
+          isNull,
+        );
+        if (account != 'callee') {
+          await LoginStore.shared.logout();
+          await LoginStore.shared.login(
+            sdkAppID: 1,
+            userID: account,
+            userSig: 'fixture-signature',
+          );
+        }
+        await kit.loginCallOnly(1, account, 'fixture-signature');
+        restored.clear();
+        pending.complete();
+        await tester.idle();
+        expect(restored, isEmpty);
+
+        TUICallKitPlatform.instance.setRemoteCallMuted(false);
+        await tester.idle();
+        expect(restored, [account]);
+        await kit.logoutCallOnly();
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.android),
+    );
   }
 
   for (final media in CallMediaType.values) {
@@ -914,11 +1007,23 @@ void main() {
   });
 }
 
+/// 记录发给 Android 回调恢复入口的账号，桌面测试无需加载原生动态库。
+final class _RecordingCallbackKit extends TUICallKitImpl {
+  _RecordingCallbackKit(this._onRestore);
+
+  /// 由测试核对恢复次数及对应的登录会话。
+  final void Function(String) _onRestore;
+
+  @override
+  void restoreAndroidCallCallbacks(String userId) => _onRestore(userId);
+}
+
 /// 通过真实登录 Store 及 SDK 状态通知模拟已经接通或仍待接听的被叫。
 Future<(TUICallKitImpl, _MultiDeviceCallEngine, _SessionImManager)>
 _startCallee(
   CallMediaType media, {
   CallParticipantStatus status = CallParticipantStatus.accept,
+  void Function(String)? onRestore,
 }) async {
   final engine = _MultiDeviceCallEngine();
   TUICallEngine.instance = engine;
@@ -934,7 +1039,9 @@ _startCallee(
     userID: 'callee',
     userSig: 'fixture-signature',
   );
-  final kit = TUICallKitImpl();
+  final kit = onRestore == null
+      ? TUICallKitImpl()
+      : _RecordingCallbackKit(onRestore);
   engine.initialization.complete(
     TUIActionCallback(code: TUIError.success, message: null),
   );
@@ -949,9 +1056,13 @@ _startCallee(
 }
 
 final class _IncomingCall extends FakeCallInfo {
-  _IncomingCall(CallMediaType media, {String group = '', bool outgoing = false})
-    : super(
-        callId: outgoing ? '' : 'incoming-call',
+  _IncomingCall(
+    CallMediaType media, {
+    String id = 'incoming-call',
+    String group = '',
+    bool outgoing = false,
+  }) : super(
+        callId: outgoing ? '' : id,
         chatGroupId: group,
         mediaType: media,
         inviterId: outgoing ? 'callee' : 'caller',

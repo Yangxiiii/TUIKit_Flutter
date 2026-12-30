@@ -257,7 +257,17 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
             defaultTargetPlatform != TargetPlatform.iOS)) {
       return;
     }
-    methodChannel.invokeMethod<void>('setRemoteCallMuted', muted).ignore();
+    final restore = onAndroidRemotePlaybackChanged;
+    final result = methodChannel.invokeMethod<void>(
+      'setRemoteCallMuted',
+      muted,
+    );
+    if (defaultTargetPlatform == TargetPlatform.android && restore != null) {
+      // 原生获取通话引擎时可能切换回调接收方，后续静音失败也要恢复原 Dart 端口。
+      result.whenComplete(restore).ignore();
+    } else {
+      result.ignore();
+    }
   }
 
   /// 系统接听回调等待挂断处理结束，iOS 收到回执后才释放后台执行时间。
