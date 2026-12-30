@@ -9,6 +9,7 @@ final class RichContentBody extends StatelessWidget {
     required this.maxMediaWidth,
     required String semanticsPrefix,
     this.announcement,
+    this.enableVideoFrameFallback = false,
     this.config = const ChatMessageListConfig(),
     this.standaloneFileBuilder,
     this.standaloneMediaToolbar,
@@ -44,6 +45,7 @@ final class RichContentBody extends StatelessWidget {
     required double mediaRadius,
   })  : standalone = false,
         announcement = null,
+        enableVideoFrameFallback = true,
         _conversationMedia = conversationMedia,
         _onTextSelectionMenu = onTextSelectionMenu,
         _selectionOnly = selectionOnly,
@@ -58,6 +60,9 @@ final class RichContentBody extends StatelessWidget {
 
   /// HTML 公告使用与 [content] 同源的排版副本。历史内容块和聊天不传此项。
   final AnnouncementDocument? announcement;
+
+  /// 视频封面缺失或加载失败时允许从视频取首帧。聊天默认开启，独立正文由宿主选择。
+  final bool enableVideoFrameFallback;
 
   /// 由外层容器决定正文颜色与基础字号。
   final TextStyle textStyle;
@@ -492,6 +497,9 @@ final class RichContentBody extends StatelessWidget {
       {bool localPreview = false, String suffix = ''}) {
     final RichFileBlock(:url, :thumbnailUrl, :width, :height, :videoDuration) =
         video;
+    // 待发送草稿只用相册封面，离线选区也不能因取帧而访问远端。
+    final canReadFrame =
+        enableVideoFrameFallback && !localPreview && !_selectionOnly;
     final findCachedVideo = defaultTargetPlatform == TargetPlatform.ohos
         ? config.findCachedVideo
         : null;
@@ -516,10 +524,8 @@ final class RichContentBody extends StatelessWidget {
               : videoDuration * Duration.millisecondsPerSecond,
           loadingPlaceholder: config.videoLoadingPlaceholder,
           showFailurePlaceholder: !standalone,
-          // 待发送草稿使用相册封面；收到的消息可在封面缺失或加载失败时从视频取帧。
-          fallbackImage: localPreview || standalone || _selectionOnly
-              ? null
-              : _resizeMediaImage(
+          fallbackImage: canReadFrame
+              ? _resizeMediaImage(
                   context,
                   RichVideoFrameImage(
                     url,
@@ -529,7 +535,8 @@ final class RichContentBody extends StatelessWidget {
                     findCachedVideo: findCachedVideo,
                   ),
                   size,
-                ),
+                )
+              : null,
           image: thumbnailUrl == null
               ? null
               : _resizeMediaImage(
