@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:app_ui/app_ui.dart' show AppColorBuildContext, AppIcons;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_actions_scope.dart';
@@ -253,7 +254,9 @@ void main() {
       ),
     ));
     expect(find.text(_title), findsOneWidget);
-    expect(tester.widget<Text>(find.text(_summary)).maxLines, isNull);
+    final summary = tester.widget<Text>(find.text(_summary));
+    expect(summary.maxLines, 2);
+    expect(summary.overflow, TextOverflow.ellipsis);
     expect(find.text('杨洋阳(一只羊) 发布'), findsOneWidget);
     expect(find.text('—'), findsOneWidget);
     expect(find.bySemanticsLabel('阅读状态未知'), findsOneWidget);
@@ -354,6 +357,42 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  testWidgets('公告摘要按实际行数占位，大字下手动换行超过两行才省略', (tester) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    // 同一窄卡片分别放入一行、恰好两行和超出两行的摘要。
+    for (final (text, lines, truncated) in [
+      ('通知', 1, false),
+      ('通知\n安排', 2, false),
+      ('通知\n安排\n地点', 2, true),
+    ]) {
+      final announcement = OaAnnouncementMessage.tryParse(
+        _wire(payload: {..._payload, 'summary': text}),
+      )!;
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Align(
+            alignment: Alignment.topLeft,
+            child: OaAnnouncementMessageCard(
+              announcement: announcement,
+              maxWidth: 240,
+              onOpen: () {},
+              detailIdentifier: 'tim.assistant.detail.$_id',
+            ),
+          ),
+        ),
+      ));
+
+      // 保留完整摘要交给排版引擎，短摘要无需给第二行预留空间。
+      final paragraph = tester.renderObject<RenderParagraph>(find.text(text));
+      expect(paragraph.size.height, 24 * 1.5 * lines);
+      expect(paragraph.didExceedMaxLines, truncated);
+      expect(paragraph.overflow, TextOverflow.ellipsis);
+      expect(find.text('查看详情'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    }
+  });
+
   testWidgets('公告标题与头像使用同款不同色的喇叭，窄屏不溢出', (tester) async {
     final longSummary = List.filled(6, _summary).join();
     for (final width in [358.0, 288.0]) {
@@ -402,8 +441,12 @@ void main() {
       expect(titleLeft - tester.getTopRight(titleIcon).dx, 4);
       expect(tester.getSize(card).width, width - 48);
       expect(tester.getTopLeft(card).dx - tester.getTopLeft(avatar).dx, 48);
-      expect(tester.widget<Text>(find.text(longSummary)).maxLines, isNull);
-      expect(tester.getSize(find.text(longSummary)).height, greaterThan(48));
+      // 长文在两种宽度下均由卡片按两行省略，原始摘要不截断。
+      final paragraph =
+          tester.renderObject<RenderParagraph>(find.text(longSummary));
+      expect(paragraph.didExceedMaxLines, isTrue);
+      expect(paragraph.overflow, TextOverflow.ellipsis);
+      expect(paragraph.size.height, 48);
       expect(tester.takeException(), isNull);
     }
   });

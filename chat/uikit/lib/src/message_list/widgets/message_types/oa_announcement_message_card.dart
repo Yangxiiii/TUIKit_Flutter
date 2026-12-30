@@ -74,10 +74,12 @@ final class OaAnnouncementMessageCard extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               _buildHeader(context),
-              // 节点标题外层下边距 8 与卡片间距 14 合并；摘要按原文自然增长。
+              // 标题下边距 8 与卡片间距 14 合并。仅在卡片内省略长摘要，保留原文。
               const SizedBox(height: 22),
               Text(
                 announcement.summary,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   color: colors.textPrimary,
                   fontSize: 16,
