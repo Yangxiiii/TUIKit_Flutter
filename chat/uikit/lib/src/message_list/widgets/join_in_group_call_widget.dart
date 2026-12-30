@@ -300,7 +300,7 @@ class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
             child: FilledButton(
               onPressed: onJoin,
               style: FilledButton.styleFrom(
-                  backgroundColor: colors.primary,
+                  backgroundColor: colors.success,
                   foregroundColor: colors.onPrimary,
                   minimumSize: const Size(64, 28),
                   padding: const EdgeInsets.symmetric(horizontal: 8),
