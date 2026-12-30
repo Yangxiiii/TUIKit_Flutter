@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tencent_chat_uikit/src/message_list/message_list_config.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/chat_media_placeholder.dart';
+import 'package:tencent_chat_uikit/src/message_list/widgets/chat_video_duration_badge.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/image_viewer_manager.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/custom_message_widget.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_types/image_message_widget.dart';
@@ -86,7 +87,7 @@ void main() {
     }
   });
 
-  testWidgets('图片和视频首帧前显示同款灰底，视频保留播放入口', (tester) async {
+  testWidgets('图片和视频首帧前显示同款灰底，视频始终保留中央播放入口和右下角时长', (tester) async {
     final decoded =
         (await tester.runAsync(() => createTestImage(width: 64, height: 32)))!;
     final cache = PaintingBinding.instance.imageCache;
@@ -133,12 +134,16 @@ void main() {
                   if (video)
                     RichFileBlock('https://example.com/video.mp4', 'video.mp4',
                         1, 'video/mp4',
-                        thumbnailUrl: url, width: 64, height: 32)
+                        thumbnailUrl: url,
+                        width: 64,
+                        height: 32,
+                        videoDuration: 65)
                   else
                     RichImageBlock(url, 64, 32),
                 ]).toCustomData())
               : video
                   ? VideoMessagePayload(
+                      videoDuration: 232,
                       videoSnapshotURL: url,
                       videoSnapshotWidth: 64,
                       videoSnapshotHeight: 32)
@@ -180,10 +185,24 @@ void main() {
         matching: find.byType(ColoredBox),
       );
       expect(tester.widget<ColoredBox>(fill).color, const Color(0xFF8E8E99));
+
+      // 普通和富文本视频各自保留播放入口，角标在封面首帧到达前后均使用消息中的秒数。
+      void expectVideoOverlay() {
+        final play = find.byIcon(rich ? AppIcons.videoPlay : Icons.play_arrow);
+        final duration = find.text(rich ? '1:05' : '3:52');
+        expect(play, findsOneWidget, reason: kind);
+        expect(tester.getCenter(play), rect.center, reason: kind);
+        expect(find.byIcon(AppIcons.cameraOn), findsOneWidget, reason: kind);
+        expect(duration, findsOneWidget, reason: kind);
+        final badge = tester.getRect(_badgeBox());
+        expect(badge.bottomRight, rect.bottomRight - const Offset(4, 4));
+        expect(badge.height, 18);
+        expect(tester.widget<Text>(duration).style!.color, Colors.white);
+      }
+
       if (video) {
         expect(spinner, findsNothing);
-        expect(find.byIcon(rich ? AppIcons.videoPlay : Icons.play_arrow),
-            findsOneWidget);
+        expectVideoOverlay();
       } else {
         expect(tester.getRect(spinner).center, rect.center);
         expect(tester.widget<CircularProgressIndicator>(spinner).color,
@@ -194,8 +213,7 @@ void main() {
       expect(loading, findsNothing, reason: kind);
       expect(find.byType(RawImage), findsWidgets);
       if (video) {
-        expect(find.byIcon(rich ? AppIcons.videoPlay : Icons.play_arrow),
-            findsOneWidget);
+        expectVideoOverlay();
       } else {
         expect(tester.getRect(find.byType(RawImage)), rect);
       }
@@ -297,6 +315,11 @@ void main() {
           tester.widget<ColoredBox>(background).color, const Color(0xFFE5E5EA));
       expect(find.byType(CircularProgressIndicator), findsNothing);
       expect(find.byIcon(Icons.play_arrow), findsNothing);
+      // 历史视频没有有效时长，封面失败只替换中央图标，右下角仍提示时长未知。
+      if (video) {
+        expect(find.byIcon(AppIcons.cameraOn), findsOneWidget);
+        expect(find.text('--:--'), findsOneWidget);
+      }
       expect(tester.takeException(), isNull, reason: kind);
       await tester.pumpWidget(const SizedBox.shrink());
     }
@@ -306,6 +329,85 @@ void main() {
         TargetPlatform.iOS,
         TargetPlatform.ohos,
       }));
+
+  testWidgets('窄竖屏视频的大字号时长避让发送时间，长按仍由原消息处理', (tester) async {
+    var presses = 0;
+    final message = MessageInfo(
+      msgID: 'portrait',
+      isSentBySelf: true,
+      timestamp: DateTime(2026, 12, 30, 14, 25).millisecondsSinceEpoch ~/ 1000,
+      messageType: MessageType.video,
+      messagePayload: VideoMessagePayload(
+          videoSnapshotWidth: 9, videoSnapshotHeight: 16, videoDuration: 3754),
+    );
+    await tester.pumpWidget(MaterialApp(
+      theme:
+          AppThemeFactory.create(const AppDarkColorScheme(), Brightness.dark),
+      home: Scaffold(
+        body: MediaQuery(
+          data: const MediaQueryData(textScaler: TextScaler.linear(1.6)),
+          child: VideoMessageWidget(
+            message: message,
+            conversationID: 'group_test',
+            isSelf: true,
+            maxWidth: 72,
+            localOnly: true,
+            isInMergedDetailView: true,
+            config: const ChatMessageListConfig(isShowTimeInBubble: true),
+            onLongPress: () => presses++,
+          ),
+        ),
+      ),
+    ));
+    final cover = tester.getRect(find.byType(ChatMediaPlaceholder));
+    final badge = tester.getRect(_badgeBox());
+    expect(cover.size, const Size(72, 160));
+    expect(badge.bottomRight, cover.bottomRight - const Offset(4, 4));
+    expect(badge.left, greaterThanOrEqualTo(cover.left));
+    expect(tester.getRect(find.text('14:25')).bottom, lessThan(badge.top));
+    expect(tester.widget<Text>(find.text('62:34')).style!.color, Colors.white);
+    await tester.longPressAt(badge.center);
+    expect(presses, 1);
+    expect(tester.takeException(), isNull);
+  },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+        TargetPlatform.ohos,
+      }));
+
+  testWidgets('富文本回复中的未知时长与明确的零秒分别展示', (tester) async {
+    // 同一消息行的媒体元数据补齐时，角标应跟随当前内容刷新。
+    for (final (seconds, label) in [
+      (null, '--:--'),
+      (0, '0:00'),
+      (8, '0:08')
+    ]) {
+      final content = RichContentMessage([
+        RichFileBlock(
+            'https://example.com/video.mp4', 'video.mp4', 1, 'video/mp4',
+            width: 9, height: 16, videoDuration: seconds),
+      ]);
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: CustomMessageWidget(
+            message: MessageInfo(
+              msgID: 'reply-video',
+              messageType: MessageType.custom,
+              messagePayload:
+                  CustomMessagePayload(customData: content.toCustomData()),
+            ),
+            isSelf: false,
+            maxWidth: 208,
+            replyDetail: (receipt: null,),
+          ),
+        ),
+      ));
+      expect(find.text(label), findsOneWidget);
+      expect(find.byType(ChatVideoDurationBadge), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    }
+  });
 
   testWidgets('视频本地封面解码失败后，仍可回退到远端封面', (tester) async {
     final directory = Directory.systemTemp.createTempSync('chat-broken-cover-');
@@ -369,3 +471,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 }
+
+/// 读取实际角标底色区域，避开封面及用于约束宽度的对齐容器。
+Finder _badgeBox() => find.descendant(
+    of: find.byType(ChatVideoDurationBadge), matching: find.byType(Container));

@@ -517,7 +517,8 @@ final class RichContentBody extends StatelessWidget {
         onTap: onPreview,
         child: RichContentVideoPreview(
           playIcon: config.videoPlayIcon,
-          // HTML 视频没有时长和首帧时也应显示播放按钮，历史内容块保留时长角标。
+          // 聊天保留播放入口并增加右下角时长，独立公告沿用旧内容块或 HTML 的样式。
+          showBubbleDuration: !standalone,
           showInlineDuration: standalone && announcement == null,
           durationMs: videoDuration == null
               ? null

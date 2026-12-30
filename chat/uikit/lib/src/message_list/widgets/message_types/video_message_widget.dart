@@ -11,6 +11,7 @@ import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
 import '../chat_media_placeholder.dart';
 import '../chat_media_thumbnail_download.dart';
+import '../chat_video_duration_badge.dart';
 
 /// 用视频封面构建普通视频气泡，加载时使用宿主占位图，播放由共用预览器承接。
 class VideoMessageWidget extends StatefulWidget {
@@ -186,22 +187,29 @@ class _VideoMessageWidgetState extends State<VideoMessageWidget>
         margin: EdgeInsets.zero,
         child: Stack(
           children: [
-            // 封面负责中央图标，时间和回执继续位于气泡右下角。
+            // 封面和时长保持同一尺寸，可选的消息发送时间在时长上方单独展示。
             _buildVideoContent(),
             if (statusAndTimeWidgets.isNotEmpty)
               Positioned(
-                bottom: 8,
+                bottom: 8 + ChatVideoDurationBadge.height,
+                left: 8,
                 right: 8,
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: colorsTheme.bgColorDefault,
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: statusAndTimeWidgets,
+                child: Align(
+                  alignment: Alignment.bottomRight,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: colorsTheme.bgColorDefault,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: statusAndTimeWidgets,
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -228,6 +236,8 @@ class _VideoMessageWidgetState extends State<VideoMessageWidget>
   /// 按封面比例约束气泡，历史消息缺少有效尺寸时沿用默认大小。
   Widget _buildVideoContent() {
     final payload = widget.message.messagePayload as VideoMessagePayload?;
+    // 普通消息使用 SDK 的整数秒，旧消息缺少时长时 SDK 返回零。
+    final seconds = payload?.videoDuration ?? 0;
     const displayHeight = VideoMessageWidget.kVideoFixedHeight;
     double displayWidth = 240;
 
@@ -257,7 +267,11 @@ class _VideoMessageWidgetState extends State<VideoMessageWidget>
       child: SizedBox(
         width: displayWidth,
         height: displayHeight,
-        child: _buildImageWithFallback(payload),
+        // 时长只取消息元数据，加载、离线和封面失败时均无需额外读取视频。
+        child: Stack(fit: StackFit.expand, children: [
+          _buildImageWithFallback(payload),
+          ChatVideoDurationBadge(seconds: seconds > 0 ? seconds : null),
+        ]),
       ),
     );
   }

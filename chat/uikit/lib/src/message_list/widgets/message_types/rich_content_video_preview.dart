@@ -1,10 +1,11 @@
-import 'package:app_ui/app_ui.dart' show AppIcons, AppColorBuildContext;
+import 'package:app_ui/app_ui.dart' show AppIcons;
 import 'package:flutter/material.dart';
 import 'package:tuikit_atomic_x/base_component/base_component.dart'
     show SemanticColorScheme;
 import '../chat_media_placeholder.dart';
+import '../chat_video_duration_badge.dart';
 
-/// 共用视频封面；编辑态展示时长角标，消息气泡保留中央播放入口。
+/// 共用视频封面，聊天气泡与编辑器使用相同的时长角标，聊天保留中央播放入口。
 final class RichContentVideoPreview extends StatelessWidget {
   /// 发送方提供的封面或草稿的本地相册封面，始终优先加载。
   final ImageProvider? image;
@@ -27,6 +28,9 @@ final class RichContentVideoPreview extends StatelessWidget {
   /// 独立正文使用左下角时长和视频标记，封面点击由正文接管。
   final bool showInlineDuration;
 
+  /// 聊天视频在播放按钮之外显示右下角时长，独立的 HTML 公告保持原有样式。
+  final bool showBubbleDuration;
+
   /// 聊天气泡在封面及取帧均失败后，用失败占位替代中央播放图标。
   final bool showFailurePlaceholder;
 
@@ -42,6 +46,7 @@ final class RichContentVideoPreview extends StatelessWidget {
       this.playIcon,
       this.isEditing = false,
       this.showInlineDuration = false,
+      this.showBubbleDuration = false,
       this.showFailurePlaceholder = false,
       this.durationMs});
 
@@ -58,9 +63,14 @@ final class RichContentVideoPreview extends StatelessWidget {
             // 编辑尺寸已按原比例计算，完整显示封面；消息气泡沿用原展示方式。
             ColoredBox(color: colors.bgColorInput),
             _buildCover(colors),
-            // 编辑器和独立正文的时长角标与中央封面状态独立。
-            if (isEditing || showInlineDuration)
-              _buildDurationBadge(context, colors),
+            // 角标与封面加载、失败及播放状态独立，编辑器的毫秒时长在展示时取整秒。
+            if (isEditing || showBubbleDuration || showInlineDuration)
+              ChatVideoDurationBadge(
+                seconds: durationMs == null
+                    ? null
+                    : durationMs! ~/ Duration.millisecondsPerSecond,
+                onLeft: showInlineDuration,
+              ),
           ]),
         ),
       ),
@@ -126,35 +136,6 @@ final class RichContentVideoPreview extends StatelessWidget {
                   excludeFromSemantics: true),
         ),
       ],
-    );
-  }
-
-  /// 编辑器的时长放在右下角，独立正文按公告设计放在左下角。
-  Widget _buildDurationBadge(BuildContext context, SemanticColorScheme colors) {
-    // 使用深色遮罩上的白色前景，避免浅色主题的反色正文把角标染成黑色。
-    final foreground = context.appColors.onScrim;
-    final seconds = durationMs == null ? null : durationMs! ~/ 1000;
-    final duration = seconds == null
-        ? '--:--'
-        : '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}';
-    return Positioned(
-      left: showInlineDuration ? 6 : null,
-      right: showInlineDuration ? null : 4,
-      bottom: 4,
-      child: Container(
-        height: 18,
-        padding: const EdgeInsets.symmetric(horizontal: 4),
-        decoration: BoxDecoration(
-          color: colors.textColorSecondary,
-          borderRadius: BorderRadius.circular(4),
-        ),
-        child: Row(mainAxisSize: MainAxisSize.min, children: [
-          Icon(AppIcons.cameraOn, size: 16, color: foreground),
-          const SizedBox(width: 2),
-          Text(duration,
-              style: TextStyle(fontSize: 10, height: 1, color: foreground)),
-        ]),
-      ),
     );
   }
 }
