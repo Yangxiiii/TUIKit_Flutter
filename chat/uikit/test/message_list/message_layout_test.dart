@@ -7,6 +7,7 @@ import 'package:atomic_x_core/impl/message/message_list_store_impl.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:rtc_room_engine/rtc_room_engine.dart'
     show TUICallEngine, TUICallObserver;
+import 'package:tencent_chat_uikit/src/image_viewer/image_viewer.dart';
 import 'package:tencent_chat_uikit/src/image_viewer/image_viewer_widget.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/join_in_group_call_widget.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/message_bubble.dart';
@@ -28,6 +29,7 @@ import 'package:app_ui/app_ui.dart';
 import 'package:flutter/cupertino.dart' show CupertinoActivityIndicator;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart' show MethodCall, SystemChannels;
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
 import 'package:tencent_cloud_chat_sdk/enum/V2TimAdvancedMsgListener.dart';
@@ -1732,6 +1734,140 @@ void main() {
         find.byKey(const Key('message_input_text_field')));
     expect(field.decoration?.hintStyle?.color, const Color(0xFF5E5E5E));
   });
+
+  for (final group in [false, true]) {
+    testWidgets('${group ? '群聊' : '单聊'}已发合并记录侧滑只关闭顶层，聊天不跟随手势移动',
+        (tester) async {
+      // 直接向 Flutter 回放手势会绕过安卓回调注册，另行核对发给宿主的每次变更。
+      final backStates = <bool>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'SystemNavigator.setFrameworkHandlesBack') {
+          backStates.add(call.arguments as bool);
+        }
+        return null;
+      });
+      addTearDown(() =>
+          messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+
+      // 使用能真正返回会话列表的第二层路由，首页无法复现底层被侧滑带走。
+      SharedPreferences.setMockInitialValues({});
+      final original = TencentImSDKPlugin.v2TIMManager;
+      final sdk = _Sdk('/single');
+      sdk.messages.chronologicalHistory = [
+        _Message('merged',
+            isMerged: true,
+            isSelfOverride: true,
+            groupId: group ? 'visual' : null),
+      ];
+      sdk.messages.mergedContents = [
+        _Message('nested', isMerged: true),
+        _Message('record-1'),
+      ];
+      TencentImSDKPlugin.v2TIMManager = sdk;
+      addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+      MessageList.clearViewportSnapshots();
+      addTearDown(MessageList.clearViewportSnapshots);
+      final navigator = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(ProviderScope(
+        child: MaterialApp(
+          theme: AppThemeFactory.create(
+              const AppNormalColorScheme(), Brightness.light),
+          navigatorKey: navigator,
+          navigatorObservers: [AppDialog.observer],
+          builder: AppDialog.init(),
+          home: const Scaffold(body: Text('来源会话列表')),
+        ),
+      ));
+      // 只有引擎已绑定窗口时，WidgetsApp 才向安卓同步返回状态。
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      final chat = MaterialPageRoute<void>(
+        builder: (_) => ChatPage(
+          conversation: ConversationInfo(
+            conversationID: group ? 'group_visual' : 'c2c_visual',
+            type: group ? ConversationType.group : ConversationType.c2c,
+          ),
+        ),
+      );
+      unawaited(navigator.currentState!.push(chat));
+      await tester.pumpAndSettle();
+      final card = find.descendant(
+          of: find.byType(ChatPage),
+          matching: find.byType(MergedMessageWidget));
+      final position = tester.getTopLeft(card);
+      final detail = find.byType(MergedMessageDetailPage);
+      expect(chat.popGestureEnabled, isTrue);
+      await tester.tap(card);
+      await tester.pumpAndSettle();
+      expect(detail, findsOneWidget);
+
+      // 第一层手势取消时，聊天路由从拖动中途到松手都应保持原位。
+      final platform = Theme.of(tester.element(detail)).platform;
+      if (platform != TargetPlatform.ohos) {
+        await _backFromRecord(tester, platform, chat, cancel: true);
+        expect(detail, findsOneWidget);
+        expect(tester.getTopLeft(card), position);
+      }
+      // 包内继续打开合并记录，退出内层后仍须保护外层。
+      await tester.tap(find.descendant(
+          of: detail, matching: find.byType(MergedMessageWidget)));
+      await tester.pumpAndSettle();
+      expect(detail, findsNWidgets(2));
+      await _backFromRecord(tester, platform, chat);
+      expect(detail, findsOneWidget);
+      expect(chat.popGestureEnabled, isFalse);
+      await _backFromRecord(tester, platform, chat);
+      expect(detail, findsNothing);
+      expect(chat.isCurrent, isTrue);
+      expect(tester.getTopLeft(card), position);
+      expect(chat.popGestureEnabled, isTrue);
+
+      // 通过真实的媒体导航栈打开图片或视频，验证选人页返回后仍能退出预览。
+      await tester.tap(card);
+      await tester.pumpAndSettle();
+      if (platform == TargetPlatform.android) expect(backStates.last, isTrue);
+      backStates.clear();
+      await _verifyRecordMediaBack(tester, chat, platform, video: group);
+      expect(backStates, isNot(contains(false)));
+      expect(detail, findsOneWidget);
+      await navigator.currentState!.maybePop();
+      await tester.pumpAndSettle();
+      expect(detail, findsNothing);
+      expect(chat.isCurrent, isTrue);
+
+      // 从关闭按钮或顶部遮罩离开后，下一次返回应能退出聊天。
+      for (final useMask in [false, true]) {
+        await tester.tap(card);
+        await tester.pumpAndSettle();
+        expect(detail, findsOneWidget);
+        if (useMask) {
+          // SmartDialog 5.1.1 按真实时钟对所有遮罩共用 500 毫秒间隔。
+          // iOS 前缘由面板直接处理，其余平台需隔开相邻用例的遮罩点击。
+          if (platform != TargetPlatform.iOS) {
+            await tester.runAsync(
+                () => Future<void>.delayed(const Duration(milliseconds: 510)));
+          }
+          await tester.tapAt(const Offset(4, 4));
+        } else {
+          await tester
+              .tap(find.bySemanticsIdentifier('tim.forward.merged.close'));
+        }
+        await tester.pumpAndSettle();
+        expect(detail, findsNothing);
+        expect(chat.popGestureEnabled, isTrue);
+      }
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.text('来源会话列表'), findsOneWidget);
+      if (platform == TargetPlatform.android) expect(backStates.last, isFalse);
+    },
+        variant: const TargetPlatformVariant({
+          TargetPlatform.android,
+          TargetPlatform.iOS,
+          TargetPlatform.ohos,
+        }));
+  }
 
   testWidgets('聊天点击合并记录后通过全局Sheet显示正文、滚动并关闭', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
@@ -6972,6 +7108,103 @@ void main() {
     expect(tester.binding.transientCallbackCount, 0);
     expect(tester.takeException(), isNull);
   }, variant: const TargetPlatformVariant({TargetPlatform.iOS}));
+}
+
+/// 预览内的页面先退出，再由系统返回关闭查看器。仅替换图片解码和视频下载。
+Future<void> _verifyRecordMediaBack(
+    WidgetTester tester, PageRoute<void> chat, TargetPlatform platform,
+    {required bool video}) async {
+  const cover = 'https://example.com/record-cover.png';
+  final cache = PaintingBinding.instance.imageCache;
+  const provider = CachedNetworkImageProvider(cover);
+  final image = (await tester.runAsync(createTestImage))!;
+  cache.putIfAbsent(
+      provider,
+      () =>
+          OneFrameImageStreamCompleter(Future.value(ImageInfo(image: image))));
+  addTearDown(() => cache.evict(provider));
+
+  // 从根弹窗的上下文打开，才能覆盖媒体查看器自建导航栈的分支。
+  final origin = tester.element(find.byType(MergedMessageDetailPage));
+  expect(Navigator.maybeOf(origin), isNull);
+  final closed = ImageViewer.view(
+    origin,
+    imageElements: [
+      ImageElement(type: video ? 1 : 0, imagePath: cover, mediaId: 'record'),
+    ],
+    initialIndex: 0,
+    onEventTriggered: (_, complete) => complete(<String>[]),
+  );
+  await tester.pumpAndSettle();
+  final viewer = find.byType(ImageViewerWidget);
+  final inner = Navigator.of(tester.element(viewer));
+  expect(inner, isNot(chat.navigator));
+  unawaited(inner.push(MaterialPageRoute<void>(
+      builder: (_) => const Scaffold(body: Text('预览内选人')))));
+  await tester.pumpAndSettle();
+  expect(find.text('预览内选人'), findsOneWidget);
+  await chat.navigator!.maybePop();
+  await tester.pumpAndSettle();
+  expect(find.text('预览内选人'), findsNothing);
+  expect(viewer, findsOneWidget);
+
+  // 安卓侧滑取消时仍停留在原媒体，提交才关闭。其余平台核对普通返回。
+  if (platform == TargetPlatform.android) {
+    await _backFromRecord(tester, platform, chat, cancel: true);
+    expect(viewer, findsOneWidget);
+    await _backFromRecord(tester, platform, chat);
+  } else {
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+  }
+  expect(viewer, findsNothing);
+  await closed;
+}
+
+/// 分别回放安卓预测性返回、iOS 边缘拖动和鸿蒙系统返回，检查聊天转场未启动。
+Future<void> _backFromRecord(
+    WidgetTester tester, TargetPlatform platform, PageRoute<void> chat,
+    {bool cancel = false}) async {
+  if (platform == TargetPlatform.android) {
+    // 使用带进度的系统手势，单独触发普通返回无法发现底层提前开始的动画。
+    final channel = SystemChannels.backGesture;
+    Future<void> send(String method, [double? progress]) async {
+      final reply = Completer<ByteData?>();
+      final arguments = progress == null
+          ? null
+          : {
+              'touchOffset': [4.0 + 400 * progress, 300.0],
+              'swipeEdge': 0,
+              'progress': progress,
+            };
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(MethodCall(method, arguments)),
+        reply.complete,
+      );
+      final data = await reply.future;
+      if (data != null) channel.codec.decodeEnvelope(data);
+    }
+
+    await send('startBackGesture', 0);
+    await tester.pump();
+    await send('updateBackGestureProgress', .5);
+    await tester.pump();
+    expect(chat.animation!.value, 1);
+    await send(cancel ? 'cancelBackGesture' : 'commitBackGesture');
+  } else if (platform == TargetPlatform.iOS) {
+    // 慢拖使用屏宽决定是否提交，避免依赖测试环境的瞬时速度。
+    final swipe = await tester.startGesture(const Offset(4, 300));
+    await swipe.moveTo(const Offset(64, 300));
+    await swipe.moveTo(Offset(cancel ? 96 : 540, 300),
+        timeStamp: const Duration(milliseconds: 500));
+    await tester.pump();
+    expect(chat.animation!.value, 1);
+    await swipe.up(timeStamp: const Duration(milliseconds: 900));
+  } else {
+    await tester.binding.handlePopRoute();
+  }
+  await tester.pumpAndSettle();
 }
 
 final class _Sdk implements V2TIMManager {

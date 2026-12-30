@@ -116,22 +116,27 @@ class ImageViewer {
         },
         child: SizedBox(
           height: media.size.height - media.padding.bottom,
-          // 浮层内路由不参与应用页面间的共享元素动画。
-          child: HeroControllerScope.none(
-            child: Navigator(
-              key: previewNavigator,
-              onGenerateRoute: (_) => PageRouteBuilder<void>(
-                opaque: false,
-                pageBuilder: (_, __, ___) => ImageViewerWidget(
-                  origin: context,
-                  imageElements: imageElements,
-                  initialIndex: initialIndex,
-                  onEventTriggered: onEventTriggered,
-                  imageUpdates: imageUpdates,
-                  findCachedVideo: findCachedVideo,
-                  loadMoreOnOverscroll: loadMoreOnOverscroll,
-                  actionBarBuilder: actionBarBuilder,
-                  onClose: AppDialog.dismiss,
+          // 根浮层与应用导航栈并列。预览只剩一页时仍可关闭弹窗，
+          // 不能让内部栈的通知撤销安卓返回回调。子页面返回由上方守卫处理。
+          child: NotificationListener<NavigationNotification>(
+            onNotification: (_) => true,
+            // 浮层内路由不参与应用页面间的共享元素动画。
+            child: HeroControllerScope.none(
+              child: Navigator(
+                key: previewNavigator,
+                onGenerateRoute: (_) => PageRouteBuilder<void>(
+                  opaque: false,
+                  pageBuilder: (_, __, ___) => ImageViewerWidget(
+                    origin: context,
+                    imageElements: imageElements,
+                    initialIndex: initialIndex,
+                    onEventTriggered: onEventTriggered,
+                    imageUpdates: imageUpdates,
+                    findCachedVideo: findCachedVideo,
+                    loadMoreOnOverscroll: loadMoreOnOverscroll,
+                    actionBarBuilder: actionBarBuilder,
+                    onClose: AppDialog.dismiss,
+                  ),
                 ),
               ),
             ),

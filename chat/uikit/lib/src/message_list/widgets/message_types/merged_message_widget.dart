@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:tuikit_atomic_x/base_component/base_component.dart';
 import 'package:tencent_chat_uikit/src/message_input/src/chat_special_text_span_builder.dart';
 import 'package:tencent_chat_uikit/src/message_list/message_list_config.dart';
+import 'package:tencent_chat_uikit/src/message_list/widgets/forward/forward_sheet_back_gesture.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/merged_message_detail_page.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text/extended_text.dart';
 
@@ -172,21 +173,33 @@ class _MergedMessageWidgetState extends State<MergedMessageWidget> {
     }
   }
 
-  /// 原包详情保留顶部安全区及12像素留白，遮罩沿用普通弹窗的统一配置。
-  void _openMergedMessagePayloadDetail(BuildContext context) {
+  /// 详情显示在根浮层，打开前先禁止来源聊天路由接管系统侧滑。
+  Future<void> _openMergedMessagePayloadDetail(BuildContext context) async {
     // 进入详情前释放聊天输入焦点，避免系统键盘挤压详情区域。
     FocusManager.instance.primaryFocus?.unfocus();
-    AppDialog.showSheet<void>(
-      showCloseButton: false,
-      topRadius: 16,
-      maxHeightFactor: 1,
-      backgroundColor: context.appColors.surface,
-      child: MergedMessageDetailPage(
-        message: widget.message,
-        messageListStore: widget.messageListStore!,
-        config: widget.config,
-      ),
-    );
+    // 包内卡片位于根浮层，没有独立路由，沿用最外层记录对聊天页的保护。
+    final route = ModalRoute.of(context);
+    final guard = _MergedRecordPopEntry();
+    route?.registerPopEntry(guard);
+    try {
+      await AppDialog.showSheet<void>(
+        showCloseButton: false,
+        topRadius: 16,
+        maxHeightFactor: 1,
+        backgroundColor: context.appColors.surface,
+        child: ChatForwardSheetBackGesture(
+          child: MergedMessageDetailPage(
+            message: widget.message,
+            messageListStore: widget.messageListStore!,
+            config: widget.config,
+          ),
+        ),
+      );
+    } finally {
+      // 聊天行可能已随列表回收，始终在原路由上解除保护。
+      route?.unregisterPopEntry(guard);
+      guard.canPopNotifier.dispose();
+    }
   }
 
   String _getDefaultTitle(BuildContext context) {
@@ -197,5 +210,18 @@ class _MergedMessageWidgetState extends State<MergedMessageWidget> {
   String _getChatRecordsText(BuildContext context) {
     final locale = AppLocalization.of(context);
     return locale.chatHistory;
+  }
+}
+
+/// 合并记录展示期间阻止聊天页退栈，普通返回先交给当前最上层弹窗。
+final class _MergedRecordPopEntry extends PopEntry<Object?> {
+  /// 预测性返回在起手时检查此值，直到最外层记录关闭才注销。
+  @override
+  final ValueNotifier<bool> canPopNotifier = ValueNotifier(false);
+
+  @override
+  void onPopInvokedWithResult(bool didPop, Object? result) {
+    // 路由先收到返回时仍沿用顶层弹窗的媒体、键盘和关闭规则。
+    if (!didPop) AppDialog.prepareBack()?.call();
   }
 }
