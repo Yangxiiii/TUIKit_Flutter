@@ -50,6 +50,9 @@ class ChatPage extends AppBaseStatefulPage {
   /// 群内全部成员的总数；群资料尚未取得时为空，标题只显示群名。
   final int? groupMemberCount;
 
+  /// 当前账号已星标该单聊联系人；关系未知时不显示标题星标。
+  final bool isStarredContact;
+
   /// 有实时会话快照时由宿主更新免打扰标记。
   final bool? isNotificationMuted;
 
@@ -156,6 +159,7 @@ class ChatPage extends AppBaseStatefulPage {
     this.subtitle,
     this.organizationOptions = const [],
     this.groupMemberCount,
+    this.isStarredContact = false,
     this.isNotificationMuted,
     this.totalUnreadCount,
     this.localMessagesLoader,
@@ -926,6 +930,7 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
 
   @override
   Widget titleWidgetOf(BuildContext context, Locale locale) {
+    // 建群选历史时只显示已选数量，不带原会话的标题标识。
     if (widget.historySelection case final draft?) {
       final count = _multiSelectState?.selectedCount ??
           (_selectionAtWindowChange ?? draft).length;
@@ -944,15 +949,24 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
       ellipsis: chatDisplayEllipsis,
       maxLines: 1,
     );
-    // 标题过长时先省略名称，为成员人数和免打扰图标保留空间。
+    // 名称优先省略，单聊星标紧跟姓名，群人数和免打扰图标保留完整宽度。
     final memberCount = widget.groupMemberCount;
     final colors = context.appColors;
+    final showStar = widget.isStarredContact &&
+        widget.conversation.type == ConversationType.c2c;
     final isMuted = widget.isNotificationMuted ??
         (widget.conversation.receiveOption != ReceiveMessageOption.receive);
-    final Widget title = memberCount == null && !isMuted
+    final Widget title = memberCount == null && !showStar && !isMuted
         ? name
         : Row(mainAxisSize: MainAxisSize.min, children: [
             Flexible(child: name),
+            if (showStar) ...[
+              const SizedBox(width: 4),
+              Icon(AppIcons.starFull,
+                  size: 18,
+                  color: colors.contactStarBadge,
+                  semanticLabel: '星标联系人'),
+            ],
             if (memberCount != null)
               Text('($memberCount)', style: FontScheme.caption1Medium),
             if (isMuted) ...[

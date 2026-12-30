@@ -1465,6 +1465,66 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('单聊星标紧跟姓名，窄屏大字保留星标、免打扰和组织副标题', (tester) async {
+    // 单独运行本用例时，聊天默认配置也会读取本机回执偏好。
+    SharedPreferences.setMockInitialValues({});
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final unread = ValueNotifier(120);
+    addTearDown(unread.dispose);
+    const colors = AppNormalColorScheme();
+    final header = find.byType(AppBaseNavigationBar);
+    final star =
+        find.descendant(of: header, matching: find.byIcon(AppIcons.starFull));
+    final mute = find.descendant(
+        of: header, matching: find.byIcon(AppIcons.allowNotifications));
+
+    // 对照普通宽度、窄分屏和展开后的宽屏，姓名与所有图标作为一组居中。
+    for (final width in [390.0, 320.0, 720.0]) {
+      tester.view.physicalSize = Size(width, 844);
+      final narrow = width == 320;
+      final name = narrow ? '需要省略的超长姓名(联系人昵称)' : '杨洋阳 (一只羊)';
+      await tester.pumpWidget(ProviderScope(
+        child: MaterialApp(
+          theme: AppThemeFactory.create(colors, Brightness.light),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: TextScaler.linear(narrow ? 1.5 : 1)),
+            child: child!,
+          ),
+          home: ChatPage(
+            conversation: ConversationInfo(
+                conversationID: 'c2c_header', type: ConversationType.c2c),
+            displayName: name,
+            isStarredContact: true,
+            isNotificationMuted: narrow,
+            totalUnreadCount: unread,
+            subtitle: '行政人事部',
+            offlineMessages: const [],
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+
+      final title = find.descendant(of: header, matching: find.text(name));
+      expect(tester.widget<Text>(title).overflow, TextOverflow.ellipsis);
+      expect(tester.widget<Icon>(star).color, colors.contactStarBadge);
+      expect(tester.getSize(star), const Size.square(18));
+      expect(tester.getRect(star).left - tester.getRect(title).right, 4);
+      expect(mute, narrow ? findsOneWidget : findsNothing);
+      if (narrow) {
+        expect(tester.getRect(mute).left - tester.getRect(star).right, 4);
+      }
+      final bounds = tester
+          .getRect(title)
+          .expandToInclude(tester.getRect(narrow ? mute : star));
+      expect(bounds.center.dx, closeTo(tester.getCenter(header).dx, .01));
+      expect(tester.getRect(find.text('行政人事部')).top,
+          greaterThanOrEqualTo(tester.getRect(star).bottom));
+      expect(tester.takeException(), isNull);
+    }
+  });
+
   testWidgets('聊天标题过长时仍按整个顶栏居中', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
