@@ -57,7 +57,7 @@ void main() {
       ackTimeout: const Duration(milliseconds: 200),
     );
     controls[id] = controller;
-    // 在线通知没有历史回放，首份名单必须直接反映本端已确认的成员。
+    // 会控只接受 SDK 确认的在席成员，不能因收到握手消息放宽名单。
     controller.updateMembers(members);
     return controller;
   }
@@ -77,11 +77,16 @@ void main() {
     }
   }
 
-  Future<void> joinAll() async {
+  /// 真实计时用例清空异步队列，模拟计时用例只推进当前帧以保留超时边界。
+  Future<void> joinAll([WidgetTester? tester]) async {
     for (final id in ['host', 'a', 'b']) {
       await create(id).start();
     }
-    await flush();
+    if (tester == null) {
+      await flush();
+    } else {
+      await tester.pump();
+    }
   }
 
   setUp(() {
@@ -98,6 +103,14 @@ void main() {
     }
     await network.dispose();
   });
+
+  // 逐人操作必须经过目标分配序号，任何阶段均不能向主持转发。
+  const peerExchange = [
+    GroupControlMessageKind.peerHello,
+    GroupControlMessageKind.peerReady,
+    GroupControlMessageKind.peerCommand,
+    GroupControlMessageKind.ack,
+  ];
 
   for (final group in ['group', '']) {
     test('未同步策略且原发起人不在场，成员直接互控并保留开启确认，群标识=$group', () async {
@@ -134,15 +147,17 @@ void main() {
       );
       expect(media['a']!.cameraOn, isTrue);
       expect(network.sent.any((e) => e.$2.targetUserId == 'host'), isFalse);
-      // 每次点击只交换设备指令和真实回执，拒绝后重试沿用入会身份并递增序号。
+      // 拒绝后重试必须重新向目标申请序号，不能重用上一次的操作许可。
       expect(network.sent.map((e) => e.$2.kind), [
-        for (var i = 0; i < 3; i++) ...[
-          GroupControlMessageKind.peerCommand,
-          GroupControlMessageKind.ack,
-        ],
+        for (var i = 0; i < 3; i++) ...peerExchange,
       ]);
-      final denied = network.sent[2].$2;
-      final retried = network.sent[4].$2;
+      final commands = network.sent
+          .map((e) => e.$2)
+          .where((m) => m.kind == GroupControlMessageKind.peerCommand)
+          .toList();
+      final denied = commands[1];
+      final retried = commands[2];
+      expect(retried.commandId, isNot(denied.commandId));
       expect(retried.version, greaterThan(denied.version));
       expect(retried.senderSessionId, b.sessionId);
       expect(retried.targetSessionId, a.sessionId);
@@ -164,111 +179,130 @@ void main() {
     final duplicate = a.setMemberDevice('b', GroupControlDevice.camera, false);
     expect((await first).success && (await duplicate).success, isTrue);
     expect(media['b']!.cameraOn, isFalse);
-    expect(network.sent.map((e) => e.$2.kind), [
-      GroupControlMessageKind.peerCommand,
-      GroupControlMessageKind.ack,
-    ]);
+    expect(network.sent.map((e) => e.$2.kind), peerExchange);
     expect(network.sent.any((e) => e.$2.targetUserId == 'host'), isFalse);
   });
 
-  test('成员名单补齐后主动交换入会身份，身份通知不操作设备', () async {
+  test('入会和成员变化不广播逐人身份，首次点击直接向目标握手', () async {
     final a = create('a', members: ['a']);
-    await a.start();
     final b = create('b', members: ['a', 'b']);
+    await a.start();
     await b.start();
-    await flush();
-    final before = media['b']!.operations.length;
-    network.sent.clear();
-    // 对端第一条通知早于本机收到入会事件，名单补齐时应主动报送并恢复双向身份。
     a.updateMembers(['a', 'b']);
-    await flush();
-    final notice = network.sent
-        .firstWhere(
-          (e) =>
-              e.$1 == 'a' && e.$2.kind == GroupControlMessageKind.peerSession,
-        )
-        .$2;
-    expect(notice.senderSessionId, a.sessionId);
-    expect(notice.targetUserId, 'b');
-    expect(notice.targetSessionId, isEmpty);
-    expect(notice.version, 0);
-    expect(notice.device, isNull);
-    expect(notice.action, isNull);
-    expect(notice.expiresAtMs, greaterThan(clock.millisecondsSinceEpoch));
-    // 收到主动通知后只定向补发一次，不能在成员间循环发送。
-    final notices = network.sent
-        .where((e) => e.$2.kind == GroupControlMessageKind.peerSession)
-        .map((e) => (e.$1, e.$2.targetUserId, e.$2.targetSessionId));
-    expect(notices, [('a', 'b', ''), ('b', 'a', a.sessionId)]);
-    expect(media['b']!.operations, hasLength(before));
-    expect(a.value.policyKnown || b.value.policyKnown, isFalse);
-    network.sent.clear();
-    // 同一名单仅调整展示顺序时，不能重复广播入会身份。
     a.updateMembers(['b', 'a']);
     await flush();
-    expect(network.sent, isEmpty);
+    // 入会的主持策略同步独立保留，逐人通道不能靠名单事件提前交换身份。
     expect(
-      (await a.setMemberDevice(
-        'b',
-        GroupControlDevice.microphone,
-        false,
-      )).success,
+      network.sent.every((e) => e.$2.kind == GroupControlMessageKind.hello),
       isTrue,
     );
-    expect(network.sent.map((e) => e.$2.kind), [
-      GroupControlMessageKind.peerCommand,
-      GroupControlMessageKind.ack,
-    ]);
+    expect(a.value.policyKnown || b.value.policyKnown, isFalse);
+    network.sent.clear();
+    final result = await a.setMemberDevice(
+      'b',
+      GroupControlDevice.microphone,
+      false,
+    );
+    expect(result.success, isTrue);
+    expect(network.sent.map((e) => e.$2.kind), peerExchange);
+    final [hello, ready, command, ack] = network.sent.map((e) => e.$2).toList();
+    expect(hello.targetSessionId, isEmpty);
+    expect(hello.version, 0);
+    expect(ready.senderSessionId, b.sessionId);
+    expect(ready.targetSessionId, a.sessionId);
+    expect(ready.version, greaterThan(0));
+    expect(command.targetSessionId, b.sessionId);
+    expect(command.version, ready.version);
+    expect(ack.version, ready.version);
+    expect(
+      network.sent.every((e) => e.$2.commandId == hello.commandId),
+      isTrue,
+    );
   });
 
-  test('缺少目标身份时即使主持在场也不转发，重连补齐后可重新操作', () async {
-    network.dropSession = ('b', 'a');
-    await joinAll();
+  testWidgets('主持在场也只等目标五秒，未收到有效握手仅返回会控失败且迟到不补发', (tester) async {
+    await joinAll(tester);
     final a = controls['a']!;
-    final b = controls['b']!;
     const mic = GroupControlDevice.microphone;
-    expect(a.value.policyKnown && b.value.policyKnown, isTrue);
-    // 超时、跨场次和发给上次入会的定向补包，均不能冒充当前身份。
-    final notice = network.sent
-        .firstWhere(
-          (e) =>
-              e.$1 == 'b' &&
-              e.$2.targetUserId == 'a' &&
-              e.$2.kind == GroupControlMessageKind.peerSession,
-        )
-        .$2;
+    expect(a.value.policyKnown, isTrue);
+    network.sent.clear();
+    network.dropReadyFrom = 'b';
+    final result = a.setMemberDevice('b', mic, false);
+    await tester.pump();
+    final hello = network.sent.first.$2;
+    final ready = network.sent.last.$2;
+    expect(hello.expiresAtMs, clock.millisecondsSinceEpoch + 5000);
+    expect(ready.expiresAtMs, clock.millisecondsSinceEpoch + 5000);
+    // 伪造发送人、错误场次、错误设备或旧入会的回复，均不能提前结束握手。
+    network.deliver('host', ready);
     for (final change in <Map<String, Object?>>[
-      {'expiresAtMs': clock.millisecondsSinceEpoch},
+      {'device': 'camera'},
       {'callId': 'other'},
       {'groupId': ''},
-      {'targetSessionId': 'previous'},
+      {'targetSessionId': 'old'},
+      {'commandId': 'other'},
+      {'expiresAtMs': clock.millisecondsSinceEpoch},
     ]) {
-      network.deliverTo('a', 'b', withPayload(notice, change));
+      network.deliverTo('a', 'b', withPayload(ready, change));
     }
-    await flush();
-    network.sent.clear();
-    // 主持已登记成员不能替代双方对本轮入会身份的确认。
-    final missing = await a.setMemberDevice('b', mic, false);
-    expect(missing.outcomes['b']?.status, GroupControlStatus.unavailable);
+    const almost = Duration(milliseconds: 4900);
+    clock = clock.add(almost);
+    await tester.pump(almost);
+    expect(a.value.isDevicePending('b', mic), isTrue);
+    expect(media['b']!.microphoneOn, isTrue);
+    // 握手限时独立于测试中 200 毫秒的设备回执等待时间。
+    const rest = Duration(milliseconds: 100);
+    clock = clock.add(rest);
+    await tester.pump(rest);
     expect(a.value.pendingByUserId, isEmpty);
-    expect(
-      a.value.resultsByDevice[('b', mic)]?.status,
-      GroupControlStatus.unavailable,
-    );
-    expect(network.sent, isEmpty);
+    final failure = (await result).outcomes['b']!;
+    expect(failure.status, GroupControlStatus.failed);
+    expect(failure.error, '会控失败');
+    expect(a.value.resultsByDevice[('b', mic)]?.error, '会控失败');
+    network.deliver('b', ready);
+    await tester.pump();
+    expect(network.sent.map((e) => e.$2.kind), peerExchange.take(2));
+    expect(network.sent.any((e) => e.$2.targetUserId == 'host'), isFalse);
     expect(media['b']!.microphoneOn, isTrue);
-    // 身份恢复只允许新操作，不补发之前已明确失败的命令。
-    network.dropSession = null;
-    b.refreshPeerSessions();
-    await flush();
-    expect(media['b']!.microphoneOn, isTrue);
-    network.sent.clear();
+    network.dropReadyFrom = null;
     expect((await a.setMemberDevice('b', mic, false)).success, isTrue);
-    expect(network.sent.map((e) => e.$2.kind), [
-      GroupControlMessageKind.peerCommand,
-      GroupControlMessageKind.ack,
-    ]);
     expect(media['b']!.microphoneOn, isFalse);
+  });
+
+  testWidgets('握手在 4.9 秒收到回复时仍执行，重复握手沿用同一序号且只执行一次', (tester) async {
+    await joinAll(tester);
+    final a = controls['a']!;
+    const mic = GroupControlDevice.microphone;
+    network.dropReadyFrom = 'b';
+    network.sent.clear();
+    final pending = a.setMemberDevice('b', mic, false);
+    await tester.pump();
+    final ready = network.sent.last.$2;
+    // 同一请求重复投递时，后发的回复不能使首份回复失效。
+    network.deliver('a', network.sent.first.$2);
+    await tester.pump();
+    final repeated = network.sent.last.$2;
+    expect(repeated.version, ready.version);
+    expect(repeated.commandId, ready.commandId);
+    const delay = Duration(milliseconds: 4900);
+    clock = clock.add(delay);
+    await tester.pump(delay);
+    expect(a.value.isDevicePending('b', mic), isTrue);
+    expect(media['b']!.microphoneOn, isTrue);
+    // 原请求对应的两份回复同时到达，实际指令重新计算回执期限。
+    network.deliver('b', ready);
+    network.deliver('b', repeated);
+    await tester.pump();
+    expect((await pending).success, isTrue);
+    expect(network.sent.map((e) => e.$2.kind), [
+      ...peerExchange.take(2),
+      GroupControlMessageKind.peerReady,
+      ...peerExchange.skip(2),
+    ]);
+    final command = network.sent[3].$2;
+    expect(command.expiresAtMs, clock.millisecondsSinceEpoch + 200);
+    expect(media['b']!.microphoneOn, isFalse);
+    expect(a.value.pendingByUserId, isEmpty);
   });
 
   test('直连回执丢失不转发，重复和跨场次指令均不再操作设备', () async {
@@ -281,10 +315,8 @@ void main() {
       false,
     );
     expect(result.outcomes['b']?.status, GroupControlStatus.timeout);
-    expect(network.sent.map((e) => e.$2.kind), [
-      GroupControlMessageKind.peerCommand,
-      GroupControlMessageKind.ack,
-    ]);
+    expect(result.outcomes['b']?.error, '未收到设备确认');
+    expect(network.sent.map((e) => e.$2.kind), peerExchange);
     final command = network.sent
         .singleWhere((e) => e.$2.kind == GroupControlMessageKind.peerCommand)
         .$2;
@@ -324,73 +356,63 @@ void main() {
     );
   });
 
-  test('断网漏掉对端离场时，重连通过本轮定向通知恢复互控，迟到消息不回滚身份', () async {
-    const members = ['a', 'b'];
+  test('握手期间目标离场再入，旧回复不能控制新一轮设备', () async {
+    await joinAll();
+    final a = controls['a']!;
     const mic = GroupControlDevice.microphone;
-    final a = create('a', members: members);
-    final original = create('b', members: members);
-    await a.start();
-    await original.start();
-    await flush();
-    // 保留原设备主动通知和定向回复，重连后按乱序送达。
-    a.refreshPeerSessions();
-    await flush();
-    final previous = network.sent
-        .where(
-          (entry) =>
-              entry.$1 == 'b' &&
-              entry.$2.kind == GroupControlMessageKind.peerSession,
-        )
-        .map((entry) => entry.$2)
-        .toList();
-    expect(previous.any((m) => m.targetSessionId.isEmpty), isTrue);
-    expect(previous.any((m) => m.targetSessionId == a.sessionId), isTrue);
-    expect((await original.setMemberDevice('a', mic, false)).success, isTrue);
-    expect((await a.setSelfDevice(mic, true)).success, isTrue);
-    network.dropAckFrom = 'b';
+    network.dropReadyFrom = 'b';
     network.sent.clear();
     final pending = a.setMemberDevice('b', mic, false);
     await flush();
-    final oldCommand = network.sent.first.$2;
-    final oldAck = network.sent.last.$2;
+    final previous = network.sent.last.$2;
     expect(a.value.isDevicePending('b', mic), isTrue);
-
-    // A 的名单始终未变，B 在断网期间重新入会，首条通知未送到 A。
-    network.dropSession = ('b', 'a');
     controls.remove('b')!.dispose();
-    final replacement = create('b', members: members);
+    a.updateMembers(['host', 'a']);
+    a.updateMembers(['host', 'a', 'b']);
+    expect((await pending).outcomes['b']?.status, GroupControlStatus.expired);
+    expect(a.value.pendingByUserId, isEmpty);
+    expect(network.sent.map((e) => e.$2.kind), peerExchange.take(2));
+    // 同账号重新接通，只接受新一轮请求与入会标识匹配的回包。
+    final replacement = create('b');
     await replacement.start();
     await flush();
-    expect(replacement.sessionId, isNot(original.sessionId));
-    network.dropSession = null;
-    network.dropAckFrom = null;
     network.sent.clear();
-    a.refreshPeerSessions();
+    final retry = a.setMemberDevice('b', mic, false);
     await flush();
-    final exchange = network.sent
-        .where((entry) => entry.$2.kind == GroupControlMessageKind.peerSession)
-        .map((entry) => entry.$2)
-        .toList();
-    expect(exchange, hasLength(2));
-    expect(exchange.first.targetSessionId, isEmpty);
-    expect(exchange.last.targetSessionId, a.sessionId);
-    expect(exchange.last.senderSessionId, replacement.sessionId);
-    expect(exchange.last.commandId, exchange.first.commandId);
+    final ready = network.sent.last.$2;
+    expect(ready.commandId, isNot(previous.commandId));
+    expect(ready.senderSessionId, replacement.sessionId);
+    network.deliver('b', previous);
+    await flush();
+    expect(network.sent.map((e) => e.$2.kind), peerExchange.take(2));
+    expect(media['b']!.microphoneOn, isTrue);
+    network.deliver('b', ready);
+    expect((await retry).success, isTrue);
+    expect(network.sent.map((e) => e.$2.kind), peerExchange);
+    expect(media['b']!.microphoneOn, isFalse);
+  });
 
-    // 旧回执不能完成原请求，旧命令也不能关闭新一轮的麦克风。
-    network.deliver('b', oldAck);
-    expect(
-      (await pending).outcomes['b']?.status,
-      GroupControlStatus.unavailable,
-    );
-    expect(a.value.isDevicePending('b', mic), isFalse);
-    for (final notice in previous) {
-      network.deliver('b', notice);
-    }
-    network.deliver('a', oldCommand);
+  test('漏掉对方离场时再次点击按新入会握手，旧指令不能影响重入设备', () async {
+    await joinAll();
+    final a = controls['a']!;
+    const mic = GroupControlDevice.microphone;
+    expect((await a.setMemberDevice('b', mic, false)).success, isTrue);
+    final previous = network.sent
+        .singleWhere((e) => e.$2.kind == GroupControlMessageKind.peerCommand)
+        .$2;
+    // 原账号换设备重新接通，操作方一直保留原名单，不能依赖成员变更来刷新身份。
+    controls.remove('b')!.dispose();
+    final replacement = create('b');
+    await replacement.start();
+    await flush();
+    expect(replacement.sessionId, isNot(previous.targetSessionId));
+    network.deliver('a', previous);
     await flush();
     expect(media['b']!.microphoneOn, isTrue);
+    network.sent.clear();
     expect((await a.setMemberDevice('b', mic, false)).success, isTrue);
+    expect(network.sent.map((e) => e.$2.kind), peerExchange);
+    expect(network.sent[2].$2.targetSessionId, replacement.sessionId);
     expect(
       (await replacement.setMemberDevice('a', mic, false)).success,
       isTrue,
@@ -399,83 +421,71 @@ void main() {
     expect(media['a']!.microphoneOn, isFalse);
   });
 
-  testWidgets('逐人指令投递失败后清除等待，后台只补发缺失身份，不重放操作', (tester) async {
-    // 只丢失 A 所需的 B 身份。A 对主持的操作不应受另一成员缺失影响。
-    network.dropSession = ('b', 'a');
-    for (final id in ['host', 'a', 'b']) {
-      await create(id).start();
-    }
-    await tester.pump();
+  testWidgets('实际指令投递失败不重试或转发，释放等待后允许重新操作', (tester) async {
+    await joinAll(tester);
     final a = controls['a']!;
     const mic = GroupControlDevice.microphone;
-    // B 后入会，补齐它错过的 A 的首条通知，反向回复仍由丢包配置拦下。
-    a.refreshPeerSessions();
-    await tester.pump();
     network.sent.clear();
-    network.failedCommandTarget = 'host';
-    final result = await a.setMemberDevice('host', mic, false);
-    expect(result.outcomes['host']?.status, GroupControlStatus.failed);
+    network.failedCommandTarget = 'b';
+    final result = await a.setMemberDevice('b', mic, false);
+    expect(result.outcomes['b']?.status, GroupControlStatus.failed);
     expect(
-      a.value.resultsByDevice[('host', mic)]?.status,
+      a.value.resultsByDevice[('b', mic)]?.status,
       GroupControlStatus.failed,
     );
     expect(a.value.pendingByUserId, isEmpty);
-    expect(network.sent.single.$2.kind, GroupControlMessageKind.peerCommand);
-    expect(media['host']!.microphoneOn, isTrue);
-
-    // 首次补发恢复缺失的身份，之后再次推进时间也不能补投设备指令。
-    network.sent.clear();
+    // IM 恢复后继续等待完整握手周期，不能在后台重投先前失败的指令。
     network.failedCommandTarget = null;
-    network.dropSession = null;
-    await tester.pump(const Duration(seconds: 1));
-    expect(network.sent.map((e) => (e.$1, e.$2.kind, e.$2.targetUserId)), [
-      ('a', GroupControlMessageKind.peerSession, 'b'),
-      ('b', GroupControlMessageKind.peerSession, 'a'),
-    ]);
+    const delay = Duration(seconds: 5);
+    clock = clock.add(delay);
+    await tester.pump(delay);
+    expect(network.sent.map((e) => e.$2.kind), peerExchange.take(3));
+    expect(network.sent.any((e) => e.$2.targetUserId == 'host'), isFalse);
+    expect(media['b']!.microphoneOn, isTrue);
     network.sent.clear();
-    await tester.pump(const Duration(seconds: 5));
-    expect(network.sent, isEmpty);
-    expect(media['host']!.microphoneOn, isTrue);
-    expect((await a.setMemberDevice('host', mic, false)).success, isTrue);
-    expect(media['host']!.microphoneOn, isFalse);
+    expect((await a.setMemberDevice('b', mic, false)).success, isTrue);
+    expect(network.sent.map((e) => e.$2.kind), peerExchange);
+    expect(media['b']!.microphoneOn, isFalse);
   });
 
-  test('同一成员同一设备只执行较新指令，其他设备不共用这个序号', () async {
+  test('目标分配的序号按设备生效，同设备的迟到指令不能覆盖另一成员的新操作', () async {
     await joinAll();
     final a = controls['a']!;
-    final target = media['b']!;
+    final host = controls['host']!;
+    const camera = GroupControlDevice.camera;
     const mic = GroupControlDevice.microphone;
-    expect((await a.setMemberDevice('b', mic, false)).success, isTrue);
-    final command = network.sent
-        .lastWhere((e) => e.$2.kind == GroupControlMessageKind.peerCommand)
-        .$2;
-    // 同一发送者的高序号关麦先到，旧的开启不能弹窗，摄像头仍按自己的序号处理。
-    expect((await controls['b']!.setSelfDevice(mic, true)).success, isTrue);
-    expect(target.microphoneOn && target.cameraOn, isTrue);
+    expect((await controls['b']!.setSelfDevice(camera, false)).success, isTrue);
+    network.dropReadyFrom = 'b';
+    network.sent.clear();
+    // 由同一目标依次签发两种设备的操作序号，先交付最新的摄像头回复。
+    final closing = a.setMemberDevice('b', camera, false);
+    await flush();
+    final earlier = a.setMemberDevice('b', mic, false);
+    await flush();
+    final opening = host.setMemberDevice('b', camera, true);
+    await flush();
+    final replies = network.sent
+        .map((entry) => entry.$2)
+        .where((packet) => packet.kind == GroupControlMessageKind.peerReady)
+        .toList();
+    expect(replies, hasLength(3));
+    expect(replies[0].version, lessThan(replies[1].version));
+    expect(replies[1].version, lessThan(replies[2].version));
     var prompts = 0;
     confirmations['b'] = (_) async {
       prompts++;
       return true;
     };
-    for (final changes in <Map<String, Object?>>[
-      {'commandId': 'new-close', 'revision': command.version + 2},
-      {
-        'commandId': 'old-open',
-        'revision': command.version + 1,
-        'action': 'requestOpen',
-      },
-      {
-        'commandId': 'camera-close',
-        'revision': command.version + 1,
-        'device': 'camera',
-      },
-    ]) {
-      network.deliverTo('b', 'a', withPayload(command, changes));
-    }
-    await flush();
-    expect(prompts, 0);
-    expect(target.microphoneOn, isFalse);
-    expect(target.cameraOn, isFalse);
+    network.deliver('b', replies[2]);
+    expect((await opening).success, isTrue);
+    // 麦克风独立完成，先前的摄像头关闭请求迟到也不能覆盖新操作。
+    network.deliver('b', replies[1]);
+    expect((await earlier).success, isTrue);
+    network.deliver('b', replies[0]);
+    expect((await closing).success, isFalse);
+    expect(prompts, 1);
+    expect(media['b']!.microphoneOn, isFalse);
+    expect(media['b']!.cameraOn, isTrue);
   });
 
   test('不同成员先后操作同一摄像头，新的关闭使先前的开启确认失效', () async {
@@ -500,20 +510,14 @@ void main() {
     await joinAll();
     final a = controls['a']!;
     const mic = GroupControlDevice.microphone;
-    final oldNotice = network.sent
-        .firstWhere(
-          (entry) =>
-              entry.$1 == 'b' &&
-              entry.$2.targetUserId == 'a' &&
-              entry.$2.kind == GroupControlMessageKind.peerSession,
-        )
-        .$2;
     network.dropAckFrom = 'b';
     network.sent.clear();
     final request = a.setMemberDevice('b', mic, false);
     await flush();
     expect(a.value.isDevicePending('b', mic), isTrue);
-    final oldCommand = network.sent.first.$2;
+    final oldCommand = network.sent
+        .singleWhere((e) => e.$2.kind == GroupControlMessageKind.peerCommand)
+        .$2;
     final oldAck = network.sent.last.$2;
     // 在回执丢失后撤下目标，原请求应立即结束，不能等到新一轮入会。
     controls.remove('b')!.dispose();
@@ -524,12 +528,6 @@ void main() {
     );
     expect(a.value.isDevicePending('b', mic), isFalse);
     a.updateMembers(['host', 'a', 'b']);
-    network.deliver('b', oldNotice);
-    await flush();
-    expect(
-      (await a.setMemberDevice('b', mic, false)).outcomes['b']?.status,
-      GroupControlStatus.unavailable,
-    );
     final b = create('b');
     await b.start();
     await flush();
@@ -540,7 +538,9 @@ void main() {
     network.sent.clear();
     final retry = a.setMemberDevice('b', mic, false);
     await flush();
-    final command = network.sent.first.$2;
+    final command = network.sent
+        .singleWhere((e) => e.$2.kind == GroupControlMessageKind.peerCommand)
+        .$2;
     final ack = network.sent.last.$2;
     expect(command.targetSessionId, b.sessionId);
     expect(command.targetSessionId, isNot(oldCommand.targetSessionId));
@@ -548,7 +548,7 @@ void main() {
     network.deliverTo(
       'a',
       'b',
-      withPayload(ack, {'senderSessionId': oldNotice.senderSessionId}),
+      withPayload(ack, {'senderSessionId': oldCommand.targetSessionId}),
     );
     await flush();
     expect(a.value.isDevicePending('b', mic), isTrue);
@@ -1694,7 +1694,7 @@ void main() {
       {'revision': 1.5},
       {'revision': 9007199254740992},
       {'unknown': true},
-      // 已移除的逐次握手、主持转发和转发目标字段不再接受。
+      // 握手消息不能携带设备动作，原主持转发协议也不得再进入控制器。
       {'kind': 'peerHello', 'targetSessionId': ''},
       {'kind': 'peerReady', 'revision': 1},
       {'kind': 'memberRequest', 'memberUserId': 'other'},
@@ -1708,9 +1708,9 @@ void main() {
     }
   });
 
-  test('逐人身份通知只携带本轮身份和有效期，不能夹带设备操作或主持权限', () {
-    const notice = GroupControlMessage(
-      kind: GroupControlMessageKind.peerSession,
+  test('握手携带设备和有效期，只有回复能绑定目标入会及正序号', () {
+    const hello = GroupControlMessage(
+      kind: GroupControlMessageKind.peerHello,
       callId: 'call',
       groupId: '',
       commandId: 'id',
@@ -1720,24 +1720,36 @@ void main() {
       version: 0,
       hostEpoch: 0,
       expiresAtMs: 123,
+      device: GroupControlDevice.camera,
     );
-    // 允许首次主动通知和定向补发，不能用错误的身份格式绕过本轮校验。
-    for (final target in ['', 'current']) {
-      final raw = withPayload(notice, {'targetSessionId': target});
-      expect(GroupControlMessage.decode(raw)?.targetSessionId, target);
-    }
-    for (final changes in <Map<String, Object?>>[
-      {'senderSessionId': ''},
-      {'targetSessionId': ' '},
-      {'revision': 1},
-      {'hostEpoch': 1},
-      {'expiresAtMs': 0},
-      {'device': 'camera'},
-      {'action': 'close'},
-      {'hostId': 'member'},
-      {'status': 'applied'},
-    ]) {
-      expect(GroupControlMessage.decode(withPayload(notice, changes)), isNull);
+    expect(GroupControlMessage.decode(jsonEncode(hello.toJson()))?.version, 0);
+    final ready = GroupControlMessage.decode(
+      withPayload(hello, {
+        'kind': 'peerReady',
+        'targetSessionId': 'current',
+        'revision': 1,
+      }),
+    );
+    expect(ready?.version, 1);
+    expect(ready?.targetSessionId, 'current');
+    // 两个阶段都不能预先执行动作、夹带主持策略或省略入会身份。
+    for (final packet in [hello, ready!]) {
+      for (final changes in <Map<String, Object?>>[
+        {'senderSessionId': ''},
+        {'hostEpoch': 1},
+        {'expiresAtMs': 0},
+        {'device': null},
+        {'action': 'close'},
+        {'hostId': 'member'},
+        {'status': 'applied'},
+        {'revision': packet == hello ? 1 : 0},
+        {'targetSessionId': packet == hello ? 'unexpected' : ''},
+      ]) {
+        expect(
+          GroupControlMessage.decode(withPayload(packet, changes)),
+          isNull,
+        );
+      }
     }
   });
 }
@@ -1790,12 +1802,12 @@ class _Media extends ChangeNotifier implements GroupControlMedia {
   }
 }
 
-/// 模拟在线定向投递，分别控制入会身份和真实回执的丢失。
+/// 模拟在线定向投递，分别控制握手回复和真实设备回执的丢失。
 class _Network {
   /// 按账号区分各端的消息流。
   final Map<String, StreamController<GroupControlInbound>> streams = {};
 
-  /// 按发送顺序保存消息，用于核对身份同步与每次操作的指令和回执。
+  /// 按发送顺序保存消息，用于核对握手与每次操作的指令和回执。
   final List<(String, GroupControlMessage)> sent = [];
 
   /// 模拟主持交接可选的管理员名单。
@@ -1810,14 +1822,14 @@ class _Network {
   /// 指定交接消息投递失败的目标，其余接收方仍按原流程投递。
   String? failedTransferTarget;
 
-  /// 模拟 IM 明确返回逐人指令发送失败，身份和策略消息仍可投递。
+  /// 模拟 IM 明确返回逐人指令发送失败，握手和策略消息仍可投递。
   String? failedCommandTarget;
 
   /// 指定丢弃哪个账号的回执，保留实际设备操作。
   String? dropAckFrom;
 
-  /// 仅丢弃指定发送者至接收者的逐人身份通知，不影响主持同步和反向通知。
-  (String, String)? dropSession;
+  /// 暂扣指定目标的握手回复，可手动模拟延迟或乱序到达。
+  String? dropReadyFrom;
 
   _Transport transport(String id) => _Transport(this, id);
   void deliver(String sender, GroupControlMessage packet) =>
@@ -1870,8 +1882,8 @@ class _Transport implements GroupControlTransport {
         targetUserId == network.failedCommandTarget) {
       throw StateError('逐人指令投递失败');
     }
-    if (packet.kind == GroupControlMessageKind.peerSession &&
-        network.dropSession == (self, targetUserId)) {
+    if (packet.kind == GroupControlMessageKind.peerReady &&
+        network.dropReadyFrom == self) {
       return;
     }
     if (network.dropAckFrom == self &&

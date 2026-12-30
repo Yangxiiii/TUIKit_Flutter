@@ -8,14 +8,17 @@ import '../state/group_control_state.dart';
 
 part 'group_control_message.g.dart';
 
-/// 设备指令与入会标识同步、策略同步、主持交接共用在线消息外层。
+/// 逐人设备握手和指令、策略同步、主持交接共用在线消息外层。
 enum GroupControlMessageKind {
   hello,
   sync,
   command,
 
-  /// 向在线成员同步发送方本次入会标识，不触发设备操作。
-  peerSession,
+  /// 逐人操作前向设备所属成员询问本次入会标识。
+  peerHello,
+
+  /// 目标成员返回本次入会标识和该次操作的一次性序号。
+  peerReady,
 
   /// 已核对两端入会的单设备关闭或开启请求。
   peerCommand,
@@ -89,10 +92,10 @@ class GroupControlMessage {
   /// 目标 IM 用户 ID，与 C2C receiver 一致。
   final String targetUserId;
 
-  /// 目标设备本次入会标识。向主持请求策略或主动同步标识时为空，定向补发时须指定。
+  /// 目标设备本次入会标识。只有向主持请求策略和逐人握手请求时为空。
   final String targetSessionId;
 
-  /// 主持操作按主持代次递增。入会标识同步固定为零，逐人指令使用发送方本次入会内递增的正整数。
+  /// 主持操作按主持代次递增。逐人握手请求固定为零，指令和回执沿用目标设备签发的正序号。
   @JsonKey(name: 'revision')
   final int version;
 
@@ -173,15 +176,14 @@ class GroupControlMessage {
       }
       _normalizeLegacyHarmonyTiming(payload);
       final message = _$GroupControlMessageFromJson(payload);
-      // 主动通知时可能尚未获知对方的入会标识，定向补发仍须与原始标识精确匹配。
-      final allowEmptyTarget = message.kind == GroupControlMessageKind.hello ||
-          message.kind == GroupControlMessageKind.peerSession;
+      // 只有两种初始请求尚未获知对端入会标识，其余阶段均须绑定到具体入会。
       if ([
             message.callId,
             message.commandId,
             message.senderSessionId,
             message.targetUserId,
-            if (!allowEmptyTarget || message.targetSessionId.isNotEmpty)
+            if (message.kind != GroupControlMessageKind.hello &&
+                message.kind != GroupControlMessageKind.peerHello)
               message.targetSessionId,
           ].any((id) => id.isEmpty || id != id.trim()) ||
           message.groupId != message.groupId.trim()) {
@@ -202,18 +204,23 @@ class GroupControlMessage {
       final hasAction = const {'action', 'allowed'}.any(payload.containsKey);
       final hasStatus =
           const {'status', 'deviceState'}.any(payload.containsKey);
+      // 这里只校验截止时间的格式，控制器以同一时钟判断过期并决定是否回复过期回执。
       final hasExpiry = (message.expiresAtMs ?? 0) > 0;
-      // 直连消息不能发布权限或主持策略。同步标识与实际控制分开校验，避免夹带设备指令。
-      final peer =
-          !hasPolicy && !hasStatus && hasExpiry && message.hostEpoch == 0;
+      // 握手和指令绑定同一设备，逐人消息不能夹带策略、权限或回执字段。
+      final peer = !hasPolicy &&
+          !hasStatus &&
+          hasExpiry &&
+          message.hostEpoch == 0 &&
+          message.device != null;
       final valid = switch (message.kind) {
-        GroupControlMessageKind.peerSession => peer &&
+        GroupControlMessageKind.peerHello => peer &&
             !hasAction &&
             message.version == 0 &&
-            !payload.containsKey('device'),
+            message.targetSessionId.isEmpty,
+        GroupControlMessageKind.peerReady =>
+          peer && !hasAction && message.version > 0,
         GroupControlMessageKind.peerCommand => peer &&
             message.version > 0 &&
-            message.device != null &&
             !payload.containsKey('allowed') &&
             (message.action == GroupControlAction.close ||
                 message.action == GroupControlAction.requestOpen),

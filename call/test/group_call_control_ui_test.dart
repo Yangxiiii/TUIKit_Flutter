@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:app_core/app_core.dart';
+import 'package:app_service/app_service.dart';
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
@@ -7,11 +9,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_calls_uikit/src/state/group_control_state.dart';
 import 'package:tencent_calls_uikit/src/view/call_presentation_theme.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_controls.dart';
+import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_management_flow.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_member.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_members_sheet.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_more_sheet.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_mute_all_dialog.dart';
 import 'package:tencent_calls_uikit/src/view/callview/public/multi/group_call_presentation.dart';
+
+import 'group_call_control_preview_session.dart';
 
 Widget _app(Widget child) => MaterialApp(
     theme:
@@ -204,6 +209,55 @@ void main() {
     expect(find.text('当前无权修改通话权限'), findsOneWidget);
   });
 
+  testWidgets('同一设备连点共用一次握手，五秒无响应只提示会控失败', (tester) async {
+    // 对方已在通话名单中，但没有在线会控端点，不会回复入会标识。
+    final session = GroupControlPreviewSession([_members.first]);
+    addTearDown(session.dispose);
+    await AppServiceLocator.registerOrReplace(session.guard);
+    addTearDown(AppServiceLocator.unregister<ActionGuard>);
+    final controller = session.host;
+    await controller.start();
+    controller.updateMembers(['self', 'peer']);
+    await tester.pumpWidget(_app(AppToast.host(const SizedBox.shrink())));
+    final flow = GroupCallManagementFlow(
+      context: tester.element(find.byType(Scaffold)),
+      updates: controller,
+      readMembers: () => _members,
+      onRetry: (_) async {},
+      sessionKey: controller.sessionId,
+      selfId: controller.selfId,
+      isCurrent: () => true,
+      readState: () => controller.value,
+      readController: () => controller,
+      isSelfDeviceOn: (_) => false,
+      closeSelfDevice: (_) async {},
+    );
+
+    // 先核对两次点击共用同一操作，避免提示浮层自身去重掩盖重复提交。
+    const device = GroupControlDevice.microphone;
+    final request = flow.setDevice('peer', device, false);
+    expect(flow.setDevice('peer', device, false), same(request));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 4999));
+    expect(controller.value.isDevicePending('peer', device), isTrue);
+    expect(find.text('会控失败'), findsNothing);
+
+    // 尚未发出设备指令，握手到期不能提示设备执行回执超时。
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(controller.value.isDevicePending('peer', device), isFalse);
+    await request;
+    await tester.pumpAndSettle();
+    final outcome = controller.value.resultsByDevice[('peer', device)]!;
+    expect(outcome.status, GroupControlStatus.failed);
+    expect(outcome.error, '会控失败');
+    expect(find.text('会控失败'), findsOneWidget);
+    expect(find.text('等待设备确认超时'), findsNothing);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(find.text('会控失败'), findsNothing);
+    expect(find.text('等待设备确认超时'), findsNothing);
+  });
+
   testWidgets('成员设备等待和失败只在对应设备反馈，列表底部不显示汇总', (tester) async {
     final semantics = tester.ensureSemantics();
     (String, GroupControlDevice, bool)? command;
@@ -257,6 +311,7 @@ void main() {
         '麦克风权限已拒绝'
       ),
       (GroupControlOutcome(GroupControlStatus.timeout), '等待设备确认超时'),
+      (GroupControlOutcome(GroupControlStatus.failed, error: '会控失败'), '会控失败'),
       (GroupControlOutcome(GroupControlStatus.failed), '设备执行失败'),
     ]) {
       await show(_control(peerMicrophone: result));

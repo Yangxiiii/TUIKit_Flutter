@@ -269,11 +269,10 @@ class GroupControlLifecycle {
     GlobalState.instance.setGroupControlState(current?.value);
   }
 
-  /// IM 重连后分别恢复成员身份和主持策略，任一通道不可用都不阻塞另一方。
+  /// IM 重连只重新请求主持策略，逐人握手由当次设备操作发起。
   void syncPolicy() {
     final controller = _controller;
     if (controller == null) return;
-    controller.refreshPeerSessions();
     unawaited(controller.requestSync());
   }
 

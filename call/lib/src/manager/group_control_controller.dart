@@ -93,7 +93,10 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   /// 开启请求给本人留出确认时间，其余指令沿用短超时。
   static const _openRequestTimeout = Duration(seconds: 30);
 
-  /// 身份通知与主持策略请求都可能先于对端的入会事件，给 SDK 留出更新名单的时间。
+  /// 逐人握手包含 IM 投递和对端响应时间，设备指令发出后另行等待真实回执。
+  static const _peerHandshakeTimeout = Duration(seconds: 5);
+
+  /// 主持策略请求可能先于对端的入会事件，给 SDK 留出更新名单的时间。
   static const _syncRetryInterval = Duration(seconds: 1);
 
   /// 单轮同步包含首发，避免向不可达的客户端持续发送在线消息。
@@ -181,7 +184,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   /// 本轮主持按真实入会标识预读的群角色。未确认时按加入顺序选人，不重复查同一成员。
   final Map<String, bool> _administratorByMember = {};
 
-  /// 直连只在当前控制器内交换入会身份，主持交接不改变逐人控制资格。
+  /// 逐人操作临时核对双方入会标识，主持交接不改变同场成员的控制资格。
   late final _peers = _GroupControlPeers(this);
 
   /// 已离场的入会标识不能通过迟到的在线通知重新注册。
@@ -231,14 +234,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
       if (session != null) _retiredSessions.add('$id/$session');
       _cancelPending(id);
     }
-    // 只有新到场的双方需要互报身份，音量、头像和名单排序变化不发消息。
-    final previous = _members;
     _members = next;
-    if (next.contains(selfId)) {
-      _peers.announce(previous.contains(selfId)
-          ? next.where((id) => !previous.contains(id))
-          : next);
-    }
     // 主持离场后撤销管理权限，保留已收到的设备限制和本机采集状态。
     if (_known && !_members.contains(_hostId)) {
       _known = false;
@@ -246,24 +242,16 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     _publish();
   }
 
-  /// 目标离场后立即结束等待。仅逐人身份发生变化时不干扰主持策略与交接回执。
-  void _cancelPending(String user, {bool peerOnly = false}) {
+  /// 目标离场后立即结束已发指令的等待，同账号再入会也不能补交旧回执。
+  void _cancelPending(String user) {
     for (final pending in _pending.values) {
-      if (pending.userId != user ||
-          pending.result.isCompleted ||
-          (peerOnly &&
-              pending.message.kind != GroupControlMessageKind.peerCommand)) {
-        continue;
-      }
+      if (pending.userId != user || pending.result.isCompleted) continue;
       pending.result.complete(const GroupControlOutcome(
         GroupControlStatus.unavailable,
         error: '成员已离开',
       ));
     }
   }
-
-  /// IM 重连时主动补发本轮入会标识，不重放设备指令，也不重置操作序号。
-  void refreshPeerSessions() => _peers.announce(_members);
 
   /// 读取等待页最后一次成功选择，再按入会后的主持策略初始化设备。
   Future<void> start({
@@ -766,8 +754,9 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
       _receiveAck(inbound.senderId, message);
       return;
     }
-    // 逐人通道不登记主持权限，控制指令也不能用来建立新的入会身份。
-    if (message.kind == GroupControlMessageKind.peerSession ||
+    // 逐人握手和设备指令只在两名成员之间处理，不参与主持策略登记。
+    if (message.kind == GroupControlMessageKind.peerHello ||
+        message.kind == GroupControlMessageKind.peerReady ||
         message.kind == GroupControlMessageKind.peerCommand) {
       _peers.receive(inbound.senderId, message);
       return;
@@ -965,7 +954,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     final device = message.device!;
     // 完成去重和有效期检查后再推进序号。逐人操作与主持策略各自排序。
     if (message.kind == GroupControlMessageKind.peerCommand) {
-      if (!_peers.acceptRevision(sender, device, message.version)) return;
+      if (!_peers.acceptCommand(sender, message)) return;
       // 被禁止的开启请求不能抢占正在执行的全员关停，也不能弹出确认框。
       if (message.action == GroupControlAction.requestOpen &&
           !_canOpen(device)) {
@@ -1002,7 +991,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   ) async {
     GroupControlOutcome outcome;
     try {
-      outcome = await _apply(sender, message, pending);
+      outcome = await _apply(message, pending);
     } catch (_) {
       outcome = _actual(GroupControlStatus.failed, '设备执行失败');
     } finally {
@@ -1028,7 +1017,6 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
 
   /// 远端开启需要本次指令的本人许可，授权恢复本身不启动采集。
   Future<GroupControlOutcome> _apply(
-    String sender,
     GroupControlMessage message,
     ((String, GroupControlDevice?), Object) pending,
   ) async {
@@ -1041,7 +1029,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
           _remaining(message) == Duration.zero) {
         return false;
       }
-      if (direct) return _peers.isCurrent(sender, message);
+      if (direct) return _peers.isCurrent(message);
       return _known &&
           _hostEpoch == message.hostEpoch &&
           _sessions[_hostId] == message.senderSessionId &&
@@ -1201,9 +1189,14 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   }) {
     final carriesPolicy = kind == GroupControlMessageKind.sync ||
         kind == GroupControlMessageKind.transfer;
-    final ttl = action == GroupControlAction.requestOpen
-        ? _openRequestTimeout
-        : ackTimeout;
+    // 握手单独计时，不挤占本人确认或设备实际执行的等待时间。
+    final ttl = switch (kind) {
+      GroupControlMessageKind.peerHello ||
+      GroupControlMessageKind.peerReady => _peerHandshakeTimeout,
+      _ => action == GroupControlAction.requestOpen
+          ? _openRequestTimeout
+          : ackTimeout,
+    };
     final expires = _now().add(ttl).millisecondsSinceEpoch;
     return GroupControlMessage(
       kind: kind,
