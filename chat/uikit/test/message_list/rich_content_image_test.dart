@@ -9,7 +9,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:tencent_chat_uikit/src/conversation_list/rich_content_preview.dart';
 import 'package:tencent_chat_uikit/src/message_input/rich_content_draft.dart';
 import 'package:tencent_chat_uikit/src/message_list/utils/rich_content_message.dart';
 import 'package:tencent_chat_uikit/src/message_list/widgets/chat_media_placeholder.dart';
@@ -227,7 +226,7 @@ void main() {
         messageType: MessageType.custom,
         messagePayload:
             CustomMessagePayload(customData: content.toCustomData()));
-    expect(ChatStickyPreview.fromMessage(message).text, '视频说明[视频]相册视频.mp4');
+    expect(ChatStickyPreview.fromMessage(message).text, '视频说明[视频]');
     await tester.pumpWidget(MaterialApp(
         home: Scaffold(
             body: CustomMessageWidget(

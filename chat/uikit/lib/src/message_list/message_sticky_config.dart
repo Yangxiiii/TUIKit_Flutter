@@ -93,13 +93,13 @@ final class ChatStickyPreview {
     if (rich == null) return const ChatStickyPreview(text: '消息不存在');
     final title = rich.title;
     if (title.isNotEmpty) return ChatStickyPreview(text: title);
-    // 无标题的旧消息继续展示有序正文和附件文件名。
+    // 无标题时按原顺序拼接正文。视频复用文件块，只有普通文件需要显示名称。
     final summary = rich.blocks
         .map((block) => switch (block) {
               RichTextBlock b => richContentMarkdownPlainText(b.text),
               RichImageBlock _ => '[图片]',
               RichFileBlock b =>
-                '${b.mimeType.startsWith('video/') ? '[视频]' : '[文件]'}${b.name}',
+                b.mimeType.startsWith('video/') ? '[视频]' : '[文件]${b.name}',
             })
         .join();
     return ChatStickyPreview(text: summary);
