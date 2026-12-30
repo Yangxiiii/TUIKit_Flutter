@@ -20,6 +20,7 @@ final class OaAnnouncementMessage {
     this.summary,
     this.realName,
     this.nickname,
+    this.isRead,
   );
 
   /// 公告业务主键按原字符串传给详情入口，不与 IM 消息 ID 混用。
@@ -36,6 +37,9 @@ final class OaAnnouncementMessage {
 
   /// 发布人昵称快照；缺失时为空，不影响公告主键及正文展示。
   final String nickname;
+
+  /// 接收人成功查看详情后写入，旧消息和非布尔标记按未读处理。
+  final bool isRead;
 
   /// 通知列表只显示标题，不添加群公告前缀或使用摘要替换标题。
   String get preview => title;
@@ -136,7 +140,14 @@ final class OaAnnouncementMessage {
       // 卡片保留摘要中的段落和媒体提示，完整正文仍由详情接口提供。
       final preview =
           parseAnnouncementHtml(summary)?.plainTextForForward ?? summary;
-      return OaAnnouncementMessage._(id, title, preview, realName, nickname);
+      return OaAnnouncementMessage._(
+        id,
+        title,
+        preview,
+        realName,
+        nickname,
+        payload['isRead'] == true,
+      );
     } on FormatException {
       return null;
     }

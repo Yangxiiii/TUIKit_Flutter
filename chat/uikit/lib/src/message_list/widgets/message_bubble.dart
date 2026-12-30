@@ -490,9 +490,9 @@ class _MessageBubbleState extends State<MessageBubble> {
             !widget.isInMergedDetailView
         ? StickyMessageEvent.fromMessage(widget.message)
             ?.operatorIdForDirectChat(
-              widget.conversationID,
-              AppUserAvatarScope.maybeOf(context)?.accountId,
-            )
+            widget.conversationID,
+            AppUserAvatarScope.maybeOf(context)?.accountId,
+          )
         : null;
     Widget messageWidget;
     // 仅未自行绘制回应的正文需要外层气泡承载。
@@ -640,19 +640,21 @@ class _MessageBubbleState extends State<MessageBubble> {
           break;
         }
         if (notification != null) {
-          // 通知卡详情只传业务 ID，点击不改变业务已读状态。
+          // 历史消息优先使用已确认的标记，写入完成前由宿主补充本次阅读状态。
           messageWidget = OaAnnouncementMessageCard(
             key: _messageKey,
             announcement: notification,
             maxWidth: widget.maxWidth,
-            isRead: _readAnnouncementStatus(notification.id),
+            isRead: notification.isRead
+                ? true
+                : _readAnnouncementStatus(notification.id),
             // SDK 尚无消息 ID 时沿用公告业务 ID；正式重复通知仍由 IM 消息 ID 区分。
             detailIdentifier:
                 'tim.assistant.detail.${Uri.encodeComponent(widget.message.msgID.isEmpty ? notification.id : widget.message.msgID)}',
             onOpen: () {
               final onOpen = widget.config.onOaAnnouncementTap;
               if (onOpen != null) {
-                onOpen(context, notification.id);
+                onOpen(context, notification.id, widget.message.msgID);
               } else {
                 Toast.info(context, '公告详情暂未开放');
               }

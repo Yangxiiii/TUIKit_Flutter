@@ -140,10 +140,11 @@ abstract class MessageListConfigProtocol {
   void Function(BuildContext, GroupAnnouncementMessage)?
       get onGroupAnnouncementTap;
 
-  /// 通知详情入口只传公告业务 ID，由宿主在接口可用时查询详情。
-  void Function(BuildContext, String id)? get onOaAnnouncementTap;
+  /// 公告业务 ID 用于请求详情，原消息 ID 用于成功后同步该卡片的阅读状态。
+  void Function(BuildContext, String id, String messageId)?
+      get onOaAnnouncementTap;
 
-  /// 宿主提供公告业务阅读状态；为空或返回 null 表示尚无状态，不能用会话未读推断。
+  /// 消息未标记时由宿主补充本次运行的阅读状态，缺少回调时保留未知状态。
   bool? Function(String id)? get oaAnnouncementReadStatus;
 
   /// 宿主已识别的公告会话，用于显示缺少原载荷的公告撤回提示。
@@ -385,7 +386,8 @@ class ChatMessageListConfig implements MessageListConfigProtocol {
 
   /// 接口未就绪时宿主可只展示暂不可用反馈，不能伪造详情请求成功。
   @override
-  final void Function(BuildContext, String id)? onOaAnnouncementTap;
+  final void Function(BuildContext, String id, String messageId)?
+      onOaAnnouncementTap;
 
   /// 仅消费宿主已获取的阅读状态，UIKit 不发起业务请求或保存第二份状态。
   @override

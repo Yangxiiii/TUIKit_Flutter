@@ -103,6 +103,17 @@ void main() {
     );
   });
 
+  test('旧公告与异常标记按未读解析，只有布尔真值表示已读', () {
+    expect(OaAnnouncementMessage.tryParse(_wire())!.isRead, isFalse);
+    for (final value in [false, null, 1, 'true', true]) {
+      final card = OaAnnouncementMessage.tryParse(
+        _wire(payload: {..._payload, 'isRead': value}),
+      );
+      expect(card!.isRead, value == true);
+      expect(card.preview, _title);
+    }
+  });
+
   test('公告机器人卡片摘要兼容后台 HTML', () {
     final notification = OaAnnouncementMessage.fromConversation(
       _message(_wire(payload: {
@@ -223,6 +234,7 @@ void main() {
   testWidgets('通知卡独立显示字段，详情保留长 ID 且不把点击写为已读', (tester) async {
     final semantics = tester.ensureSemantics();
     String? opened;
+    String? sourceId;
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(
         body: MessageBubble(
@@ -232,7 +244,10 @@ void main() {
           maxWidth: 350,
           messageListStore: null,
           config: ChatMessageListConfig(
-            onOaAnnouncementTap: (_, id) => opened = id,
+            onOaAnnouncementTap: (_, id, messageId) {
+              opened = id;
+              sourceId = messageId;
+            },
           ),
         ),
       ),
@@ -260,6 +275,7 @@ void main() {
     );
     await tester.tap(detail);
     expect(opened, _id);
+    expect(sourceId, 'oa-announcement-message');
     expect(find.text('—'), findsOneWidget);
 
     await tester.pumpWidget(MaterialApp(
@@ -279,7 +295,7 @@ void main() {
     semantics.dispose();
   });
 
-  testWidgets('通知阅读状态只读取业务入口，缺失或失败保持未知', (tester) async {
+  testWidgets('未标记公告读取业务入口，缺失或失败保持未知', (tester) async {
     for (final read in [false, true, null]) {
       String? queried;
       await tester.pumpWidget(MaterialApp(
