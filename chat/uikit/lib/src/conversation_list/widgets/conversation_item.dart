@@ -1,12 +1,15 @@
 import '../../chat_display_name.dart';
 import '../../message_list/utils/conversation_notice.dart';
 import '../../message_list/utils/group_announcement_message.dart';
+import '../../message_list/utils/rich_content_markdown_format.dart';
+import '../../message_list/utils/rich_content_markdown_parser.dart';
 import '../../widgets/message_send_failure_icon.dart';
 import 'package:app_ui/app_ui.dart'
     show AppColorBuildContext, AppUserAvatarScope;
 import 'package:atomic_x_core/atomicxcore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
+import 'package:markdown/markdown.dart' as md;
 import 'package:tuikit_atomic_x/base_component/base_component.dart';
 import 'package:tuikit_atomic_x/base_component/utils/time_util.dart';
 import 'package:tencent_chat_uikit/src/conversation_list/conversation_list.dart';
@@ -31,6 +34,9 @@ class ConversationItem extends StatefulWidget {
 
   /// 宿主在摘要外展示提及时可关闭文字前缀，摘要仍按原规则选取发送者。
   final bool showMentionPrefix;
+
+  /// 宿主确认当前末条文本有编辑记录时，摘要隐藏编辑器格式标记。默认保留普通文本原文。
+  final bool isLastTextEdited;
 
   /// 宿主提供群通话摘要及发起人，仍由列表统一处理草稿、提及和省略。
   final ({String sender, String content})? Function(MessageInfo message)?
@@ -74,6 +80,7 @@ class ConversationItem extends StatefulWidget {
     this.contentBuilder,
     this.preferLastMessage = false,
     this.showMentionPrefix = true,
+    this.isLastTextEdited = false,
     this.groupCallPreview,
     this.messagePreviewBuilder,
     this.groupSenderNameBuilder,
@@ -271,6 +278,24 @@ class _ConversationItemState extends State<ConversationItem> {
         : '';
   }
 
+  /// 编辑器只写入行内格式。保留行首编号等普通文字，不把整条文本解释成列表或标题。
+  String? _editedTextPreview(MessageInfo? message) {
+    if (!widget.isLastTextEdited ||
+        message?.messageType != MessageType.text ||
+        message?.status == MessageStatus.revoked) {
+      return null;
+    }
+    final payload = message?.messagePayload;
+    if (payload is! TextMessagePayload) return null;
+    final text = payload.text;
+    if (!richContentMarkdownStartPattern.hasMatch(text)) return text;
+
+    // 复用气泡的嵌套格式和链接语法，代码内的标记保留原意，表情编码交给会话行绘制。
+    final document = md.Document(
+        extensionSet: richContentMarkdownExtensionSet, encodeHtml: false);
+    return document.parseInline(text).map((node) => node.textContent).join();
+  }
+
   /// 解析当前末条消息的正文和发送者，与提醒前缀共用单行省略。
   Widget _buildLastMessageSubtitle(
     BuildContext context,
@@ -317,6 +342,7 @@ class _ConversationItemState extends State<ConversationItem> {
         multipartPreview ??
         groupInfo?.text ??
         adminNotice ??
+        _editedTextPreview(lastMessage) ??
         MessageUtil.getMessageAbstract(lastMessage, context,
             showFileName: true);
     // 群公告只解析当前群的正文，宿主覆盖文案、文件名和撤回提示仍按文字展示。
