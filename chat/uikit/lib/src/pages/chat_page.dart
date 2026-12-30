@@ -1175,9 +1175,8 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
   /// 普通聊天保持输入挂载以保留草稿，通知窗口仅复用消息列表与设置导航。
   Widget _buildConversation(
     BuildContext pageContext, {
-    Widget? groupStatusBanner,
-    Widget? groupStickyBanner,
-    Widget? groupSelectBelow,
+    Widget? stickyBanner,
+    Widget? selectBelow,
   }) =>
       GestureDetector(
         onTap: () {
@@ -1191,9 +1190,10 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
               key: _selectionViewport,
               onNotification: _trackSelectionScroll,
               child: MessageList(
-                groupStatusBanner: groupStatusBanner,
-                groupStickyBanner: groupStickyBanner,
-                groupSelectBelow: groupSelectBelow,
+                // 单聊、群聊共用列表内的横幅布局，以实际显示高度决定历史端滚动范围。
+                groupStatusBanner: widget.topStatusBanner,
+                groupStickyBanner: stickyBanner,
+                groupSelectBelow: selectBelow,
                 floatingMessageAction: widget.floatingMessageActionBuilder
                     ?.call(context, (target) {
                   if (mounted) setState(() => _locateMessage = target);
@@ -1425,39 +1425,15 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
               child: banner,
             ),
           );
-    // 群通话的可见性由列表判断，置顶内容由宿主决定。用实际组件高度排列，空置顶不占行。
-    final isGroup = widget.conversation.type == ConversationType.group;
     final page = Stack(
       children: [
         _buildConversation(
           context,
-          groupStatusBanner: isGroup ? widget.topStatusBanner : null,
-          groupStickyBanner: isGroup ? stickyBanner : null,
-          groupSelectBelow: isGroup ? selectBelow : null,
+          stickyBanner: stickyBanner,
+          selectBelow: selectBelow,
         ),
         // 聆听浮层保持原有全屏收起手势；编辑区随后绘制，优先接收编辑交互。
         const Positioned.fill(child: ListenPlaybackBar()),
-        // 单聊保留原浮层层级和无网络提示时的全宽快选入口。
-        if (!isGroup && widget.topStatusBanner != null)
-          Positioned(
-            left: 8,
-            right: 8,
-            top: 8,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                widget.topStatusBanner!,
-                if (stickyBanner != null) stickyBanner,
-                if (selectBelow != null) selectBelow,
-              ],
-            ),
-          )
-        else if (!isGroup) ...[
-          if (selectBelow != null)
-            Positioned(top: 0, left: 0, right: 0, child: selectBelow),
-          if (stickyBanner != null)
-            Positioned(top: 8, left: 8, right: 8, child: stickyBanner),
-        ],
         // 编辑区独立浮在键盘上方，列表原始布局尺寸不因打开编辑而变化。
         if (_editingDraft case final draft?)
           Positioned(

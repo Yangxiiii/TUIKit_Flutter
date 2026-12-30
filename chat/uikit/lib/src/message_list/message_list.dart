@@ -181,13 +181,13 @@ class MessageList extends StatefulWidget {
   /// 普通聊天页传入自己的底色，例如深色主题的一级背景；嵌入列表默认沿用 UIKit 承载面。
   final Color? backgroundColor;
 
-  /// 群聊网络提示，始终排在通话和置顶之前。
+  /// 单聊和群聊共用的网络提示，始终排在通话和置顶之前。
   final Widget? groupStatusBanner;
 
-  /// 宿主提供的群置顶摘要，可能在查询期间或取消置顶后收缩为零高度。
+  /// 宿主提供的会话置顶摘要，查询期间、入场动画中或取消置顶后可能为零高度。
   final Widget? groupStickyBanner;
 
-  /// 群多选的快选线，始终排在可见横幅之后。
+  /// 多选的快选线，始终排在可见横幅之后。
   final Widget? groupSelectBelow;
 
   /// 最新窗口先显示本机记录；显式定位和进程内浏览快照仍优先。
@@ -839,11 +839,20 @@ class _MessageListState extends State<MessageList>
   /// 当前群的有效通话属性，是否占用顶部空间还需结合本人的邀请与登录状态。
   ({String groupId, GroupCallBannerData data})? _callStatus;
 
-  /// 置顶内容由宿主提供，不能用有无置顶配置推断实际高度。
-  final _groupStickyKey = GlobalKey();
+  /// 按实际布局区分可见横幅和零高度占位，排除快选线与未读按钮。
+  final _statusKey = GlobalKey();
 
-  /// 双横幅时仅增加随最早一条消息滚走的留白，短会话的原文也能完整显示。
-  double _groupStickyHeight = 0;
+  /// 仅在本机有权看到群通话时挂载。
+  final _callKey = GlobalKey();
+
+  /// 置顶在路由动画完成前可能只有零高度占位。
+  final _stickyKey = GlobalKey();
+
+  /// 三条横幅可分别显隐，帧末一次采集当前窗口的逻辑像素高度。
+  var _banners = (status: 0.0, call: 0.0, sticky: 0.0);
+
+  /// 多条横幅同帧变化时只读取一次最终布局。
+  bool _bannerMeasurementPending = false;
 
   static const int _messageAggregationTime = 300;
 
@@ -2584,6 +2593,20 @@ class _MessageListState extends State<MessageList>
 
     // 列表的构建回调来自滚动容器外，只有已挂载的条目能取得自己的滚动视口。
     return Builder(builder: (itemContext) {
+      // 列表的可见索引包含横幅背后的原文。等定位和横幅布局完成，只补滚当前高亮行。
+      if (_locationHighlight.awaitingInteraction &&
+          _locationHighlight.shows(message.msgID) &&
+          _bannerBottom(_banners.call > 0) > 0) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted ||
+              !itemContext.mounted ||
+              !_locationHighlight.awaitingInteraction ||
+              !_locationHighlight.shows(message.msgID)) {
+            return;
+          }
+          _revealBelowBanners(itemContext);
+        });
+      }
       final position = trackReceipt
           ? Scrollable.maybeOf(itemContext, axis: Axis.vertical)?.position
           : null;
@@ -2722,7 +2745,7 @@ class _MessageListState extends State<MessageList>
                   colorsTheme,
                   replies,
                   mediaWindow,
-                  visibleBanner != null,
+                  _historyPadding(visibleBanner != null),
                   _buildDirectCallPreview(directState?.value
                       .directPreviewFor(widget.conversationID.substring(4))),
                   unreadDividerIndex: _findUnreadDividerIndex()),
@@ -2856,7 +2879,7 @@ class _MessageListState extends State<MessageList>
     SemanticColorScheme colorsTheme,
     ChatMessageReplyView? replies,
     List<MessageInfo>? mediaWindow,
-    bool hasCallBanner,
+    double historyPadding,
     ({Widget row, int index, bool before})? directRinging, {
     required int unreadDividerIndex,
   }) =>
@@ -2876,14 +2899,14 @@ class _MessageListState extends State<MessageList>
                           ? const SizedBox.shrink()
                           : Padding(
                               // 首屏加载或没有历史时仍使用正式列表的上下留白。
-                              padding:
-                                  const EdgeInsets.only(top: 16, bottom: 8),
+                              padding: EdgeInsets.only(
+                                  top: historyPadding, bottom: 8),
                               child: directRinging.row,
                             )
                       : ScrollablePositionedList.builder(
                           // 上下留白随消息滚动，避免导航和输入区旁出现固定的空白边。
                           padding: EdgeInsets.only(
-                            top: hasCallBanner ? 70 + _extraBannerPadding : 16,
+                            top: historyPadding,
                             bottom: 8,
                           ),
                           reverse: true,
@@ -2933,57 +2956,102 @@ class _MessageListState extends State<MessageList>
         ),
       );
 
-  /// 有实际置顶内容时才追加横幅间距，单独通话仍按原有的顶部留白布局。
-  double get _extraBannerPadding =>
-      widget.groupStickyBanner == null || _groupStickyHeight == 0
-          ? 0
-          : 8 + _groupStickyHeight;
+  /// 计算相对消息视口的实际遮挡底边。通话刚出现的首帧沿用单行高度。
+  double _bannerBottom(bool hasCall) {
+    final status = widget.groupStatusBanner == null ? 0.0 : _banners.status;
+    final sticky = widget.groupStickyBanner == null ? 0.0 : _banners.sticky;
+    if (!hasCall && status + sticky == 0) return 0;
+    final call = hasCall ? (_banners.call > 0 ? _banners.call : 60.0) : 0.0;
+    // 顶部留 8，网络提示自带间距，通话与置顶同时显示时才计入两者之间的空隙。
+    return 8 + status + call + (hasCall && sticky > 0 ? 8 : 0) + sticky;
+  }
+
+  /// 只扩展反向列表的历史端，沿用无横幅和通话场景的原有间距。
+  double _historyPadding(bool hasCall) {
+    final bottom = _bannerBottom(hasCall);
+    return bottom == 0 ? 16 : bottom + (hasCall ? 2 : 8);
+  }
+
+  /// 路由转场和网络提示换行可独立于列表重建，帧末只读取仍挂载的横幅。
+  void _measureBanners() {
+    if (_bannerMeasurementPending) return;
+    _bannerMeasurementPending = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _bannerMeasurementPending = false;
+      if (!mounted) return;
+      final next = (
+        status: _statusKey.currentContext?.size?.height ?? 0.0,
+        call: _callKey.currentContext?.size?.height ?? 0.0,
+        sticky: _stickyKey.currentContext?.size?.height ?? 0.0,
+      );
+      if (next != _banners) setState(() => _banners = next);
+    });
+  }
+
+  /// 分别观察各条横幅，等高替换时也能更新通话间距和未读入口。
+  Widget _watchBanner(GlobalKey key, Widget child) {
+    // 尺寸通知从第二次布局开始，首次挂载需主动读取一次。
+    if (key.currentContext == null) _measureBanners();
+    return NotificationListener<SizeChangedLayoutNotification>(
+      key: key,
+      onNotification: (_) {
+        _measureBanners();
+        return false;
+      },
+      child: SizeChangedLayoutNotifier(child: child),
+    );
+  }
 
   /// 未读入口跟随整组横幅的实际底边，避免被置顶摘要或网络提示挡住。
   Widget? _buildTopOverlay(JoinInGroupCallWidget? banner) {
     final sticky = widget.groupStickyBanner;
     final showUnread = widget.config.isSupportTongue &&
         _unreadTongueType == TongueType.unreadMessages;
-    if (banner == null &&
-        sticky == null &&
-        widget.groupStatusBanner == null &&
-        widget.groupSelectBelow == null &&
-        !showUnread) {
+    final hasBanners =
+        banner != null || sticky != null || widget.groupStatusBanner != null;
+    // 直接移除组件不会收到尺寸变化，及时清空上次布局的高度。
+    if ((banner == null && _banners.call > 0) ||
+        (sticky == null && _banners.sticky > 0) ||
+        (widget.groupStatusBanner == null && _banners.status > 0)) {
+      _measureBanners();
+    }
+    if (!hasBanners && widget.groupSelectBelow == null && !showUnread) {
       return null;
     }
-    if (banner != null && sticky != null) {
-      // 置顶首查与通话通知可先后到达，帧末只读取仍挂载的当前内容。
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        final height = _groupStickyKey.currentContext?.size?.height ?? 0;
-        if (height != _groupStickyHeight) {
-          setState(() => _groupStickyHeight = height);
-        }
-      });
-    }
+    // 无横幅的单聊保留原先贴边的全宽快选线。
+    final inset = !_isGroupConversation &&
+            banner == null &&
+            widget.groupStatusBanner == null &&
+            _banners.sticky == 0 &&
+            widget.groupSelectBelow != null
+        ? 0.0
+        : 8.0;
     return Positioned(
-      top: 8,
-      left: 8,
-      right: 8,
+      top: inset,
+      left: inset,
+      right: inset,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           // 网络提示的读屏和点击范围只限自身，不能与整页收起键盘的手势合并。
           if (widget.groupStatusBanner case final status?)
-            Semantics(container: true, child: status),
+            _watchBanner(_statusKey, Semantics(container: true, child: status)),
           if (banner != null) ...[
             // 只读时保留通话状态，禁止从横幅加入通话或点穿到下方消息。
-            AbsorbPointer(absorbing: widget.config.previewOnly, child: banner),
+            _watchBanner(
+                _callKey,
+                AbsorbPointer(
+                    absorbing: widget.config.previewOnly, child: banner)),
             const SizedBox(height: 8),
           ],
-          if (sticky != null) KeyedSubtree(key: _groupStickyKey, child: sticky),
+          if (sticky != null) _watchBanner(_stickyKey, sticky),
           if (widget.groupSelectBelow case final selectBelow?) selectBelow,
           if (showUnread)
             Padding(
               // 通话下方已有 8 像素间距，单独通话时补足到原有的 10 像素。
               padding: EdgeInsets.only(
-                  top: banner != null && _extraBannerPadding == 0 ? 2 : 8,
+                  top: banner != null && _banners.sticky == 0 ? 2 : 8,
                   right: 8),
               child: Align(
                 alignment: Alignment.centerRight,
@@ -3855,16 +3923,28 @@ class _MessageListState extends State<MessageList>
       final dividerContext = _unreadDividerKey.currentContext;
       if (dividerContext == null) return;
 
-      // 长气泡跨过顶部时，按可视坐标补齐距离。反向列表向旧消息滚动时偏移量增加。
-      final divider = dividerContext.findRenderObject() as RenderBox;
-      final viewport = RenderAbstractViewport.of(divider);
-      final top = divider.localToGlobal(Offset.zero, ancestor: viewport).dy;
-      if (top >= 0) return;
-      final position = Scrollable.of(dividerContext).position;
-      final offset = position.pixels - top + position.viewportDimension * 0.15;
-      position.jumpTo(
-          offset.clamp(position.minScrollExtent, position.maxScrollExtent));
+      _revealBelowBanners(dividerContext, unreadDivider: true);
     });
+  }
+
+  /// 反向列表向历史端滚动时偏移量增加，仅补足实际遮挡，已露出的原文保持原位。
+  void _revealBelowBanners(BuildContext target, {bool unreadDivider = false}) {
+    final box = target.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return;
+    final viewport = RenderAbstractViewport.of(box);
+    final top = box.localToGlobal(Offset.zero, ancestor: viewport).dy;
+    final boundary = _bannerBottom(_banners.call > 0);
+    if (!top.isFinite || top >= boundary) return;
+
+    // 首条未读沿用原来的视口留白，首条历史和超长气泡均不能越过实际滚动边界。
+    final position = Scrollable.of(target, axis: Axis.vertical).position;
+    final visibleTop =
+        unreadDivider && position.viewportDimension * 0.15 > boundary
+            ? position.viewportDimension * 0.15
+            : boundary;
+    final offset = (position.pixels + visibleTop - top)
+        .clamp(position.minScrollExtent, position.maxScrollExtent);
+    if (offset > position.pixels) position.jumpTo(offset);
   }
 
   /// 将右下按钮对准剩余最早的提及，消费完后恢复普通的返回入口。
