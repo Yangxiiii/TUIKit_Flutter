@@ -20,6 +20,7 @@ import 'package:tencent_chat_uikit/src/file_picker/file_picker.dart';
 import 'package:tencent_chat_uikit/src/message_input/chat_media_sender.dart';
 import 'package:tencent_chat_uikit/src/message_input/message_input_config.dart';
 import 'package:tencent_chat_uikit/src/message_input/rich_content_draft.dart';
+import '../rich_message_edit.dart';
 import 'package:tencent_chat_uikit/src/message_input/rich_content_selection_format.dart';
 import 'package:tencent_chat_uikit/src/message_input/src/chat_special_text_span_builder.dart';
 import 'package:tencent_chat_uikit/src/message_input/utils/image_size_reader.dart';
@@ -513,7 +514,10 @@ final class RichContentEditorSheet extends StatefulWidget {
   /// 远端文件预览与聊天气泡共用的类型图标。
   final ChatFileIconBuilder? fileIconBuilder;
 
-  /// 把草稿交给 MessageInput 创建本地发送气泡，接管成功返回 true。
+  /// 原地编辑的本地文件和远端文件一样保留在行内，收起时不拆分正文与提及。
+  final bool editingMessage;
+
+  /// 普通发送接管草稿后返回成功；原地编辑由宿主直接结束整个编辑会话。
   final Future<bool> Function(RichContentDraft draft) onSend;
 
   /// 群聊宿主选择真实成员；未提供时按普通字符插入 @。
@@ -570,6 +574,7 @@ final class RichContentEditorSheet extends StatefulWidget {
     required this.conversationName,
     this.placeholder,
     required this.initialDraft,
+    this.editingMessage = false,
     required this.onSend,
     this.mentionPicker,
     this.canUploadAttachments = false,
@@ -905,7 +910,9 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
                 mention.copyWith(startIndex: start + mention.startIndex));
           }
         case RichContentDraftAttachmentBlock block
-            when block.attachment.isInlineMedia || block.isInlineFilePreview:
+            when widget.editingMessage ||
+                block.attachment.isInlineMedia ||
+                block.isInlineFilePreview:
           currentText ??= _newTextBlock();
           if (!_blocks.contains(currentText)) _blocks.add(currentText);
           _inlineMedia[block.id] = block;
@@ -1177,6 +1184,9 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
   TextEditingValue _formatBodyInput(_TextEditorBlock block,
       TextEditingValue before, TextEditingValue submitted) {
     // 格式器可能插入 Markdown 标记，先确定提交值，再使用实际光标计算回填位置。
+    if (widget.editingMessage) {
+      submitted = protectRichEditAttachments(before, submitted);
+    }
     final formatted = _formatInputFormatter.formatEditUpdate(before, submitted);
     final applied = _limitInput(before, formatted,
         (body) => _buildDraft(editedId: block.id, body: body).byteCount);
@@ -1391,7 +1401,7 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
       config: FilePickerConfig(maxCount: 9),
     );
     for (final file in files) {
-      if (!mounted) return;
+      if (!mounted || _isClosing) return;
       _insertAttachment(
         RichContentLocalAttachment(
           type: RichContentAttachmentType.file,
@@ -1421,8 +1431,8 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
       attachment: attachment,
       status: status,
     );
-    // 图片和视频共用原子令牌、换行、选区替换和删除；旧文件草稿仍保留独立块。
-    if (attachment.isInlineMedia) {
+    // 原地编辑统一使用行内令牌，避免插入文件截断原提及。普通旧文件草稿保留独立块。
+    if (widget.editingMessage || attachment.isInlineMedia) {
       _inlineMedia[attachmentBlock.id] = attachmentBlock;
       insertRichContentMediaToken(active.controller, attachmentBlock.id);
       active.focusNode.requestFocus();

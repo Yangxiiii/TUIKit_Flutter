@@ -7,6 +7,7 @@ import 'mention/mention_text_editing_controller.dart';
 import 'chat_media_sender.dart';
 import 'chat_send_timeout.dart';
 import 'rich_content_album_picker.dart';
+import 'rich_message_edit.dart';
 import 'rich_content_media_preparation.dart';
 import 'widget/call_selection_sheet.dart';
 import '../message_list/message_reply_config.dart';
@@ -102,6 +103,14 @@ Color _chatInputHintColor(BuildContext context) {
 
 /// 聊天页消息输入组件，统一协调文字、富文本、媒体和语音入口。
 class MessageInput extends StatefulWidget {
+  /// 原地编辑只使用独立初稿、保存回调和编辑按钮，不接入普通消息的草稿或发送队列。
+  final ({
+    RichContentDraft draft,
+    Future<void> Function(RichContentDraft) save,
+    Widget Function(VoidCallback?) actions,
+    bool saving,
+  })? edit;
+
   /// 当前输入和草稿所属的稳定会话标识。
   final String conversationID;
 
@@ -165,6 +174,7 @@ class MessageInput extends StatefulWidget {
   const MessageInput({
     super.key,
     required this.conversationID,
+    this.edit,
     this.conversationDisplayName,
     this.fixedReplyTarget,
     this.fixedReplyCount = 0,
@@ -285,6 +295,8 @@ class MessageInputState extends State<MessageInput>
   /// 普通输入截断正文，富文本仍按完整序列化结果校验发送资格。
   late final TextInputFormatter _messageInputFormatter =
       TextInputFormatter.withFunction((before, next) {
+    // 附件完整性要先于格式计算和草稿清理，避免把截断的令牌当作普通文字保存。
+    if (widget.edit != null) next = protectRichEditAttachments(before, next);
     final formatted = _inlineRichContentEnabled
         ? _inlineFormatInputFormatter.formatEditUpdate(before, next)
         : next;
@@ -448,6 +460,20 @@ class MessageInputState extends State<MessageInput>
     // 只读布局无需注册 SDK 事件、加载草稿或恢复上传占位。
     if (widget.readOnly) return;
     WidgetsBinding.instance.addObserver(this);
+    _textEditingController.addListener(_onTextChanged);
+    _textEditingFocusNode.addListener(_onFocusChanged);
+    _titleFocusNode.addListener(_onTitleFocusChanged);
+    _extractGroupID();
+    // 普通输入框仍在后台维护会话草稿。编辑实例只恢复已发送内容，不接管其监听和占位。
+    if (widget.edit case final edit?) {
+      _inlineRichContentEnabled = true;
+      _inputMode = _InputMode.text;
+      _restoreInlineRichContentDraft(edit.draft);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _textEditingFocusNode.requestFocus();
+      });
+      return;
+    }
     _messageInputStore = MessageInputStore.create(
       conversationID: widget.conversationID,
     );
@@ -459,10 +485,6 @@ class MessageInputState extends State<MessageInput>
         listener: _albumPickerListener,
       );
     }
-    _textEditingController.addListener(_onTextChanged);
-    _textEditingFocusNode.addListener(_onFocusChanged);
-    _titleFocusNode.addListener(_onTitleFocusChanged);
-    _extractGroupID();
     if (widget.sdkAvailable) _connectDraftStore();
     if (widget.fixedReplyTarget != null) {
       _richReplySubscription = _richReplies.stream.listen((receipt) {
@@ -821,6 +843,8 @@ class MessageInputState extends State<MessageInput>
   @override
   void didUpdateWidget(MessageInput oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // 编辑实例没有注册会话草稿或发送回执，不能在登录状态变化时接管它们。
+    if (widget.edit != null) return;
     if (!widget.readOnly && widget.sdkAvailable && !oldWidget.sdkAvailable) {
       _connectDraftStore();
     }
@@ -1737,6 +1761,11 @@ class MessageInputState extends State<MessageInput>
         (titleComposing.isValid && !titleComposing.isCollapsed)) {
       return;
     }
+    // 删除正文后即使只剩图片，也不能触发普通发送的媒体拆分。
+    if (widget.edit case final edit?) {
+      if (!edit.saving) await edit.save(_buildInlineRichContentDraft());
+      return;
+    }
     // 用户可能在首次草稿读取完成前就已输入并发送，提交前应包含当前回复对象。
     _insertReplyMention();
     if (!_inlineRichContentEnabled) {
@@ -1836,7 +1865,9 @@ class MessageInputState extends State<MessageInput>
             imageLoadingPlaceholder: widget.config.imageLoadingPlaceholder,
             videoLoadingPlaceholder: widget.config.videoLoadingPlaceholder,
             fileIconBuilder: widget.fileIconBuilder,
-            onSend: _sendRichContentDraft,
+            editingMessage: widget.edit != null,
+            onSend:
+                widget.edit == null ? _sendRichContentDraft : _saveExpandedEdit,
             // 正文键入与工具栏遵守同一群聊提及开关。
             mentionPicker: _isGroupChat && widget.config.enableMention
                 ? widget.config.mentionPicker
@@ -1872,6 +1903,13 @@ class MessageInputState extends State<MessageInput>
       };
       _richContentEditorPortal.show();
     });
+  }
+
+  /// 编辑成功时聊天页整体移除编辑框。展开面板不能执行普通发送的清空和收起流程。
+  Future<bool> _saveExpandedEdit(RichContentDraft draft) async {
+    final edit = widget.edit;
+    if (edit != null && !edit.saving) await edit.save(draft);
+    return false;
   }
 
   /// 缓存展开编辑器的最新草稿，并沿用输入区现有防抖保存策略。
@@ -4100,7 +4138,7 @@ class MessageInputState extends State<MessageInput>
   Widget build(BuildContext context) => Stack(
         fit: StackFit.passthrough,
         children: [
-          _buildInput(context),
+          _guardEditing(_buildInput(context)),
           // 预览与富文本浮层锚定聊天路由，后来压入的选人页可覆盖它们。
           Positioned.fill(
             child: OverlayPortal(
@@ -4117,9 +4155,9 @@ class MessageInputState extends State<MessageInput>
                 data: MediaQuery.of(Overlay.of(context).context),
                 child: ValueListenableBuilder<int>(
                   valueListenable: _richContentEditorLayout,
-                  builder: (context, _, __) =>
+                  builder: (context, _, __) => _guardEditing(
                       _richContentEditorBuilder?.call(context) ??
-                      const SizedBox(),
+                          const SizedBox()),
                 ),
               ),
               child: const IgnorePointer(child: SizedBox.expand()),
@@ -4127,6 +4165,15 @@ class MessageInputState extends State<MessageInput>
           ),
         ],
       );
+
+  /// 覆盖层独立于底部区域接收输入，上传和提交期间两处同时冻结，避免丢弃后续输入。
+  Widget _guardEditing(Widget child) {
+    final edit = widget.edit;
+    if (edit == null) return child;
+    return ExcludeFocus(
+        excluding: edit.saving,
+        child: AbsorbPointer(absorbing: edit.saving, child: child));
+  }
 
   /// 保留普通输入和键盘占位，富文本与工具条由覆盖层绘制。
   Widget _buildInput(BuildContext context) {
@@ -4163,6 +4210,8 @@ class MessageInputState extends State<MessageInput>
       builder: (BuildContext context, BoxConstraints constraints) {
         final colors = SemanticColorScheme.of(context);
         return Column(
+          mainAxisSize:
+              widget.edit == null ? MainAxisSize.max : MainAxisSize.min,
           children: [
             _buildInputWidget(colors),
             AnimatedContainer(
@@ -4346,13 +4395,16 @@ class MessageInputState extends State<MessageInput>
   /// 构建普通输入和展开编辑器共用同一状态与回调的工具条视图。
   Widget _buildSharedToolbar({required Key key}) {
     final richEditor = _richContentEditorKey.currentState;
-    return RichContentInputToolbar(
+    final edit = widget.edit;
+    final toolbar = RichContentInputToolbar(
       key: key,
       switcherKey: const Key('message_input_toolbar_switcher'),
       // 覆盖层与底部工具条同时存在，使用不同前缀保持操作语义唯一。
       keyPrefix: key == const Key('rich_content_overlay_toolbar')
           ? 'rich_content_overlay_toolbar'
-          : 'message_input_toolbar',
+          : edit == null
+              ? 'message_input_toolbar'
+              : 'message.editToolbar',
       keyboardFocusGroup: richEditor?.keyboardFocusGroup ?? _keyboardFocusGroup,
       showFormatting: _isRichContentEditorOpen
           ? richEditor?.showFormatting ?? _showTextFormattingToolbar
@@ -4393,10 +4445,11 @@ class MessageInputState extends State<MessageInput>
       onImage: _isRichContentEditorOpen || widget.config.isShowAlbum
           ? _onPickAlbum
           : null,
-      // 展开态不发送独立文件，收起后恢复宿主配置的入口。
-      onFile: !_isRichContentEditorOpen && widget.config.isShowFile
-          ? _onPickFile
-          : null,
+      // 文件按钮会独立发送消息，只在普通聊天的收起态提供，编辑已有文件仍走正文选区。
+      onFile:
+          edit == null && !_isRichContentEditorOpen && widget.config.isShowFile
+              ? _onPickFile
+              : null,
       // 展开编辑器与普通输入共用工具栏，独立消息不进入编辑器。
       onWindowShake: !_isRichContentEditorOpen &&
               widget.fixedReplyTarget == null &&
@@ -4421,11 +4474,27 @@ class MessageInputState extends State<MessageInput>
       onToggleFormat: _isRichContentEditorOpen
           ? (marker) => _richContentEditorKey.currentState?.toggleFormat(marker)
           : _toggleInlineFormat,
-      onSend: _isRichContentEditorOpen
-          ? () => _richContentEditorKey.currentState?.send()
-          : _usesSystemKeyboardSend
-              ? null
-              : _handleInputSend,
+      onSend: edit != null
+          ? null
+          : _isRichContentEditorOpen
+              ? () => _richContentEditorKey.currentState?.send()
+              : _usesSystemKeyboardSend
+                  ? null
+                  : _handleInputSend,
+    );
+    if (edit == null) return toolbar;
+    final canSave = _isRichContentEditorOpen
+        ? richEditor?.canSend == true
+        : _canSendInlineDraft;
+    // 展开时只有覆盖层的工具条可操作，底部锚点保留布局但不重复暴露语义。
+    return ExcludeSemantics(
+      excluding: _isRichContentEditorOpen &&
+          key == const Key('message_input_shared_toolbar'),
+      child: Row(children: [
+        Expanded(child: toolbar),
+        edit.actions(canSave ? _handleInputSend : null),
+        const SizedBox(width: 10),
+      ]),
     );
   }
 
@@ -4447,7 +4516,10 @@ class MessageInputState extends State<MessageInput>
       {MessageInfo? reply}) {
     final showTitle =
         _titleController.text.trim().isNotEmpty || _titleFocusNode.hasFocus;
-    if (_inputMode == _InputMode.idle && reply == null && !showTitle) {
+    if (widget.edit == null &&
+        _inputMode == _InputMode.idle &&
+        reply == null &&
+        !showTitle) {
       return _buildIdleInputArea(colorsTheme);
     }
     final input = Container(
@@ -4483,7 +4555,8 @@ class MessageInputState extends State<MessageInput>
 
   /// 编辑普通输入区的标题，沿用展开态的单行限制和整份草稿字节预算。
   Widget _buildInlineTitle(SemanticColorScheme colorsTheme) => Semantics(
-        identifier: 'tim.input.title',
+        identifier:
+            widget.edit == null ? 'tim.input.title' : 'tim.message.editTitle',
         label: '标题',
         child: ExtendedTextField(
           centerCaretOnTextLine: true,
@@ -4756,7 +4829,9 @@ class MessageInputState extends State<MessageInput>
 
   /// iOS 普通正文使用系统键盘发送，底部工具条无需提供重复入口。
   bool get _usesSystemKeyboardSend =>
-      !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+      widget.edit == null &&
+      !kIsWeb &&
+      defaultTargetPlatform == TargetPlatform.iOS;
 
   /// 系统键盘与表情面板只提交普通草稿，丢弃展开编辑器接管焦点后迟到的发送动作。
   void _sendFromInlineKeyboard() {
@@ -4768,6 +4843,7 @@ class MessageInputState extends State<MessageInput>
     required SemanticColorScheme colorsTheme,
   }) {
     return _MentionTextField(
+      editingMessage: widget.edit != null,
       controller: _textEditingController,
       onCopy: (editor) => _writeClipboardSelection(editor, cut: false),
       onCut: (editor) => _writeClipboardSelection(editor, cut: true),
@@ -4914,7 +4990,11 @@ class _MentionTextField extends StatefulWidget {
   /// 普通输入区与展开编辑器共用的视频加载占位图。
   final ImageProvider? videoLoadingPlaceholder;
 
+  /// 普通草稿与编辑框同时挂载时，保留编辑正文和展开操作原有的独立语义标识。
+  final bool editingMessage;
+
   const _MentionTextField({
+    required this.editingMessage,
     required this.controller,
     required this.onCopy,
     required this.onCut,
@@ -5068,7 +5148,9 @@ class _MentionTextFieldState extends State<_MentionTextField> {
                   padding: const EdgeInsets.symmetric(vertical: 10),
                   child: ClipRect(
                     child: Semantics(
-                      identifier: 'tim.input.scrollbar',
+                      identifier: widget.editingMessage
+                          ? 'tim.message.editScrollbar'
+                          : 'tim.input.scrollbar',
                       container: true,
                       explicitChildNodes: true,
                       child: RawScrollbar(
@@ -5080,7 +5162,9 @@ class _MentionTextFieldState extends State<_MentionTextField> {
                         scrollbarOrientation: ScrollbarOrientation.right,
                         interactive: true,
                         child: Semantics(
-                          identifier: 'tim.input.text',
+                          identifier: widget.editingMessage
+                              ? 'tim.message.editInput'
+                              : 'tim.input.text',
                           child: ExtendedTextField(
                             key: const Key('message_input_text_field'),
                             centerCaretOnTextLine: true,
@@ -5168,7 +5252,9 @@ class _MentionTextFieldState extends State<_MentionTextField> {
                   width: 44,
                   height: 44,
                   child: Semantics(
-                    identifier: 'tim.input.expand',
+                    identifier: widget.editingMessage
+                        ? 'tim.message.editExpand'
+                        : 'tim.input.expand',
                     container: true,
                     child: material.IconButton(
                       key: const Key('open_rich_content_editor'),

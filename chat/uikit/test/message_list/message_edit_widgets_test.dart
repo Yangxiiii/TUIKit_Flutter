@@ -688,7 +688,7 @@ void main() {
       config: ChatMessageEditConfig(
           canEdit: (_) => true,
           prepare: (_) async =>
-              (text: '正文', cloudCustomData: null, error: null),
+              (text: '正文', richData: null, cloudCustomData: null, error: null),
           save: (id, text, mentions) async => null,
           onMessageWindowChanged: (_) {},
           editedMessageIds: {'edited'}),
@@ -727,7 +727,7 @@ void main() {
           config: ChatMessageEditConfig(
             canEdit: (_) => false,
             prepare: (_) async =>
-                (text: null, cloudCustomData: null, error: null),
+                (text: null, richData: null, cloudCustomData: null, error: null),
             save: (_, __, ___) async => null,
             onMessageWindowChanged: (_) {},
             editedMessageIds: {if (state == '实时') message.msgID},

@@ -380,7 +380,7 @@ class CustomMessageWidget extends StatelessWidget {
         ? config.loadLinkPreview
         : null;
     // 与普通文本共用实时和归档编辑记录，引用或列表格式本身不代表发生过编辑。
-    final edit = wrapInBubble && hasText && !localPreview
+    final edit = detail == null && !localPreview
         ? MessageActionsScope.maybeOf(context)?.config
         : null;
     final edited = edit != null &&

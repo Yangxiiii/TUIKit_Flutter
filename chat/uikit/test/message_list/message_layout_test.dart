@@ -3325,7 +3325,8 @@ void main() {
         },
         messageEditConfig: ChatMessageEditConfig(
           canEdit: (_) => true,
-          prepare: (_) async => (text: 'original', cloudCustomData: null, error: null),
+          prepare: (_) async =>
+              (text: 'original', richData: null, cloudCustomData: null, error: null),
           save: (_, __, ___) async => null,
           onMessageWindowChanged: (_) {},
         ),
@@ -5997,6 +5998,79 @@ void main() {
         }));
   }
 
+  testWidgets('长按图文在底部修改，保存原消息后恢复普通草稿', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final original = TencentImSDKPlugin.v2TIMManager;
+    final sdk = _Sdk('/single');
+    final data = const RichContentMessage([
+      RichTextBlock('图文正文'),
+      RichFileBlock('https://example.com/f', '文件.pdf', 42, 'application/pdf'),
+    ]).toCustomData();
+    sdk.messages.chronologicalHistory = [
+      _Message('rich',
+          isSelfOverride: true,
+          custom: V2TimCustomElem(data: data),
+          timestampOverride: DateTime.now().millisecondsSinceEpoch ~/ 1000 - 1),
+    ];
+    TencentImSDKPlugin.v2TIMManager = sdk;
+    addTearDown(() => TencentImSDKPlugin.v2TIMManager = original);
+    MessageList.clearViewportSnapshots();
+    final saved = <String>[];
+    await tester.pumpWidget(MaterialApp(
+      theme: AppThemeFactory.create(
+          const AppNormalColorScheme(), Brightness.light),
+      home: ProviderScope(
+          child: ChatPage(
+        conversation: ConversationInfo(
+            conversationID: 'c2c_visual', type: ConversationType.c2c),
+        messageEditConfig: ChatMessageEditConfig(
+          canEdit: (message) => message.messageType == MessageType.custom,
+          prepare: (_) async =>
+              (text: null, richData: data, cloudCustomData: null, error: null),
+          save: (_, __, ___) async => fail('不能按普通文本保存图文'),
+          saveRich: (id, next, mentions, before) async {
+            expect(id, 'rich');
+            expect(before, data);
+            saved.add(next);
+            return null;
+          },
+          onMessageWindowChanged: (_) {},
+        ),
+      )),
+    ));
+    await tester.pumpAndSettle();
+    final input = find.byKey(const Key('message_input_text_field'));
+    String body() => tester.widget<ExtendedTextField>(input).controller!.text;
+    final previous = body();
+    expect(previous, isNotEmpty);
+    await tester.longPress(find.byWidgetPredicate(
+        (widget) => widget is RichText && widget.text.toPlainText() == '图文正文'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.bySemanticsIdentifier('tim.message.action.edit'));
+    await tester.pumpAndSettle();
+    expect(find.byType(MessageEditComposer), findsOneWidget);
+    // 普通输入为保留草稿仍挂载，按编辑区定位并验证只有一个可操作的正文。
+    final active =
+        find.descendant(of: find.byType(MessageEditComposer), matching: input);
+    final contentBefore =
+        tester.widget<ExtendedTextField>(active).controller!.text;
+    expect(contentBefore, startsWith('图文正文'));
+    expect(find.bySemanticsIdentifier('tim.message.editInput'), findsOneWidget);
+    expect(
+        find.bySemanticsIdentifier('tim.message.editExpand'), findsOneWidget);
+    expect(find.bySemanticsIdentifier('tim.input.text').hitTestable(),
+        findsNothing);
+    tester.testTextInput.enterText(contentBefore.replaceFirst('图文正文', '已修改'));
+    await tester.pump();
+    await tester.tap(find.bySemanticsIdentifier('tim.message.editSave'));
+    await tester.pumpAndSettle();
+    expect(find.byType(MessageEditComposer), findsNothing);
+    expect(body(), previous);
+    final content = RichContentMessage.tryParse(saved.single)!;
+    expect(content.plainTextPreview, '已修改');
+    expect((content.blocks.last as RichFileBlock).name, '文件.pdf');
+  });
+
   testWidgets('识别长按即打开操作面板，点击多选才进入多选', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final original = TencentImSDKPlugin.v2TIMManager;
@@ -6017,7 +6091,8 @@ void main() {
             conversationID: 'c2c_visual', type: ConversationType.c2c),
         messageEditConfig: ChatMessageEditConfig(
           canEdit: (_) => true,
-          prepare: (_) async => (text: 'original', cloudCustomData: null, error: null),
+          prepare: (_) async =>
+              (text: 'original', richData: null, cloudCustomData: null, error: null),
           save: (id, text, mentions) async => null,
           onMessageWindowChanged: (_) {},
         ),

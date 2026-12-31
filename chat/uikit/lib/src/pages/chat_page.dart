@@ -237,7 +237,7 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
   MessageInfo? _editingMessage;
 
   /// 编辑开始时同一版本的正文与提及扩展，后续消息回调不能覆盖输入。
-  ({String text, String? cloudCustomData})? _editingDraft;
+  ({String text, String? richData, String? cloudCustomData})? _editingDraft;
 
   /// 仅记录本窗口的搜索或置顶定位意图，不复制对应业务状态。
   MessageInfo? _locateMessage;
@@ -551,13 +551,20 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
       _showEditError(result.error!);
       return;
     }
-    if (result.text == null) {
+    // 以最新查询决定草稿类型，未知自定义消息不能回退成可写的普通文本。
+    if (result.richData != null
+        ? config.saveRich == null ||
+            RichContentMessage.tryParse(result.richData) == null
+        : result.text == null) {
       return;
     }
     setState(() {
       _editingMessage = message;
-      _editingDraft =
-          (text: result.text!, cloudCustomData: result.cloudCustomData);
+      _editingDraft = (
+        text: result.text ?? '',
+        richData: result.richData,
+        cloudCustomData: result.cloudCustomData
+      );
       _editingBubble = bubble;
     });
   }
@@ -583,7 +590,10 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
       return '消息不存在';
     }
     final revision = _editRevision;
-    final error = await config.save(message.msgID, text, mentions);
+    final original = _editingDraft?.richData;
+    final error = original == null
+        ? await config.save(message.msgID, text, mentions)
+        : await config.saveRich!(message.msgID, text, mentions, original);
     if (!mounted || revision != _editRevision) {
       return error;
     }
@@ -1005,13 +1015,6 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
     ]);
   }
 
-  @override
-  double get leadingWidth => widget.historySelection != null
-      ? 64
-      : widget.totalUnreadCount == null
-          ? 56
-          : 84;
-
   /// 单聊使用内置的通话选择，群聊仅在宿主接管选人时共用顶栏入口。
   bool get _callInNavigationBar =>
       (widget.conversation.type == ConversationType.c2c ||
@@ -1023,6 +1026,13 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
       widget.historySelection == null &&
       (widget.offlineMessages == null ||
           widget.offlineComposerAccountId != null);
+
+  @override
+  double get leadingWidth => widget.historySelection != null
+      ? 64
+      : widget.totalUnreadCount == null
+          ? 56
+          : 84;
 
   @override
   Widget leadingOf(BuildContext context, Locale locale) {
@@ -1505,6 +1515,10 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
               child: MessageEditComposer(
                 key: ValueKey((_editingMessage!.msgID, _editRevision)),
                 text: draft.text,
+                richData: draft.richData,
+                conversationID: widget.conversation.conversationID,
+                config: widget.messageInputConfig,
+                fileIconBuilder: widget.messageListConfig.fileIconBuilder,
                 cloudCustomData: draft.cloudCustomData,
                 onCancel: _cancelEditing,
                 onSave: _saveEdit,
