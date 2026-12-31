@@ -121,7 +121,7 @@ void main() {
           ValueChanged<String>? onOfflineFailureHandedOff,
           ChatRichMentionSender? richMentionSender,
           ChatMentionPicker? mentionPicker,
-          ChatMorePanelBuilder? morePanelBuilder,
+          Future<void> Function(ChatMoreMessageSender)? onPersonalCard,
           ChatFileSelector? fileSelector,
           ChatFileIconBuilder? fileIconBuilder,
           ChatMediaSender? mediaSender,
@@ -164,7 +164,7 @@ void main() {
                     isShowVideoCall: enableCalls || onWindowShake != null,
                     isShowAudioCall: enableCalls,
                     mentionPicker: mentionPicker,
-                    morePanelBuilder: morePanelBuilder,
+                    onPersonalCard: onPersonalCard,
                     richMentionSender: richMentionSender,
                     fileSelector: fileSelector,
                     mediaSender: mediaSender,
@@ -1557,8 +1557,9 @@ void main() {
     }
 
     for (final detail in [false, true]) {
-      testWidgets('${detail ? '回复详情隐藏' : '普通聊天和长按回复保留'}加号入口', (tester) async {
-        // 使用同一个群名片面板，确保入口是否显示只取决于当前页面的回复方式。
+      testWidgets('${detail ? '回复详情隐藏' : '普通聊天和长按回复保留'}群名片直达入口',
+          (tester) async {
+        var opened = 0;
         await mount(tester,
             conversationID: 'group_test',
             fixedReplyTarget: detail ? originalMessage() : null,
@@ -1568,36 +1569,40 @@ void main() {
               sendError: (_) => (message: '发送失败', reset: false),
               canStart: (_, __, ___) => true,
               contentTooLongMessage: '回复内容超长',
-            ),
-            morePanelBuilder: (_, __, ___) => const Text('个人名片'));
+            ), onPersonalCard: (_) async {
+          opened++;
+        });
         if (!detail) sdk.conversations.completeDraft('');
         await tester.pumpAndSettle();
-        final more =
-            find.bySemanticsIdentifier('tim.message_input_toolbar.more');
+        final card = find
+            .bySemanticsIdentifier('tim.message_input_toolbar.personalCard');
+        expect(find.bySemanticsIdentifier('tim.message_input_toolbar.more'),
+            findsNothing);
         for (final action in ['emoji', 'mention', 'album', 'file']) {
           expect(
               find.bySemanticsIdentifier('tim.message_input_toolbar.$action'),
               findsOneWidget);
         }
         if (detail) {
-          expect(more, findsNothing);
+          expect(card, findsNothing);
           await tester.tap(find.bySemanticsIdentifier('tim.input.text'));
           await tester.pumpAndSettle();
-          expect(more, findsNothing);
+          expect(card, findsNothing);
           expect(find.byIcon(AppIcons.circleAdd), findsNothing);
           return;
         }
 
-        // 普通聊天临时引用消息后，仍能点击加号打开原会话的名片面板。
-        expect(more.hitTestable(), findsOneWidget);
+        // 名片独立发送，打开选人页不得清除临时引用。
+        expect(card.hitTestable(), findsOneWidget);
         final state =
             tester.state<MessageInputState>(find.byType(MessageInput));
         state.setQuotedMessage(originalMessage());
         await tester.pumpAndSettle();
         expect(cancel(), findsOneWidget);
-        await tester.tap(more);
+        await tester.tap(card);
         await tester.pumpAndSettle();
-        expect(find.text('个人名片'), findsOneWidget);
+        expect(opened, 1);
+        expect(cancel(), findsOneWidget);
       },
           variant: const TargetPlatformVariant({
             TargetPlatform.android,

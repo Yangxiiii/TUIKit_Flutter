@@ -177,6 +177,9 @@ final class RichContentInputToolbar extends StatelessWidget {
   /// 抖一抖只在普通单聊快捷栏中紧跟文字格式。
   final VoidCallback? _onWindowShake;
 
+  /// 普通群聊在发送按钮前直接打开名片选人页。
+  final VoidCallback? _onPersonalCard;
+
   /// 普通输入区提供的更多动作，展开编辑器不持有该面板。
   final VoidCallback? _onMore;
 
@@ -211,6 +214,7 @@ final class RichContentInputToolbar extends StatelessWidget {
     required VoidCallback? onImage,
     required VoidCallback? onFile,
     VoidCallback? onWindowShake,
+    VoidCallback? onPersonalCard,
     VoidCallback? onMore,
     bool moreOpen = false,
     required VoidCallback onShowFormatting,
@@ -235,6 +239,7 @@ final class RichContentInputToolbar extends StatelessWidget {
         _onImage = onImage,
         _onFile = onFile,
         _onWindowShake = onWindowShake,
+        _onPersonalCard = onPersonalCard,
         _onMore = onMore,
         _moreOpen = moreOpen,
         _onShowFormatting = onShowFormatting,
@@ -297,9 +302,11 @@ final class RichContentInputToolbar extends StatelessWidget {
             ),
           ),
           if (_onMention != null)
-            Semantics(
-              identifier: 'tim.$_keyPrefix.mention',
-              child: _iconButton(AppIcons.a, '提及成员', _onMention, colors),
+            MergeSemantics(
+              child: Semantics(
+                identifier: 'tim.$_keyPrefix.mention',
+                child: _iconButton(AppIcons.a, '提及成员', _onMention, colors),
+              ),
             ),
           if (_onVideo != null)
             MergeSemantics(
@@ -317,6 +324,10 @@ final class RichContentInputToolbar extends StatelessWidget {
                     AppIcons.photo, _imageTooltip, _onImage, colors),
               ),
             ),
+          // 群聊按相册、文字格式、文件、名片排列，其他输入场景保留原顺序。
+          if (_onPersonalCard != null)
+            _formatButton(
+                AppIcons.format, '文字格式', 'show', _onShowFormatting, colors),
           if (_onFile != null)
             MergeSemantics(
               child: Semantics(
@@ -325,8 +336,9 @@ final class RichContentInputToolbar extends StatelessWidget {
                     _iconButton(AppIcons.flile, _fileTooltip, _onFile, colors),
               ),
             ),
-          _formatButton(
-              AppIcons.format, '文字格式', 'show', _onShowFormatting, colors),
+          if (_onPersonalCard == null)
+            _formatButton(
+                AppIcons.format, '文字格式', 'show', _onShowFormatting, colors),
           if (_onWindowShake != null)
             MergeSemantics(
               child: Semantics(
@@ -335,7 +347,15 @@ final class RichContentInputToolbar extends StatelessWidget {
                     _iconButton(AppIcons.shake, '抖一抖', _onWindowShake, colors),
               ),
             ),
-          if (_onMore != null)
+          if (_onPersonalCard != null)
+            MergeSemantics(
+              child: Semantics(
+                identifier: 'tim.$_keyPrefix.personalCard',
+                child: _iconButton(
+                    AppIcons.myCard, '个人名片', _onPersonalCard, colors),
+              ),
+            )
+          else if (_onMore != null)
             Semantics(
               identifier: 'tim.$_keyPrefix.more',
               child: _iconButton(
@@ -387,12 +407,25 @@ final class RichContentInputToolbar extends StatelessWidget {
         ),
       );
 
-  /// 可见快捷操作从左连续排列，显示发送按钮时为它保留独立触控区。
+  /// 普通群聊均分按钮间距，其余场景沿用原有的发送区和工具间距。
   Widget _buildActionRow(List<Widget> actions, Widget? send) => SizedBox(
         height: 44,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 4),
           child: LayoutBuilder(builder: (context, constraints) {
+            // 发送也参与等距排列，窄屏缩小点击区宽度，避免末项被挤出屏幕。
+            if (_onPersonalCard != null && !_showFormatting) {
+              final buttons = [...actions, if (send != null) send];
+              final width =
+                  (constraints.maxWidth / buttons.length).clamp(0.0, 44.0);
+              return Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  for (final button in buttons)
+                    SizedBox(width: width, child: button),
+                ],
+              );
+            }
             // 窄屏只收缩操作触控区，避免七个入口与发送间隔挤出可用宽度。
             // 更多占用原空白区，群聊 390 宽度仍能容纳八个 44 宽触控区。
             final sendGap = _onMore == null ? 34.0 : 2.0;

@@ -231,6 +231,9 @@ abstract class MessageInputConfigProtocol {
   /// 群通话使用宿主目录和权限；缺省时保留 UIKit 的原有入口。
   ChatCallLauncher? get callLauncher;
 
+  /// 群聊快捷栏直达名片选人页，发送回调绑定打开时的账号和群。
+  Future<void> Function(ChatMoreMessageSender send)? get onPersonalCard;
+
   /// 配置后在普通输入工具栏展示更多入口，打开时使用宿主单屏内容。
   ChatMorePanelBuilder? get morePanelBuilder;
 
@@ -289,6 +292,10 @@ class ChatMessageInputConfig implements MessageInputConfigProtocol {
 
   @override
   final ChatCallLauncher? callLauncher;
+
+  /// 仅普通群聊提供，未配置时沿用原有的更多面板策略。
+  @override
+  final Future<void> Function(ChatMoreMessageSender send)? onPersonalCard;
 
   /// 替换当前会话的更多面板，独立发送动作不消费正在编辑的草稿。
   @override
@@ -375,6 +382,7 @@ class ChatMessageInputConfig implements MessageInputConfigProtocol {
     this.fileSelector,
     this.actionGuard,
     this.callLauncher,
+    this.onPersonalCard,
     this.morePanelBuilder,
     this.previewVoiceBeforeSend = false,
     this.mentionPicker,

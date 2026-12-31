@@ -3798,6 +3798,17 @@ class MessageInputState extends State<MessageInput>
     }
   }
 
+  /// 选人可能跨越切号或切换会话，发送和重试必须使用点击时的身份。
+  Future<void> _openPersonalCard() async {
+    final open = widget.config.onPersonalCard;
+    if (open == null || widget.readOnly || widget.sendMuted) return;
+    final conversation = widget.conversationID;
+    final account = LoginStore.shared.loginState.loginUserInfo?.userID;
+    collapseAllPanels();
+    await open(
+        (message) => _sendMoreCustomMessage(message, conversation, account));
+  }
+
   /// 卡片不消耗聊天窗口的临时引用，详情页的卡片仍是对原消息的直接回复。
   Future<bool> _sendMoreCustomMessage(
     MessageInfo message,
@@ -4458,6 +4469,14 @@ class MessageInputState extends State<MessageInput>
           ? _sendWindowShake
           : null,
       moreOpen: _showMorePanel,
+      // 普通群聊和临时引用可发送独立名片，固定回复及编辑已有消息时不提供。
+      onPersonalCard: _isGroupChat &&
+              edit == null &&
+              !_isRichContentEditorOpen &&
+              widget.fixedReplyTarget == null &&
+              widget.config.onPersonalCard != null
+          ? _openPersonalCard
+          : null,
       // 详情页固定回复原消息。普通聊天临时引用时仍可打开会话的更多面板。
       onMore: !_isRichContentEditorOpen &&
               widget.fixedReplyTarget == null &&
