@@ -295,13 +295,15 @@ final class ConversationNotice {
       tip is PinGroupMessage ||
       tip is UnpinGroupMessage;
 
-  /// 仅隐藏描述变更和已由后端接管的原生事件，混合提示保留其他变更。
+  /// 群头像、群描述和后端已接管的事件不占摘要，混合提示仍展示改名等可见变更。
   static bool isHiddenInConversationTip(GroupTipsInfo tip) =>
-      tip is ChangeGroupIntroduction || isBackendOwnedTip(tip);
+      tip is ChangeGroupAvatar ||
+      tip is ChangeGroupIntroduction ||
+      isBackendOwnedTip(tip);
 
-  /// 头像变更只在会话摘要中展示，聊天窗口同时应用摘要的过滤规则。
+  /// 聊天窗口的单项提示与会话摘要共用过滤规则。
   static bool isHiddenInChatWindowTip(GroupTipsInfo tip) =>
-      tip is ChangeGroupAvatar || isHiddenInConversationTip(tip);
+      isHiddenInConversationTip(tip);
 
   /// 混合提示中只要还有可见事件，就保留该消息供对应界面展示。
   static bool hidesNativeMessage(
@@ -316,9 +318,7 @@ final class ConversationNotice {
     if (tips == null || tips.isEmpty) {
       return inChatWindow && message.conversationType == ConversationType.group;
     }
-    return tips.every(
-      inChatWindow ? isHiddenInChatWindowTip : isHiddenInConversationTip,
-    );
+    return tips.every(isHiddenInConversationTip);
   }
 
   /// 过滤聊天窗口隐藏的提示，把同一群事件已收到的分片合成一行。

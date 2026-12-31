@@ -966,7 +966,7 @@ void main() {
     );
   });
 
-  testWidgets('头像变更只在会话摘要展示，混合事件仍可在群聊改名提示打开名片', (tester) async {
+  testWidgets('群头像变更不占聊天和会话摘要，混合事件保留改名及名片入口', (tester) async {
     final operator = GroupMember(userID: 'u001', nickname: '张三');
     final avatar =
         ChangeGroupAvatar(opUser: operator, groupAvatar: 'avatar.png');
@@ -984,7 +984,8 @@ void main() {
       ]),
     );
 
-    expect(ConversationNotice.hidesNativeMessage(avatarOnly), isFalse);
+    expect(ConversationNotice.hidesMessage(avatarOnly), isTrue);
+    expect(ConversationNotice.hidesMessage(mixed), isFalse);
     expect(
       ConversationNotice.hidesNativeMessage(avatarOnly, inChatWindow: true),
       isTrue,
@@ -1009,7 +1010,10 @@ void main() {
     await tester.tap(find.text('张三'));
     expect(tapped, ['u001']);
     final context = tester.element(find.byType(Scaffold));
-    expect(MessageUtil.getMessageAbstract(avatarOnly, context), '张三 修改了群头像');
+    expect(MessageUtil.getMessageAbstract(avatarOnly, context), isEmpty);
+    expect(MessageUtil.getMessageAbstract(mixed, context), '张三 将群名称修改为 “产品群”');
+    avatarOnly.status = MessageStatus.revoked;
+    expect(ConversationNotice.hidesMessage(avatarOnly), isFalse);
   });
 
   test('群聊过滤空白原生提示，保留撤回消息和会话摘要原有规则', () {
