@@ -175,6 +175,10 @@ class FcmDataSyncHandler {
     }
     // 仅登记已放行的轮次，避免早于空闲回调的事件吞掉随后有效的邀请。
     if (round != null) {
+      // 漏收上轮结束时，原通知的待接听、拒接和锁屏凭据不能接管同场新批次。
+      if (isGroupInvitation && ended == null && _latestInvitation?.identity == identity) {
+        _closePresentation(identity);
+      }
       _recentInvites.add(round);
       if (_recentInvites.length > _retainedEndCount) {
         _recentInvites.remove(_recentInvites.first);

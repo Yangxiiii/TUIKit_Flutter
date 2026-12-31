@@ -15,6 +15,7 @@ import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
 import 'package:tencent_calls_uikit/src/feature/calling_bell_feature.dart';
 import 'package:tencent_calls_uikit/src/manager/call_manager.dart';
 import 'package:tencent_calls_uikit/src/manager/call_page_router.dart';
+import 'package:tencent_calls_uikit/src/manager/group_call_result_tracker.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
 import 'package:tencent_calls_uikit/src/view/callview/call_view.dart';
@@ -748,6 +749,129 @@ void main() {
       },
       variant: const TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}),
     );
+  }
+
+  for (final scenario in ['失效后重邀', '名单恢复', '旧查询遇到新轮次', '接听先到', '拒接失败后复核']) {
+    testWidgets('安卓群来电漏收结束通知：$scenario', (tester) async {
+      await AppServiceLocator.registerOrReplace(ActionGuard());
+      final lifecycle = AppLifecycle.instance;
+      final oldState = lifecycle.currentState.value;
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      const media = CallMediaType.audio;
+      const id = 'incoming-call';
+      const attempt = '0123456789abcdef0123456789abcdef';
+      final (kit, engine, im) =
+          await _startCallee(media, status: CallParticipantStatus.waiting);
+      final banner = GlobalState.instance.enableIncomingBanner;
+      kit.enableIncomingBanner(true);
+      kit.setGroupCallTitle('group', '测试群');
+      final reports = <GroupCallResultReport>[];
+      kit.setGroupCallResultHandler((report) async => reports.add(report));
+      final state = CallStore.shared.state;
+      final active = state.activeCall as ValueNotifier<CallInfo>;
+      final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+      final attributes = FakeCallGroupAttributes();
+      Map<String, String> roster(List<String> ids, {String call = id}) => {
+        'inner_attr_kit_info': jsonEncode({
+          'business_type': 'callkit',
+          'group_id': 'group',
+          'call_id': call,
+          'user_list': [for (final user in ids) {'userid': user}],
+        }),
+      };
+      attributes.attributes = roster(['caller']);
+
+      // 从引擎回调入口送入真实群邀请，结束复用共享 Store 的重置与监听分发。
+      final messages = StreamController<String>(sync: true);
+      final native = CallEngineNative.forTesting(messages.stream);
+      final observer = TUICallObserver(
+        onCallReceived: (callId, _, _, _, info) {
+          active.value = _IncomingCall(media, group: 'group');
+          self.value = _Callee(CallParticipantStatus.waiting);
+          kit.callEventListener.onCallReceived!(callId, media, info.userData);
+        },
+        onCallBegin: (_, _, _) => self.value = _Callee(CallParticipantStatus.accept),
+        onCallNotConnected: _MultiDeviceCallEngine.storeObserver!.onCallNotConnected,
+      );
+      await native.addObserver(observer);
+      addTearDown(() async {
+        await native.removeObserver(observer);
+        await messages.close();
+        kit.setGroupCallResultHandler(null);
+        await kit.logoutCallOnly();
+        kit.enableIncomingBanner(banner);
+        if (oldState != null) lifecycle.didChangeAppLifecycleState(oldState);
+      });
+      await tester.pumpWidget(MaterialApp(
+        navigatorObservers: [Bootloader.instance],
+        home: const Scaffold(body: Text('群聊')),
+      ));
+      void send(String name, List<Object> data) =>
+          messages.add(jsonEncode({'callback': name, 'data': data}));
+      void invite([String? batch]) => send('onCallReceived', [
+        'caller', ['callee'], 'group', 1,
+        jsonEncode({'oaCallAttemptId': attempt, 'oaGroupInviteAttempt': ?batch}),
+        0, 'room', id, 2,
+      ]);
+      invite();
+      await tester.pump();
+      expect(find.byType(IncomingBannerContent), findsOneWidget);
+      await tester.pump(const Duration(seconds: 44));
+      expect(attributes.queries, isEmpty);
+      if (scenario == '拒接失败后复核') attributes.code = 1;
+      await tester.pump(const Duration(seconds: 1));
+      expect(self.value.status, CallParticipantStatus.waiting);
+      switch (scenario) {
+        case '名单恢复':
+          attributes.attributes = roster(['caller', 'callee']);
+          im.groupListener!.onGroupAttributeChanged('group', attributes.attributes);
+        case '旧查询遇到新轮次':
+          invite('new-batch');
+        case '接听先到':
+          send('onCallBegin', [0, 'room', 1, 2, id, 'group']);
+          // 桌面回放保留真实 Store 接通过程，但不创建移动端视频纹理。
+          kit.pageRouter.closeAllPage();
+        case '拒接失败后复核':
+          attributes.code = 0;
+          engine.hangupReply = Future.value(
+            TUIActionCallback(code: TUIError.errFailed, message: null),
+          );
+          expect(await CallManager.instance.reject(), isFalse);
+      }
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump(const Duration(seconds: 3));
+      if (scenario == '接听先到') {
+        expect(self.value.status, CallParticipantStatus.accept);
+        expect(reports, isEmpty);
+        return;
+      }
+      if (scenario == '名单恢复' || scenario == '旧查询遇到新轮次') {
+        expect(self.value.status, CallParticipantStatus.waiting);
+        expect(reports, isEmpty);
+        expect(find.byType(IncomingBannerContent), findsOneWidget);
+        // 保留邀请后让真实取消事件收尾，确认不会留下延迟查询。
+        send('onCallNotConnected', ['caller', id, 0, 'room', 1, 2, 6, 'group']);
+        expect(reports.single.outcome, GroupCallResultOutcome.cancelled);
+        return;
+      }
+      expect(self.value.status, CallParticipantStatus.none);
+      expect(active.value.mediaType, isNull);
+      expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.none);
+      expect(engine.operations, isNot(contains('hangup')));
+      expect(reports.single.outcome, GroupCallResultOutcome.unanswered);
+      expect(reports.single.attemptId, attempt);
+      expect(reports.single.reporterId, 'callee');
+      // 迟到终态不能重复发布，旧客户端可用相同场次和请求标识再次邀请。
+      send('onCallNotConnected', ['callee', id, 0, 'room', 1, 2, 3, 'group']);
+      invite();
+      await tester.pump();
+      expect(reports, hasLength(1));
+      expect(self.value.status, CallParticipantStatus.waiting);
+      expect(find.byType(IncomingBannerContent), findsOneWidget);
+      send('onCallBegin', [0, 'room', 1, 2, id, 'group']);
+      expect(self.value.status, CallParticipantStatus.accept);
+      expect(kit.pageRouter.getCurrentPageRoute(), CallPageType.calling);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   }
 
   testWidgets('群聊横幅使用本机等待状态，点击接听同场 SDK 邀请', (tester) async {

@@ -382,10 +382,11 @@ class TUICallKitImpl implements TUICallKit {
     }
   }
 
-  /// 只消费当前账号已接通的群通话，群属性不能创建通话或授予入会资格。
+  /// 被叫等待时仅触发主动复核，已接通时才允许名单参与在席状态校正。
   void _onGroupRoster(String groupId, Map<String, String> attributes) {
     final raw = attributes[_groupRosterKey];
     if (raw == null || _sessionCallEnd != null) return;
+    CallManager.instance.refreshAndroidGroupInvite(groupId: groupId);
     final state = CallStore.shared.state;
     final call = state.activeCall.value;
     final self = state.selfInfo.value;
@@ -693,6 +694,8 @@ class TUICallKitImpl implements TUICallKit {
           _traceIncomingState('Store 来电事件');
           final attemptId = GroupCallMetadata.attemptId(userData);
           final call = CallStore.shared.state.activeCall.value;
+          String? waitingAccount;
+          var freshBatch = false;
           if (_androidCallIdentity(callId) case final identity?) {
             final wasEnded = fcmDataSyncHandler.hasEnded(identity);
             // SDK 先写入本次邀请的群资料，再通知来电。不同场次的快照不能用于放行。
@@ -704,23 +707,39 @@ class TUICallKitImpl implements TUICallKit {
             final canReadInviteAttempt = waitingHere &&
                 call.inviterId.isNotEmpty &&
                 call.inviterId != self.id;
+            final batch = canReadInviteAttempt
+                ? GroupCallMetadata.groupInviteAttempt(userData)
+                : null;
             final accepted = fcmDataSyncHandler.recordInvitation(
               identity,
               attemptId,
               isGroupInvitation: waitingHere && call.chatGroupId.isNotEmpty,
-              inviteAttempt: canReadInviteAttempt
-                  ? GroupCallMetadata.groupInviteAttempt(userData)
-                  : null,
+              inviteAttempt: batch,
             );
             if (!accepted) return;
-            if (wasEnded) {
+            if (canReadInviteAttempt && call.chatGroupId.isNotEmpty) {
+              waitingAccount = identity.userId;
+              freshBatch = batch != null;
+            }
+            if (freshBatch) {
+              // 新批次到达时可能没有上轮结束通知，不能继承旧通知操作的静音。
+              CallingBellFeature.instance.clearSilencedIncomingCall(callId);
+            }
+            if (wasEnded || freshBatch) {
               CallingBellFeature.instance.refreshAndroidIncomingCall();
               _syncAndroidIncomingCall();
             }
           }
           // 来电事件可能先于可见状态，立即阻止旧请求继续发邀请。
           _outgoing.invalidate();
-          CallManager.instance.invalidateDevicePreparation(incomingCallId: callId);
+          final manager = CallManager.instance;
+          manager.invalidateDevicePreparation(
+            incomingCallId: callId,
+            newRound: freshBatch,
+          );
+          if (waitingAccount != null) {
+            manager.watchAndroidGroupInvite(callId, call.chatGroupId, waitingAccount);
+          }
           // 来电事件先到时也要清掉旧超时界面，等新场次资料驱动展示。
           if (GlobalState.instance.groupCall.value?.ended == true) {
             CallManager.instance.dismissGroupCallResult();
@@ -2043,7 +2062,10 @@ class TUICallKitImpl implements TUICallKit {
     }
     _syncAndroidIncomingCall();
     if (!AppLifecycle.instance.isForeground) return;
-    if (state == AppLifecycleState.resumed) unawaited(_refreshPendingRejoins());
+    if (state == AppLifecycleState.resumed) {
+      CallManager.instance.refreshAndroidGroupInvite();
+      unawaited(_refreshPendingRejoins());
+    }
     pageRouter.prepareVisibleWaitingMedia();
     _checkDurationLimit();
     if (!Platform.isAndroid && defaultTargetPlatform != TargetPlatform.iOS) {

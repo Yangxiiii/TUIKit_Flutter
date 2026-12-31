@@ -22,6 +22,8 @@ import '../state/global_state.dart';
 import '../state/group_call_metadata.dart';
 import '../state/group_control_state.dart';
 import 'call_peer_organization.dart';
+import 'call_push_channel.dart';
+import 'android_group_invite_check.dart';
 import 'outgoing_call_status.dart';
 import 'group_control_controller.dart';
 import 'package:rtc_room_engine/rtc_room_engine.dart'
@@ -202,6 +204,9 @@ class CallManager {
   /// 同一参与期间的重复来电事件沿用本轮，结束或退出后允许复用同一个通话标识。
   String? _incomingCallId;
 
+  /// 仅真实安卓群邀请持有，重邀时重新开始复核窗口，避免复用旧名单证据。
+  AndroidGroupInviteCheck? _inviteCheck;
+
   /// 拒接或超时使旧授权、设备准备和接听回包失效，主动重试持有新序号。
   int _answerRevision = 0;
 
@@ -224,6 +229,7 @@ class CallManager {
       return;
     }
     AppToast.clear('call.answering');
+    _stopInviteCheck();
     if (_storeOverride == null) CallEngineNative.confirmLocalAnswer();
   }
 
@@ -304,8 +310,13 @@ class CallManager {
     bool Function()? alreadyConnected,
     VoidCallback? onFailure,
   }) async {
+    // 主动操作优先，旧操作的完成不能解锁新一轮正在接听的邀请。
+    final check = _inviteCheck;
+    check?.actionChanged(pending: true);
+    var succeeded = false;
     try {
-      return await operation().timeout(_responseLimit);
+      succeeded = await operation().timeout(_responseLimit);
+      return succeeded;
     } catch (error) {
       if (!current()) return false;
       if (alreadyConnected?.call() == true) return true;
@@ -313,6 +324,10 @@ class CallManager {
       AppServiceLocator.maybeGet<AppLogger>()?.warning(failure, error: error);
       AppToast.show(error is TimeoutException ? '网络响应超时，请重试' : failure);
       return false;
+    } finally {
+      if (check != null && identical(check, _inviteCheck) && current()) {
+        check.actionChanged(pending: false, succeeded: succeeded);
+      }
     }
   }
 
@@ -431,12 +446,67 @@ class CallManager {
     }
   }
 
+  /// 仅由已通过安卓邀请去重的真实群被叫启动，不改变接听、拒接及加入的准入条件。
+  void watchAndroidGroupInvite(String callId, String groupId, String account) {
+    final existing = _inviteCheck;
+    if (existing != null && existing.callId == callId &&
+        existing.groupId == groupId && existing.account == account) {
+      existing.restartWindow();
+      return;
+    }
+    _stopInviteCheck();
+    final epoch = _deviceEpoch;
+    bool stillWaiting() {
+      final state = _store.state;
+      final call = state.activeCall.value;
+      final self = state.selfInfo.value;
+      return epoch == _deviceEpoch && account == _accountId && self.id == account &&
+          call.callId == callId && call.chatGroupId == groupId &&
+          call.mediaType != null && call.inviterId.isNotEmpty && call.inviterId != account &&
+          self.status == CallParticipantStatus.waiting;
+    }
+    if (!stillWaiting()) return;
+    // 复用本机结束分发，未接听结果交给同一轮记录处理器。绝不向群里发送挂断或解散。
+    _inviteCheck = AndroidGroupInviteCheck(
+      groupId: groupId,
+      callId: callId,
+      account: account,
+      stillWaiting: stillWaiting,
+      expire: () => CallEngineNative.finishLocalCall(
+        callId: callId,
+        userId: account,
+        groupId: groupId,
+        video: _store.state.activeCall.value.mediaType == CallMediaType.video,
+        caller: false,
+        connected: false,
+        duration: 0,
+        expiredGroupInvite: true,
+      ),
+    );
+  }
+
+  /// 回前台或原群属性更新时撤销旧查询，未到复核窗口的邀请继续正常振铃。
+  void refreshAndroidGroupInvite({String? groupId}) {
+    final check = _inviteCheck;
+    if (check != null && (groupId == null || groupId == check.groupId)) {
+      check.refresh();
+    }
+  }
+
+  /// 接通、清场和换轮都需作废尚未返回的群属性请求。
+  void _stopInviteCheck() {
+    _inviteCheck?.dispose();
+    _inviteCheck = null;
+  }
+
   /// 新来电、结束及登出使先前尚未完成的设备准备失效。
-  void invalidateDevicePreparation({String? incomingCallId}) {
-    // 同轮重复投递和先到的等待页设备准备都沿用当前代次，离场后才可复用同一标识。
-    if (incomingCallId != null && _incomingCallId == incomingCallId) return;
+  void invalidateDevicePreparation({String? incomingCallId, bool newRound = false}) {
+    // 只有明确的新批次取代了同场待接邀请，才提前作废上轮按钮。首次收邀保留已开始的设备准备。
+    final replacing = newRound && _inviteCheck != null && _incomingCallId == incomingCallId;
+    if (!replacing && incomingCallId != null && _incomingCallId == incomingCallId) return;
+    _stopInviteCheck();
     _incomingCallId = incomingCallId;
-    if (incomingCallId != null && _ringingDeviceCallId == incomingCallId) return;
+    if (!replacing && incomingCallId != null && _ringingDeviceCallId == incomingCallId) return;
     _clearEndIntent();
     _rejectingRevision = null;
     _answerRevision++;
@@ -1144,7 +1214,8 @@ class CallManager {
             }
           },
         ).whenComplete(() {
-          if (GlobalState.instance.answeringCallId.value == callId) {
+          if (epoch == _deviceEpoch && revision == _answerRevision &&
+              GlobalState.instance.answeringCallId.value == callId) {
             GlobalState.instance.answeringCallId.value = null;
           }
           if (revision == _answerRevision) _answerRevision++;

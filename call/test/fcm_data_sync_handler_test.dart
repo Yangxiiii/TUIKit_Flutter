@@ -117,6 +117,25 @@ void main() {
     expect(handler.hasEnded(first), isTrue);
   });
 
+  test('漏收结束后同场新批次撤销旧通知的待接听，重复投递不影响新锁屏按钮', () async {
+    call = _incoming(first, kind: AndroidCallKind.group);
+    bool invite(String batch) => handler.recordInvitation(
+      first, 'same', isGroupInvitation: true, inviteAttempt: batch,
+    );
+    expect(invite('before'), isTrue);
+    handler.sync(foreground: false);
+    handler.handleAction('accept', first, foreground: false);
+    expect(invite('after'), isTrue);
+    handler.sync(foreground: true);
+    expect(actions, isNot(contains('accept')));
+    handler.sync(foreground: false);
+    expect(invite('after'), isFalse);
+    expect(platform.events, ['show call-1 ', 'close call-1', 'show call-1 ']);
+    expect(await handler.handleLockedAction('accept', first, null), isTrue);
+    expect(actions.last, 'locked accept call-1');
+    handler.clear();
+  });
+
   test('PC 临时多人连续再邀只恢复新一轮通知，拒接和超时后旧轮次保持静默', () async {
     const attempt = '0123456789abcdef0123456789abcdef';
     bool invite(String id) =>
