@@ -61,6 +61,20 @@ interface PendingRecordInvitation {
   userData: string;
 }
 
+/** 原生展示尚未创建时，用请求标识区分取消、重拨和跨账号的迟到回执。 */
+interface PreparedOutgoing {
+  /** 仅在本机方法通道内有效，不传入 SDK。 */
+  id: string;
+  /** 防止前一登录的取消作用于其他账号。 */
+  account: string;
+  /** 用户已撤下准备页，等待真实呼出后再提交挂断。 */
+  canceled: boolean;
+  /** 权限检查期间的旧场次通知不能作为新呼叫的提交依据。 */
+  submitted: boolean;
+  /** SDK 已成功受理或发出属于本次主叫的开始事件。 */
+  confirmed: boolean;
+}
+
 /** 向当前 Flutter 聊天宿主传递带账号和场次的 SDK 状态。 */
 type ChatCallStatusListener = (account: string, callId: string, status: string, userData: string,
   details?: Map<string, Object>) => void;
@@ -91,11 +105,18 @@ export abstract class TUICallKit {
   /** 准备阶段清理服务端状态前，只读复核本机是否已有真实通话。 */
   abstract isBusyForOutgoing(): boolean;
 
+  /** 只等待上一通真实挂断结果，不影响关闭本机窗口和设备。 */
+  abstract waitForHangup(): Promise<boolean>;
+
   abstract calls(
     userIdList: string[],
     mediaType: CallMediaType,
     params?: CallParams,
+    requestId?: string,
   ): Promise<void>;
+
+  /** 只取消本机准备页指定的这一轮发起。 */
+  abstract cancelOutgoing(requestId: string): void;
 
   /** 加入已有场次。横幅确认本人离场时，须成对传回账号及该场次的原生接听代次。 */
   abstract join(callId: string, mediaType?: CallMediaType, activeParticipantAccount?: string,
@@ -164,6 +185,12 @@ class TUICallKitImpl extends TUICallKit {
   private outgoingInvitees: string[] = [];
   /** SDK 已确认发起后，才允许缺少早期场次 ID 的请求在结束回调补绑定。 */
   private outgoingSubmitted: boolean = false;
+  /** 保留到本次挂断、失败、来电或登录变化，独立于气泡资料的消费。 */
+  private preparedOutgoing: PreparedOutgoing | null = null;
+  /** 新主叫在准备页等待本次信令，旧回执不能结束新一轮等待。 */
+  private pendingHangup: Promise<boolean> | null = null;
+  /** 与移动端挂断信令的回执时限一致，超时不自动重发。 */
+  private static readonly HANGUP_TIMEOUT_MS: number = 10000;
   /** 等待同场主叫及会话资料的来电，切号或收到本场结束时立即清理。 */
   private recordInvitation: PendingRecordInvitation | null = null;
   /** 个人记录跟随原生场次，独立于窗口的关闭、轮询和重建。 */
@@ -363,8 +390,55 @@ class TUICallKitImpl extends TUICallKit {
       !this.isReleasedCall();
   }
 
+  /** 已结束的挂断不阻塞下一次手动拨号。 */
+  waitForHangup(): Promise<boolean> {
+    return this.pendingHangup ?? Promise.resolve(true);
+  }
+
+  /** 只读取当前请求的完成结果，超时或失败后不再操作设备和通话状态。 */
+  private async submitLocalHangup(): Promise<boolean> {
+    let timer: number = -1;
+    try {
+      const signal = CallStore.shared().hangup();
+      await Promise.race([signal, new Promise<void>((_, reject): void => {
+        timer = setTimeout((): void => reject(new Error('挂断信令超时')), TUICallKitImpl.HANGUP_TIMEOUT_MS);
+      })]);
+      return true;
+    } catch (error) {
+      Logger.warn('本机挂断信令未确认', error);
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** 尚未发送时由权限回包阻止发起，已经发送时等 SDK 确认再挂断。 */
+  cancelOutgoing(requestId: string): void {
+    const pending = this.preparedOutgoing;
+    if (!pending || !requestId || pending.id !== requestId ||
+      pending.account !== LoginStore.shared().state.loginUserInfo?.userID) return;
+    pending.canceled = true;
+    if (pending.confirmed) this.endCanceledOutgoing();
+  }
+
+  /** 开始事件和提交回执可能乱序，先消费取消意图，防止重复挂断或误挂新来电。 */
+  private endCanceledOutgoing(): boolean {
+    const pending = this.preparedOutgoing;
+    if (!pending || !pending.submitted ||
+      pending.account !== LoginStore.shared().state.loginUserInfo?.userID) return false;
+    pending.confirmed = true;
+    if (!pending.canceled) return false;
+    this.preparedOutgoing = null;
+    const state = CallStore.shared().state;
+    if (this.presentedIncoming || (state.selfInfo.status !== CallParticipantStatus.none &&
+      state.activeCall.inviterId && state.activeCall.inviterId !== pending.account)) return true;
+    this.hangupLocally(true);
+    return true;
+  }
+
   /** 权限确认前后都校验账号和占用状态，失败向 Flutter 返回而不伪装为成功。 */
-  async calls(userIdList: string[], mediaType: CallMediaType, params?: CallParams): Promise<void> {
+  async calls(userIdList: string[], mediaType: CallMediaType, params?: CallParams,
+    requestId: string = ''): Promise<void> {
     const epoch = this.joinSessionEpoch;
     const revision = this.hangupRevision;
     const selfId = LoginStore.shared().state.loginUserInfo?.userID ?? '';
@@ -379,14 +453,24 @@ class TUICallKitImpl extends TUICallKit {
     if (this.isBusyForOutgoing()) {
       throw new Error('当前正在通话中');
     }
+    // 权限确认期间也允许取消。旧版入口没有请求标识，沿用原有行为。
+    const pending: PreparedOutgoing | null = requestId.length > 0 ?
+      { id: requestId, account: selfId, canceled: false, submitted: false, confirmed: false } : null;
+    this.preparedOutgoing = pending;
     const ok = await Permission.hasPermission(this.context, mediaType);
+    if (pending && (pending !== this.preparedOutgoing || pending.canceled)) {
+      if (pending === this.preparedOutgoing) this.preparedOutgoing = null;
+      return;
+    }
     if (!ok) {
+      if (pending === this.preparedOutgoing) this.preparedOutgoing = null;
       throw new Error('未获得通话所需权限');
     }
     // 系统权限弹窗停留期间可能切号或收到来电，禁止覆盖新会话。
     if (epoch !== this.joinSessionEpoch || revision !== this.hangupRevision ||
       LoginStore.shared().state.loginUserInfo?.userID !== selfId ||
       this.isBusyForOutgoing()) {
+      if (pending === this.preparedOutgoing) this.preparedOutgoing = null;
       throw new Error('通话状态已变更，请重试');
     }
     const callParams = params ?? new CallParams();
@@ -400,10 +484,12 @@ class TUICallKitImpl extends TUICallKit {
     this.outgoingSubmitted = false;
     let submitted = false;
     try {
+      if (pending) pending.submitted = true;
       await CallStore.shared().calls(ids, mediaType, callParams);
       submitted = true;
       // 新场次资料可能晚于发起回执，不能把前一通的号码、成员或横幅绑定给本次请求。
       if (revision !== this.hangupRevision || this.isReleasedCall()) return;
+      if (pending && (pending !== this.preparedOutgoing || this.endCanceledOutgoing())) return;
       if (this.outgoingParams === callParams) {
         this.outgoingSubmitted = true;
         const active = CallStore.shared().state.activeCall;
@@ -418,6 +504,7 @@ class TUICallKitImpl extends TUICallKit {
       }
     } finally {
       // 请求失败且 SDK 仍空闲时清除标识，避免影响随后收到的通话。
+      if (!submitted && pending === this.preparedOutgoing) this.preparedOutgoing = null;
       if (!submitted && (CallStore.shared().state.selfInfo.status === CallParticipantStatus.none || this.isReleasedCall())) {
         ViewState().temporaryMulti = false;
       }
@@ -568,6 +655,8 @@ class TUICallKitImpl extends TUICallKit {
 
   /** 使正在等待跨端确认的加入请求与缓存一起失效。 */
   resetJoinFeedback(): void {
+    this.preparedOutgoing = null;
+    this.pendingHangup = null;
     this.clearGroupBanner();
     this.releasedAccount = '';
     this.activeGroupJoin = null;
@@ -651,9 +740,10 @@ class TUICallKitImpl extends TUICallKit {
     });
   }
 
-  /** 只结束本机当前展示的通话，信令失败或无回包均不影响本机退出。 */
-  private hangupLocally(): void {
-    if (ViewState().router === CallRoute.none || this.sessionCallEnd !== null) return;
+  /** 准备页已取消且 SDK 确认呼出时，即使原生尚未展示也须结束本机通话。 */
+  private hangupLocally(confirmedOutgoing: boolean = false): void {
+    if ((!confirmedOutgoing && ViewState().router === CallRoute.none) || this.sessionCallEnd !== null) return;
+    this.preparedOutgoing = null;
     const store = CallStore.shared();
     const state = store.state;
     // 呼出初期 SDK 可先给出房间号再换成正式场次，优先使用最新标识。
@@ -677,14 +767,12 @@ class TUICallKitImpl extends TUICallKit {
     this.recordEvents.clear();
     this.recordInvitation = null;
     this.clearOutgoingRecord();
-    // 必须在本轮提交，迟到失败只记日志，不能再次挂断或操作下一通的设备。
-    try {
-      void store.hangup().catch((error: Object): void => {
-        Logger.warn('本机挂断信令失败', error);
-      });
-    } catch (error) {
-      Logger.warn('本机挂断信令提交失败', error);
-    }
+    // 关页和停止采集不等待网络，只有重拨会读取此请求的真实结果。
+    const pending = this.submitLocalHangup();
+    this.pendingHangup = pending;
+    void pending.then((): void => {
+      if (this.pendingHangup === pending) this.pendingHangup = null;
+    });
     // SDK 可能长时间仍在媒体房间内，独立关闭采集并静音引擎的远端播放。
     try {
       const devices = DeviceStore.shared();
@@ -725,6 +813,7 @@ class TUICallKitImpl extends TUICallKit {
 
   /** 首个失效来源提交信令并立即撤下页面，重复通知只等待同一结果。 */
   endSessionCall(): Promise<void> {
+    this.preparedOutgoing = null;
     if (this.sessionCallEnd !== null) return this.sessionCallEnd;
     this.activeGroupJoin = null;
     this.joinSessionEpoch++;
@@ -908,6 +997,8 @@ class TUICallKitImpl extends TUICallKit {
     // 取消时可能尚无正式标识，只有下一次真实呼出或主动重入可重新拉起通话。
     if ((this.locallyFinishedCallId === callId || this.locallyFinishedCallId === '') &&
       this.outgoingParams === null && !this.isActiveGroupJoin(callId)) return;
+    // 原生先收到开始事件时，已取消的主叫不能再拨号、开窗或播放铃声。
+    if (!this.activeGroupJoin && this.endCanceledOutgoing()) return;
     this.resumeCallAudio(callId);
     this.recordInvitation = null;
     if (this.outgoingParams !== null) this.outgoingSubmitted = true;
@@ -943,6 +1034,7 @@ class TUICallKitImpl extends TUICallKit {
     const state = CallStore.shared().state;
     if (this.locallyFinishedCallId === callId && state.activeCall.callId === callId &&
       state.selfInfo.status === CallParticipantStatus.accept) return;
+    this.preparedOutgoing = null;
     this.resumeCallAudio(callId);
     Logger.info('onCallReceived', callId);
     this.emitChatCallStatus(callId, 'invited', userData);
@@ -989,6 +1081,8 @@ class TUICallKitImpl extends TUICallKit {
     const sdkCallId = state.activeCall.callId;
     if (state.selfInfo.status !== status || this.sessionCallEnd !== null) return;
     if (this.locallyFinishedCallId === sdkCallId || this.locallyFinishedCallId === '') return;
+    if (status !== CallParticipantStatus.none && state.activeCall.inviterId === state.selfInfo.id &&
+      state.selfInfo.id.length > 0 && this.endCanceledOutgoing()) return;
     this.emitGroupBanner();
     this.bindIncomingRecord();
     if (sdkCallId && state.activeCall.inviterId === state.selfInfo.id && state.activeCall.mediaType !== undefined) {
@@ -1119,6 +1213,7 @@ class TUICallKitImpl extends TUICallKit {
 
   /** 让结束回调和空闲状态共用界面、铃声、通知及原生会话的回收路径。 */
   private finishCall(callId: string, unansweredCallId?: string): void {
+    this.preparedOutgoing = null;
     // 先作废本场，路由变更或迟到事件就不会再次清理。
     this.clearGroupBanner(callId);
     this.emitChatCallStatus(callId, 'ended');

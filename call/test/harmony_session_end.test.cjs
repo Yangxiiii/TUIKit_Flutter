@@ -552,6 +552,9 @@ function fixture({ acceptUpdatesStatus = true, onAccept, onJoin, authorize = asy
       return overlay;
     },
     ack: () => acknowledge(), fail: () => fail(new Error('失效账号')),
+    waitForHangup: () => new Promise((success, error) => plugin.onMethodCall({
+      method: 'harmonyWaitForHangup', argument: () => null,
+    }, { success, error })),
     attach: () => kit.attach({}), detach: () => kit.detach(),
     submit: (ids, params, onCalls) => {
       store.calls = onCalls;
@@ -562,6 +565,9 @@ function fixture({ acceptUpdatesStatus = true, onAccept, onJoin, authorize = asy
     basicPhone: (state, slot = 0) => basicPhoneListeners.get(slot)?.({ state }),
     phone: (state, slot = 0) => phoneListeners.get(slot)?.(state),
     newLogin: () => kit.beginLoginSession(),
+    cancelOutgoing: requestId => new Promise((success, error) => plugin.onMethodCall({
+      method: 'harmonyCancelOutgoing', argument: key => key === 'requestId' ? requestId : null,
+    }, { success, error })),
     join: args => new Promise((success, error) => plugin.onMethodCall({
       method: 'harmonyJoin', argument: key => args[key],
     }, { success, error })),
@@ -726,6 +732,74 @@ test('鸿蒙取消呼出时信令和麦克风同步报错仍会关闭镜头和�
   assert.equal(f.devices.state.outputVolume, 63);
 });
 
+test('鸿蒙准备页取消按本轮标识消费开始事件或成功回执，未展示也仅挂断一次', async () => {
+  for (const stage of ['先开始', '先回包', '回包后取消', '失败', '切号', '来电']) {
+    const f = fixture();
+    Object.assign(f.state.activeCall, { callId: '', inviterId: 'self', mediaType: 1, inviteeIds: ['peer'] });
+    f.state.selfInfo.status = 0;
+    let finish;
+    const pending = f.start({ requestId: 'dial', userIds: ['peer'], mediaType: 'video' },
+      () => new Promise(resolve => { finish = resolve; }));
+    // 等待跨虚拟机的权限回执，保证此处测试的是提交后的取消。
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(typeof finish, 'function');
+    await f.cancelOutgoing('old');
+    if (stage !== '回包后取消') await f.cancelOutgoing('dial');
+    assert.equal(f.ops.includes('hangup'), false);
+    if (stage === '先开始') {
+      f.call.start('outgoing', 1);
+      assert.equal(f.ops.includes('hangup'), true);
+      assert.deepEqual(f.bells, []);
+    }
+    if (stage === '切号') f.newLogin();
+    if (stage === '来电') {
+      Object.assign(f.state.activeCall, { callId: 'next', inviterId: 'another' });
+      f.state.selfInfo.status = 1;
+      f.call.receive('next', 1, '');
+    }
+    finish(stage === '失败' ? Promise.reject(new Error('发起失败')) : undefined);
+    await pending;
+    await f.cancelOutgoing('dial');
+    const expected = ['失败', '切号', '来电'].includes(stage) ? 0 : 1;
+    assert.equal(f.ops.filter(op => op === 'hangup').length, expected, stage);
+    if (expected) assert.equal(f.view.router, 'none');
+  }
+});
+
+test('鸿蒙本机关页后重拨等待真实撤销结果，失败也不重复挂断', async () => {
+  for (const confirmed of [true, false]) {
+    const f = fixture();
+    assert.equal(await f.waitForHangup(), true);
+    Object.assign(f.state.activeCall, { callId: '', inviterId: 'self', mediaType: 1, inviteeIds: ['peer'] });
+    f.state.selfInfo.status = 0;
+    await f.start({ requestId: 'dial', userIds: ['peer'], mediaType: 'video' }, async () => {});
+    await f.cancelOutgoing('dial');
+    assert.equal(f.view.router, 'none');
+    let done = false;
+    const waiting = f.waitForHangup().then(value => { done = true; return value; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(done, false);
+    if (confirmed) f.ack();
+    else f.fail();
+    assert.equal(await waiting, confirmed);
+    assert.equal(f.ops.filter(op => op === 'hangup').length, 1);
+    assert.equal(await f.waitForHangup(), true);
+  }
+});
+
+test('鸿蒙二次权限确认期间取消不提交邀请', async () => {
+  let allow;
+  const f = fixture({ authorize: () => new Promise(resolve => { allow = resolve; }) });
+  f.state.selfInfo.status = 0;
+  let submitted = false;
+  const start = f.start({ requestId: 'dial', userIds: ['peer'] }, async () => { submitted = true; });
+  await f.cancelOutgoing('dial');
+  allow(true);
+  await start;
+  assert.equal(submitted, false);
+  assert.equal(f.ops.includes('hangup'), false);
+});
+
 test('鸿蒙群主叫取消呼出，挂断信令未确认也只结算一条本人的取消记录', async () => {
   const f = fixture();
   f.state.selfInfo.status = 0;
@@ -819,6 +893,19 @@ test('鸿蒙清理账号前只读复核忙线，保留本机已挂断但未回�
   f.hangup();
   assert.equal(await check(), true);
   f.ack();
+});
+
+test('鸿蒙仅对带准备页请求标识的发起透传进房超时码', async () => {
+  const f = fixture();
+  f.state.activeCall.callId = '';
+  f.state.selfInfo.status = 0;
+  for (const [requestId, code] of [['dial', '-3307'], ['', 'CALL_FAILED']]) {
+    const reply = await f.start({ userIds: ['peer'], requestId }, async () => {
+      throw Object.assign(new Error('Request timeout.'), { code: -3307 });
+    });
+    assert.deepEqual(reply, { code, message: 'Request timeout.' });
+  }
+  assert.equal(f.ops.includes('hangup'), false);
 });
 
 test('鸿蒙发起保留 SDK 忙线码，其他错误仍使用原有失败协议', async () => {

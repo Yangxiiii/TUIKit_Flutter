@@ -248,6 +248,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
     if (_reading) return;
     _reading = true;
     final generation = _generation;
+    final cancelRevision = _outgoing?.cancelRevision;
     try {
       final data = await _channel.invokeMapMethod<String, Object?>(
         ready ? 'harmonyPresentationReady' : 'harmonyPresentationSnapshot',
@@ -260,6 +261,8 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
         return;
       }
       final next = _HarmonyCallSnapshotCodec.fromMap(data, _call?.group);
+      // 浮层退出前读到的主叫快照可能晚于挂断返回，保留竞态中到达的新来电。
+      if (!next.incoming && cancelRevision != _outgoing?.cancelRevision) return;
       // 前台恢复和迟到的展示事件可能读到尚未退出的 SDK 快照。
       if (next.id == _locallyEndedId) {
         if (_call == null) {
@@ -997,7 +1000,7 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
     // 原生场次到达前返回只撤销本次校验，不退出底层聊天。
     final preview = _outgoing?.preview;
     if (call == null && preview != null && !AppDialog.hasInteractiveOverlay) {
-      preview.cancel?.call();
+      _outgoing!.cancelBeforeSubmit();
       return true;
     }
     if (call == null ||

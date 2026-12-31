@@ -49,14 +49,29 @@ final class HarmonyCallBridge implements TUIObserver {
   /// 与原生接通事件配对，只有本轮主叫成功后才允许绑定。
   final outgoingBinding = OutgoingCallBinding();
 
+  /// 原生尚未完成的主叫请求，防止重拨复用已取消请求的通道回执。
+  OutgoingCallCancellation? _submitting;
+
   /// 原生持有实际通话状态，清理前只检查忙线，不重新请求媒体权限。
   Future<OutgoingCallDecision> prepareOutgoingStatus(
     String account,
     bool Function() isCurrent,
   ) async {
+    if (!isCurrent()) return OutgoingCallDecision.stop;
+    final epoch = _sessionEpoch;
+    // 原生接收撤销指令后会立即关页，重拨还要等待腾讯确认旧邀请已撤销。
+    bool? confirmed;
+    try {
+      confirmed = await _channel.invokeMethod<bool>('harmonyWaitForHangup');
+    } on MissingPluginException {
+      // 旧插件没有独立回执，仍使用原来的本机忙线和群占用校验。
+    }
+    if (!isCurrent() || epoch != _sessionEpoch || account != _accountId) {
+      return OutgoingCallDecision.stop;
+    }
+    if (confirmed == false) throw StateError('上一通挂断未确认，请稍后重试');
     final status = outgoingBinding.service;
     if (status == null) return OutgoingCallDecision.ready;
-    final epoch = _sessionEpoch;
     return status.prepare(
       account,
       () => isCurrent() && epoch == _sessionEpoch && account == _accountId,
@@ -248,6 +263,7 @@ final class HarmonyCallBridge implements TUIObserver {
 
   /// 立即禁止业务呼叫并解除订阅，不等待原生登录或登出的异步返回。
   void _clearLoginState() {
+    _submitting = null;
     outgoingBinding.end();
     _accountId = null;
     _lastGroupCall = null;
@@ -277,17 +293,41 @@ final class HarmonyCallBridge implements TUIObserver {
   Future<void> callsPrepared(
     List<String> ids,
     CallMediaType mediaType,
-    CallParams params,
-  ) => _startCalls(ids, mediaType, params, prepared: true);
+    CallParams params, {
+    OutgoingCallCancellation? cancellation,
+  }) async {
+    if (_submitting?.canceled == true) throw _callBusyError();
+    _submitting = cancellation;
+    try {
+      await _startCalls(ids, mediaType, params,
+          prepared: true, cancellation: cancellation);
+    } finally {
+      if (identical(_submitting, cancellation)) _submitting = null;
+    }
+  }
+
+  /// 准备页尚无原生展示编号，按本次发起标识取消，不能改用无条件挂断。
+  Future<void> _cancelOutgoing(String requestId) async {
+    try {
+      await _channel.invokeMethod<void>('harmonyCancelOutgoing', {
+        'requestId': requestId,
+      });
+    } on Object {
+      // 旧宿主或通道关闭时不能用下一场的展示编号重放挂断。
+      _logger.warning('鸿蒙准备页取消呼叫未确认');
+    }
+  }
 
   Future<void> _startCalls(
     List<String> ids,
     CallMediaType mediaType,
     CallParams params, {
     required bool prepared,
+    OutgoingCallCancellation? cancellation,
   }) => _guard.singleFlight(
     'tim.call.admission',
-    () => _calls(ids, mediaType, params, prepared: prepared),
+    () => _calls(ids, mediaType, params,
+        prepared: prepared, cancellation: cancellation),
   );
 
   /// 有编辑结果时使用保存后的名单，沿用原场次参数重新走通话准入和权限检查。
@@ -318,6 +358,7 @@ final class HarmonyCallBridge implements TUIObserver {
     CallMediaType mediaType,
     CallParams params, {
     bool prepared = false,
+    OutgoingCallCancellation? cancellation,
     bool Function()? retryCurrent,
   }) async {
     final account = _accountId;
@@ -381,7 +422,19 @@ final class HarmonyCallBridge implements TUIObserver {
         ? GroupCallMetadata.withAttempt(userData, attemptId)
         : userData;
     // 权限弹窗可能跨越账号切换；原生二次校验后，Flutter 还要校验发布消息的代次。
+    // 标识只在本机两侧传递，不改变腾讯信令和历史消息。
+    if (cancellation?.canceled == true) return;
+    final requestId = cancellation == null ? null : GroupCallMetadata.newAttemptId();
+    if (requestId != null) {
+      cancellation!.onCancel = () async {
+        if (epoch != _sessionEpoch || account != _accountId) return;
+        outgoingBinding.end();
+        // 撤销可能晚于发起回执，重拨须等原生处理完本次取消再查本机忙线。
+        await _cancelOutgoing(requestId);
+      };
+    }
     final arguments = {
+      'requestId': ?requestId,
       'userIds': ids,
       'mediaType': mediaType == CallMediaType.video ? 'video' : 'audio',
       'chatGroupId': groupId,
@@ -417,8 +470,11 @@ final class HarmonyCallBridge implements TUIObserver {
     );
     try {
       await _channel.invokeMethod<void>('harmonyCalls', arguments);
+      if (cancellation?.canceled == true) return;
       submitted = true;
     } on PlatformException catch (error) {
+      if (cancellation?.canceled == true) return;
+      cancellation?.onCancel = null;
       _checkSession(epoch);
       // 原生通道可能用 CALL_FAILED 包装 SDK 错误，仍可按明确的账号占用消息识别。
       if (ErrorParser.isAccountBusy(int.tryParse(error.code), error.message)) {

@@ -12,7 +12,7 @@ import 'outgoing_call_preparation.dart';
 class OutgoingCallScene extends StatelessWidget {
   const OutgoingCallScene({super.key, required this.preview});
 
-  /// 本轮邀请名单和仅在提交前有效的取消操作。
+  /// 本轮邀请名单和准备页整个展示期间可用的挂断操作。
   final OutgoingCallPreview preview;
 
   @override
@@ -20,19 +20,15 @@ class OutgoingCallScene extends StatelessWidget {
     final target = preview.target;
     final text = AppLocalization.of(context);
     final status = text.resolve(LocaleKeys.chat_uikit_callPreparing, '正在接入...');
-    // 保持红色圆钮的位置，提交后暂时置灰，避免用本地取消假装撤回已发信令。
-    final controls = Opacity(
-      opacity: preview.cancel == null ? .4 : 1,
-      child: ControlsButton(
-        semanticsIdentifier: 'tim.call.preparing.cancel',
-        imgUrl: 'call_assets/hangup.png',
-        dimension: 60,
-        imgHeight: 60,
-        backgroundColor: Colors.transparent,
-        textColor: context.appColors.onScrim,
-        tips: text.callCancel,
-        onTap: preview.cancel,
-      ),
+    final controls = ControlsButton(
+      semanticsIdentifier: 'tim.call.preparing.cancel',
+      imgUrl: 'call_assets/hangup.png',
+      dimension: 60,
+      imgHeight: 60,
+      backgroundColor: Colors.transparent,
+      textColor: context.appColors.onScrim,
+      tips: text.callCancel,
+      onTap: preview.cancel,
     );
     // 群内仅邀请一人仍使用群布局，临时多人按实际名单展示。
     return Material(

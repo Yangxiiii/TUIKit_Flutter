@@ -29,7 +29,7 @@ import 'group_control_controller.dart';
 import 'package:rtc_room_engine/rtc_room_engine.dart'
     show TUIActionCallback, TUIAudioPlaybackDevice, TUICallEngine, TUIError;
 import 'package:rtc_room_engine_impl/rtc_room_engine_impl.dart'
-    show CallEngineNative;
+    show CallEngineNative, TUICallEngineImpl;
 
 /// 统一校验通话入口、权限及设备操作，SDK 负责信令与通话状态。
 class CallManager {
@@ -146,14 +146,35 @@ class CallManager {
   /// 准备页、未接重呼及引擎接通事件共用同一份主叫绑定记录。
   final outgoingBinding = OutgoingCallBinding();
 
+  /// 仅在本轮 SDK 发起尚未回包时接收主叫事件，成员邀请须匹配本次被叫。
+  bool Function(String?)? _confirmDialing;
+
+  /// 原生挂断先于本机清场提交。仅同一登录会话内的新呼叫需要等待它的结果。
+  Future<bool>? _pendingHangup;
+
+  /// 登出后不再等待旧账号的回执，迟到结果也不能释放新账号的挂断等待。
+  void resetHangupWait() => _pendingHangup = null;
+
+  /// 主叫事件可能先于提交回执。已取消时跳过页面、采集和接通绑定。
+  bool confirmOutgoing({String? invitee}) =>
+      _confirmDialing?.call(invitee) ?? false;
+
   /// 清理前复核本机 SDK，避免异步查询期间接到的来电被移出房间。
   Future<OutgoingCallDecision> prepareOutgoingStatus(
     String account,
     bool Function() isCurrent,
   ) async {
+    final epoch = _deviceEpoch;
+    // 本机已经空闲时，腾讯可能仍在撤销邀请。确认后再查询本人的最新占用状态。
+    if (_pendingHangup case final pending?) {
+      final confirmed = await pending;
+      if (!isCurrent() || account != _accountId || epoch != _deviceEpoch) {
+        return OutgoingCallDecision.stop;
+      }
+      if (!confirmed) throw StateError('上一通挂断未确认，请稍后重试');
+    }
     final status = outgoingBinding.service;
     if (status == null) return OutgoingCallDecision.ready;
-    final epoch = _deviceEpoch;
     return status.prepare(
       account,
       () => isCurrent() && epoch == _deviceEpoch && account == _accountId,
@@ -619,18 +640,23 @@ class CallManager {
   Future<CompletionHandler> callsPrepared(
     List<String> ids,
     CallMediaType mediaType,
-    CallParams params,
-  ) => _startCalls(ids, mediaType, params, prepared: true);
+    CallParams params, {
+    OutgoingCallCancellation? cancellation,
+  }) => _startCalls(ids, mediaType, params,
+      prepared: true, cancellation: cancellation);
 
   Future<CompletionHandler> _startCalls(
     List<String> ids,
     CallMediaType mediaType,
     CallParams? params, {
     required bool prepared,
+    OutgoingCallCancellation? cancellation,
   }) => AppServiceLocator.get<ActionGuard>().singleFlight(
-    ('tim.call.admission.start', _accountId),
+    // 重拨不能复用已取消请求的回执，仍由同一准入检查避免并行发起。
+    ('tim.call.admission.start', _accountId, cancellation),
     () => _withAdmission(
-      () => _calls(ids, mediaType, params, prepared: prepared),
+      () => _calls(ids, mediaType, params,
+          prepared: prepared, cancellation: cancellation),
     ),
   );
 
@@ -640,6 +666,7 @@ class CallManager {
     CallMediaType mediaType,
     CallParams? params, {
     required bool prepared,
+    OutgoingCallCancellation? cancellation,
   }) async {
     final accountId = _accountId;
     if (accountId.isEmpty) return _failure(-1201, 'Not logged in');
@@ -713,6 +740,11 @@ class CallManager {
       }
       if (!current()) return _failure(-1203, 'Call changed');
     }
+    // iOS 音频路由准备期间已退出时，不能再向 SDK 提交邀请。
+    if (cancellation?.canceled == true) {
+      invalidateDevicePreparation();
+      return SilentCallFailure();
+    }
     final temporary = GroupCallMetadata.isTemporaryMulti(effectiveParams.userData);
     final isGroup = effectiveParams.chatGroupId.isNotEmpty || ids.length > 1 || temporary;
     final onStarted = onGroupCallStarted;
@@ -750,18 +782,58 @@ class CallManager {
       _lastGroupRequest = null;
       history.clear();
     }
+    // 主叫事件和发起回执先到者确认本次提交。仅在仍属同一账号和设备代次时结束。
+    bool current() => accountId == _accountId && requestEpoch == _deviceEpoch;
+    var confirmed = false;
+    Future<void>? ending;
+    void endIfCanceled() {
+      if (ending != null || !confirmed || cancellation?.canceled != true || !current()) return;
+      outgoingBinding.end();
+      // 等当前 SDK 回调写完 Store 再离场，防止回调后半段恢复已清空的状态。
+      ending = Future<void>.microtask(() async {
+        final active = _store.state.activeCall.value;
+        if (!current() || (active.inviterId.isNotEmpty && active.inviterId != accountId)) return;
+        await _leaveCurrentCall(confirmedOutgoing: true);
+      });
+    }
+    bool confirm(String? invitee) {
+      if (!current() || (invitee != null && !ids.contains(invitee))) return false;
+      confirmed = true;
+      endIfCanceled();
+      return ending != null;
+    }
+    if (cancellation != null) {
+      cancellation.onCancel = () async {
+        endIfCanceled();
+        await ending;
+      };
+      _confirmDialing = confirm;
+    }
     // 引擎可能在发起回执之前通知接通，先登记请求，再按本次 SDK 结果放行绑定。
     final complete = outgoingBinding.begin(
       accountId,
       () => accountId == _accountId && requestEpoch == _deviceEpoch,
     );
+    effectiveParams.offlinePushDescription = callPushDescription(
+      accountId,
+      mediaType,
+      description: effectiveParams.offlinePushDescription,
+    );
     final result =
         await _sdkResult(() => _store.calls(ids, mediaType, effectiveParams));
-    complete(result.errorCode == 0);
+    _confirmDialing = null;
+    if (result.errorCode == 0) confirm(null);
+    complete(result.errorCode == 0 && ending == null);
+    // 先取消后确认时，等待本机离场完成再释放准入，避免重拨读到旧场次。
+    if (ending != null) {
+      await ending;
+      return SilentCallFailure();
+    }
     if (accountId != _accountId || requestEpoch != _deviceEpoch) {
       return _failure(-1203, 'Call changed');
     }
     if (result.errorCode != 0) {
+      cancellation?.onCancel = null;
       if (_iosOutgoingVoice != null) {
         // 失败的呼叫没有后续等待页，立即清理本场的拨号音和系统路由准备。
         _iosOutgoingVoice = null;
@@ -779,6 +851,7 @@ class CallManager {
         _lastGroupRequest = restoredResult?.canRetry == true ? previousRequest : null;
         if (resultExpired) _pageManager?.closeAllPage();
       }
+      if (cancellation?.canceled == true) return SilentCallFailure();
       if (result.errorCode == -1203) return result;
       // 本端空闲时也要识别 SDK 确认的账号占用，单聊没有可用于复核的群属性。
       if (ErrorParser.isAccountBusy(result.errorCode, result.errorMessage)) {
@@ -814,11 +887,6 @@ class CallManager {
         }),
       );
     }
-    effectiveParams.offlinePushDescription = callPushDescription(
-      accountId,
-      mediaType,
-      description: effectiveParams.offlinePushDescription,
-    );
     return result;
   }
 
@@ -1558,6 +1626,11 @@ class CallManager {
   /// 本人确认离开后立即结束本机场次；到期和系统电话沿用独立的自动结束流程。
   Future<bool> hangup({bool transferHost = true}) {
     if (!transferHost) return _endAutomatically();
+    return _leaveCurrentCall();
+  }
+
+  /// 准备页取消时引擎可能已确认呼出但尚无场次标识，此时也要提交一次挂断。
+  Future<bool> _leaveCurrentCall({bool confirmedOutgoing = false}) {
     return AppServiceLocator.get<ActionGuard>().singleFlight(
       _endActionKey('tim.call.end'),
       () async {
@@ -1566,7 +1639,7 @@ class CallManager {
         final self = state.selfInfo.value;
         final callId = call.callId;
         // 离场同步清空状态后，同帧残留的按钮事件不能再次向引擎提交挂断。
-        if (callId.isEmpty && call.mediaType == null &&
+        if (!confirmedOutgoing && callId.isEmpty && call.mediaType == null &&
             self.status == CallParticipantStatus.none) {
           return true;
         }
@@ -1591,8 +1664,11 @@ class CallManager {
           return account == _accountId && state.activeCall.value.mediaType == null;
         }
 
-        // Store.hangup 的迟到成功会无条件清空当时的场次；直接提交引擎，回包只作诊断。
-        _leaveStep('挂断信令', _submitHangup);
+        // 先登记回执再同步通知本机离场。关页和停采集不等待网络，只有重拨需要等。
+        final pending = _pendingHangup = _submitHangup();
+        unawaited(pending.then((_) {
+          if (identical(_pendingHangup, pending)) _pendingHangup = null;
+        }));
         _leaveStep('关闭本机采集', _suspendGroupDevices);
         if (_storeOverride == null) {
           // 取消呼出和对端接听可能交叉，本机尚未收到接通事件时也要停收远端流。
@@ -1650,17 +1726,22 @@ class CallManager {
     }));
   }
 
-  /// 主动挂断只发一次，离场后不再根据返回值重试或回写共享通话状态。
-  Future<void> _submitHangup() async {
-    if (_storeOverride != null) {
-      await _store.hangup();
-      return;
-    }
-    final result = await TUICallEngine.instance.hangup();
-    if (result.code != TUIError.success && result.message != '通话状态已更新') {
+  /// 主动挂断只发一次，回包只供重拨判断，不经由可能清空新场次的通话状态对象。
+  Future<bool> _submitHangup() async {
+    try {
+      if (_storeOverride != null) return (await _store.hangup()).errorCode == 0;
+      final engine = TUICallEngine.instance;
+      final result = await (engine is TUICallEngineImpl
+          ? engine.hangupForLocalExit()
+          : engine.hangup());
+      if (result.code == TUIError.success) return true;
       AppServiceLocator.maybeGet<AppLogger>()
           ?.warning('本机已挂断，信令未确认（${result.code}）');
+    } on Object catch (error) {
+      AppServiceLocator.maybeGet<AppLogger>()
+          ?.warning('挂断信令失败（${error.runtimeType}）');
     }
+    return false;
   }
 
   /// 自动到期会按实际结果决定是否重试，不能阻塞用户主动离开。

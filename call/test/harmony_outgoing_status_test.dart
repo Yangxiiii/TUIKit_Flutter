@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:app_core/app_core.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tencent_calls_uikit/src/common/platform/harmony_call_bridge.dart';
+import 'package:tencent_calls_uikit/src/manager/outgoing_call_status.dart';
 import 'package:tencent_calls_uikit/src/tui_call_kit_impl.dart';
 import 'package:tencent_calls_uikit/tencent_calls_uikit.dart';
 
@@ -19,13 +22,20 @@ void main() {
   late List<MethodCall> requests;
   late bool idle;
   void Function()? beforeReply;
+  Completer<void>? cancelReply;
+  Completer<bool>? hangupReply;
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
     requests = [];
     idle = true;
     beforeReply = null;
+    cancelReply = null;
+    hangupReply = null;
     messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'harmonyWaitForHangup') {
+        return await hangupReply?.future ?? true;
+      }
       if (call.method == 'harmonyAuthorizeOutgoingMedia') {
         requests.add(call);
         return idle;
@@ -33,6 +43,10 @@ void main() {
       if (call.method == 'harmonyCalls') {
         requests.add(call);
         beforeReply?.call();
+      }
+      if (call.method == 'harmonyCancelOutgoing') {
+        requests.add(call);
+        await cancelReply?.future;
       }
       return null;
     });
@@ -84,8 +98,7 @@ void main() {
       isCurrent: () => false,
     );
     expect(requests, isEmpty);
-    expect(status.accounts, ['self']);
-    status.accounts.clear();
+    expect(status.accounts, isEmpty);
 
     // 状态查询失败时不触发原生权限、不查群属性，也不把异常抛给重呼页面。
     status.stop = true;
@@ -116,6 +129,127 @@ void main() {
     connected('next');
     connected('next');
     expect(status.bindings, [('self', 'next', '00123')]);
+  });
+
+  test('鸿蒙准备页取消关联本次原生请求，不发布已取消场次的绑定', () async {
+    final cancel = OutgoingCallCancellation();
+    beforeReply = cancel.cancel;
+    await bridge.callsPrepared(
+      ['peer'],
+      CallMediaType.audio,
+      CallParams(),
+      cancellation: cancel,
+    );
+    cancel.cancel();
+    connected('late');
+    expect(requests.map((r) => r.method), [
+      'harmonyCalls',
+      'harmonyCancelOutgoing',
+    ]);
+    final id = requests.first.arguments['requestId'];
+    expect(id, isNotEmpty);
+    expect(requests.last.arguments['requestId'], id);
+    expect(status.bindings, isEmpty);
+  });
+
+  test('鸿蒙撤销失败不提交，旧插件缺少回执通道时保留忙线校验', () async {
+    hangupReply = Completer<bool>()..complete(false);
+    await expectLater(
+      bridge.prepareOutgoingStatus('self', () => true),
+      throwsA(isA<StateError>().having((e) => e.message, '提示', '上一通挂断未确认，请稍后重试')),
+    );
+    expect(status.accounts, isEmpty);
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'harmonyWaitForHangup') throw MissingPluginException();
+      if (call.method == 'harmonyAuthorizeOutgoingMedia') return false;
+      return null;
+    });
+    expect(
+      await bridge.prepareOutgoingStatus('self', () => true),
+      OutgoingCallDecision.busy,
+    );
+    expect(status.accounts, ['self']);
+  });
+
+  testWidgets('鸿蒙临时多人进房超时后保留准备页，到期不重拨或下发挂断', (tester) async {
+    final preparation = kit.outgoingPreparation;
+    final cancel = OutgoingCallCancellation();
+    beforeReply = () => throw PlatformException(code: '-3307');
+    final result = preparation.start(
+      target: (selfId: 'self', invitees: ['a', 'b'], groupId: '', video: true),
+      isCurrent: () => true,
+      authorize: () async => true,
+      validate: () async {},
+      submit: () => bridge.callsPrepared(
+        ['a', 'b'],
+        CallMediaType.video,
+        CallParams(),
+        cancellation: cancel,
+      ),
+      cancelSubmission: cancel.cancel,
+      onFailure: (error) => fail('进房超时不应提示：$error'),
+    );
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 22));
+    expect(preparation.preview, isNotNull);
+    expect(requests.single.arguments['requestId'], isNotEmpty);
+    await tester.pump(const Duration(seconds: 8));
+    expect(preparation.preview, isNull);
+    await result;
+    expect(requests.single.method, 'harmonyCalls');
+    expect(cancel.canceled, isFalse);
+  });
+
+  testWidgets('鸿蒙重拨等撤销指令和腾讯挂断回执都返回再提交新请求', (tester) async {
+    final preparation = kit.outgoingPreparation;
+    final gate = cancelReply = Completer<void>();
+    Future<void> dial() {
+      final cancel = OutgoingCallCancellation();
+      return preparation.start(
+        target: (selfId: 'self', invitees: ['a', 'b'], groupId: '', video: true),
+        isCurrent: () => true,
+        authorize: () async => true,
+        prepareAccount: (current) async =>
+            await bridge.prepareOutgoingStatus('self', current) ==
+            OutgoingCallDecision.ready,
+        validate: () async {},
+        submit: () => bridge.callsPrepared(
+          ['a', 'b'],
+          CallMediaType.video,
+          CallParams(),
+          cancellation: cancel,
+        ),
+        cancelSubmission: cancel.cancel,
+        onFailure: (error) => fail('临时多人重拨失败：$error'),
+      );
+    }
+
+    final first = dial();
+    await tester.pumpAndSettle();
+    requests.clear();
+    final hangup = hangupReply = Completer<bool>();
+    preparation.preview!.cancel();
+    await first;
+    final next = dial();
+    await tester.pumpAndSettle();
+    expect(preparation.preview, isNotNull);
+    expect(requests.single.method, 'harmonyCancelOutgoing');
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(requests, hasLength(1));
+    expect(preparation.preview, isNotNull);
+    hangup.complete(true);
+    await tester.pumpAndSettle();
+    expect(requests, hasLength(3));
+    expect(requests[1].method, 'harmonyAuthorizeOutgoingMedia');
+    expect(requests.last.method, 'harmonyCalls');
+    expect(
+      requests.last.arguments['requestId'],
+      isNot(requests.first.arguments['requestId']),
+    );
+    preparation.handOff();
+    await next;
   });
 
   test('鸿蒙先接通再收到成功回执，只为本轮主叫绑定一次', () async {

@@ -5,6 +5,25 @@ import 'package:tuikit_atomic_x/atomicx.dart' show CompletionHandler;
 /// 主叫检查只对明确的占用显示原忙线提示，接口失败或操作失效时静默退出。
 enum OutgoingCallDecision { ready, busy, stop }
 
+/// 每次主叫独立持有取消意图，平台只接收本次准备页的首次挂断。
+final class OutgoingCallCancellation {
+  /// 即使在平台开始提交前取消，后续也不能再发送邀请。
+  bool _canceled = false;
+
+  /// 发起回执可能迟于本机退出，消费回执前须复核此标记。
+  bool get canceled => _canceled;
+
+  /// 仅在本轮进入平台提交时登记，返回本机撤销的处理进度。
+  Future<void> Function()? onCancel;
+
+  /// 同一按钮的重复事件不能重复下发挂断。
+  Future<void> cancel() async {
+    if (_canceled) return;
+    _canceled = true;
+    await onCancel?.call();
+  }
+}
+
 /// 通话发起、接听或加入前的网络自检结论。
 enum CallNetworkPrecheckResult {
   /// 网络可用或状态未知，不阻断主流程。

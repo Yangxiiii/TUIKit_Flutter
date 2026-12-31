@@ -278,7 +278,10 @@ class TUICallKitImpl implements TUICallKit {
 
   /// 用引擎回调补齐群成员结果，并处理安卓单聊仅收到对端离场的情况。
   late final TUICallObserver _groupObserver = TUICallObserver(
-    onUserInviting: (id) => _onGroupMember(id, GroupCallMemberStatus.waiting),
+    onUserInviting: (id) {
+      if (CallManager.instance.confirmOutgoing(invitee: id)) return;
+      _onGroupMember(id, GroupCallMemberStatus.waiting);
+    },
     onUserJoin: (id) => _onGroupMember(id, GroupCallMemberStatus.joined),
     onUserReject: (id) => _onGroupMember(id, GroupCallMemberStatus.rejected),
     onUserNoResponse: (id) =>
@@ -289,6 +292,11 @@ class TUICallKitImpl implements TUICallKit {
       if (Platform.isAndroid) unawaited(_finishCallIfPeerLeft(id));
     },
     onCallBegin: (callId, mediaType, info) {
+      // 取消和接通交叉时只结束原主叫，不再开启采集或绑定房间。
+      if (info.role == TUICallRole.caller &&
+          CallManager.instance.confirmOutgoing()) {
+        return;
+      }
       // 接通回调提供真实媒体房号，数字房间不要使用空的字符串房号。
       final account = LoginStore.shared.loginState.loginUserInfo?.userID;
       final room = info.roomId;
@@ -681,6 +689,10 @@ class TUICallKitImpl implements TUICallKit {
         return;
       }
       final epoch = CallManager.instance.sessionEpoch;
+      if (active.value.inviterId == CallStore.shared.state.selfInfo.value.id &&
+          CallManager.instance.confirmOutgoing()) {
+        return;
+      }
       pageRouter.prepareVisibleWaitingMedia();
       await CallManager.instance.prepareConnectedCallDevices(callId);
       if (epoch != CallManager.instance.sessionEpoch) return;
@@ -1145,7 +1157,7 @@ class TUICallKitImpl implements TUICallKit {
 
   /// 登录代次变化时清空设备提示和计时，只有明确登出才删除本机参会缓存。
   void _clearHarmonyCallRecords({bool forgetParticipation = true}) {
-    _outgoing.invalidate();
+    _outgoing.resetSession();
     _callMessageDeviceTracker.clear(forgetParticipation: forgetParticipation);
     _harmonyRecords?.clear();
   }
@@ -1235,7 +1247,10 @@ class TUICallKitImpl implements TUICallKit {
     final request = params ?? CallParams();
     final invitees = List<String>.of(ids);
     final text = AppLocalization.of(navigator.context);
+    final cancellation = OutgoingCallCancellation();
     await _outgoing.start(
+      toastContext: navigator.context,
+      cancelSubmission: cancellation.cancel,
       target: (
         selfId: account ?? '',
         invitees: List.unmodifiable(invitees),
@@ -1278,7 +1293,9 @@ class TUICallKitImpl implements TUICallKit {
       },
       submit: () async {
         if (harmony != null) {
-          await harmony.callsPrepared(invitees, mediaType, request);
+          await harmony.callsPrepared(
+            invitees, mediaType, request, cancellation: cancellation,
+          );
           return;
         }
         // 只取 SDK 结果，避免原发起入口提前弹窗或与宿主重复提示。
@@ -1286,9 +1303,14 @@ class TUICallKitImpl implements TUICallKit {
           invitees,
           mediaType,
           request,
+          cancellation: cancellation,
         );
         if (result.errorCode != 0) {
-          throw StateError(_admissionErrorText(result.errorCode, text));
+          // 与鸿蒙桥接回包保持一致，准备页按原始错误码区分进房超时，其他错误沿用原文案。
+          throw PlatformException(
+            code: result.errorCode.toString(),
+            message: _admissionErrorText(result.errorCode, text),
+          );
         }
       },
       onFailure: (error) {
@@ -1876,6 +1898,7 @@ class TUICallKitImpl implements TUICallKit {
     final callId = call?.callId ?? _systemIncomingCallId;
     final engine = TUICallEngine.instance;
     // 先释放旧通话回调，不能撤销随后提交的登出结束信令。
+    CallManager.instance.resetHangupWait();
     CallManager.instance.invalidateDevicePreparation();
     final signal = _sessionCallEnd = call == null
         ? Future<void>.value()
@@ -1887,7 +1910,7 @@ class TUICallKitImpl implements TUICallKit {
       _callbackAccount = null;
       TUICallKitPlatform.instance.onRemotePlaybackChanged = null;
     }
-    _outgoing.invalidate();
+    _outgoing.resetSession();
     _sessionCall = null;
     _updatePhoneObservation();
     _syncCallScreen();
@@ -2487,6 +2510,12 @@ class TUICallKitImpl implements TUICallKit {
       _syncGroupCall();
       final activeCall = state.activeCall.value;
       final callStatus = state.selfInfo.value.status;
+      if (callStatus != CallParticipantStatus.none &&
+          activeCall.inviterId.isNotEmpty &&
+          activeCall.inviterId == state.selfInfo.value.id &&
+          CallManager.instance.confirmOutgoing()) {
+        return;
+      }
       // SDK 可能先清空媒体类型再通知本人空闲；此时仍须撤下旧页面。
       if (callStatus == CallParticipantStatus.none) {
         CallManager.instance.observeIncomingIdle();

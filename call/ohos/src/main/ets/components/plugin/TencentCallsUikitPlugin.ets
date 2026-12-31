@@ -249,6 +249,16 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
       case 'harmonyCalls':
         this.calls(call, context, result);
         return;
+      case 'harmonyCancelOutgoing':
+        // 不接受空标识，旧 Flutter 端仍按原有正式页面操作结束通话。
+        TUICallKit.createInstance(context).cancelOutgoing(call.argument('requestId') as string);
+        result.success(null);
+        return;
+      case 'harmonyWaitForHangup':
+        // 指令接收与腾讯挂断确认分开，等待期间 Flutter 仍能关闭重拨页面。
+        void TUICallKit.createInstance(context).waitForHangup()
+          .then((confirmed: boolean): void => result.success(confirmed));
+        return;
       case 'harmonyJoin':
         this.join(call, context, result);
         return;
@@ -355,7 +365,8 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
     } else if (policy === 'disable') {
       params.cloudRecordPolicy = CloudRecordPolicy.disable;
     }
-    TUICallKit.createInstance(context).calls(userIds, mediaType, params)
+    const requestId = (call.argument('requestId') as string | null) ?? '';
+    TUICallKit.createInstance(context).calls(userIds, mediaType, params, requestId)
       .then((): void => result.success(null))
       .catch((error: BusinessError): void => {
         // 本机占用由通话实例统一判断，旧场次挂断后仍须交由 SDK 尝试新呼叫。
@@ -363,8 +374,10 @@ export default class TencentCallsUikitPlugin implements FlutterPlugin, MethodCal
           result.error('-1203', '当前正在通话中，无法发起新通话', null);
           return;
         }
-        // 服务端账号占用码 101008 也要传给 Flutter，原生错误消息缺失时仍能提示。
-        result.error(this.isAccountBusy(error.code) ? `${error.code}` : 'CALL_FAILED', error.message, null);
+        // 仅带本机请求标识的主叫准备页识别进房超时，旧发起入口和账号忙线沿用原协议。
+        const entryTimedOut = requestId.length > 0 && error.code === -3307;
+        result.error(this.isAccountBusy(error.code) || entryTimedOut ? `${error.code}` : 'CALL_FAILED',
+          error.message, null);
       });
   }
 
