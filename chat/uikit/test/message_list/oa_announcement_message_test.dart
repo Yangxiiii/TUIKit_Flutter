@@ -357,14 +357,22 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('公告摘要按实际行数占位，大字下手动换行超过两行才省略', (tester) async {
+  testWidgets('公告卡片过滤所有手动换行，窄屏大字按自然行数占位并最多显示两行', (tester) async {
     tester.platformDispatcher.textScaleFactorTestValue = 1.5;
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-    // 同一窄卡片分别放入一行、恰好两行和超出两行的摘要。
-    for (final (text, lines, truncated) in [
-      ('通知', 1, false),
-      ('通知\n安排', 2, false),
-      ('通知\n安排\n地点', 2, true),
+    // 纯文本和后台 HTML 都只在卡片上去掉换行，不改原始摘要中的空格。
+    for (final (text, expected, lines, truncated) in [
+      ('通知', '通知', 1, false),
+      ('通知\n安排', '通知安排', 1, false),
+      ('\r\n甲\r乙\n\n丙\u2028丁\u2029戊\u0085', '甲乙丙丁戊', 1, false),
+      ('<p>通知<br>时间</p><p>地点</p>', '通知时间地点', 1, false),
+      ('明天下午三点\n召开项目会议', '明天下午三点召开项目会议', 2, false),
+      (
+        '各位家人：\n\n 为了保持通道畅通、消除消防安全隐患 ，\n\n麻烦大家取走快递',
+        '各位家人： 为了保持通道畅通、消除消防安全隐患 ，麻烦大家取走快递',
+        2,
+        true
+      ),
     ]) {
       final announcement = OaAnnouncementMessage.tryParse(
         _wire(payload: {..._payload, 'summary': text}),
@@ -383,15 +391,21 @@ void main() {
         ),
       ));
 
-      // 保留完整摘要交给排版引擎，短摘要无需给第二行预留空间。
-      final paragraph = tester.renderObject<RenderParagraph>(find.text(text));
+      if (!text.startsWith('<')) expect(announcement.summary, text);
+      final paragraph =
+          tester.renderObject<RenderParagraph>(find.text(expected));
       expect(paragraph.size.height, 24 * 1.5 * lines);
       expect(paragraph.didExceedMaxLines, truncated);
       expect(paragraph.overflow, TextOverflow.ellipsis);
       expect(find.text('查看详情'), findsOneWidget);
       expect(tester.takeException(), isNull);
     }
-  });
+  },
+      variant: const TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+        TargetPlatform.ohos,
+      }));
 
   testWidgets('公告标题与头像使用同款不同色的喇叭，窄屏不溢出', (tester) async {
     final longSummary = List.filled(6, _summary).join();

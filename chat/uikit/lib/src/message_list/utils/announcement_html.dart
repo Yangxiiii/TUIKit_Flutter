@@ -44,14 +44,17 @@ final class AnnouncementDocument {
   /// 图片和视频预览、保存、转发所用的原始顺序，排版信息不进入消息协议。
   final RichContentMessage content;
 
-  /// 只在展示完整正文时生成排版副本，摘要仍走原有文字提取路径。
-  static AnnouncementDocument? tryParse(String source) {
+  /// 仅正文排版副本可按需保留空段落，摘要和媒体索引仍由原始节点生成。
+  static AnnouncementDocument? tryParse(String source,
+      {bool preserveEmptyParagraphs = false}) {
     if (!_announcementHtmlTag.hasMatch(source)) return null;
     final fragment = html.parseFragment(source);
     final indexes = <dom.Element, int>{};
     final builder = _AnnouncementHtmlBlocks(indexes)..add(fragment);
     return AnnouncementDocument._(
-        _announcementLayout(fragment, indexes), builder.finish());
+        _announcementLayout(fragment, indexes,
+            preserveEmptyParagraphs: preserveEmptyParagraphs),
+        builder.finish());
   }
 }
 

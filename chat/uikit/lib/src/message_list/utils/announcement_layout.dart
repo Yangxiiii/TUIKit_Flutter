@@ -11,7 +11,8 @@ final _layoutProperty = RegExp(
 
 /// 仅复制正文结构和安全属性，避免编辑器粘贴的链接、资源或自定义标记绕过宿主。
 String _announcementLayout(
-    dom.DocumentFragment source, Map<dom.Element, int> indexes) {
+    dom.DocumentFragment source, Map<dom.Element, int> indexes,
+    {required bool preserveEmptyParagraphs}) {
   final result = dom.DocumentFragment();
 
   // 重新创建节点，让原文中的标签字符按文字转义，媒体序号只能来自本次解析。
@@ -133,9 +134,20 @@ String _announcementLayout(
       element
           .append(dom.Element.tag('span')..attributes['data-indent'] = indent);
     }
+    // 排版库只识别 pre，公告编辑器的其他保留换行模式也需要保留文本节点中的回车。
+    if (preserveEmptyParagraphs &&
+        const {'pre-wrap', 'pre-line', 'break-spaces'}
+            .contains(styles['white-space']?.toLowerCase())) {
+      styles['white-space'] = 'pre';
+    }
     if (styles.isNotEmpty) {
       element.attributes['style'] =
           styles.entries.map((e) => '${e.key}:${e.value}').join(';');
+    }
+    // 空段落只有缩进时高度为零，用不换行空格撑起一行，随正文字号一起缩放。
+    if (preserveEmptyParagraphs && _isEmptyParagraph(node)) {
+      element.append(dom.Text('\u00a0'));
+      return;
     }
     for (final child in node.nodes) {
       copy(element, child);
@@ -146,6 +158,26 @@ String _announcementLayout(
     copy(result, node);
   }
   return result.outerHtml;
+}
+
+/// 只识别编辑器空段落，不把外层容器或图片、视频占位当作空行。
+bool _isEmptyParagraph(dom.Element node) {
+  final paragraphDiv = node.localName == 'div' &&
+      (node.classes.isEmpty || node.classes.contains('rich-text-paragraph'));
+  if (node.localName != 'p' && !paragraphDiv) return false;
+
+  // 编辑器可能用空的行内样式或单个换行标签占位，多个换行仍按原文排版。
+  var breaks = 0;
+  bool empty(dom.Node child) {
+    if (child is dom.Text) return child.data.trim().isEmpty;
+    if (child is! dom.Element) return false;
+    if (child.localName == 'br') return ++breaks == 1;
+    return const {'span', 'b', 'strong', 'i', 'em', 'u', 's'}
+            .contains(child.localName) &&
+        child.nodes.every(empty);
+  }
+
+  return node.nodes.every(empty);
 }
 
 /// 兼容编辑器的简单背景色简写，丢弃外部资源、样式表引用和转义表达式。

@@ -55,6 +55,9 @@ final class OaAnnouncementMessageCard extends StatelessWidget {
   /// 同页每条消息的详情按钮使用独立且稳定的原生语义标识。
   final String detailIdentifier;
 
+  /// 卡片只按可用宽度折行，保留原摘要中的普通空格及搜索使用的原文。
+  static final _lineBreaks = RegExp(r'[\n\r\v\f\u0085\u2028\u2029]+');
+
   @override
   Widget build(BuildContext context) {
     final colors = context.appColors;
@@ -77,7 +80,7 @@ final class OaAnnouncementMessageCard extends StatelessWidget {
               // 标题下边距 8 与卡片间距 14 合并。仅在卡片内省略长摘要，保留原文。
               const SizedBox(height: 22),
               Text(
-                announcement.summary,
+                announcement.summary.replaceAll(_lineBreaks, ''),
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
