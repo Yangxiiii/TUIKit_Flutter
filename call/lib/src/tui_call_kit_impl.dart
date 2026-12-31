@@ -78,8 +78,16 @@ class TUICallKitImpl implements TUICallKit {
 
   /// 仅在 Flutter 通话侧加载联系人，初始化鸿蒙桥时无需访问此 Store。
   late final contactStore = ContactStore.shared;
-  /// 安卓离线通知只由已完成 IM 和通话初始化的账号发布。
-  bool _androidIncomingCallReady = false;
+
+  /// 只有完成通话监听绑定的登录账号才能重提端口，注销开始时立即清空。
+  String? _callbackAccount;
+
+  /// 仅重提原端口，测试可替换该操作并保留完整的会话校验。
+  final void Function() _registerCallbackPort;
+
+  /// 安卓离线通知只由已完成通话初始化的安卓宿主发布。
+  bool get _androidIncomingCallReady =>
+      Platform.isAndroid && _callbackAccount != null;
 
   /// 鸿蒙实例由原生桥持有通话状态，其余平台初始化 Flutter 通话引擎。
   final HarmonyCallBridge? _harmonyBridge;
@@ -682,7 +690,7 @@ class TUICallKitImpl implements TUICallKit {
     },
     onCallReceived:
         (String callId, CallMediaType mediaType, String userData) {
-          _traceAndroidIncomingState('Store 来电事件');
+          _traceIncomingState('Store 来电事件');
           final attemptId = GroupCallMetadata.attemptId(userData);
           final call = CallStore.shared.state.activeCall.value;
           if (_androidCallIdentity(callId) case final identity?) {
@@ -902,8 +910,11 @@ class TUICallKitImpl implements TUICallKit {
     },
   );
 
-  TUICallKitImpl({HarmonyCallBridge? harmonyBridge})
-    : _harmonyBridge =
+  TUICallKitImpl({
+    HarmonyCallBridge? harmonyBridge,
+    void Function() registerCallbackPort = CallEngineNative.restoreCallbackPort,
+  }) : _registerCallbackPort = registerCallbackPort,
+       _harmonyBridge =
           harmonyBridge ??
           (TUICallKit.usesNativeHarmonyCallKit
               ? HarmonyCallBridge(
@@ -1079,20 +1090,24 @@ class TUICallKitImpl implements TUICallKit {
       ..errorMessage = result.message;
   }
 
-  /// 只恢复已完成通话登录的同一账号，避免后台唤醒或退出过程改绑其他会话。
+  /// Android 推送唤醒必须仍属于当前通话账号，不能触发其他平台的恢复。
   @override
   void restoreAndroidCallCallbacks(String userId) {
-    if (!Platform.isAndroid ||
-        !_androidIncomingCallReady ||
-        _sessionCallEnd != null ||
-        userId.isEmpty) {
-      return;
+    if (_androidIncomingCallReady && userId == _callbackAccount) {
+      _restoreCurrentCallCallbacks();
     }
+  }
+
+  /// 原生播放和生命周期变化后复用同一端口，登录和通话身份不一致时跳过。
+  void _restoreCurrentCallCallbacks() {
+    final userId = _callbackAccount;
+    if (userId == null || userId.isEmpty || _sessionCallEnd != null) return;
+    // 切号时 IM 和通话状态可能先后更新，必须同时匹配本次通话登录。
     final login = LoginStore.shared.loginState;
     if (login.loginStatus == LoginStatus.logined &&
         login.loginUserInfo?.userID == userId &&
         CallStore.shared.state.selfInfo.value.id == userId) {
-      CallEngineNative.restoreAndroidCallbackPort();
+      _registerCallbackPort();
     }
   }
 
@@ -1624,20 +1639,14 @@ class TUICallKitImpl implements TUICallKit {
     final result = await TUICallEngine.instance.init(sdkAppId, userId, userSig);
     // 登出后迟到的成功回包不能重新绑定旧账号的存储和监听。
     if (result.code == TUIError.success && epoch == _callSessionEpoch) {
-      if (defaultTargetPlatform == TargetPlatform.android) {
-        // 正常挂断只结束场次。同账号重新登录后也要丢弃旧会话的播放回执。
-        TUICallKitPlatform.instance.onAndroidRemotePlaybackChanged = () {
-          if (epoch == _callSessionEpoch) restoreAndroidCallCallbacks(userId);
-        };
-      }
       _restoreGroupParticipation(sdkAppId, userId);
-      await _attachCallSession();
+      await _attachCallSession(userId, epoch);
     }
     return result;
   }
 
   /// 通话引擎就绪后绑定监听并启用平台能力。
-  Future<void> _attachCallSession() async {
+  Future<void> _attachCallSession(String userId, int epoch) async {
     final state = CallStore.shared.state;
     _sessionCall = null;
     _sessionCallEnd = null;
@@ -1662,6 +1671,8 @@ class TUICallKitImpl implements TUICallKit {
     await TUICallEngine.instance.removeObserver(_groupObserver);
     await TUICallEngine.instance.addObserver(_groupObserver);
     await _setGroupRosterListener(enabled: true);
+    // 绑定原生监听期间可能已经登出，旧任务不能再接管铃声、生命周期和播放回执。
+    if (epoch != _callSessionEpoch) return;
     CallingBellFeature.instance.init(
       hasAndroidCallEnded: defaultTargetPlatform == TargetPlatform.android
           ? _hasAndroidCallEnded
@@ -1673,16 +1684,26 @@ class TUICallKitImpl implements TUICallKit {
     GlobalState.instance.groupControl.addListener(_checkDurationLimit);
     AppLifecycle.instance.currentState.removeListener(_onCallLifecycleChanged);
     AppLifecycle.instance.currentState.addListener(_onCallLifecycleChanged);
+    if (defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.iOS) {
+      _callbackAccount = userId;
+      // 正常挂断只结束场次。同账号重新登录也必须丢弃旧代次的播放回执。
+      TUICallKitPlatform.instance.onRemotePlaybackChanged = () {
+        if (epoch == _callSessionEpoch && userId == _callbackAccount) {
+          _restoreCurrentCallCallbacks();
+        }
+      };
+    }
     if (Platform.isAndroid) {
-      _androidIncomingCallReady = true;
       state.activeCall.removeListener(_syncForegroundNotification);
       _callMessageDeviceTracker.removeListener(_syncForegroundNotification);
       state.activeCall.addListener(_syncForegroundNotification);
       _callMessageDeviceTracker.addListener(_syncForegroundNotification);
       _syncForegroundNotification();
-      _restoreCurrentAndroidCallCallbacks();
-      _syncAndroidIncomingCall();
     }
+    // 先恢复现有监听，再消费安卓待处理的来电，避免唤醒和即时邀请交错。
+    _restoreCurrentCallCallbacks();
+    if (Platform.isAndroid) _syncAndroidIncomingCall();
     if (Platform.isAndroid || Platform.isIOS) {
       state.activeCall.removeListener(_updatePhoneObservation);
       state.selfInfo.removeListener(_updatePhoneObservation);
@@ -1843,8 +1864,9 @@ class TUICallKitImpl implements TUICallKit {
 
     // 先作废在途接听与权限回调，防止失效后重新开麦或恢复通话页面。
     _callSessionEpoch++;
-    if (defaultTargetPlatform == TargetPlatform.android) {
-      TUICallKitPlatform.instance.onAndroidRemotePlaybackChanged = null;
+    if (_callbackAccount != null) {
+      _callbackAccount = null;
+      TUICallKitPlatform.instance.onRemotePlaybackChanged = null;
     }
     _outgoing.invalidate();
     _sessionCall = null;
@@ -1854,7 +1876,6 @@ class TUICallKitImpl implements TUICallKit {
     _callMessageDeviceTracker.setLocalGroupBanner(null);
     _systemIncomingCallId = null;
     voIPDataSyncHandler.clear();
-    _androidIncomingCallReady = false;
     fcmDataSyncHandler.clear();
     _clearAndroidLockedVideo();
     _durationLimit.reset();
@@ -2016,8 +2037,9 @@ class TUICallKitImpl implements TUICallKit {
   void _onCallLifecycleChanged() {
     _syncCallScreen();
     final state = AppLifecycle.instance.currentState.value;
+    // 退后台时实时信令可能早于推送，回到前台时系统通话界面也可能刚释放引擎。
     if (state == AppLifecycleState.resumed || state == AppLifecycleState.paused) {
-      _restoreCurrentAndroidCallCallbacks();
+      _restoreCurrentCallCallbacks();
     }
     _syncAndroidIncomingCall();
     if (!AppLifecycle.instance.isForeground) return;
@@ -2033,13 +2055,6 @@ class TUICallKitImpl implements TUICallKit {
         _systemIncomingCallId == callState.activeCall.value.callId) {
       _showPage();
     }
-  }
-
-  /// 在息屏前先补齐绑定，实时信令有时会早于 FCM 唤醒回调抵达。
-  void _restoreCurrentAndroidCallCallbacks() {
-    if (!Platform.isAndroid || !_androidIncomingCallReady) return;
-    final userId = LoginStore.shared.loginState.loginUserInfo?.userID;
-    if (userId != null) restoreAndroidCallCallbacks(userId);
   }
 
   /// 生命周期和宿主导航就绪时都可恢复已接通的锁屏场次，等待原通话页首帧再交接。
@@ -2148,7 +2163,7 @@ class TUICallKitImpl implements TUICallKit {
           Platform.isAndroid &&
           CallStore.shared.state.selfInfo.value.status ==
               CallParticipantStatus.waiting) {
-        _traceAndroidIncomingState('同步待接听状态');
+        _traceIncomingState('同步待接听状态');
       }
       fcmDataSyncHandler.sync(foreground: AppLifecycle.instance.isForeground);
       _syncAndroidLockedControls();
@@ -2156,15 +2171,15 @@ class TUICallKitImpl implements TUICallKit {
   }
 
   /// 只记录来电判断所需的状态和字段是否齐备，便于对照原生回调与界面入口。
-  void _traceAndroidIncomingState(String stage) {
-    if (!kDebugMode || !Platform.isAndroid) return;
+  void _traceIncomingState(String stage) {
+    if (!kDebugMode || (!Platform.isAndroid && !Platform.isIOS)) return;
     final state = CallStore.shared.state;
     final active = state.activeCall.value;
     final self = state.selfInfo.value;
     final loginId = LoginStore.shared.loginState.loginUserInfo?.userID;
     debugPrint(
       'OA来电诊断 $stage '
-      '通话就绪=$_androidIncomingCallReady 退出中=${_sessionCallEnd != null} '
+      '通话就绪=${_callbackAccount != null} 退出中=${_sessionCallEnd != null} '
       '前台=${AppLifecycle.instance.isForeground} 本人状态=${self.status.name} '
       '有场次=${active.callId.isNotEmpty} 有媒体=${active.mediaType != null} '
       '有主叫=${active.inviterId.isNotEmpty} 本机发起=${active.inviterId == self.id} '
@@ -2460,6 +2475,7 @@ class TUICallKitImpl implements TUICallKit {
       } else if (activeCall.mediaType == null) {
         return;
       } else if (callStatus == CallParticipantStatus.waiting) {
+        if (Platform.isIOS) _traceIncomingState('同步待接听状态');
         _showPage();
       } else if (callStatus == CallParticipantStatus.accept) {
         CallManager.instance.confirmIncomingAnswer(activeCall.callId);
@@ -2537,7 +2553,7 @@ class TUICallKitImpl implements TUICallKit {
         CallStore.shared.state.selfInfo.value.status ==
             CallParticipantStatus.waiting) {
       pageRouter.showIncomingBanner();
-      if (kDebugMode && Platform.isAndroid) {
+      if (kDebugMode && (Platform.isAndroid || Platform.isIOS)) {
         debugPrint('OA来电诊断 前台横幅路由 ${pageRouter.getCurrentPageRoute().name}');
       }
     } else {

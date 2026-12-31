@@ -257,12 +257,13 @@ class MethodChannelTUICallKit extends TUICallKitPlatform {
             defaultTargetPlatform != TargetPlatform.iOS)) {
       return;
     }
-    final restore = onAndroidRemotePlaybackChanged;
+    // 必须在发出指令前捕获旧会话的回调，迟到的回执不能改绑新登录的端口。
+    final restore = onRemotePlaybackChanged;
     final result = methodChannel.invokeMethod<void>(
       'setRemoteCallMuted',
       muted,
     );
-    if (defaultTargetPlatform == TargetPlatform.android && restore != null) {
+    if (restore != null) {
       // 原生获取通话引擎时可能切换回调接收方，后续静音失败也要恢复原 Dart 端口。
       result.whenComplete(restore).ignore();
     } else {

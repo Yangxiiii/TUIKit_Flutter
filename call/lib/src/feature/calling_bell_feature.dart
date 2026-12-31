@@ -182,6 +182,7 @@ class CallingBellFeature {
         return;
       }
       // IM 邀请可能比系统推送早到，解锁后同一邀请不能补响。
+      if (kDebugMode) debugPrint('OA来电诊断 iOS 后台来电交由系统提示');
       if (activeCall.callId.isNotEmpty) {
         _silencedIncomingCallId = activeCall.callId;
       }
@@ -241,6 +242,9 @@ class CallingBellFeature {
     if (incoming) {
       TUICallKitPlatform.instance.startVibration();
       isVibrating = true;
+      if (kDebugMode && defaultTargetPlatform == TargetPlatform.iOS) {
+        debugPrint('OA来电诊断 iOS 已请求来电振动');
+      }
     }
   }
 
@@ -379,6 +383,9 @@ class CallingBellFeature {
     param.publish = false;
     audioEffectManager.startPlayMusic(param);
     audioEffectManager.setMusicPlayoutVolume(_musicId, _volume);
+    if (kDebugMode && defaultTargetPlatform == TargetPlatform.iOS && _isCalled()) {
+      debugPrint('OA来电诊断 iOS 已提交来电铃声播放');
+    }
   }
 
   /// 仅停止应用自己的提示音，不改变媒体会话和振动。

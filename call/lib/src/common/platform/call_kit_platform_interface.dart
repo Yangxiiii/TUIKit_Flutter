@@ -113,6 +113,6 @@ abstract class TUICallKitPlatform extends PlatformInterface {
   /// 挂断时传 true 停止本机播放远端音视频，下一场传 false 恢复，不改系统音量。
   void setRemoteCallMuted(bool muted) {}
 
-  /// Android 原生播放操作完成后，由提交指令时的登录会话恢复通话回调。
-  void Function()? onAndroidRemotePlaybackChanged;
+  /// Android 和 iOS 原生播放操作完成后，由发出指令时的登录会话恢复通话回调。
+  void Function()? onRemotePlaybackChanged;
 }

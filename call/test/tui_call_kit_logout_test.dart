@@ -3,7 +3,6 @@ import 'dart:convert';
 
 import 'package:app_core/app_core.dart';
 import 'package:app_service/app_service.dart';
-import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -95,7 +94,21 @@ void main() {
       });
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       final restored = <String>[];
+      // 真实的前台生命周期与铃声流程，只替换桌面测试无法调用的播放器和端口注册。
+      final lifecycle = AppLifecycle.instance;
+      final previous = lifecycle.currentState.value;
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      final bell = CallingBellFeature.instance;
+      final load = bell.loadAudioEffects;
+      final effects = FakeIncomingEffects();
+      SharedPreferences.setMockInitialValues({'key_ring_path': '/fixture/incoming.mp3'});
+      bell.loadAudioEffects = () async => effects;
+      addTearDown(() {
+        bell.loadAudioEffects = load;
+        if (previous != null) lifecycle.didChangeAppLifecycleState(previous);
+      });
       final (kit, engine, _) = await _startCallee(media, onRestore: restored.add);
+      addTearDown(kit.logoutCallOnly);
       final state = CallStore.shared.state;
       final active = state.activeCall as ValueNotifier<CallInfo>;
       final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
@@ -142,37 +155,37 @@ void main() {
       expect(muted, [true]);
       await tester.pump();
       // 不切换前后台，也不等待挂断信令，原生停播回执即触发恢复。
-      final android = defaultTargetPlatform == TargetPlatform.android;
-      expect(restored, android ? ['callee'] : isEmpty);
+      expect(restored, ['callee']);
       expect(find.byType(CallView), findsNothing);
 
-      if (android) {
-        // 原生端口恢复要求挂断后登录和通话 Store 仍属于同一用户。
-        final login = LoginStore.shared.loginState;
-        expect(login.loginStatus, LoginStatus.logined);
-        expect(login.loginUserInfo?.userID, restored.single);
-        expect(self.value.id, restored.single);
-        final banner = GlobalState.instance.enableIncomingBanner;
-        kit.enableIncomingBanner(true);
-        addTearDown(() => kit.enableIncomingBanner(banner));
-        final type = media == CallMediaType.audio ? 1 : 2;
-        // 同一主叫连续回拨，上一通被取消后新邀请仍应独立展示。
-        for (final id in ['redial-1', 'redial-2']) {
-          messages.add(jsonEncode({
-            'callback': 'onCallReceived',
-            'data': ['caller', ['callee'], '', type, '', 0, 'room', id, 2],
-          }));
-          await tester.pump();
-          expect(active.value.callId, id);
-          expect(find.byType(IncomingBannerContent), findsOneWidget);
-          messages.add(jsonEncode({
-            'callback': 'onCallNotConnected',
-            'data': ['caller', id, 0, 'room', type, 2, 2, ''],
-          }));
-          await tester.pump();
-          expect(find.byType(IncomingBannerContent), findsNothing);
-        }
+      // 原生端口恢复要求挂断后登录和通话 Store 仍属于同一用户。
+      final login = LoginStore.shared.loginState;
+      expect(login.loginStatus, LoginStatus.logined);
+      expect(login.loginUserInfo?.userID, restored.single);
+      expect(self.value.id, restored.single);
+      final banner = GlobalState.instance.enableIncomingBanner;
+      kit.enableIncomingBanner(true);
+      addTearDown(() => kit.enableIncomingBanner(banner));
+      final type = media == CallMediaType.audio ? 1 : 2;
+      // 同一主叫连续回拨，上一通被取消后新邀请仍应独立展示。
+      for (final id in ['redial-1', 'redial-2']) {
+        messages.add(jsonEncode({
+          'callback': 'onCallReceived',
+          'data': ['caller', ['callee'], '', type, '', 0, 'room', id, 2],
+        }));
+        await tester.pump();
+        expect(active.value.callId, id);
+        expect(bell.isVibrating, isTrue);
+        expect(find.byType(IncomingBannerContent), findsOneWidget);
+        messages.add(jsonEncode({
+          'callback': 'onCallNotConnected',
+          'data': ['caller', id, 0, 'room', type, 2, 2, ''],
+        }));
+        await tester.pump();
+        expect(find.byType(IncomingBannerContent), findsNothing);
+        expect(bell.isVibrating, isFalse);
       }
+      expect(effects.actions, ['播放', '停止', '播放', '停止']);
 
       // 引擎复用时恢复声音，旧信令的成功不能清掉更新后的场次。
       active.value = _OutgoingGroupCall('next', '', ['peer'], mediaType: media);
@@ -183,17 +196,55 @@ void main() {
       await tester.idle();
       expect(active.value.callId, 'next');
       expect(self.value.status, CallParticipantStatus.accept);
-      expect(restored, android ? ['callee', 'callee'] : isEmpty);
-      await kit.logoutCallOnly();
+      expect(restored, ['callee', 'callee']);
     }, variant: const TargetPlatformVariant({
       TargetPlatform.android,
       TargetPlatform.iOS,
     }));
   }
 
+  testWidgets('登录完成和前后台切换时仅为当前账号恢复端口，注销后不再恢复', (tester) async {
+    final lifecycle = AppLifecycle.instance;
+    final previous = lifecycle.currentState.value;
+    lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    addTearDown(() {
+      if (previous != null) lifecycle.didChangeAppLifecycleState(previous);
+    });
+    final restored = <String>[];
+    final (kit, engine, _) = await _startCallee(
+      CallMediaType.audio,
+      status: CallParticipantStatus.none,
+      onRestore: restored.add,
+    );
+    expect(restored, ['callee']);
+    lifecycle.didChangeAppLifecycleState(AppLifecycleState.paused);
+    lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    expect(restored, ['callee', 'callee', 'callee']);
+
+    // IM 与通话账号短暂不一致时，生命周期事件和播放回执都不能重提端口。
+    final self = CallStore.shared.state.selfInfo as ValueNotifier<CallParticipantInfo>;
+    final original = self.value;
+    try {
+      self.value = FakeParticipant('other', status: CallParticipantStatus.none);
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.paused);
+      TUICallKitPlatform.instance.onRemotePlaybackChanged!();
+      expect(restored, hasLength(3));
+      expect(engine.operations, isNot(contains('addObserver')));
+    } finally {
+      // 还原同一账号后再退出，确保后续断言验证的是解绑，而非账号不符。
+      self.value = original;
+      await kit.logoutCallOnly();
+    }
+    lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    expect(restored, hasLength(3));
+  }, variant: const TargetPlatformVariant({
+    TargetPlatform.android,
+    TargetPlatform.iOS,
+  }));
+
   for (final account in ['callee', 'other']) {
     testWidgets(
-      '安卓重新登录（$account）后丢弃旧会话的停播回执',
+      '重新登录（$account）后丢弃旧会话的停播回执',
       (tester) async {
         const channel = MethodChannel('tencent_calls_uikit');
         final messenger = tester.binding.defaultBinaryMessenger;
@@ -214,7 +265,7 @@ void main() {
         TUICallKitPlatform.instance.setRemoteCallMuted(true);
         await kit.logoutCallOnly();
         expect(
-          TUICallKitPlatform.instance.onAndroidRemotePlaybackChanged,
+          TUICallKitPlatform.instance.onRemotePlaybackChanged,
           isNull,
         );
         if (account != 'callee') {
@@ -236,7 +287,10 @@ void main() {
         expect(restored, [account]);
         await kit.logoutCallOnly();
       },
-      variant: TargetPlatformVariant.only(TargetPlatform.android),
+      variant: const TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      }),
     );
   }
 
@@ -1110,17 +1164,6 @@ void main() {
   });
 }
 
-/// 记录发给 Android 回调恢复入口的账号，桌面测试无需加载原生动态库。
-final class _RecordingCallbackKit extends TUICallKitImpl {
-  _RecordingCallbackKit(this._onRestore);
-
-  /// 由测试核对恢复次数及对应的登录会话。
-  final void Function(String) _onRestore;
-
-  @override
-  void restoreAndroidCallCallbacks(String userId) => _onRestore(userId);
-}
-
 /// 通过真实登录 Store 及 SDK 状态通知模拟已经接通或仍待接听的被叫。
 Future<(TUICallKitImpl, _MultiDeviceCallEngine, _SessionImManager)>
 _startCallee(
@@ -1137,14 +1180,18 @@ _startCallee(
     await LoginStore.shared.logout();
     TencentImSDKPlugin.v2TIMManager = previous;
   });
+  // 先安装通话 Store 的登录监听，单独运行用例也能获取本人的初始账号。
+  final kit = onRestore == null
+      ? TUICallKitImpl()
+      : TUICallKitImpl(
+          registerCallbackPort: () =>
+              onRestore(LoginStore.shared.loginState.loginUserInfo!.userID),
+        );
   await LoginStore.shared.login(
     sdkAppID: 1,
     userID: 'callee',
     userSig: 'fixture-signature',
   );
-  final kit = onRestore == null
-      ? TUICallKitImpl()
-      : _RecordingCallbackKit(onRestore);
   engine.initialization.complete(
     TUIActionCallback(code: TUIError.success, message: null),
   );

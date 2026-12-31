@@ -3,7 +3,23 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_cloud_chat_sdk/manager/v2_tim_group_manager.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_value_callback.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
+import 'package:tencent_rtc_sdk/tx_audio_effect_manager.dart';
 import 'package:tuikit_atomic_x/atomicx.dart';
+
+/// 记录通话组件实际交给音效接口的播放与停止操作。
+final class FakeIncomingEffects extends Fake implements TXAudioEffectManager {
+  /// 仅记录与停铃时序有关的音效指令。
+  final actions = <String>[];
+
+  @override
+  void startPlayMusic(AudioMusicParam musicParam) => actions.add('播放');
+
+  @override
+  void stopPlayMusic(int id) => actions.add('停止');
+
+  @override
+  void setMusicPlayoutVolume(int id, int volume) {}
+}
 
 /// 模拟腾讯群属性查询，不启动原生 IM，并在用例结束后恢复查询入口。
 final class FakeCallGroupAttributes extends V2TIMGroupManager {

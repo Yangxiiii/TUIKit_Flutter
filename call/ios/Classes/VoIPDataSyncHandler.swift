@@ -255,6 +255,20 @@ class VoIPDataSyncHandler: NSObject, TUIServiceProtocol, TUICallObserver, CXCall
         }
     }
 
+    #if DEBUG
+    /// 复用系统通话观察者定位原生来电是否到达，提示与接听仍由原有路径处理。
+    func onCallReceived(
+        _ callId: String,
+        callerId: String,
+        calleeIdList: [String],
+        mediaType: TUICallMediaType,
+        info: TUICallObserverExtraInfo
+    ) {
+        // 只标记到达时间，不输出账号、通话标识或邀请内容。
+        NSLog("OA来电诊断 iOS 原生收到来电")
+    }
+    #endif
+
     /// 被拒绝、取消、超时或由其他设备处理后，结束对应的系统来电。
     func onCallNotConnected(
         callId: String,

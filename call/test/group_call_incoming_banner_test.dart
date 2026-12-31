@@ -17,7 +17,6 @@ import 'package:tencent_cloud_chat_sdk/models/v2_tim_callback.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_user_full_info.dart';
 import 'package:tencent_cloud_chat_sdk/models/v2_tim_value_callback.dart';
 import 'package:tencent_cloud_chat_sdk/tencent_im_sdk_plugin.dart';
-import 'package:tencent_rtc_sdk/tx_audio_effect_manager.dart';
 import 'package:tencent_calls_uikit/src/bridge/bootloader/bootloader.dart';
 import 'package:tencent_calls_uikit/src/common/platform/call_kit_platform_interface.dart';
 import 'package:tencent_calls_uikit/src/common/utils/app_lifecycle.dart';
@@ -225,6 +224,8 @@ void main() {
   }, variant: const TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}));
 
   testWidgets('iOS 前台来电锁屏保留振动，重邀不受旧通知影响，退后台兜底停铃', (tester) async {
+    // 单独运行时也要在首次访问通话 Store 前安装引擎替身。
+    TUICallEngine.instance = _Engine();
     SharedPreferences.setMockInitialValues({'key_ring_path': '/fixture/incoming.mp3'});
     final state = CallStore.shared.state;
     final active = state.activeCall as ValueNotifier<CallInfo>;
@@ -235,7 +236,7 @@ void main() {
     final previous = lifecycle.currentState.value;
     final bell = CallingBellFeature.instance;
     final load = bell.loadAudioEffects;
-    final effects = _IncomingEffects();
+    final effects = FakeIncomingEffects();
     const channel = MethodChannel('tencent_calls_uikit');
     final messenger = tester.binding.defaultBinaryMessenger;
     final events = <MethodCall>[];
@@ -2113,21 +2114,6 @@ Future<Object?> _sendPredictiveBack(WidgetTester tester, String method) async {
   );
   final data = await reply.future;
   return data == null ? null : channel.codec.decodeEnvelope(data);
-}
-
-/// 记录通话组件实际交给音效接口的播放与停止操作。
-class _IncomingEffects extends Fake implements TXAudioEffectManager {
-  /// 仅记录与停铃时序有关的音效指令。
-  final actions = <String>[];
-
-  @override
-  void startPlayMusic(AudioMusicParam musicParam) => actions.add('播放');
-
-  @override
-  void stopPlayMusic(int id) => actions.add('停止');
-
-  @override
-  void setMusicPlayoutVolume(int id, int volume) {}
 }
 
 class _Call extends FakeCallInfo {

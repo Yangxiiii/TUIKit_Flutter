@@ -12,13 +12,13 @@ void main() {
   });
 
   testWidgets(
-    '安卓仅在原生处理后恢复回调，停播未回包不阻塞下一场恢复播放',
+    '原生处理后恢复回调，停播未回包不阻塞下一场恢复播放',
     (tester) async {
       final platform = TUICallKitPlatform.instance;
       final messenger = tester.binding.defaultBinaryMessenger;
       final pending = Completer<void>();
       final events = <String>[];
-      platform.onAndroidRemotePlaybackChanged = () => events.add('恢复回调');
+      platform.onRemotePlaybackChanged = () => events.add('恢复回调');
       messenger.setMockMethodCallHandler(channel, (call) async {
         if (call.arguments == true) {
           await pending.future;
@@ -30,7 +30,7 @@ void main() {
         throw PlatformException(code: 'NOT_READY');
       });
       addTearDown(() {
-        platform.onAndroidRemotePlaybackChanged = null;
+        platform.onRemotePlaybackChanged = null;
         messenger.setMockMethodCallHandler(channel, null);
       });
 
@@ -45,7 +45,7 @@ void main() {
       expect(events, ['恢复播放失败', '恢复回调', '已停播', '恢复回调']);
       expect(tester.takeException(), isNull);
     },
-    variant: TargetPlatformVariant.only(TargetPlatform.android),
+    variant: mobile,
   );
 
   testWidgets('停播回执未到时，下一场仍立即按顺序发送恢复指令', (tester) async {
