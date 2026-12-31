@@ -223,6 +223,142 @@ void main() {
     expect(events.lastWhere((e) => e.method == 'observeIncomingScreenOff').arguments, isNull);
   }, variant: const TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}));
 
+  testWidgets(
+    '等待超过七遍仍续播，接听、息屏、取消和重拨后旧回调失效',
+    (tester) async {
+      TUICallEngine.instance = _Engine();
+      SharedPreferences.setMockInitialValues({});
+      final state = CallStore.shared.state;
+      final active = state.activeCall as ValueNotifier<CallInfo>;
+      final self = state.selfInfo as ValueNotifier<CallParticipantInfo>;
+      final originalCall = active.value;
+      final originalSelf = self.value;
+      final lifecycle = AppLifecycle.instance;
+      final previous = lifecycle.currentState.value;
+      final bell = CallingBellFeature.instance;
+      final load = bell.loadAudioEffects;
+      final files = bell.fileSystem;
+      final effects = FakeIncomingEffects();
+      const channel = MethodChannel('tencent_calls_uikit');
+      const paths = MethodChannel('plugins.flutter.io/path_provider');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final events = <MethodCall>[];
+      messenger.setMockMethodCallHandler(paths, (_) async => '/fixture');
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        events.add(call);
+        return null;
+      });
+      addTearDown(() {
+        bell.dispose();
+        bell.loadAudioEffects = load;
+        bell.fileSystem = files;
+        active.value = originalCall;
+        self.value = originalSelf;
+        if (previous != null) lifecycle.didChangeAppLifecycleState(previous);
+        messenger.setMockMethodCallHandler(channel, null);
+        messenger.setMockMethodCallHandler(paths, null);
+      });
+
+      // 走真实铃声选择和等待状态监听，音频播放与完成事件由测试驱动。
+      bell.loadAudioEffects = () async => effects;
+      bell.fileSystem = MemoryFileSystem();
+      for (final name in [
+        'oa_voice_incoming',
+        'oa_video_incoming',
+        'oa_dialing',
+      ]) {
+        bell.fileSystem
+            .file(
+              '/fixture/packages/tencent_calls_uikit/assets/audios/$name.mp3',
+            )
+            .createSync(recursive: true);
+      }
+      lifecycle.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      self.value = _Participant('self', status: CallParticipantStatus.none);
+      bell.init();
+      Future<void> start(_Call call) async {
+        active.value = call;
+        self.value = _Participant('self');
+        await tester.pump();
+      }
+
+      await start(_Call('group', video: true));
+      final first = effects.observers.entries.single;
+      // 视频铃声约 4.56 秒，连续播完九次仍应在 45 秒等待窗口内播放。
+      for (var i = 0; i < 9; i++) {
+        await tester.pump(const Duration(milliseconds: 4560));
+        first.value.onComplete(first.key, 0);
+      }
+      expect(effects.tracks, hasLength(10));
+      expect(
+        effects.tracks.every(
+          (track) =>
+              track.id == first.key &&
+              !track.publish &&
+              track.path.endsWith('oa_video_incoming.mp3'),
+        ),
+        isTrue,
+      );
+      expect(
+        events.where((event) => event.method == 'startVibration'),
+        hasLength(1),
+      );
+      self.value = _Participant('self', status: CallParticipantStatus.accept);
+      await tester.pump();
+      expect(effects.observers, isEmpty);
+      first.value.onComplete(first.key, 0);
+      expect(effects.actions.last, '停止');
+
+      // 新来电与旧回调必须按轮次隔离，静音后不恢复声音，也不提前停止振动。
+      await start(_Call('', id: 'redial'));
+      final next = effects.observers.entries.single;
+      expect(next.key, isNot(first.key));
+      first.value.onComplete(first.key, 0);
+      expect(effects.tracks, hasLength(11));
+      next.value.onComplete(next.key, 0);
+      expect(effects.tracks, hasLength(12));
+      expect(effects.tracks.last.path, endsWith('oa_voice_incoming.mp3'));
+      final watch = events.lastWhere(
+        (e) => e.method == 'observeIncomingScreenOff',
+      );
+      bell.silenceIncomingRing(watch.arguments as int);
+      next.value.onComplete(next.key, 0);
+      expect(effects.actions.last, '停止');
+      expect(effects.observers, isEmpty);
+      expect(bell.isVibrating, isTrue);
+      self.value = _Participant('self', status: CallParticipantStatus.none);
+      await tester.pump();
+      expect(bell.isVibrating, isFalse);
+
+      // iOS 主叫也使用音效接口，安卓主叫原生播放另测。解码错误不能触发重试。
+      final ios = defaultTargetPlatform == TargetPlatform.iOS;
+      await start(_Call('', id: 'retry', outgoing: ios));
+      final last = effects.observers.entries.single;
+      last.value.onComplete(last.key, 0);
+      expect(
+        effects.tracks.last.path,
+        endsWith(ios ? 'oa_dialing.mp3' : 'oa_voice_incoming.mp3'),
+      );
+      final count = effects.tracks.length;
+      last.value.onComplete(last.key, -4002);
+      expect(effects.observers, isEmpty);
+      expect(effects.tracks, hasLength(count));
+      self.value = _Participant('self', status: CallParticipantStatus.none);
+      await tester.pump();
+      await start(_Call('', id: 'cancel'));
+      final cancelled = effects.observers.entries.single;
+      self.value = _Participant('self', status: CallParticipantStatus.none);
+      await tester.pump();
+      cancelled.value.onComplete(cancelled.key, 0);
+      expect(effects.actions.last, '停止');
+      expect(effects.observers, isEmpty);
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+    }),
+  );
+
   testWidgets('iOS 前台来电锁屏保留振动，重邀不受旧通知影响，退后台兜底停铃', (tester) async {
     // 单独运行时也要在首次访问通话 Store 前安装引擎替身。
     TUICallEngine.instance = _Engine();
@@ -322,6 +458,11 @@ void main() {
       final originalFileSystem = bell.fileSystem;
       final manager = CallManager.instance;
       final operations = <String>[];
+      Object? dialingArguments;
+      final load = bell.loadAudioEffects;
+      final fallback = FakeIncomingEffects();
+      var rejectLoop = false;
+      bell.loadAudioEffects = () async => fallback;
       Completer<void>? blockedRead;
       Completer<void>? blockedSelection;
       var output = 'speaker';
@@ -344,6 +485,11 @@ void main() {
             output = call.arguments as String;
             operations.add(output);
           case 'playCallDialingTone':
+            dialingArguments = call.arguments;
+            operations.add(call.method);
+            if (rejectLoop) {
+              throw PlatformException(code: 'CALL_DIALING_TONE_FAILED');
+            }
           case 'stopCallDialingTone':
           case 'releaseCallAudioOutput':
             operations.add(call.method);
@@ -353,6 +499,7 @@ void main() {
       addTearDown(() async {
         bell.dispose();
         bell.fileSystem = originalFileSystem;
+        bell.loadAudioEffects = load;
         manager.invalidateDevicePreparation();
         active.value = originalCall;
         self.value = originalSelf;
@@ -436,6 +583,11 @@ void main() {
         }
         await tester.pumpAndSettle();
         expect(operations, [target, 'playCallDialingTone']);
+        expect(dialingArguments, {
+          'path': '/fixture/packages/tencent_calls_uikit/assets/audios/oa_dialing.mp3',
+          'loop': true,
+        });
+        expect(fallback.tracks, isEmpty);
         expect(find.text(label), findsOneWidget);
 
         self.value = FakeParticipant(
@@ -449,6 +601,26 @@ void main() {
         expect(operations.last, 'releaseCallAudioOutput');
         operations.clear();
       }
+
+      // 旧宿主拒绝新循环参数时，仍由音效接口续播，取消后不再响应完成事件。
+      rejectLoop = true;
+      output = 'earpiece';
+      active.value = FakeCallInfo(
+        callId: 'fallback',
+        mediaType: CallMediaType.audio,
+        inviteeIds: ['peer'],
+      );
+      self.value = FakeParticipant('self');
+      await tester.pumpAndSettle();
+      expect(operations, contains('playCallDialingTone'));
+      final track = fallback.observers.entries.single;
+      track.value.onComplete(track.key, 0);
+      expect(fallback.tracks, hasLength(2));
+      self.value = FakeParticipant('self', status: CallParticipantStatus.none);
+      await tester.pump();
+      track.value.onComplete(track.key, 0);
+      expect(fallback.actions, ['播放', '播放', '停止']);
+      expect(fallback.observers, isEmpty);
     },
     variant: const TargetPlatformVariant({TargetPlatform.android}),
   );

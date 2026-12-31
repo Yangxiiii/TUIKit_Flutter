@@ -32,8 +32,6 @@ class CallingBellFeature {
   static const String _callerRingName = 'oa_dialing.mp3';
   static const String _voiceRingName = 'oa_voice_incoming.mp3';
   static const String _videoRingName = 'oa_video_incoming.mp3';
-  static const int _musicId = 1;
-  static const int _loopCount = 6;
   static const int _volume = 100;
   static const _channel = MethodChannel('tencent_calls_uikit');
 
@@ -62,8 +60,8 @@ class CallingBellFeature {
   /// 准备期间可先标记息屏静音，否则在提交播放时登记播放端。
   _RingPlayer? _ringPlayer;
 
-  /// 保存本轮实际使用的音效实例，停铃时不得重新异步取引擎并误停下一轮同编号音源。
-  TXAudioEffectManager? _playingEffects;
+  /// 音效回调按编号分发，每轮等待独占一个编号，停铃时使用原引擎解绑。
+  ({TXAudioEffectManager effects, int id})? _playingMusic;
 
   /// 由 iOS 系统提示的来电，回到前台或收到迟到的等待事件时也不重新播放。
   String? _silencedIncomingCallId;
@@ -285,7 +283,7 @@ class CallingBellFeature {
     try {
       await _channel.invokeMethod<void>('playCallDialingTone', {
         'path': filePath,
-        'loopCount': _loopCount,
+        'loop': true,
       });
       return;
     } on PlatformException catch (error) {
@@ -366,33 +364,66 @@ class CallingBellFeature {
     return await getAssetsFilePath(assetPath);
   }
 
-  /// SDK 音频实例异步就绪时再次校验，避免刚结束的来电重新响铃。
+  /// SDK 只支持有限次循环，等待期间正常播完才续播，播放错误不得反复重试。
   Future<void> _playByTRTC(String filePath, int generation) async {
-    final audioEffectManager = await loadAudioEffects();
+    final effects = await loadAudioEffects();
     if (generation != _ringGeneration || _ringPlayer == _RingPlayer.silenced) {
       return;
     }
     _ringPlayer = _RingPlayer.trtc;
-    _playingEffects = audioEffectManager;
-
+    _playingMusic = (effects: effects, id: generation);
     final param = AudioMusicParam(
-      id: _musicId,
+      id: generation,
       path: filePath,
-      loopCount: _loopCount,
+      publish: false,
     );
-    param.publish = false;
-    audioEffectManager.startPlayMusic(param);
-    audioEffectManager.setMusicPlayoutVolume(_musicId, _volume);
-    if (kDebugMode && defaultTargetPlatform == TargetPlatform.iOS && _isCalled()) {
+
+    // 同一轮续播沿用音源和设备路由，不再触发振动或重新申请音频设备。
+    void play() {
+      effects.startPlayMusic(param);
+      effects.setMusicPlayoutVolume(generation, _volume);
+    }
+
+    effects.setMusicObserver(
+      generation,
+      TXMusicPlayObserver(
+        onStart: (id, error) {
+          if (id == generation &&
+              _playingMusic?.id == generation &&
+              error != 0) {
+            _stopByTRTC();
+          }
+        },
+        onPlayProgress: (id, position, duration) {},
+        onComplete: (id, error) {
+          // 接通、息屏或重拨后，已入队的旧音源回调不能影响当前通话。
+          if (id != generation || _playingMusic?.id != generation) return;
+          if (error != 0 ||
+              CallStore.shared.state.selfInfo.value.status !=
+                  CallParticipantStatus.waiting) {
+            _stopByTRTC();
+            return;
+          }
+          play();
+        },
+      ),
+    );
+    play();
+    if (kDebugMode &&
+        defaultTargetPlatform == TargetPlatform.iOS &&
+        _isCalled()) {
       debugPrint('OA来电诊断 iOS 已提交来电铃声播放');
     }
   }
 
   /// 仅停止应用自己的提示音，不改变媒体会话和振动。
   void _stopByTRTC() {
-    final effects = _playingEffects;
-    _playingEffects = null;
-    effects?.stopPlayMusic(_musicId);
+    final music = _playingMusic;
+    if (music == null) return;
+    // 先撤销续播资格，避免停止动作产生的完成事件重新启动铃声。
+    _playingMusic = null;
+    music.effects.setMusicObserver(music.id, null);
+    music.effects.stopPlayMusic(music.id);
   }
 
   @visibleForTesting

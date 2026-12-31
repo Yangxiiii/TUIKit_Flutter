@@ -11,8 +11,26 @@ final class FakeIncomingEffects extends Fake implements TXAudioEffectManager {
   /// 仅记录与停铃时序有关的音效指令。
   final actions = <String>[];
 
+  /// 按实际播放编号保存回调，允许测试在重拨后投递上一通的迟到事件。
+  final observers = <int, TXMusicPlayObserver>{};
+
+  /// 每次提交的本地音源，用于核对续播没有更换铃声或向远端推送。
+  final tracks = <AudioMusicParam>[];
+
   @override
-  void startPlayMusic(AudioMusicParam musicParam) => actions.add('播放');
+  void setMusicObserver(int musicId, TXMusicPlayObserver? observer) {
+    if (observer == null) {
+      observers.remove(musicId);
+    } else {
+      observers[musicId] = observer;
+    }
+  }
+
+  @override
+  void startPlayMusic(AudioMusicParam musicParam) {
+    tracks.add(musicParam);
+    actions.add('播放');
+  }
 
   @override
   void stopPlayMusic(int id) => actions.add('停止');

@@ -202,10 +202,13 @@ class TencentCallsUikitPlugin: FlutterPlugin, ActivityAware, MethodCallHandler {
   /** 只接受有效的本地拨号音参数，播放失败时让 Flutter 沿用 SDK 提示音。 */
   private fun playDialingTone(call: MethodCall, result: MethodChannel.Result) {
     val path = call.argument<String>("path")
-    val loopCount = call.argument<Int>("loopCount")
     try {
-      require(!path.isNullOrBlank() && loopCount != null && loopCount >= 0)
-      dialingTone.start(path, loopCount)
+      require(!path.isNullOrBlank())
+      // 新宿主显式要求持续播放，旧宿主仍按原来的非负重复次数播放。
+      val repeats = if (call.argument<Boolean>("loop") == true) null else {
+        requireNotNull(call.argument<Int>("loopCount")).also { require(it >= 0) }
+      }
+      dialingTone.start(path, repeats)
       result.success(null)
     } catch (error: Exception) {
       result.error("CALL_DIALING_TONE_FAILED", "无法播放通话拨号音", null)

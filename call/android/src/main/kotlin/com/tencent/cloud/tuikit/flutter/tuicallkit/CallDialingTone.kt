@@ -9,13 +9,12 @@ internal class CallDialingTone {
   /** 当前播放器同时用于作废挂断后迟到的准备及完成回调。 */
   private var player: MediaPlayer? = null
 
-  /** 播放已由 Flutter 解析的本地铃声，重试时先释放上一场。 */
-  fun start(path: String, loopCount: Int) {
+  /** 未指定重复次数时原生持续循环，等待结束后由通话状态主动停播。 */
+  fun start(path: String, loopCount: Int?) {
     require(File(path).isFile)
     stop()
     val next = MediaPlayer()
     player = next
-    var repeats = loopCount
     try {
       // 必须在准备前设置用途，普通媒体音轨不会遵循通话设备选择。
       next.setAudioAttributes(AudioAttributes.Builder()
@@ -24,9 +23,15 @@ internal class CallDialingTone {
         .build())
       next.setDataSource(path)
       next.setOnPreparedListener { if (player === next) next.start() }
-      next.setOnCompletionListener {
-        if (player === next) {
-          if (repeats-- > 0) next.start() else stop()
+      if (loopCount == null) {
+        next.isLooping = true
+      } else {
+        // 旧版调用按完成次数重播，已经释放的播放器不得重启。
+        var repeats: Int = loopCount
+        next.setOnCompletionListener {
+          if (player === next) {
+            if (repeats-- > 0) next.start() else stop()
+          }
         }
       }
       next.setOnErrorListener { _, _, _ ->
