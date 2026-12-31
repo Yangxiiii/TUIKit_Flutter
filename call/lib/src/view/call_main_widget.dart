@@ -233,6 +233,7 @@ class _CallMainWidgetState extends State<CallMainWidget>
       height: MediaQuery.of(context).size.height,
       child: CallView(
         key: _callViewKey,
+        onGroupInvite: _openInviteUser,
         enableAITranscriber: GlobalState.instance.enableAITranscriber,
         isCurrentPresentation: widget.callbacks?.isCurrentPresentation,
       ),
@@ -245,7 +246,7 @@ class _CallMainWidgetState extends State<CallMainWidget>
         : const SizedBox();
   }
 
-  /// 群与临时多人使用共享页头，单聊保留原浮窗入口及布局。
+  /// 全屏浮层仅负责最小化，群邀请和成员管理由同一个标题栏布局。
   Widget _buildHeaderActions() => ListenableBuilder(
         listenable: Listenable.merge([
           CallStore.shared.state.activeCall,
@@ -263,17 +264,13 @@ class _CallMainWidgetState extends State<CallMainWidget>
           final incoming = result?.ended != true &&
               call.inviterId != self.id &&
               self.status == CallParticipantStatus.waiting;
-          // 全员未接结果页仍可缩成小卡片，并为下一次重呼选人。
-          final showsActions = result?.ended != true || result?.canRetry == true;
-          return GroupCallHeaderActions(
-              incoming: incoming,
-              showMinimize:
-                  GlobalState.instance.enableFloatWindow && showsActions,
-              showInvite: !incoming && showsActions,
-              inviteEnabled: CallManager.instance.canInviteInActiveCall ||
-                  result?.canRetry == true,
-              onMinimize: _openFloatWindow,
-              onInvite: _openInviteUser);
+          // 全员未接的可重呼结果页仍可缩成小卡片。
+          final canMinimize = result?.ended != true || result?.canRetry == true;
+          if (!GlobalState.instance.enableFloatWindow || !canMinimize) {
+            return const SizedBox.shrink();
+          }
+          return GroupCallMinimizeButton(
+              incoming: incoming, onMinimize: _openFloatWindow);
         },
       );
 

@@ -128,6 +128,8 @@ class HarmonyGroupCallView extends StatefulWidget {
     this.unanswered = false,
     this.onRetry,
     this.onManage,
+    this.onInvite,
+    this.inviteEnabled = true,
     this.audioOutputActions,
     this.recording = false,
     this.recordingScheduled = false,
@@ -173,6 +175,12 @@ class HarmonyGroupCallView extends StatefulWidget {
 
   /// 从当前群通话打开共享成员管理页。
   final VoidCallback? onManage;
+
+  /// 选人由原生场次对应的浮层发起，接听前由共享页头隐藏。
+  final VoidCallback? onInvite;
+
+  /// 允许本场追加邀请或为未接通话选择重呼名单。
+  final bool inviteEnabled;
 
   /// 浮层提供按当前展示场次执行的设备选择和菜单定位。
   final CallAudioOutputActions? audioOutputActions;
@@ -256,6 +264,8 @@ class _HarmonyGroupCallViewState extends State<HarmonyGroupCallView> {
           !widget.incoming,
       ended: widget.unanswered,
       onManage: widget.onManage,
+      onInvite: widget.onInvite,
+      inviteEnabled: widget.inviteEnabled,
       video: widget.video,
       // 本机允许主动开启等待预览，其他成员只按原生已入会状态挂载纹理。
       videoBuilder: (id) =>

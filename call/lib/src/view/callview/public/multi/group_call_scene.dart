@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../participant/call_participant_pane.dart';
 import 'call_grid_waiting_widget.dart';
+import 'group_call_header_actions.dart';
 import 'group_call_media.dart';
 import 'group_call_member.dart';
 
@@ -24,7 +25,9 @@ class GroupCallScene extends StatelessWidget {
       required this.videoBuilder,
       this.backgroundBlur,
       this.initialFocusedId,
-      this.onManage});
+      this.onManage,
+      this.onInvite,
+      this.inviteEnabled = true});
 
   /// 群名由宿主提供，临时多人使用明确的通话形态名称。
   final String title;
@@ -67,6 +70,12 @@ class GroupCallScene extends StatelessWidget {
 
   /// 展开当前真实成员管理面板。
   final VoidCallback? onManage;
+
+  /// 宿主提供当前场次的选人入口，准备页和不可重呼的结果页不传。
+  final VoidCallback? onInvite;
+
+  /// 场次暂不可邀请时保留按钮位置并禁用点击。
+  final bool inviteEnabled;
 
   @override
   Widget build(BuildContext context) {
@@ -140,14 +149,21 @@ class GroupCallScene extends StatelessWidget {
     ]);
   }
 
+  /// 邀请图标中心距安全区右边缘 32 个逻辑像素。
+  static const double _actionInset = 8;
+
   /// 标题先给两侧动作预留空间，大字号时由媒体区让出计时所需的额外高度。
   Widget _header(BuildContext context) => Container(
       width: double.infinity,
-      constraints: const BoxConstraints(minHeight: 48),
+      constraints:
+          const BoxConstraints(minHeight: GroupCallHeaderActions.buttonSize),
       child: Stack(alignment: Alignment.center, children: [
-        // 保留两侧操作位置，群名和计时按实际行高居中。
+        // 准备页保留原有标题宽度，显示按钮时两侧对称避让完整点击区。
         Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 96),
+            padding: EdgeInsets.symmetric(
+                horizontal: onManage == null && onInvite == null
+                    ? 96
+                    : _actionInset + 2 * GroupCallHeaderActions.buttonSize),
             child: Column(mainAxisSize: MainAxisSize.min, children: [
               Text(title,
                   maxLines: 1,
@@ -156,15 +172,15 @@ class GroupCallScene extends StatelessWidget {
                       fontSize: 16, color: context.appColors.onScrim)),
               status,
             ])),
-        if (!incoming && onManage != null)
+        // 待接听页不构建标题栏。结束时邀请按钮消失，管理入口仍保留在原位。
+        if (onManage != null || onInvite != null)
           Positioned(
-              right: 52,
-              child: Semantics(
-                  identifier: 'call.group.manageMembers',
-                  child: IconButton(
-                      tooltip: '管理成员',
-                      onPressed: onManage,
-                      icon: Icon(AppIcons.group,
-                          size: 24, color: context.appColors.onScrim)))),
+              right: onInvite == null
+                  ? _actionInset + GroupCallHeaderActions.buttonSize
+                  : _actionInset,
+              child: GroupCallHeaderActions(
+                  onManage: onManage,
+                  onInvite: onInvite,
+                  inviteEnabled: inviteEnabled)),
       ]));
 }

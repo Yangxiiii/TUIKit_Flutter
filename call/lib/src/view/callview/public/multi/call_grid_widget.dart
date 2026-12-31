@@ -26,6 +26,7 @@ class CallGridWidget extends StatefulWidget {
     required this.controller,
     this.enableAITranscriber = false,
     this.isCurrentPresentation,
+    this.onInvite,
   });
 
   /// 上层统一持有 SDK 控制器，群画面使用独立成员视频视图。
@@ -36,6 +37,9 @@ class CallGridWidget extends StatefulWidget {
 
   /// 原路由浮层的身份检查，SDK 尚未分配通话 ID 时仍能隔离旧页面。
   final bool Function()? isCurrentPresentation;
+
+  /// 由当前全屏路由打开选人页，重呼名单沿用同一入口。
+  final VoidCallback? onInvite;
 
   @override
   State<CallGridWidget> createState() => _CallGridWidgetState();
@@ -230,6 +234,10 @@ class _CallGridWidgetState extends State<CallGridWidget> {
               )
             : null,
         onManage: () => _management().open(),
+        // 无人接听时仍可选人准备重呼，其他已结束场次隐藏邀请入口。
+        onInvite: !ended || snapshot?.canRetry == true ? widget.onInvite : null,
+        inviteEnabled:
+            manager.canInviteInActiveCall || snapshot?.canRetry == true,
         videoBuilder: (id) =>
             !ended &&
                 self.id.isNotEmpty &&

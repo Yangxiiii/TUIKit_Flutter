@@ -20,11 +20,15 @@ class CallView extends StatefulWidget {
   /// 将当前通话浮层身份透传给群管理，避免等待阶段的空 ID 混淆场次。
   final bool Function()? isCurrentPresentation;
 
+  /// 全屏群通话的选人入口，单聊和系统画中画不挂载。
+  final VoidCallback? onGroupInvite;
+
   const CallView({
     super.key,
     this.enableAITranscriber = false,
     this.isPipMode = false,
     this.isCurrentPresentation,
+    this.onGroupInvite,
   });
 
   @override
@@ -77,6 +81,7 @@ class _CallViewState extends State<CallView> {
                 groupId,
                 CallGridWidget(
                   controller: controller,
+                  onInvite: widget.onGroupInvite,
                   enableAITranscriber: widget.enableAITranscriber,
                   isCurrentPresentation: widget.isCurrentPresentation,
                 ),

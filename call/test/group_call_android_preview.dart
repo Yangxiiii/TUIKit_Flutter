@@ -141,6 +141,7 @@ class _PreviewPageState extends State<_PreviewPage> {
           initialFocusedId: _preview.focused ? 'self' : null,
           videoBuilder: (id) => _offlineVideo(members, id),
           onManage: () => _showMembers(members),
+          onInvite: () => _notice('离线预览：添加成员'),
           controls: GroupCallControls(
               incoming: incoming,
               connected: connected,
@@ -159,14 +160,9 @@ class _PreviewPageState extends State<_PreviewPage> {
               // 离线预览没有真实摄像头，仅展示按钮位置。
               onFlip: null,
               onRetry: () => _selectPreview(_Preview.nineWaiting))),
-      Positioned.fill(
-          child: GroupCallHeaderActions(
-              incoming: incoming,
-              showMinimize: true,
-              showInvite: !incoming,
-              inviteEnabled: true,
-              onMinimize: () => _notice('离线预览：最小化通话'),
-              onInvite: () => _notice('离线预览：添加成员'))),
+      GroupCallMinimizeButton(
+          incoming: incoming,
+          onMinimize: () => _notice('离线预览：最小化通话')),
       _sceneMenu(),
       if (joinedPeers.isNotEmpty) _departureMenu(joinedPeers),
     ]));

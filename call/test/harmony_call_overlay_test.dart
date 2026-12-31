@@ -247,6 +247,15 @@ void main() {
     await tester.pump();
     final invite = find.bySemanticsIdentifier('call.group.invite');
     final manage = find.bySemanticsIdentifier('call.group.manageMembers');
+    // 管理和邀请在同一行，分别核对图标，防止替换时混用两个入口。
+    expect(
+        find.descendant(of: manage, matching: find.byIcon(AppIcons.memberManage)),
+        findsOneWidget);
+    expect(
+        find.descendant(of: invite, matching: find.byIcon(AppIcons.userRoundPlus)),
+        findsOneWidget);
+    expect(tester.getCenter(find.byIcon(AppIcons.memberManage)).dy,
+        tester.getCenter(find.byIcon(AppIcons.userRoundPlus)).dy);
     await tester.tap(invite);
     await tester.pump();
     expect(find.text('已达人员上限'), findsNothing);

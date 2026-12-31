@@ -29,6 +29,73 @@ GroupCallMember _member(int index,
         id: '$index', name: '成员$index', status: status, microphoneOn: true);
 
 void main() {
+  testWidgets('群通话页头在窄屏、大字号和展开窗口中对齐，两个按钮独立响应', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    var managed = 0;
+    var invited = 0;
+    const title = '需要省略的长群名和项目名称';
+    // 空值模拟不可重呼的结束页，此时只保留管理入口。
+    for (final (width, top, scale, enabled) in [
+      (320.0, 24.0, 1.0, true),
+      (360.0, 46.0, 2.0, false),
+      (768.0, 0.0, 1.5, true),
+      (768.0, 0.0, 1.5, null),
+    ]) {
+      final size = Size(width, 844);
+      tester.view.physicalSize = size;
+      await tester.pumpWidget(_app(MediaQuery(
+        data: MediaQueryData(
+          size: size,
+          padding: EdgeInsets.only(top: top),
+          textScaler: TextScaler.linear(scale),
+        ),
+        child: GroupCallScene(
+          title: title,
+          status: const Text('00:30'),
+          members: [_member(0), _member(1)],
+          inviterId: '0',
+          selfId: '0',
+          incoming: false,
+          ended: enabled == null,
+          video: false,
+          videoBuilder: (_) => const SizedBox.shrink(),
+          controls: const SizedBox.shrink(),
+          onManage: () => managed++,
+          onInvite: enabled == null ? null : () => invited++,
+          inviteEnabled: enabled ?? false,
+        ),
+      )));
+      final manage = find.bySemanticsIdentifier('call.group.manageMembers');
+      final invite = find.bySemanticsIdentifier('call.group.invite');
+      final left = tester.getRect(manage);
+      expect(left.center.dx, width - 80);
+      if (enabled == null) {
+        expect(invite, findsNothing);
+        expect(tester.takeException(), isNull);
+        continue;
+      }
+      final right = tester.getRect(invite);
+      // 既检查可见图标中心，也检查触控范围，避免标题或邻接按钮抢占点击。
+      expect(tester.getCenter(find.byIcon(AppIcons.memberManage)).dy,
+          tester.getCenter(find.byIcon(AppIcons.userRoundPlus)).dy);
+      expect(left.size, const Size.square(48));
+      expect(right.size, left.size);
+      expect(left.top, greaterThanOrEqualTo(top));
+      expect(left.right, lessThanOrEqualTo(right.left));
+      expect(tester.getRect(find.text(title)).right,
+          lessThanOrEqualTo(left.left));
+      final before = (managed, invited);
+      await tester.tap(manage);
+      await tester.tap(invite);
+      await tester.pump();
+      expect(managed, before.$1 + 1);
+      expect(invited, before.$2 + (enabled ? 1 : 0));
+      expect(tester.takeException(), isNull);
+    }
+  });
+
   testWidgets('姓名蒙层随短名字收缩，长名字仍受卡片宽度约束', (tester) async {
     for (final name in ['我', '这是一个超出单张成员卡片显示宽度的长姓名']) {
       await tester.pumpWidget(_app(Center(
@@ -1093,6 +1160,8 @@ void main() {
     expect(find.byType(GroupCallMedia), findsOneWidget);
     expect(find.bySemanticsIdentifier('call.minimize'), findsOneWidget);
     expect(find.bySemanticsIdentifier('call.group.invite'), findsOneWidget);
+    expect(tester.getCenter(find.byIcon(AppIcons.memberManage)).dy,
+        tester.getCenter(find.byIcon(AppIcons.userRoundPlus)).dy);
     final stage = find.bySemanticsIdentifier(RegExp(r'^call.group.member\.'));
     final sceneMenu = find.bySemanticsIdentifier('call.preview.scene');
     // 接通后等待圆点仍会循环播放，只等待菜单过渡完成。

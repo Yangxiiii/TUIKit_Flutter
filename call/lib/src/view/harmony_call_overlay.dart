@@ -1207,6 +1207,9 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
                     unanswered: call.unanswered,
                     onRetry: call.unanswered ? _retryUnanswered : null,
                     onManage: () => _openGroupManagement(context, call),
+                    // 未接通时为下次重呼选人，当前场次的追加邀请仍由原生复核。
+                    onInvite: () => unawaited(_pickGroupInvitees(context, call)),
+                    inviteEnabled: call.canInviteInActiveCall || call.unanswered,
                     audioOutputActions: audioOutputActions,
                     showRecording: showRecording,
                     recording: recording.isRecording(call.sdkCallId),
@@ -1259,13 +1262,9 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
                     : const SizedBox.shrink(),
               ),
             if (call.group != null)
-              GroupCallHeaderActions(
+              GroupCallMinimizeButton(
                 incoming: call.incoming,
-                showMinimize: true,
-                showInvite: !call.incoming,
-                inviteEnabled: call.canInviteInActiveCall || call.unanswered,
                 onMinimize: () => _minimize(call),
-                onInvite: () => unawaited(_pickGroupInvitees(context, call)),
               )
             else
               CallMinimizeButton(onPressed: () => _minimize(call)),
