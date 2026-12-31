@@ -3801,6 +3801,41 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('离线首帧只交给宿主一次，冷启动缓存就绪后仍可清角标', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    var clears = 0;
+    Widget page(bool ready) => MaterialApp(
+          home: ProviderScope(
+            child: ChatPage(
+              conversation: ConversationInfo(
+                conversationID: 'c2c_peer',
+                type: ConversationType.c2c,
+                unreadCount: 5,
+              ),
+              connectionUnavailable: true,
+              offlineMessages: const [],
+              messageListConfig: ChatMessageListConfig(
+                onClearOrdinaryUnread: ready
+                    ? (_) async {
+                        clears++;
+                        return true;
+                      }
+                    : null,
+              ),
+            ),
+          ),
+        );
+    await tester.pumpWidget(page(false));
+    await tester.pumpAndSettle();
+    expect(clears, 0);
+    await tester.pumpWidget(page(true));
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(page(true));
+    await tester.pumpAndSettle();
+    expect(clears, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('普通未读清零只保留当次进场的右上提示，重进不恢复旧批次', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final original = TencentImSDKPlugin.v2TIMManager;

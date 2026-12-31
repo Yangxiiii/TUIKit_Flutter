@@ -489,6 +489,10 @@ class _MessageListState extends State<MessageList>
           ?.addListener(_locationHighlight.onUserInteraction);
     }
     if (widget.offlineMessages case final cached?) {
+      // 冷启动缓存就绪后宿主才可识别普通聊天，沿用前台首帧检查。
+      if (oldWidget.config.onClearOrdinaryUnread == null) {
+        _scheduleOrdinaryEntryRead();
+      }
       // 本地缓存更新时沿用当前列表，隐藏记录仍由宿主删除状态过滤。
       _messages = _visibleMessages(cached);
       if (widget.prepareEntryViewport && !oldWidget.prepareEntryViewport) {
@@ -3216,18 +3220,20 @@ class _MessageListState extends State<MessageList>
         (lifecycle == null || lifecycle == AppLifecycleState.resumed);
   }
 
-  /// 首帧冻结旧未读提示后上报，不等待 SDK 拉取首屏消息。
+  /// 首帧冻结旧未读提示后交给宿主，断网也允许宿主只清本机角标。
   void _scheduleOrdinaryEntryRead() {
     if (widget.config.onClearOrdinaryUnread == null ||
         _ordinaryEntryRead ||
-        _ordinaryEntryReadPending ||
-        widget.connectionUnavailable) return;
+        _ordinaryEntryReadPending) {
+      return;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted ||
           !_canClearUnread ||
           _ordinaryEntryRead ||
-          _ordinaryEntryReadPending ||
-          widget.connectionUnavailable) return;
+          _ordinaryEntryReadPending) {
+        return;
+      }
       unawaited(_submitOrdinaryEntryRead());
     });
   }
