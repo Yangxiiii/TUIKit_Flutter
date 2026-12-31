@@ -147,6 +147,9 @@ class MessageInput extends StatefulWidget {
   /// 宿主确认当前成员被禁言，期间保留输入草稿并关闭全部底部发送入口。
   final bool sendMuted;
 
+  /// 单聊或群聊在导航栏提供通话入口时，输入区不再重复展示。
+  final bool callInNavigationBar;
+
   /// 单聊和群聊的回复失败使用宿主提供的文案，普通发送沿用 SDK 提示。
   final ChatMessageReplyConfig? replyConfig;
 
@@ -176,6 +179,7 @@ class MessageInput extends StatefulWidget {
     this.onOfflineFailure,
     this.onOfflineFailureHandedOff,
     this.sendMuted = false,
+    this.callInNavigationBar = false,
     this.onLocalMessageSent,
     this.onRichContentEditorOpened,
     this.onPlatformInput,
@@ -3225,7 +3229,22 @@ class MessageInputState extends State<MessageInput>
   }
 
   /// 回复详情不能发起通话，语音消息录制和普通聊天中的临时引用仍沿用宿主配置。
-  bool get _allowCallActions => widget.fixedReplyTarget == null;
+  bool get _allowCallActions =>
+      widget.fixedReplyTarget == null && !widget.callInNavigationBar;
+
+  /// 导航栏沿用输入区的通话选择与防重逻辑，回复详情和只读窗口不能发起通话。
+  Future<void> openCallFromNavigationBar() async {
+    if (!widget.callInNavigationBar ||
+        widget.fixedReplyTarget != null ||
+        widget.readOnly ||
+        widget.sendMuted ||
+        (widget.connectionUnavailable && widget.offlineAccountId == null) ||
+        _isRichContentEditorOpen) {
+      return;
+    }
+    collapseAllPanels();
+    await _selectCallType();
+  }
 
   /// 宿主可接管群通话，其他会话保留已有媒体选择流程。
   Future<void> _selectCallType() =>

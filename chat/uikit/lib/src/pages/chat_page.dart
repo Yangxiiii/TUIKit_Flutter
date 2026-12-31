@@ -1012,6 +1012,18 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
           ? 56
           : 84;
 
+  /// 单聊使用内置的通话选择，群聊仅在宿主接管选人时共用顶栏入口。
+  bool get _callInNavigationBar =>
+      (widget.conversation.type == ConversationType.c2c ||
+          (widget.conversation.type == ConversationType.group &&
+              widget.messageInputConfig.callLauncher != null)) &&
+      widget.messageInputConfig.isShowVideoCall &&
+      widget.isShowAppBarActions &&
+      widget.showMessageInput &&
+      widget.historySelection == null &&
+      (widget.offlineMessages == null ||
+          widget.offlineComposerAccountId != null);
+
   @override
   Widget leadingOf(BuildContext context, Locale locale) {
     if (widget.historySelection != null) {
@@ -1122,6 +1134,33 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
     }
     final showSettings = widget.isShowAppBarActions &&
         (widget.offlineMessages == null || widget.onOpenSettings != null);
+    // 多选和编辑期间普通输入区不可操作，导航栏也不能绕过该限制发起通话。
+    if (_callInNavigationBar &&
+        _multiSelectState?.isActive != true &&
+        _editingMessage == null) {
+      return [
+        Padding(
+          padding: const EdgeInsets.only(right: 5),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            _navigationAction(
+              context,
+              'tim.chat.call',
+              '语音或视频通话',
+              AppIcons.startVideoConference,
+              widget.sendMuted ||
+                      (widget.connectionUnavailable &&
+                          widget.offlineComposerAccountId == null)
+                  ? null
+                  : () => unawaited(_messageInputKey.currentState
+                      ?.openCallFromNavigationBar()),
+            ),
+            if (showSettings)
+              _navigationAction(context, 'tim.chat.settings', '设置',
+                  AppIcons.more, _onChatSettingsTap),
+          ]),
+        ),
+      ];
+    }
     // 两侧保留等宽区域，长标题优先省略，隐藏设置入口时也按整个顶栏居中。
     return [
       SizedBox(
@@ -1147,6 +1186,28 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
       ),
     ];
   }
+
+  /// 通话与设置共用导航栏整行高度，图标间距固定，过长的联系人姓名或群名在标题区省略。
+  Widget _navigationAction(BuildContext context, String id, String label,
+          IconData icon, VoidCallback? onTap) =>
+      Semantics(
+        identifier: id,
+        label: label,
+        button: true,
+        enabled: onTap != null,
+        child: InkResponse(
+          onTap: onTap,
+          child: SizedBox(
+            width: 38,
+            height: 48,
+            child: Icon(icon,
+                size: 24,
+                color: onTap == null
+                    ? context.appColors.textTertiary
+                    : context.appColors.textPrimary),
+          ),
+        ),
+      );
 
   /// 群回复沿用头像长按的展示身份和在群校验，避免把通话上报者当成发起人。
   ({String userID, String displayName})? _replySender(MessageInfo message) {
@@ -1256,7 +1317,7 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
                           displayName: displayName,
                         );
                       },
-                // 选历史消息时只操作消息，单聊输入区开放通话才允许气泡回拨。
+                // 选历史消息时只操作消息，单聊启用通话时才允许从气泡回拨。
                 onCallMessageClick: widget.offlineMessages == null &&
                         widget.historySelection == null &&
                         widget.conversation.type == ConversationType.c2c &&
@@ -1330,6 +1391,7 @@ class _ChatPageState extends AppBaseStatefulPageState<ChatPage>
                   onOfflineFailureHandedOff: _removeOfflineFailure,
                   connectionUnavailable: widget.connectionUnavailable,
                   sendMuted: widget.sendMuted,
+                  callInNavigationBar: _callInNavigationBar,
                   conversationID: widget.conversation.conversationID,
                   config: widget.messageInputConfig,
                   fileIconBuilder: widget.messageListConfig.fileIconBuilder,
