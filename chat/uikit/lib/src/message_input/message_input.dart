@@ -396,6 +396,7 @@ class MessageInputState extends State<MessageInput>
   /// 从已聚焦的系统键盘进入时，原输入行继续占位，聊天列表沿用展开前的布局。
   bool _keepNormalInputLayout = false;
 
+  /// 选人页临时接管焦点时，保留原有编辑模式和表情面板占位。
   bool _isMentionPickerShowing = false;
 
   // Conversation info for offline push
@@ -880,17 +881,15 @@ class MessageInputState extends State<MessageInput>
   /// 输入区整体失焦才收起面板，字段间切换保留现有编辑模式。
   void _onFocusChanged() {
     if (_focusedInlineField == null) {
+      // 选人路由只暂时遮住表情面板，清除占位会让它返回时只剩安全区高度。
+      if (_isMentionPickerShowing && _showEmojiPanel) return;
       _keyboardPanel?.clear();
       // If we are actively switching to emoji/more panel, do NOT collapse panels.
       if (_isSwitchingPanel) {
         _isSwitchingPanel = false;
         return;
       }
-      // While the @ mention picker is being shown, focus loss is caused by the
-      // route push, not by the user dismissing the input. Keep the current
-      // text mode so we can resume editing after picker returns.
-      //
-      // 路由跳转，不是用户主动取消输入。保持当前文本模式，以便在选择器返回后继续编辑。
+      // 选人期间即使正文为空也保留文本模式，避免切换输入框时丢失选区。
       if (_isMentionPickerShowing) {
         return;
       }
@@ -1418,17 +1417,28 @@ class MessageInputState extends State<MessageInput>
     final conversation = widget.conversationID;
     _isMentionPickerShowing = true;
     try {
+      // 工具栏选人前先退出系统输入，避免路由返回时自动恢复焦点和键盘。
+      if (!replaceTrigger && !_showEmojiPanel) {
+        _keyboardPanel?.clear();
+        _focusedInlineField?.unfocus();
+      }
       final members = await picker(context);
       // 选择页打开期间的会话切换或新草稿会使原输入范围失效。
       if (!mounted ||
           conversation != widget.conversationID ||
-          _textEditingController.text != before.text) return;
+          _textEditingController.text != before.text) {
+        return;
+      }
       if (members != null && members.isNotEmpty) {
         _textEditingController.insertMentions(
             TextSelection(baseOffset: start, extentOffset: end), members);
         setState(() => _inputMode = _InputMode.text);
       }
-      if (_inputMode == _InputMode.text) _textEditingFocusNode.requestFocus();
+      // 键入 @ 后继续输入，表情模式恢复自定义输入连接，其他情况等待用户点击。
+      if (_inputMode == _InputMode.text &&
+          (replaceTrigger || _showEmojiPanel)) {
+        _textEditingFocusNode.requestFocus();
+      }
     } finally {
       _isMentionPickerShowing = false;
     }

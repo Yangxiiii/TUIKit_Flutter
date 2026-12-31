@@ -255,24 +255,123 @@ void main() {
     expect(openedContact, 'member');
   });
 
+  /// 与群聊宿主一样使用全屏路由，覆盖导航时焦点的转移与恢复。
+  Future<List<MentionInfo>?> pickMember(BuildContext context) =>
+      Navigator.of(context, rootNavigator: true)
+          .push(CupertinoPageRoute<List<MentionInfo>>(
+        fullscreenDialog: true,
+        builder: (context) => Scaffold(
+          body: Center(
+            child: TextButton(
+              onPressed: () => Navigator.of(context).pop([
+                MentionInfo(userID: 'member', displayName: '小张', startIndex: 0),
+              ]),
+              child: const Text('选择小张'),
+            ),
+          ),
+        ),
+      ));
+
+  for (final rich in [false, true]) {
+    for (final mode in ['表情', '系统键盘', '收起']) {
+      testWidgets('工具栏 @ 返回保持输入状态：${rich ? "展开" : "普通"}，$mode', (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.padding = const FakeViewPadding(bottom: 34);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetPadding);
+        addTearDown(tester.view.resetViewInsets);
+        const code = '[ZDEmoji_Like]';
+        final emoji = mode == '表情';
+        if (emoji) {
+          EmojiManager.configure(
+              assetPackage: 'tuikit_atomic_x',
+              emojis: const [
+                EmojiPickerModelItem(
+                    name: code,
+                    label: '点赞',
+                    path: 'call_assets/handsfree_on.png'),
+              ]);
+        }
+        await mount(tester,
+            conversationID: 'group_test', mentionPicker: pickMember);
+        sdk.conversations.completeDraft('前后');
+        await tester.pumpAndSettle();
+        if (rich) {
+          await tester.tap(find.byKey(const Key('open_rich_content_editor')));
+          await tester.pumpAndSettle();
+        }
+        final field = find.byKey(
+            Key(rich ? 'rich_content_text_1' : 'message_input_text_field'));
+        await tester.tap(field);
+        await tester.pumpAndSettle();
+        final input = tester.widget<ExtendedTextField>(field);
+        final controller = input.controller! as MentionTextEditingController;
+        final prefix =
+            rich ? 'rich_content_overlay_toolbar' : 'message_input_toolbar';
+        final mention = find.bySemanticsIdentifier('tim.$prefix.mention');
+        controller.selection = const TextSelection.collapsed(offset: 1);
+        if (emoji) {
+          await tester.tap(find.bySemanticsIdentifier('tim.$prefix.emoji'));
+          await tester.pumpAndSettle();
+          // 展开编辑器的遮罩会合并底层语义，直接定位面板网格中的表情控件。
+          await tester.tap(find.byWidgetPredicate((widget) =>
+              widget is Semantics &&
+              widget.properties.identifier == 'tim.emoji.insert.$code'));
+        } else if (mode == '收起') {
+          input.focusNode!.unfocus();
+        }
+        await tester.pumpAndSettle();
+        final before = emoji ? '前$code' : '前';
+        final toolbar = find.byKey(const Key('message_input_shared_toolbar'));
+        // 表情内容始终按完整高度布局，用工具条的位置判断实际可见高度。
+        final bottom = tester.getBottomLeft(toolbar).dy;
+        if (emoji) expect(bottom, lessThan(844 - 200));
+        for (final select in [false, true]) {
+          if (mode == '系统键盘') {
+            await tester.tap(field);
+            tester.view.viewInsets = const FakeViewPadding(bottom: 320);
+            await tester.pumpAndSettle();
+            controller.selection = const TextSelection.collapsed(offset: 1);
+            expect(input.focusNode!.hasFocus, isTrue);
+          }
+          tester.testTextInput.log.clear();
+          await tester.tap(mention);
+          tester.view.resetViewInsets();
+          await tester.pumpAndSettle();
+          expect(input.focusNode!.hasFocus, isFalse);
+          expect(tester.testTextInput.isVisible, isFalse);
+          if (select) {
+            await tester.tap(find.text('选择小张'));
+          } else {
+            await tester.binding.handlePopRoute();
+          }
+          await tester.pumpAndSettle();
+          expect(tester.getBottomLeft(toolbar).dy, closeTo(bottom, .01));
+          expect(
+              find.byType(EmojiPicker), emoji ? findsOneWidget : findsNothing);
+          expect(input.focusNode!.hasFocus, emoji);
+          expect(tester.testTextInput.log.map((call) => call.method),
+              isNot(contains('TextInput.show')));
+          final inserted = select ? '$before@小张 ' : before;
+          expect(controller.text, '$inserted后');
+          expect(controller.selection,
+              TextSelection.collapsed(offset: inserted.length));
+          if (select) expect(controller.mentionList.single.userID, 'member');
+        }
+      },
+          variant: const TargetPlatformVariant({
+            TargetPlatform.android,
+            TargetPlatform.iOS,
+            TargetPlatform.ohos,
+          }));
+    }
+  }
+
   testWidgets('群聊两个 @ 入口都能打开全屏选人并回填原编辑器', (tester) async {
     await mount(tester,
-        conversationID: 'group_test',
-        mentionPicker: (context) => Navigator.of(context, rootNavigator: true)
-                .push(CupertinoPageRoute<List<MentionInfo>>(
-              fullscreenDialog: true,
-              builder: (context) => Scaffold(
-                body: Center(
-                  child: TextButton(
-                    onPressed: () => Navigator.of(context).pop([
-                      MentionInfo(
-                          userID: 'member', displayName: '小张', startIndex: 0),
-                    ]),
-                    child: const Text('选择小张'),
-                  ),
-                ),
-              ),
-            )));
+        conversationID: 'group_test', mentionPicker: pickMember);
     sdk.conversations.completeDraft('');
     await tester.pumpAndSettle();
 

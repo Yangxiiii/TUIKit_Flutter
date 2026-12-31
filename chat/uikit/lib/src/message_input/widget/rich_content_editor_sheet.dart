@@ -1145,12 +1145,20 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
     if (before.composing.isValid && !before.composing.isCollapsed) return;
     _isMentionPickerShowing = true;
     try {
+      // 工具栏打开选人页后不再自动弹出系统键盘，包括入场动画尚未结束的情况。
+      if (trigger == null && !_showEmojiPanel) {
+        _pendingEntranceFocus = null;
+        _keyboardPanel?.clear();
+        block.focusNode.unfocus();
+      }
       final members = await picker(context);
       // 选人返回时正文块或内容可能已失效；取消则保留正文和触发字符。
       if (!mounted ||
           !_blocks.contains(block) ||
           _isClosing ||
-          block.controller.text != before.text) return;
+          block.controller.text != before.text) {
+        return;
+      }
       if (members != null && members.isNotEmpty) {
         final selection = trigger ??
             (before.selection.isValid
@@ -1158,7 +1166,8 @@ final class RichContentEditorSheetState extends State<RichContentEditorSheet> {
                 : TextSelection.collapsed(offset: before.text.length));
         block.controller.insertMentions(selection, members);
       }
-      block.focusNode.requestFocus();
+      // 键入触发时继续编辑，表情面板则保留自定义键盘模式和正文选区。
+      if (trigger != null || _showEmojiPanel) block.focusNode.requestFocus();
     } finally {
       _isMentionPickerShowing = false;
     }
