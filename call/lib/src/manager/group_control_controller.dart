@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math';
 import 'package:app_core/app_core.dart';
 import 'package:flutter/foundation.dart';
+import 'package:uuid/uuid.dart';
 import '../control/group_control_media.dart';
 import '../control/group_control_message.dart';
 import '../control/group_control_transport.dart';
@@ -21,7 +22,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     required GroupControlTransport transport,
     required GroupControlMedia media,
     required ActionGuard guard,
-    Future<bool> Function(GroupControlDevice, Duration)? confirmDeviceOpen,
+    Future<bool?> Function(GroupControlDevice, Future<void>)? confirmDeviceOpen,
     DateTime Function()? now,
     String Function()? newId,
     String? trustedHostId,
@@ -88,12 +89,15 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   final ActionGuard _guard;
 
   /// 仅通话界面能取得本人的开启同意；没有确认入口时保持设备关闭。
-  final Future<bool> Function(GroupControlDevice, Duration)? _confirmDeviceOpen;
+  final Future<bool?> Function(GroupControlDevice, Future<void>)? _confirmDeviceOpen;
 
   /// 开启请求给本人留出确认时间，其余指令沿用短超时。
   static const _openRequestTimeout = Duration(seconds: 30);
 
-  /// 逐人握手包含 IM 投递和对端响应时间，设备指令发出后另行等待真实回执。
+  /// 当前设备的本人确认。结束信号使通话页立即撤销失效的弹窗。
+  final _confirmations = <GroupControlDevice, Completer<void>>{};
+
+  /// 仅保留旧端发起握手时的许可时限，v2 没有准备阶段。
   static const _peerHandshakeTimeout = Duration(seconds: 5);
 
   /// 主持策略请求可能先于对端的入会事件，给 SDK 留出更新名单的时间。
@@ -126,7 +130,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   /// 同一场次的可信时间锚点；仅初始主持首次接通创建，后续只接受完全相同的值。
   int? _connectedAtMs, _deadlineMs;
 
-  /// 仅主持操作需要已验证的主持策略，逐人互控独立核对入会标识。
+  /// 仅主持操作需要已验证的主持策略，逐人互控独立核对在席状态。
   bool _known = false;
 
   /// 权限与入会默认状态分别保存，个人设备命令不改变全员默认策略。
@@ -184,7 +188,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   /// 本轮主持按真实入会标识预读的群角色。未确认时按加入顺序选人，不重复查同一成员。
   final Map<String, bool> _administratorByMember = {};
 
-  /// 逐人操作临时核对双方入会标识，主持交接不改变同场成员的控制资格。
+  /// 逐人操作由实际在席名单校验，主持交接不改变同场成员的控制资格。
   late final _peers = _GroupControlPeers(this);
 
   /// 已离场的入会标识不能通过迟到的在线通知重新注册。
@@ -232,9 +236,10 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
       final session = _sessions.remove(id);
       _administratorByMember.remove(id);
       if (session != null) _retiredSessions.add('$id/$session');
-      _cancelPending(id);
+      _cancelPending(id == selfId ? null : id);
     }
     _members = next;
+    _peers.updateMembers(next);
     // 主持离场后撤销管理权限，保留已收到的设备限制和本机采集状态。
     if (_known && !_members.contains(_hostId)) {
       _known = false;
@@ -242,10 +247,12 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     _publish();
   }
 
-  /// 目标离场后立即结束已发指令的等待，同账号再入会也不能补交旧回执。
-  void _cancelPending(String user) {
+  /// 目标离场时结束对该成员的等待，本机离场则取消全部等待。
+  void _cancelPending(String? user) {
     for (final pending in _pending.values) {
-      if (pending.userId != user || pending.result.isCompleted) continue;
+      if ((user != null && pending.userId != user) || pending.result.isCompleted) {
+        continue;
+      }
       pending.result.complete(const GroupControlOutcome(
         GroupControlStatus.unavailable,
         error: '成员已离开',
@@ -720,9 +727,25 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     final pending = _PendingControl(message);
     _pending[message.commandId] = pending;
     try {
-      await _send(message).timeout(ackTimeout);
+      if (message.isDirect) {
+        // IM 提交回调可能晚于设备结果，发送和等待共用一次操作时限。
+        unawaited(
+          _send(message).catchError((Object _) {
+            if (!pending.result.isCompleted) {
+              pending.result.complete(
+                const GroupControlOutcome(
+                  GroupControlStatus.failed,
+                  error: '控制消息发送失败',
+                ),
+              );
+            }
+          }),
+        );
+      } else {
+        await _send(message).timeout(ackTimeout);
+      }
       return await pending.result.future.timeout(
-        _remaining(message),
+        message.isDirect ? _directTimeout(message) : _remaining(message),
         onTimeout: () => const GroupControlOutcome(
           GroupControlStatus.timeout,
           error: '未收到设备确认',
@@ -754,9 +777,11 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
       _receiveAck(inbound.senderId, message);
       return;
     }
-    // 逐人握手和设备指令只在两名成员之间处理，不参与主持策略登记。
-    if (message.kind == GroupControlMessageKind.peerHello ||
-        message.kind == GroupControlMessageKind.peerReady ||
+    // 本机不再主动请求握手，迟到的旧版许可也不能进入主持同步分支。
+    if (message.kind == GroupControlMessageKind.peerReady) return;
+    // 两版逐人消息互相隔离，均不能参与主持策略登记。
+    if (message.isDirect ||
+        message.kind == GroupControlMessageKind.peerHello ||
         message.kind == GroupControlMessageKind.peerCommand) {
       _peers.receive(inbound.senderId, message);
       return;
@@ -766,25 +791,30 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
         .catchError((Object _, StackTrace _) {});
   }
 
-  /// 按待处理指令校验对端入会、代次、序号和实际设备状态，直连回执沿用零代次。
+  /// 两版回执都必须来自请求的真实目标，不允许旧版回执完成新版请求。
   void _receiveAck(String sender, GroupControlMessage ack) {
     final pending = _pending[ack.commandId];
     if (pending == null ||
         pending.userId != sender ||
-        pending.sessionId != ack.senderSessionId ||
-        ack.targetSessionId != sessionId ||
-        ack.hostEpoch != pending.message.hostEpoch ||
-        ack.version != pending.message.version ||
+        ack.isDirect != pending.message.isDirect ||
         ack.device != pending.message.device ||
         _remaining(pending.message) == Duration.zero ||
         pending.result.isCompleted) {
+      return;
+    }
+    if (ack.isDirect) {
+      if (ack.action != pending.message.action) return;
+    } else if (pending.sessionId != ack.senderSessionId ||
+        ack.targetSessionId != sessionId ||
+        ack.hostEpoch != pending.message.hostEpoch ||
+        ack.version != pending.message.version) {
       return;
     }
     // 线上的 applied 还需要对应动作的 SDK 状态佐证，恢复授权允许设备继续关闭。
     final status = switch (ack.status!) {
       GroupControlAckStatus.applied => _ackMatchesTarget(pending.message, ack)
           ? GroupControlStatus.success
-          : GroupControlStatus.unconfirmed,
+          : (ack.isDirect ? GroupControlStatus.failed : GroupControlStatus.unconfirmed),
       GroupControlAckStatus.rejected => GroupControlStatus.denied,
       GroupControlAckStatus.failed => GroupControlStatus.failed,
       GroupControlAckStatus.expired => GroupControlStatus.expired,
@@ -954,13 +984,13 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     final device = message.device!;
     // 完成去重和有效期检查后再推进序号。逐人操作与主持策略各自排序。
     if (message.kind == GroupControlMessageKind.peerCommand) {
-      if (!_peers.acceptCommand(sender, message)) return;
       // 被禁止的开启请求不能抢占正在执行的全员关停，也不能弹出确认框。
       if (message.action == GroupControlAction.requestOpen &&
           !_canOpen(device)) {
         replyWithoutExecution(GroupControlStatus.denied);
         return;
       }
+      if (!_peers.acceptCommand(sender, message)) return;
     } else {
       if (message.version <= (_deviceVersions[device] ?? -1) ||
           (message.action == GroupControlAction.setAllowed &&
@@ -996,6 +1026,9 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
       outcome = _actual(GroupControlStatus.failed, '设备执行失败');
     } finally {
       _runningCommands.remove(key);
+      if (message.kind == GroupControlMessageKind.peerCommand) {
+        _peers.finish(message);
+      }
     }
     if (_disposed) return;
     _finishPending(pending, outcome);
@@ -1021,10 +1054,16 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     ((String, GroupControlDevice?), Object) pending,
   ) async {
     final device = message.device!;
-    final direct = message.kind == GroupControlMessageKind.peerCommand;
+    final direct =
+        message.isDirect || message.kind == GroupControlMessageKind.peerCommand;
+    // 对端时钟略快时，本机受理后的总执行时间仍不能超过动作上限。
+    final localDeadline = message.isDirect
+        ? _now().add(_directTimeout(message))
+        : null;
     // 开启确认期间离场、重入或收到同一设备的新操作，旧同意均不得再生效。
     bool current() {
       if (_disposed ||
+          (localDeadline != null && !_now().isBefore(localDeadline)) ||
           !identical(_pendingOwners[pending.$1], pending.$2) ||
           _remaining(message) == Duration.zero) {
         return false;
@@ -1035,6 +1074,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
           _sessions[_hostId] == message.senderSessionId &&
           _deviceVersions[device] == message.version;
     }
+
     if (!current()) return _actual(GroupControlStatus.expired);
     // 更新授权后立即生效，即使本机暂时未确认停止采集也禁止用户重新开启。
     if (message.action == GroupControlAction.setAllowed) {
@@ -1045,19 +1085,65 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     final opening = message.action == GroupControlAction.requestOpen;
     if (opening) {
       if (!_canOpen(device)) return _actual(GroupControlStatus.denied);
+      // 已开启时不重复申请权限。若设备仍在执行关停，必须等真实结果后再判断。
+      if (message.isDirect && _deviceOn(device)) {
+        await _mediaQueues[device];
+        if (!current()) return _actual(GroupControlStatus.expired);
+        if (!_canOpen(device)) return _actual(GroupControlStatus.denied);
+        if (_deviceOn(device)) return _actual(GroupControlStatus.success);
+      }
       final remaining = _remaining(message);
-      final confirmed = await _confirmDeviceOpen
-          ?.call(device, remaining)
-          .timeout(remaining, onTimeout: () => false);
-      // 弹窗返回时旧主持或旧指令可能已失效，系统授权完成后还会再校验。
+      final localRemaining = localDeadline?.difference(_now());
+      final confirmed = await _askToOpen(
+        device,
+        localRemaining != null && localRemaining < remaining
+            ? localRemaining
+            : remaining,
+      );
+      // 离场或更新的关闭优先于迟到的同意，无法展示确认不等同于本人拒绝。
       if (!current()) return _actual(GroupControlStatus.expired);
-      if (confirmed != true || !_canOpen(device)) {
+      if (!_canOpen(device)) return _actual(GroupControlStatus.denied);
+      if (confirmed == null && message.isDirect) {
+        return _actual(GroupControlStatus.failed);
+      }
+      if (confirmed != true) {
         return _actual(GroupControlStatus.denied);
       }
     }
     // 迟到的入会默认策略不能反转成员刚刚确认的镜头选择。
-    if (direct && device == GroupControlDevice.camera) _selfCameraSelected = true;
-    return _executeDevice(device, opening, isCommandCurrent: current);
+    if (direct && device == GroupControlDevice.camera) {
+      _selfCameraSelected = true;
+    }
+    return _executeDevice(
+      device,
+      opening,
+      skipIfOff: message.isDirect && !opening,
+      isCommandCurrent: current,
+    );
+  }
+
+  /// 撤销只作用于指定设备，迟到的原弹窗回调不能结束后续操作。
+  void _cancelConfirmation(GroupControlDevice device) {
+    _confirmations.remove(device)?.complete();
+  }
+
+  /// 通话页与控制器共用同一撤销信号，超时、换场或关停都立即释放等待。
+  Future<bool?> _askToOpen(
+    GroupControlDevice device,
+    Duration remaining,
+  ) async {
+    final confirm = _confirmDeviceOpen;
+    if (confirm == null) return null;
+    final end = Completer<void>();
+    _confirmations[device] = end;
+    try {
+      return await Future.any<bool?>([
+        confirm(device, end.future),
+        end.future.then<bool?>((_) => null),
+      ]).timeout(remaining, onTimeout: () => null);
+    } finally {
+      if (identical(_confirmations[device], end)) _cancelConfirmation(device);
+    }
   }
 
   /// 禁止策略关闭相关设备；允许策略保留成员自己的当前设备选择。
@@ -1123,10 +1209,13 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     GroupControlDevice device,
     bool enabled, {
     bool Function()? isCommandCurrent,
+    bool skipIfOff = false,
   }) {
+    if (!enabled && !_canOpen(device)) _cancelConfirmation(device);
     if (device == GroupControlDevice.camera) _ringingCameraHandoffUntil = null;
     final expected = _version;
-    final result = (_mediaQueues[device] ?? Future<void>.value())
+    final previous = _mediaQueues[device];
+    final result = (previous ?? Future<void>.value())
         .then<GroupControlOutcome>((_) async {
       bool current() =>
           !_disposed &&
@@ -1136,16 +1225,22 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
                   (_deadlineMs == null ||
                       _now().millisecondsSinceEpoch < _deadlineMs!)));
       if (!current()) return _actual(GroupControlStatus.expired);
+      // 前一条开启可能已提交原生层但尚无回调，有在途任务时必须补做关停。
+      if (skipIfOff && previous == null && !_deviceOn(device)) {
+        return _actual(GroupControlStatus.success);
+      }
       try {
         return await _media.setDevice(device, enabled, isCurrent: current);
       } catch (_) {
         return _actual(GroupControlStatus.failed, '设备执行失败');
       }
     });
-    _mediaQueues[device] = result.then<void>(
-      (_) {},
-      onError: (Object _, StackTrace _) {},
-    );
+    // 仅最后一个任务能清空队列，后续空闲时可直接复用已关闭的设备状态。
+    final tail = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    _mediaQueues[device] = tail;
+    unawaited(tail.then((_) {
+      if (identical(_mediaQueues[device], tail)) _mediaQueues.remove(device);
+    }));
     return result;
   }
 
@@ -1169,11 +1264,22 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
           ? _media.microphoneOn
           : _media.cameraOn;
 
-  /// 发送和确认都使用指令的剩余时间，超时不会延长有效期。
-  Duration _remaining(GroupControlMessage message) => Duration(
-        milliseconds:
-            max(0, message.expiresAtMs! - _now().millisecondsSinceEpoch),
-      );
+  /// 直发关闭与邀请开启使用不同的结果等待时间，包含本人的授权操作。
+  Duration _directTimeout(GroupControlMessage message) =>
+      message.action == GroupControlAction.requestOpen
+      ? _openRequestTimeout
+      : ackTimeout;
+
+  /// 逐人请求从发送时刻起计时，时钟略有偏差时也不能延长确认窗口。
+  Duration _remaining(GroupControlMessage message) {
+    final now = _now().millisecondsSinceEpoch;
+    if (message.kind == GroupControlMessageKind.peerRequest) {
+      final limit = _directTimeout(message);
+      final elapsed = max(0, now - message.sentAtMs!);
+      return Duration(milliseconds: max(0, limit.inMilliseconds - elapsed));
+    }
+    return Duration(milliseconds: max(0, message.expiresAtMs! - now));
+  }
 
   /// 每条定向消息固定当前入会，策略快照只附在同步及交接消息上。
   GroupControlMessage _message(
@@ -1224,7 +1330,7 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     );
   }
 
-  /// 回执调换收发入会标识，仅报告原指令对应设备的 SDK 状态。
+  /// 按原协议版本返回实际设备状态，旧版还需调换双方入会标识。
   GroupControlMessage _replyMessage(
     String sender,
     GroupControlMessage original,
@@ -1237,6 +1343,43 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
       GroupControlDevice.camera => result.cameraOn,
       null => null,
     };
+    final status = switch (result.status) {
+      GroupControlStatus.success => GroupControlAckStatus.applied,
+      GroupControlStatus.denied => GroupControlAckStatus.rejected,
+      GroupControlStatus.expired => GroupControlAckStatus.expired,
+      _ => GroupControlAckStatus.failed,
+    };
+    final state = switch (enabled) {
+      true => GroupControlDeviceState.on,
+      false => GroupControlDeviceState.off,
+      null =>
+        result.status == GroupControlStatus.unavailable
+            ? GroupControlDeviceState.unavailable
+            : GroupControlDeviceState.unknown,
+    };
+    if (original.isDirect) {
+      // 结果沿用原设备和动作，只有 SDK 确认目标状态才报告成功。
+      final directStatus = switch (result) {
+        GroupControlPermissionDenied() => GroupControlAckStatus.rejected,
+        _
+            when result.success &&
+                enabled !=
+                    (original.action == GroupControlAction.requestOpen) =>
+          GroupControlAckStatus.failed,
+        _ => status,
+      };
+      return GroupControlMessage.peer(
+        kind: GroupControlMessageKind.peerResult,
+        callId: callId,
+        groupId: groupId,
+        commandId: original.commandId,
+        targetUserId: sender,
+        device: device!,
+        action: original.action!,
+        status: directStatus,
+        deviceState: state,
+      );
+    }
     return GroupControlMessage(
       kind: device == null
           ? GroupControlMessageKind.transferAck
@@ -1250,21 +1393,8 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
       version: original.version,
       hostEpoch: original.hostEpoch,
       device: device,
-      status: switch (result.status) {
-        GroupControlStatus.success => GroupControlAckStatus.applied,
-        GroupControlStatus.denied => GroupControlAckStatus.rejected,
-        GroupControlStatus.expired => GroupControlAckStatus.expired,
-        _ => GroupControlAckStatus.failed,
-      },
-      deviceState: device == null
-          ? null
-          : switch (enabled) {
-              true => GroupControlDeviceState.on,
-              false => GroupControlDeviceState.off,
-              null => result.status == GroupControlStatus.unavailable
-                  ? GroupControlDeviceState.unavailable
-                  : GroupControlDeviceState.unknown,
-            },
+      status: status,
+      deviceState: device == null ? null : state,
     );
   }
 
@@ -1277,6 +1407,8 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
     String id,
     GroupControlDevice? device,
   ) {
+    // 同设备的本人操作、主持命令或新请求接管等待，旧开启弹窗不可再确认。
+    if (id == selfId && device != null) _cancelConfirmation(device);
     final key = (id, device);
     final owner = Object();
     _pendingOwners[key] = owner;
@@ -1333,6 +1465,9 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   void dispose() {
     _disposed = true;
     _peers.cancel();
+    for (final device in GroupControlDevice.values) {
+      _cancelConfirmation(device);
+    }
     _finishSyncRequest();
     _subscription.cancel();
     _media.changes.removeListener(_onMediaChanged);
@@ -1353,13 +1488,16 @@ class GroupControlController extends ValueNotifier<GroupControlState> {
   }
 }
 
-/// 等待项绑定目标真实入会标识，旧账号或旧 session 的回执不能完成新请求。
+/// 等待项绑定原指令及目标，离场时结束本轮等待。
 class _PendingControl {
   _PendingControl(this.message);
 
   /// 原始指令用来复核 ACK 版本、目标 session 与实际设备状态。
   final GroupControlMessage message;
+  /// 仅接收原目标账号返回的结果。
   String get userId => message.targetUserId;
+
+  /// 旧版回执必须匹配目标当次入会，直发消息不使用该字段。
   String get sessionId => message.targetSessionId;
 
   /// 仅真实匹配回执、成员离开、超时或控制器销毁能够完成。

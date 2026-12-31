@@ -80,7 +80,7 @@ final class HarmonyGroupControlMedia extends ChangeNotifier
         // 系统授权可能跨过挂断或更高版本的关停指令，重新校验后才能采集。
         if (!isCurrent()) return result(GroupControlStatus.expired);
         if (permitted != true) {
-          return result(GroupControlStatus.failed, '未获得设备权限');
+          return GroupControlPermissionDenied(this);
         }
       }
       final confirmed = Completer<void>();

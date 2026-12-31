@@ -209,8 +209,8 @@ void main() {
     expect(find.text('当前无权修改通话权限'), findsOneWidget);
   });
 
-  testWidgets('同一设备连点共用一次握手，五秒无响应只提示会控失败', (tester) async {
-    // 对方已在通话名单中，但没有在线会控端点，不会回复入会标识。
+  testWidgets('同一设备连点只发一次，八秒无结果只提示等待设备确认超时', (tester) async {
+    // 对方已在通话名单中，但没有在线会控端点，不会回复设备执行结果。
     final session = GroupControlPreviewSession([_members.first]);
     addTearDown(session.dispose);
     await AppServiceLocator.registerOrReplace(session.guard);
@@ -238,20 +238,20 @@ void main() {
     final request = flow.setDevice('peer', device, false);
     expect(flow.setDevice('peer', device, false), same(request));
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 4999));
+    await tester.pump(const Duration(milliseconds: 7999));
     expect(controller.value.isDevicePending('peer', device), isTrue);
     expect(find.text('会控失败'), findsNothing);
 
-    // 尚未发出设备指令，握手到期不能提示设备执行回执超时。
+    // 直发请求从点击起等待设备结果，没有额外的握手等待。
     await tester.pump(const Duration(milliseconds: 1));
     expect(controller.value.isDevicePending('peer', device), isFalse);
     await request;
     await tester.pumpAndSettle();
     final outcome = controller.value.resultsByDevice[('peer', device)]!;
-    expect(outcome.status, GroupControlStatus.failed);
-    expect(outcome.error, '会控失败');
-    expect(find.text('会控失败'), findsOneWidget);
-    expect(find.text('等待设备确认超时'), findsNothing);
+    expect(outcome.status, GroupControlStatus.timeout);
+    expect(outcome.error, '未收到设备确认');
+    expect(find.text('会控失败'), findsNothing);
+    expect(find.text('等待设备确认超时'), findsOneWidget);
     await tester.pump(const Duration(seconds: 4));
     await tester.pumpAndSettle();
     expect(find.text('会控失败'), findsNothing);

@@ -24,8 +24,8 @@ class GroupControlLifecycle {
     : confirmDeviceOpen = null,
       _guard = guard;
 
-  /// 安卓和 iOS 通过通话导航询问本人，鸿蒙由当前展示会话提供确认入口。
-  final Future<bool> Function(GroupControlDevice, Duration)? confirmDeviceOpen;
+  /// 安卓和 iOS 通过通话导航询问本人，鸿蒙由展示会话确认。操作失效时通知界面撤销。
+  final Future<bool?> Function(GroupControlDevice, Future<void>)? confirmDeviceOpen;
 
   /// 测试可提供独立的动作防重实例，生产复用应用注册实例。
   final ActionGuard? _guard;
@@ -157,7 +157,7 @@ class GroupControlLifecycle {
     required int connectedAtMs,
     required List<String> joinedIds,
     required GroupControlMedia media,
-    required Future<bool> Function(GroupControlDevice, Duration) confirm,
+    required Future<bool?> Function(GroupControlDevice, Future<void>) confirm,
     Map<GroupControlDevice, bool> ringingDeviceChoices = const {},
   }) {
     // 重入时原发起人资料可能缺失，当前已接通成员仍可直接互控。
@@ -189,7 +189,7 @@ class GroupControlLifecycle {
     required int connectedAtMs,
     required List<String> joinedIds,
     required GroupControlMedia Function() media,
-    required Future<bool> Function(GroupControlDevice, Duration)? confirm,
+    required Future<bool?> Function(GroupControlDevice, Future<void>)? confirm,
     bool retrySync = false,
     required Map<GroupControlDevice, bool> Function() readRingingDeviceChoices,
     Future<void> Function()? waitForRingingDevices,
@@ -269,7 +269,7 @@ class GroupControlLifecycle {
     GlobalState.instance.setGroupControlState(current?.value);
   }
 
-  /// IM 重连只重新请求主持策略，逐人握手由当次设备操作发起。
+  /// IM 重连只重新请求主持策略，逐人请求不补发。
   void syncPolicy() {
     final controller = _controller;
     if (controller == null) return;

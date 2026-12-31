@@ -534,12 +534,12 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
   }
 
   /// 只在当前多人全屏或小窗询问本人；小窗收到请求时恢复通话页。
-  Future<bool> _confirmDeviceOpen(
+  Future<bool?> _confirmDeviceOpen(
     GroupControlDevice device,
-    Duration remaining,
+    Future<void> cancelled,
   ) async {
     if (!mounted || _call?.accepted != true || _deviceRequest != null) {
-      return false;
+      return null;
     }
     final response = Completer<bool>();
     setState(() {
@@ -547,7 +547,11 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
       _deviceRequest = (device: device, response: response);
     });
     try {
-      return await response.future.timeout(remaining, onTimeout: () => false);
+      // 只撤销本次弹窗，即使旧授权回调迟到也不能确认下一次开启。
+      unawaited(cancelled.then((_) {
+        if (!response.isCompleted) response.complete(false);
+      }));
+      return await response.future;
     } finally {
       if (mounted) setState(() => _deviceRequest = null);
     }

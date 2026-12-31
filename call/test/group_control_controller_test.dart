@@ -5,6 +5,7 @@ import 'package:app_core/app_core.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:uuid/uuid.dart';
 import 'package:tencent_calls_uikit/src/control/group_control_media.dart';
 import 'package:tencent_calls_uikit/src/control/group_control_message.dart';
 import 'package:tencent_calls_uikit/src/control/group_control_transport.dart';
@@ -28,6 +29,8 @@ void main() {
     String id, {
     String? trustedHost,
     String groupId = 'group',
+    String callId = 'call',
+    bool hasUi = true,
     List<String> members = const ['host', 'a', 'b'],
     int epoch = 0,
     bool video = true,
@@ -37,7 +40,7 @@ void main() {
     final device = _Media();
     media[id] = device;
     final controller = GroupControlController(
-      callId: 'call',
+      callId: callId,
       selfId: id,
       inviterId: 'host',
       groupId: groupId,
@@ -45,8 +48,9 @@ void main() {
       transport: network.transport(id),
       media: device,
       guard: ActionGuard(),
-      confirmDeviceOpen: (device, _) async =>
-          await confirmations[id]?.call(device) ?? true,
+      confirmDeviceOpen: !hasUi
+          ? null
+          : (device, _) async => await confirmations[id]?.call(device) ?? true,
       trustedHostId: trustedHost,
       trustedHostEpoch: epoch,
       connectedAtMs: connectedAtMs,
@@ -62,7 +66,7 @@ void main() {
     return controller;
   }
 
-  /// 修改线上载荷部分字段，保留 OA v1 外层供边界测试使用。
+  /// 修改线上载荷部分字段，保留对应版本外层供边界测试使用。
   String withPayload(GroupControlMessage packet, Map<String, Object?> changes) {
     final envelope = packet.toJson();
     return jsonEncode({
@@ -104,12 +108,10 @@ void main() {
     await network.dispose();
   });
 
-  // 逐人操作必须经过目标分配序号，任何阶段均不能向主持转发。
+  // 每次逐人操作只直发一次，最终结果由目标本人所在端返回。
   const peerExchange = [
-    GroupControlMessageKind.peerHello,
-    GroupControlMessageKind.peerReady,
-    GroupControlMessageKind.peerCommand,
-    GroupControlMessageKind.ack,
+    GroupControlMessageKind.peerRequest,
+    GroupControlMessageKind.peerResult,
   ];
 
   for (final group in ['group', '']) {
@@ -147,21 +149,19 @@ void main() {
       );
       expect(media['a']!.cameraOn, isTrue);
       expect(network.sent.any((e) => e.$2.targetUserId == 'host'), isFalse);
-      // 拒绝后重试必须重新向目标申请序号，不能重用上一次的操作许可。
+      // 拒绝后手动重试生成新的标识和严格递增的发送时间。
       expect(network.sent.map((e) => e.$2.kind), [
         for (var i = 0; i < 3; i++) ...peerExchange,
       ]);
       final commands = network.sent
           .map((e) => e.$2)
-          .where((m) => m.kind == GroupControlMessageKind.peerCommand)
+          .where((m) => m.kind == GroupControlMessageKind.peerRequest)
           .toList();
       final denied = commands[1];
       final retried = commands[2];
       expect(retried.commandId, isNot(denied.commandId));
-      expect(retried.version, greaterThan(denied.version));
-      expect(retried.senderSessionId, b.sessionId);
-      expect(retried.targetSessionId, a.sessionId);
-      expect(retried.hostEpoch, 0);
+      expect(retried.sentAtMs, greaterThan(denied.sentAtMs!));
+      expect(retried.targetUserId, 'a');
       expect(a.value.canManage || b.value.canManage, isFalse);
     });
   }
@@ -183,7 +183,203 @@ void main() {
     expect(network.sent.any((e) => e.$2.targetUserId == 'host'), isFalse);
   });
 
-  test('入会和成员变化不广播逐人身份，首次点击直接向目标握手', () async {
+  // 独立照录对接文档，避免两端使用同一个编解码器时掩盖字段不兼容。
+  const pcRequest = {
+    'businessID': 'oa_group_call_control',
+    'version': 2,
+    'payload': {
+      'kind': 'peerRequest',
+      'callId': 'call_123',
+      'groupId': 'project_42',
+      'commandId': '4828a786-8b59-47ba-b100-65e87e599700',
+      'targetUserId': '3001',
+      'device': 'camera',
+      'action': 'requestOpen',
+      'sentAtMs': 1798675200000,
+    },
+  };
+  // 结果的收件人是原请求发送者，不能照抄请求里的目标。
+  const pcResult = {
+    'businessID': 'oa_group_call_control',
+    'version': 2,
+    'payload': {
+      'kind': 'peerResult',
+      'callId': 'call_123',
+      'groupId': 'project_42',
+      'commandId': '4828a786-8b59-47ba-b100-65e87e599700',
+      'targetUserId': '2002',
+      'device': 'camera',
+      'action': 'requestOpen',
+      'status': 'applied',
+      'deviceState': 'on',
+    },
+  };
+
+  test('文档回放，PC 请求开启仅确认一次，同标识冲突丢弃，完成后只补原结果', () async {
+    clock = DateTime.fromMillisecondsSinceEpoch(1798675200000);
+    final app = create(
+      '3001',
+      callId: 'call_123',
+      groupId: 'project_42',
+      members: ['2002', '3001'],
+      video: false,
+    );
+    await app.start();
+    network.sent.clear();
+    final consent = Completer<bool>();
+    var prompts = 0;
+    confirmations['3001'] = (_) {
+      prompts++;
+      return consent.future;
+    };
+    final raw = jsonEncode(pcRequest);
+    for (final sender in ['other', '3001', '2002', '2002']) {
+      network.deliverTo('3001', sender, raw);
+    }
+    network.deliverTo('3001', '2002', raw.replaceFirst('camera', 'microphone'));
+    await flush();
+    expect(prompts, 1);
+    expect(network.sent, isEmpty);
+    consent.complete(true);
+    await flush();
+    expect(network.sent.single.$2.toJson(), pcResult);
+    await app.setSelfDevice(GroupControlDevice.camera, false);
+    network.deliverTo('3001', '2002', raw);
+    await flush();
+    expect(network.sent, hasLength(2));
+    expect(network.sent.last.$2.toJson(), pcResult);
+    expect(media['3001']!.cameraOn, isFalse);
+    expect(prompts, 1);
+  });
+
+  test('文档回放，App 直接发给 PC，匹配原始 JSON 结果后才完成', () async {
+    clock = DateTime.fromMillisecondsSinceEpoch(1798675200000);
+    final app = create(
+      '2002',
+      callId: 'call_123',
+      groupId: 'project_42',
+      members: ['2002', '3001'],
+      video: false,
+    );
+    await app.start();
+    network.sent.clear();
+    final operation = app.setMemberDevice(
+      '3001',
+      GroupControlDevice.camera,
+      true,
+    );
+    await flush();
+    final outgoing = network.sent.single.$2;
+    expect(Uuid.isValidUUID(fromString: outgoing.commandId), isTrue);
+    Map<String, dynamic> withActualId(Map<String, Object> sample) => {
+      ...sample,
+      'payload': {...sample['payload'] as Map, 'commandId': outgoing.commandId},
+    };
+    expect(outgoing.toJson(), withActualId(pcRequest));
+    expect(
+      app.value.isDevicePending('3001', GroupControlDevice.camera),
+      isTrue,
+    );
+    network.deliverTo('2002', '3001', jsonEncode(withActualId(pcResult)));
+    expect((await operation).success, isTrue);
+    expect(network.sent, hasLength(1));
+  });
+
+  test('直发严格校验版本、必填字段、动作和时间，禁止夹带策略或旧协议字段', () {
+    for (final sample in [pcRequest, pcResult]) {
+      final payload = sample['payload'] as Map;
+      for (final field in payload.keys) {
+        final partial = Map.of(payload)..remove(field);
+        expect(
+          GroupControlMessage.decode(
+            jsonEncode({...sample, 'payload': partial}),
+          ),
+          isNull,
+        );
+      }
+      for (final version in [1, 2.0, '2', 99]) {
+        expect(
+          GroupControlMessage.decode(
+            jsonEncode({...sample, 'version': version}),
+          ),
+          isNull,
+        );
+      }
+      for (final change in <Map<String, Object?>>[
+        {'commandId': 'invalid'},
+        {'groupId': null},
+        {'device': 'speaker'},
+        {'action': 'setAllowed'},
+        {'targetUserId': ' 3001'},
+        {'allowed': null},
+        {'hostEpoch': 0},
+        {'targetSessionId': ''},
+        {'revision': 1},
+        if (sample == pcRequest) ...[
+          {'sentAtMs': 1.1},
+          {'sentAtMs': 0},
+          {'sentAtMs': 9007199254740992},
+          {'sentAtMs': '1'},
+          {'status': 'applied'},
+        ] else ...[
+          {'deviceState': 'other'},
+          {'status': 'ok'},
+          {'sentAtMs': 1},
+        ],
+      ]) {
+        expect(
+          GroupControlMessage.decode(
+            jsonEncode({
+              ...sample,
+              'payload': {...payload, ...change},
+            }),
+          ),
+          isNull,
+          reason: change.toString(),
+        );
+      }
+    }
+  });
+
+  test('无确认界面返回失败，已经关闭时直接回成功，不重复执行设备操作', () async {
+    final a = create('a', video: false);
+    final b = create('b', video: false, hasUi: false);
+    await a.start();
+    await b.start();
+    await flush();
+    const camera = GroupControlDevice.camera;
+    final count = media['b']!.operations.length;
+    final result = await a.setMemberDevice('b', camera, true);
+    expect(result.outcomes['b']!.status, GroupControlStatus.failed);
+    expect((await a.setMemberDevice('b', camera, false)).success, isTrue);
+    expect(media['b']!.operations, hasLength(count));
+    expect(media['b']!.cameraOn, isFalse);
+  });
+
+  test('先授权后关闭，迟到的系统授权不能恢复采集，麦克风仍可操作', () async {
+    await joinAll();
+    const camera = GroupControlDevice.camera;
+    final b = controls['b']!;
+    await b.setSelfDevice(camera, false);
+    final gate = Completer<void>();
+    media['b']!.cameraDelay = gate;
+    final open = controls['a']!.setMemberDevice('b', camera, true);
+    await flush();
+    final close = controls['host']!.setMemberDevice('b', camera, false);
+    final mic = await controls['a']!.setMemberDevice(
+      'b',
+      GroupControlDevice.microphone,
+      false,
+    );
+    expect(mic.success, isTrue);
+    gate.complete();
+    expect((await open).outcomes['b']!.status, GroupControlStatus.expired);
+    expect((await close).success, isTrue);
+    expect(media['b']!.cameraOn, isFalse);
+    expect(media['b']!.operations.last, (camera, false));
+  });
+
+  test('入会和成员变化不广播逐人身份，首次点击直接向目标发送设备请求', () async {
     final a = create('a', members: ['a']);
     final b = create('b', members: ['a', 'b']);
     await a.start();
@@ -205,104 +401,100 @@ void main() {
     );
     expect(result.success, isTrue);
     expect(network.sent.map((e) => e.$2.kind), peerExchange);
-    final [hello, ready, command, ack] = network.sent.map((e) => e.$2).toList();
-    expect(hello.targetSessionId, isEmpty);
-    expect(hello.version, 0);
-    expect(ready.senderSessionId, b.sessionId);
-    expect(ready.targetSessionId, a.sessionId);
-    expect(ready.version, greaterThan(0));
-    expect(command.targetSessionId, b.sessionId);
-    expect(command.version, ready.version);
-    expect(ack.version, ready.version);
+    final [request, reply] = network.sent.map((e) => e.$2).toList();
+    expect(request.targetUserId, 'b');
+    expect(reply.targetUserId, 'a');
+    expect(reply.commandId, request.commandId);
+    expect(reply.action, request.action);
+    expect(request.sentAtMs, clock.millisecondsSinceEpoch);
+    expect(request.toJson()['version'], 2);
+    expect(reply.toJson()['version'], 2);
     expect(
-      network.sent.every((e) => e.$2.commandId == hello.commandId),
-      isTrue,
+      (request.toJson()['payload'] as Map).keys,
+      unorderedEquals([
+        'kind',
+        'callId',
+        'groupId',
+        'commandId',
+        'targetUserId',
+        'device',
+        'action',
+        'sentAtMs',
+      ]),
+    );
+    expect(
+      (reply.toJson()['payload'] as Map).keys,
+      unorderedEquals([
+        'kind',
+        'callId',
+        'groupId',
+        'commandId',
+        'targetUserId',
+        'device',
+        'action',
+        'status',
+        'deviceState',
+      ]),
     );
   });
 
-  testWidgets('主持在场也只等目标五秒，未收到有效握手仅返回会控失败且迟到不补发', (tester) async {
+  testWidgets('错误来源和不匹配的结果不能提前结束等待，超时后不转发不降级', (tester) async {
     await joinAll(tester);
     final a = controls['a']!;
     const mic = GroupControlDevice.microphone;
-    expect(a.value.policyKnown, isTrue);
     network.sent.clear();
-    network.dropReadyFrom = 'b';
-    final result = a.setMemberDevice('b', mic, false);
-    await tester.pump();
-    final hello = network.sent.first.$2;
-    final ready = network.sent.last.$2;
-    expect(hello.expiresAtMs, clock.millisecondsSinceEpoch + 5000);
-    expect(ready.expiresAtMs, clock.millisecondsSinceEpoch + 5000);
-    // 伪造发送人、错误场次、错误设备或旧入会的回复，均不能提前结束握手。
-    network.deliver('host', ready);
-    for (final change in <Map<String, Object?>>[
-      {'device': 'camera'},
-      {'callId': 'other'},
-      {'groupId': ''},
-      {'targetSessionId': 'old'},
-      {'commandId': 'other'},
-      {'expiresAtMs': clock.millisecondsSinceEpoch},
-    ]) {
-      network.deliverTo('a', 'b', withPayload(ready, change));
-    }
-    const almost = Duration(milliseconds: 4900);
-    clock = clock.add(almost);
-    await tester.pump(almost);
-    expect(a.value.isDevicePending('b', mic), isTrue);
-    expect(media['b']!.microphoneOn, isTrue);
-    // 握手限时独立于测试中 200 毫秒的设备回执等待时间。
-    const rest = Duration(milliseconds: 100);
-    clock = clock.add(rest);
-    await tester.pump(rest);
-    expect(a.value.pendingByUserId, isEmpty);
-    final failure = (await result).outcomes['b']!;
-    expect(failure.status, GroupControlStatus.failed);
-    expect(failure.error, '会控失败');
-    expect(a.value.resultsByDevice[('b', mic)]?.error, '会控失败');
-    network.deliver('b', ready);
-    await tester.pump();
-    expect(network.sent.map((e) => e.$2.kind), peerExchange.take(2));
-    expect(network.sent.any((e) => e.$2.targetUserId == 'host'), isFalse);
-    expect(media['b']!.microphoneOn, isTrue);
-    network.dropReadyFrom = null;
-    expect((await a.setMemberDevice('b', mic, false)).success, isTrue);
-    expect(media['b']!.microphoneOn, isFalse);
-  });
-
-  testWidgets('握手在 4.9 秒收到回复时仍执行，重复握手沿用同一序号且只执行一次', (tester) async {
-    await joinAll(tester);
-    final a = controls['a']!;
-    const mic = GroupControlDevice.microphone;
-    network.dropReadyFrom = 'b';
-    network.sent.clear();
+    network.dropAckFrom = 'b';
     final pending = a.setMemberDevice('b', mic, false);
     await tester.pump();
-    final ready = network.sent.last.$2;
-    // 同一请求重复投递时，后发的回复不能使首份回复失效。
-    network.deliver('a', network.sent.first.$2);
-    await tester.pump();
-    final repeated = network.sent.last.$2;
-    expect(repeated.version, ready.version);
-    expect(repeated.commandId, ready.commandId);
-    const delay = Duration(milliseconds: 4900);
-    clock = clock.add(delay);
-    await tester.pump(delay);
+    final reply = network.sent.last.$2;
+    network.deliver('host', reply);
+    for (final change in <Map<String, Object?>>[
+      {'device': 'camera'},
+      {'action': 'requestOpen'},
+      {'callId': 'other'},
+      {'groupId': ''},
+      {'targetUserId': 'host'},
+      {'commandId': 'other'},
+      {'revision': 1},
+    ]) {
+      network.deliverTo('a', 'b', withPayload(reply, change));
+    }
+    await tester.pump(const Duration(milliseconds: 199));
     expect(a.value.isDevicePending('b', mic), isTrue);
-    expect(media['b']!.microphoneOn, isTrue);
-    // 原请求对应的两份回复同时到达，实际指令重新计算回执期限。
-    network.deliver('b', ready);
-    network.deliver('b', repeated);
-    await tester.pump();
-    expect((await pending).success, isTrue);
-    expect(network.sent.map((e) => e.$2.kind), [
-      ...peerExchange.take(2),
-      GroupControlMessageKind.peerReady,
-      ...peerExchange.skip(2),
-    ]);
-    final command = network.sent[3].$2;
-    expect(command.expiresAtMs, clock.millisecondsSinceEpoch + 200);
     expect(media['b']!.microphoneOn, isFalse);
-    expect(a.value.pendingByUserId, isEmpty);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect((await pending).outcomes['b']?.status, GroupControlStatus.timeout);
+    network.deliver('b', reply);
+    await tester.pump();
+    expect(
+      a.value.resultsByDevice[('b', mic)]?.status,
+      GroupControlStatus.timeout,
+    );
+    expect(network.sent.map((e) => e.$2.kind), peerExchange);
+  });
+
+  testWidgets('邀请开启从发送起共用三十秒，超时撤销确认且迟到同意无效', (tester) async {
+    await joinAll(tester);
+    const camera = GroupControlDevice.camera;
+    await controls['b']!.setSelfDevice(camera, false);
+    final consent = Completer<bool>();
+    confirmations['b'] = (_) => consent.future;
+    network.sent.clear();
+    final pending = controls['a']!.setMemberDevice('b', camera, true);
+    await tester.pump();
+    expect(network.sent, hasLength(1));
+    clock = clock.add(const Duration(seconds: 29));
+    await tester.pump(const Duration(seconds: 29));
+    expect(controls['a']!.value.isDevicePending('b', camera), isTrue);
+    clock = clock.add(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+    expect((await pending).outcomes['b']?.status, GroupControlStatus.timeout);
+    expect(controls['b']!.value.isDevicePending('b', camera), isFalse);
+    consent.complete(true);
+    await tester.pump();
+    expect(media['b']!.cameraOn, isFalse);
+    expect(network.sent.map((e) => e.$2.kind), peerExchange);
+    expect(network.sent.last.$2.status, GroupControlAckStatus.expired);
   });
 
   test('直连回执丢失不转发，重复和跨场次指令均不再操作设备', () async {
@@ -318,11 +510,11 @@ void main() {
     expect(result.outcomes['b']?.error, '未收到设备确认');
     expect(network.sent.map((e) => e.$2.kind), peerExchange);
     final command = network.sent
-        .singleWhere((e) => e.$2.kind == GroupControlMessageKind.peerCommand)
+        .singleWhere((e) => e.$2.kind == GroupControlMessageKind.peerRequest)
         .$2;
     final count = media['b']!.operations.length;
     network.deliver('a', command);
-    network.deliver('host', command);
+    network.deliver('outsider', command);
     for (final change in <Map<String, Object?>>[
       {'callId': 'other'},
       {'groupId': ''},
@@ -331,15 +523,11 @@ void main() {
       {'senderSessionId': 'stale'},
       {'expiresAtMs': 1},
     ]) {
-      // 使用新标识避免只命中回执缓存，分别验证场次、入会、有效期和序号边界。
+      // 使用新标识避免只命中回执缓存，分别验证场次、入会和协议边界。
       network.deliverTo(
         'b',
         'a',
-        withPayload(command, {
-          'commandId': 'invalid-${change.keys.first}',
-          'revision': command.version + 1,
-          ...change,
-        }),
+        withPayload(command, {'commandId': const Uuid().v4(), ...change}),
       );
     }
     await flush();
@@ -356,69 +544,48 @@ void main() {
     );
   });
 
-  test('握手期间目标离场再入，旧回复不能控制新一轮设备', () async {
+  test('旧版 App 仍可主动握手，必须携带目标签发的许可才执行并返回 v1 回执', () async {
     await joinAll();
-    final a = controls['a']!;
-    const mic = GroupControlDevice.microphone;
-    network.dropReadyFrom = 'b';
     network.sent.clear();
-    final pending = a.setMemberDevice('b', mic, false);
-    await flush();
-    final previous = network.sent.last.$2;
-    expect(a.value.isDevicePending('b', mic), isTrue);
-    controls.remove('b')!.dispose();
-    a.updateMembers(['host', 'a']);
-    a.updateMembers(['host', 'a', 'b']);
-    expect((await pending).outcomes['b']?.status, GroupControlStatus.expired);
-    expect(a.value.pendingByUserId, isEmpty);
-    expect(network.sent.map((e) => e.$2.kind), peerExchange.take(2));
-    // 同账号重新接通，只接受新一轮请求与入会标识匹配的回包。
-    final replacement = create('b');
-    await replacement.start();
-    await flush();
-    network.sent.clear();
-    final retry = a.setMemberDevice('b', mic, false);
-    await flush();
-    final ready = network.sent.last.$2;
-    expect(ready.commandId, isNot(previous.commandId));
-    expect(ready.senderSessionId, replacement.sessionId);
-    network.deliver('b', previous);
-    await flush();
-    expect(network.sent.map((e) => e.$2.kind), peerExchange.take(2));
-    expect(media['b']!.microphoneOn, isTrue);
-    network.deliver('b', ready);
-    expect((await retry).success, isTrue);
-    expect(network.sent.map((e) => e.$2.kind), peerExchange);
-    expect(media['b']!.microphoneOn, isFalse);
-  });
-
-  test('漏掉对方离场时再次点击按新入会握手，旧指令不能影响重入设备', () async {
-    await joinAll();
-    final a = controls['a']!;
-    const mic = GroupControlDevice.microphone;
-    expect((await a.setMemberDevice('b', mic, false)).success, isTrue);
-    final previous = network.sent
-        .singleWhere((e) => e.$2.kind == GroupControlMessageKind.peerCommand)
-        .$2;
-    // 原账号换设备重新接通，操作方一直保留原名单，不能依赖成员变更来刷新身份。
-    controls.remove('b')!.dispose();
-    final replacement = create('b');
-    await replacement.start();
-    await flush();
-    expect(replacement.sessionId, isNot(previous.targetSessionId));
-    network.deliver('a', previous);
-    await flush();
-    expect(media['b']!.microphoneOn, isTrue);
-    network.sent.clear();
-    expect((await a.setMemberDevice('b', mic, false)).success, isTrue);
-    expect(network.sent.map((e) => e.$2.kind), peerExchange);
-    expect(network.sent[2].$2.targetSessionId, replacement.sessionId);
-    expect(
-      (await replacement.setMemberDevice('a', mic, false)).success,
-      isTrue,
+    final b = controls['b']!;
+    final hello = GroupControlMessage(
+      kind: GroupControlMessageKind.peerHello,
+      callId: 'call',
+      groupId: 'group',
+      commandId: 'legacy',
+      senderSessionId: 'old-app',
+      targetUserId: 'b',
+      targetSessionId: '',
+      version: 0,
+      hostEpoch: 0,
+      device: GroupControlDevice.microphone,
+      expiresAtMs: clock.millisecondsSinceEpoch + 5000,
     );
+    network.deliver('a', hello);
+    network.deliver('a', hello);
+    final ready = network.sent.last.$2;
+    expect(ready.kind, GroupControlMessageKind.peerReady);
+    expect(ready.senderSessionId, b.sessionId);
+    expect(ready.version, network.sent.first.$2.version);
+    final command = withPayload(hello, {
+      'kind': 'peerCommand',
+      'action': 'close',
+      'targetSessionId': b.sessionId,
+      'revision': ready.version,
+    });
+    network.deliverTo('b', 'a', command.replaceFirst('old-app', 'wrong'));
+    await flush();
+    expect(media['b']!.microphoneOn, isTrue);
+    network.deliverTo('b', 'a', command);
+    await flush();
     expect(media['b']!.microphoneOn, isFalse);
-    expect(media['a']!.microphoneOn, isFalse);
+    expect(network.sent.last.$2.kind, GroupControlMessageKind.ack);
+    expect(network.sent.last.$2.toJson()['version'], 1);
+    expect(network.sent.last.$2.targetSessionId, 'old-app');
+    final count = media['b']!.operations.length;
+    network.deliverTo('b', 'a', command);
+    await flush();
+    expect(media['b']!.operations, hasLength(count));
   });
 
   testWidgets('实际指令投递失败不重试或转发，释放等待后允许重新操作', (tester) async {
@@ -434,12 +601,12 @@ void main() {
       GroupControlStatus.failed,
     );
     expect(a.value.pendingByUserId, isEmpty);
-    // IM 恢复后继续等待完整握手周期，不能在后台重投先前失败的指令。
+    // IM 恢复后继续等待，不能在后台重投先前失败的指令。
     network.failedCommandTarget = null;
     const delay = Duration(seconds: 5);
     clock = clock.add(delay);
     await tester.pump(delay);
-    expect(network.sent.map((e) => e.$2.kind), peerExchange.take(3));
+    expect(network.sent.map((e) => e.$2.kind), peerExchange.take(1));
     expect(network.sent.any((e) => e.$2.targetUserId == 'host'), isFalse);
     expect(media['b']!.microphoneOn, isTrue);
     network.sent.clear();
@@ -448,44 +615,93 @@ void main() {
     expect(media['b']!.microphoneOn, isFalse);
   });
 
-  test('目标分配的序号按设备生效，同设备的迟到指令不能覆盖另一成员的新操作', () async {
+  test('同一发送者按设备过滤乱序、过期和超前请求，不同成员按本机受理顺序处理', () async {
     await joinAll();
-    final a = controls['a']!;
-    final host = controls['host']!;
-    const camera = GroupControlDevice.camera;
-    const mic = GroupControlDevice.microphone;
-    expect((await controls['b']!.setSelfDevice(camera, false)).success, isTrue);
-    network.dropReadyFrom = 'b';
+    final b = media['b']!;
     network.sent.clear();
-    // 由同一目标依次签发两种设备的操作序号，先交付最新的摄像头回复。
-    final closing = a.setMemberDevice('b', camera, false);
+    final start = clock.millisecondsSinceEpoch;
+    clock = clock.add(const Duration(seconds: 1));
+    void send(String user, int time, GroupControlDevice device, bool open) {
+      network.deliver(
+        user,
+        GroupControlMessage.peer(
+          kind: GroupControlMessageKind.peerRequest,
+          callId: 'call',
+          groupId: 'group',
+          commandId: const Uuid().v4(),
+          targetUserId: 'b',
+          device: device,
+          action: open
+              ? GroupControlAction.requestOpen
+              : GroupControlAction.close,
+          sentAtMs: start + time,
+        ),
+      );
+    }
+
+    const camera = GroupControlDevice.camera;
+    send('a', 1000, camera, false);
     await flush();
-    final earlier = a.setMemberDevice('b', mic, false);
+    expect(b.cameraOn, isFalse);
+    send('a', 999, camera, true);
+    send('a', 3001, camera, true);
+    send('a', 100, GroupControlDevice.microphone, false);
     await flush();
-    final opening = host.setMemberDevice('b', camera, true);
+    expect(
+      network.sent.skip(1).map((e) => e.$2.status),
+      everyElement(GroupControlAckStatus.expired),
+    );
+    expect(b.cameraOn, isFalse);
+    expect(b.microphoneOn, isTrue);
+    send('a', 990, GroupControlDevice.microphone, false);
+    send('host', 999, camera, true);
     await flush();
-    final replies = network.sent
-        .map((entry) => entry.$2)
-        .where((packet) => packet.kind == GroupControlMessageKind.peerReady)
-        .toList();
-    expect(replies, hasLength(3));
-    expect(replies[0].version, lessThan(replies[1].version));
-    expect(replies[1].version, lessThan(replies[2].version));
-    var prompts = 0;
-    confirmations['b'] = (_) async {
-      prompts++;
-      return true;
-    };
-    network.deliver('b', replies[2]);
-    expect((await opening).success, isTrue);
-    // 麦克风独立完成，先前的摄像头关闭请求迟到也不能覆盖新操作。
-    network.deliver('b', replies[1]);
-    expect((await earlier).success, isTrue);
-    network.deliver('b', replies[0]);
-    expect((await closing).success, isFalse);
-    expect(prompts, 1);
-    expect(media['b']!.microphoneOn, isFalse);
-    expect(media['b']!.cameraOn, isTrue);
+    expect(b.cameraOn, isTrue);
+    expect(b.microphoneOn, isFalse);
+  });
+
+  test('本人关闭摄像头后旧请求立即过期，不等待弹窗返回，不覆盖手动选择', () async {
+    await joinAll();
+    const camera = GroupControlDevice.camera;
+    final b = controls['b']!;
+    await b.setSelfDevice(camera, false);
+    final consent = Completer<bool>();
+    confirmations['b'] = (_) => consent.future;
+    final pending = controls['a']!.setMemberDevice('b', camera, true);
+    await flush();
+    await b.setSelfDevice(camera, false);
+    expect((await pending).outcomes['b']?.status, GroupControlStatus.expired);
+    consent.complete(true);
+    await flush();
+    expect(media['b']!.cameraOn, isFalse);
+  });
+
+  test('对端时钟快两秒时，迟到的系统授权也不能延长本机三十秒上限', () async {
+    await joinAll();
+    const camera = GroupControlDevice.camera;
+    await controls['b']!.setSelfDevice(camera, false);
+    final gate = Completer<void>();
+    media['b']!.cameraDelay = gate;
+    network.sent.clear();
+    network.deliver(
+      'a',
+      GroupControlMessage.peer(
+        kind: GroupControlMessageKind.peerRequest,
+        callId: 'call',
+        groupId: 'group',
+        commandId: const Uuid().v4(),
+        targetUserId: 'b',
+        device: camera,
+        action: GroupControlAction.requestOpen,
+        sentAtMs: clock.millisecondsSinceEpoch + 2000,
+      ),
+    );
+    await flush();
+    clock = clock.add(const Duration(seconds: 31));
+    gate.complete();
+    await flush();
+    expect(media['b']!.cameraOn, isFalse);
+    expect(network.sent.single.$2.status, GroupControlAckStatus.expired);
   });
 
   test('不同成员先后操作同一摄像头，新的关闭使先前的开启确认失效', () async {
@@ -516,7 +732,7 @@ void main() {
     await flush();
     expect(a.value.isDevicePending('b', mic), isTrue);
     final oldCommand = network.sent
-        .singleWhere((e) => e.$2.kind == GroupControlMessageKind.peerCommand)
+        .singleWhere((e) => e.$2.kind == GroupControlMessageKind.peerRequest)
         .$2;
     final oldAck = network.sent.last.$2;
     // 在回执丢失后撤下目标，原请求应立即结束，不能等到新一轮入会。
@@ -527,6 +743,7 @@ void main() {
       GroupControlStatus.unavailable,
     );
     expect(a.value.isDevicePending('b', mic), isFalse);
+    clock = clock.add(const Duration(milliseconds: 10));
     a.updateMembers(['host', 'a', 'b']);
     final b = create('b');
     await b.start();
@@ -534,16 +751,15 @@ void main() {
     network.deliver('a', oldCommand);
     await flush();
     expect(media['b']!.microphoneOn, isTrue);
-    // 当前用户相同，但新请求须绑定新设备返回的身份和同一条命令的回执。
+    // 当前用户相同，但新请求只接受本次操作的结果。
     network.sent.clear();
     final retry = a.setMemberDevice('b', mic, false);
     await flush();
     final command = network.sent
-        .singleWhere((e) => e.$2.kind == GroupControlMessageKind.peerCommand)
+        .singleWhere((e) => e.$2.kind == GroupControlMessageKind.peerRequest)
         .$2;
     final ack = network.sent.last.$2;
-    expect(command.targetSessionId, b.sessionId);
-    expect(command.targetSessionId, isNot(oldCommand.targetSessionId));
+    expect(command.commandId, isNot(oldCommand.commandId));
     network.deliver('b', oldAck);
     network.deliverTo(
       'a',
@@ -571,9 +787,13 @@ void main() {
     await flush();
     expect(b.value.isDevicePending('b', GroupControlDevice.camera), isTrue);
     b.updateMembers(['host', 'b']);
+    controls['a']!.updateMembers(['host', 'a']);
     b.updateMembers(['host', 'a', 'b']);
     consent.complete(true);
-    expect((await request).outcomes['b']?.status, GroupControlStatus.expired);
+    expect(
+      (await request).outcomes['b']?.status,
+      GroupControlStatus.unavailable,
+    );
     expect(media['b']!.cameraOn, isFalse);
   });
 
@@ -753,10 +973,13 @@ void main() {
   test('接通和首次策略同步保留等待期间本人关闭的设备', () async {
     final host = create('host');
     await host.start();
-    final member = create('a', disabledWhileRinging: {
-      GroupControlDevice.microphone,
-      GroupControlDevice.camera,
-    });
+    final member = create(
+      'a',
+      disabledWhileRinging: {
+        GroupControlDevice.microphone,
+        GroupControlDevice.camera,
+      },
+    );
     await member.start();
     await flush();
     expect(member.value.policyKnown, isTrue);
@@ -979,7 +1202,7 @@ void main() {
     expect(media['a']!.microphoneOn, isFalse);
   });
 
-  test('旧session命令不能影响重入，新session按当前策略重置个人静音', () async {
+  test('重入后拒绝早于本次接通的请求，按当前策略重置个人静音', () async {
     await joinAll();
     final host = controls['host']!;
     await host.setMemberDevice('a', GroupControlDevice.microphone, false);
@@ -987,17 +1210,18 @@ void main() {
         .lastWhere(
           (e) =>
               e.$1 == 'host' &&
-              e.$2.kind == GroupControlMessageKind.peerCommand &&
+              e.$2.kind == GroupControlMessageKind.peerRequest &&
               e.$2.targetUserId == 'a',
         )
         .$2;
     controls.remove('a')!.dispose();
     host.updateMembers(['host', 'b']);
     host.updateMembers(['host', 'a', 'b']);
+    clock = clock.add(const Duration(milliseconds: 10));
     final rejoined = create('a');
     await rejoined.start();
     await flush();
-    expect(rejoined.sessionId, isNot(old.targetSessionId));
+    expect(old.sentAtMs, lessThan(clock.millisecondsSinceEpoch));
     expect(media['a']!.microphoneOn, isTrue);
     network.deliver('host', old);
     await flush();
@@ -1117,8 +1341,10 @@ void main() {
       a.prepareImmediateLeave();
       expect(network.sent, isEmpty);
       host.prepareImmediateLeave();
-      expect(network.sent.map((entry) => entry.$2.targetUserId),
-          ['a', if (group.isEmpty) 'b']);
+      expect(network.sent.map((entry) => entry.$2.targetUserId), [
+        'a',
+        if (group.isEmpty) 'b',
+      ]);
       await flush();
       expect(a.value.canManage, isTrue);
     });
@@ -1218,7 +1444,7 @@ void main() {
       GroupControlDevice.microphone,
       true,
     );
-    expect(denied.outcomes['a']!.status, GroupControlStatus.failed);
+    expect(denied.outcomes['a']!.status, GroupControlStatus.denied);
     expect(denied.success, isFalse);
   });
 
@@ -1285,7 +1511,7 @@ void main() {
     expect(host.value.pendingByUserId, isEmpty);
   });
 
-  test('ACK 版本不符不能完成等待，成功 ACK 设备不一致仍显示未确认', () async {
+  test('逐人结果混入旧版字段不能完成等待，回报成功但设备不一致判失败', () async {
     await joinAll();
     network.dropAckFrom = 'a';
     final pending = controls['host']!.setMemberDevice(
@@ -1297,7 +1523,8 @@ void main() {
     final ack = network.sent
         .lastWhere(
           (entry) =>
-              entry.$1 == 'a' && entry.$2.kind == GroupControlMessageKind.ack,
+              entry.$1 == 'a' &&
+              entry.$2.kind == GroupControlMessageKind.peerResult,
         )
         .$2;
     network.deliverTo(
@@ -1308,10 +1535,7 @@ void main() {
     await flush();
     expect(controls['host']!.value.pendingByUserId.containsKey('a'), isTrue);
     network.deliverTo('host', 'a', withPayload(ack, {'deviceState': 'on'}));
-    expect(
-      (await pending).outcomes['a']!.status,
-      GroupControlStatus.unconfirmed,
-    );
+    expect((await pending).outcomes['a']!.status, GroupControlStatus.failed);
   });
 
   test('重复全员命令合并，完成后允许再次执行', () async {
@@ -1553,6 +1777,7 @@ void main() {
     final actions = <(GroupControlDevice, bool)>[];
     var holdCameraClose = false;
     var consent = true;
+    var granted = true;
     messenger.setMockMethodCallHandler(channel, (call) async {
       expect(call.method, 'harmonyPresentationGroupDevice');
       final args = call.arguments as Map;
@@ -1562,6 +1787,7 @@ void main() {
       final enabled = args['enabled'] as bool?;
       if (enabled == null) {
         permissions.add(device);
+        return granted;
       } else {
         actions.add((device, enabled));
         if (!holdCameraClose ||
@@ -1601,6 +1827,7 @@ void main() {
     expect(native.microphoneOn, isTrue);
     expect(native.cameraOn, isTrue);
 
+    clock = DateTime.now();
     holdCameraClose = true;
     final closeCamera = host.setMemberDevice(
       'a',
@@ -1613,7 +1840,8 @@ void main() {
     expect(
       network.sent.where(
         (entry) =>
-            entry.$1 == 'a' && entry.$2.kind == GroupControlMessageKind.ack,
+            entry.$1 == 'a' &&
+            entry.$2.kind == GroupControlMessageKind.peerResult,
       ),
       isEmpty,
     );
@@ -1638,6 +1866,15 @@ void main() {
     );
     expect(closeMic.outcomes['a']?.success, isTrue);
     consent = true;
+    granted = false;
+    final systemDenied = await host.setMemberDevice(
+      'a',
+      GroupControlDevice.microphone,
+      true,
+    );
+    expect(systemDenied.outcomes['a']?.status, GroupControlStatus.denied);
+    expect(native.microphoneOn, isFalse);
+    granted = true;
     final openMic = await host.setMemberDevice(
       'a',
       GroupControlDevice.microphone,
@@ -1653,12 +1890,13 @@ void main() {
     expect(requests, [
       GroupControlDevice.camera,
       GroupControlDevice.microphone,
+      GroupControlDevice.microphone,
       GroupControlDevice.camera,
     ]);
     expect(native.microphoneOn && native.cameraOn, isTrue);
   });
 
-  test('协议生成器只接受 OA v1 外层和各消息类型的严格字段', () {
+  test('主持与旧版握手只接受 OA v1 外层和各消息类型的严格字段', () {
     expect(
       GroupControlMessage.decode('{"protocol":"zd.group-call.control.v1"}'),
       isNull,
@@ -1786,7 +2024,7 @@ class _Media extends ChangeNotifier implements GroupControlMedia {
     }
     operations.add((device, enabled));
     if (enabled && denyOpen) {
-      return const GroupControlOutcome(GroupControlStatus.failed);
+      return GroupControlPermissionDenied(this);
     }
     if (device == GroupControlDevice.microphone) {
       microphone = enabled;
@@ -1802,7 +2040,7 @@ class _Media extends ChangeNotifier implements GroupControlMedia {
   }
 }
 
-/// 模拟在线定向投递，分别控制握手回复和真实设备回执的丢失。
+/// 模拟在线定向投递，模拟设备回执丢失和消息发送失败。
 class _Network {
   /// 按账号区分各端的消息流。
   final Map<String, StreamController<GroupControlInbound>> streams = {};
@@ -1828,9 +2066,6 @@ class _Network {
   /// 指定丢弃哪个账号的回执，保留实际设备操作。
   String? dropAckFrom;
 
-  /// 暂扣指定目标的握手回复，可手动模拟延迟或乱序到达。
-  String? dropReadyFrom;
-
   _Transport transport(String id) => _Transport(this, id);
   void deliver(String sender, GroupControlMessage packet) =>
       deliverTo(packet.targetUserId, sender, jsonEncode(packet.toJson()));
@@ -1853,6 +2088,7 @@ class _Transport implements GroupControlTransport {
       () => StreamController.broadcast(sync: true),
     );
   }
+
   /// 共享的测试网络，只向指定账号的在线消息流投递。
   final _Network network;
 
@@ -1878,16 +2114,13 @@ class _Transport implements GroupControlTransport {
         targetUserId == network.failedTransferTarget) {
       throw StateError('投递失败');
     }
-    if (packet.kind == GroupControlMessageKind.peerCommand &&
+    if (packet.kind == GroupControlMessageKind.peerRequest &&
         targetUserId == network.failedCommandTarget) {
       throw StateError('逐人指令投递失败');
     }
-    if (packet.kind == GroupControlMessageKind.peerReady &&
-        network.dropReadyFrom == self) {
-      return;
-    }
     if (network.dropAckFrom == self &&
-        packet.kind == GroupControlMessageKind.ack) {
+        (packet.kind == GroupControlMessageKind.ack ||
+            packet.kind == GroupControlMessageKind.peerResult)) {
       return;
     }
     network.deliverTo(targetUserId, self, payload);

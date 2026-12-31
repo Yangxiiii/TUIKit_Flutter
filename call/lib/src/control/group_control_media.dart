@@ -20,6 +20,15 @@ abstract interface class GroupControlMedia {
       {required bool Function() isCurrent});
 }
 
+/// 保留本机与旧协议的失败语义，逐人直发可区分系统拒权与设备执行异常。
+final class GroupControlPermissionDenied extends GroupControlOutcome {
+  GroupControlPermissionDenied(GroupControlMedia media)
+      : super(GroupControlStatus.failed,
+            error: '未获得设备权限',
+            microphoneOn: media.microphoneOn,
+            cameraOn: media.cameraOn);
+}
+
 /// 管理本次入会的本机设备操作和状态，入会结束后释放观察者。
 class SdkGroupControlMedia extends ChangeNotifier implements GroupControlMedia {
   SdkGroupControlMedia({
@@ -177,7 +186,7 @@ class SdkGroupControlMedia extends ChangeNotifier implements GroupControlMedia {
             _requestPermission(device, isCurrent));
         if (!isCurrent() || _disposed) return _result(GroupControlStatus.expired);
         if (!permitted) {
-          return _result(GroupControlStatus.failed, '未获得设备权限');
+          return GroupControlPermissionDenied(this);
         }
       }
       if (!isCurrent() || _disposed) return _result(GroupControlStatus.expired);

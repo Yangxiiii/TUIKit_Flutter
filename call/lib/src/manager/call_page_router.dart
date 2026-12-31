@@ -282,7 +282,7 @@ class CallPageRouter {
     }
 
     // 手势开始时固定本次取消动作，提交后原动作自动失效。
-    if (_preview case final preview?) return preview.cancel ?? () {};
+    if (_preview != null) return _outgoing!.cancelBeforeSubmit;
     final type = _currentPageType;
     final top = _callRoutes.top;
     final presentation = _callOverlayEntry;
@@ -317,8 +317,8 @@ class CallPageRouter {
       return true;
     }
     // 提交过程中也要消费返回，不能误退底层聊天。
-    if (_preview case final preview?) {
-      preview.cancel?.call();
+    if (_preview != null) {
+      _outgoing!.cancelBeforeSubmit();
       return true;
     }
     final type = _currentPageType;
@@ -365,13 +365,13 @@ class CallPageRouter {
   }
 
   /// 只在可操作的通话页获取本人同意，到期只关闭该指令自己的弹窗。
-  Future<bool> confirmGroupDeviceOpen(
-      GroupControlDevice device, Duration remaining) async {
+  Future<bool?> confirmGroupDeviceOpen(
+      GroupControlDevice device, Future<void> cancelled) async {
     final navigator = callNavigator;
     if (_currentPageType != CallPageType.calling ||
         navigator == null ||
         _cancelDeviceOpen != null) {
-      return false;
+      return null;
     }
     late final DialogRoute<bool> route;
     void finish(bool agreed) {
@@ -388,13 +388,13 @@ class CallPageRouter {
     // 关闭当前确认路由，避免进入小窗时替换到弹窗而非通话页。
     void cancel() => finish(false);
     _cancelDeviceOpen = cancel;
-    final expiration = Timer(remaining, cancel);
+    // 撤销只关闭本次请求创建的路由，避免迟到回调关闭下一次确认。
+    unawaited(cancelled.then((_) => cancel()));
     try {
       return await navigator.push(route) == true &&
           _currentPageType == CallPageType.calling;
     } finally {
-      expiration.cancel();
-      _cancelDeviceOpen = null;
+      if (identical(_cancelDeviceOpen, cancel)) _cancelDeviceOpen = null;
     }
   }
 

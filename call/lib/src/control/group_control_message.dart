@@ -3,18 +3,25 @@ import 'dart:convert';
 import 'package:json_annotation/json_annotation.dart';
 import 'package:tencent_chat_uikit/tencent_chat_uikit.dart'
     show GroupCallControlMessage;
+import 'package:uuid/uuid.dart';
 
 import '../state/group_control_state.dart';
 
 part 'group_control_message.g.dart';
 
-/// 逐人设备握手和指令、策略同步、主持交接共用在线消息外层。
+/// 按版本隔离逐人直发、旧端握手和主持控制。
 enum GroupControlMessageKind {
   hello,
   sync,
   command,
 
-  /// 逐人操作前向设备所属成员询问本次入会标识。
+  /// 直接发送单个设备的操作请求。
+  peerRequest,
+
+  /// 设备所属端返回最终执行结果。
+  peerResult,
+
+  /// 旧端逐人操作前向设备所属成员询问本次入会标识。
   peerHello,
 
   /// 目标成员返回本次入会标识和该次操作的一次性序号。
@@ -37,7 +44,7 @@ enum GroupControlDeviceState { on, off, unavailable, unknown }
 /// 会控线上回执状态，超时由等待方本地判定。
 enum GroupControlAckStatus { applied, rejected, failed, expired }
 
-/// v1 会控载荷，外层标记只用于路由，身份和入会权限由控制器验证。
+/// 会控载荷，外层标记只用于路由，身份和入会权限由控制器验证。
 @JsonSerializable(
   checked: true,
   disallowUnrecognizedKeys: true,
@@ -58,6 +65,7 @@ class GroupControlMessage {
     required this.version,
     required this.hostEpoch,
     this.expiresAtMs,
+    this.sentAtMs,
     this.device,
     this.action,
     this.allowed,
@@ -105,6 +113,9 @@ class GroupControlMessage {
   /// 指令或同步消息的有效期，使用 UTC Unix 毫秒时间戳。
   final int? expiresAtMs;
 
+  /// 发出时的 UTC Unix 毫秒时间戳，仅用于逐人直发请求。
+  final int? sentAtMs;
+
   /// 一个指令只控制一个设备类型，回执沿用原指令的设备。
   final GroupControlDevice? device;
 
@@ -138,12 +149,106 @@ class GroupControlMessage {
   /// 交接时交给继任主持的已验证在席标识。
   final Map<String, String>? sessions;
 
-  /// 生成 OA 自定义消息外层，发送给 IM 时序列化为字符串。
-  Map<String, dynamic> toJson() => {
-        'businessID': GroupCallControlMessage.businessID,
-        'version': 1,
-        'payload': _$GroupControlMessageToJson(this),
-      };
+  /// 逐人直发独立于主持版本和旧端入会标识，默认值只在内存中使用。
+  const GroupControlMessage.peer({
+    required GroupControlMessageKind kind,
+    required String callId,
+    required String groupId,
+    required String commandId,
+    required String targetUserId,
+    required GroupControlDevice device,
+    required GroupControlAction action,
+    int? sentAtMs,
+    GroupControlAckStatus? status,
+    GroupControlDeviceState? deviceState,
+  }) : this(
+         kind: kind,
+         callId: callId,
+         groupId: groupId,
+         commandId: commandId,
+         targetUserId: targetUserId,
+         device: device,
+         action: action,
+         sentAtMs: sentAtMs,
+         status: status,
+         deviceState: deviceState,
+         senderSessionId: '',
+         targetSessionId: '',
+         version: 0,
+         hostEpoch: 0,
+       );
+
+  /// 仅这两种消息使用 v2 外层，旧端握手和主持契约继续使用 v1。
+  bool get isDirect =>
+      kind == GroupControlMessageKind.peerRequest ||
+      kind == GroupControlMessageKind.peerResult;
+
+  /// 两种逐人消息的公共字段，动作必须在结果中原样返回。
+  static const _common = {
+    'kind',
+    'callId',
+    'groupId',
+    'commandId',
+    'targetUserId',
+    'device',
+    'action',
+  };
+
+  /// 请求和结果字段互斥，即使额外字段值为空也不能混入旧协议或策略。
+  static const _request = {..._common, 'sentAtMs'};
+
+  /// 结果只携带设备执行结论，不重复发送请求时间。
+  static const _result = {..._common, 'status', 'deviceState'};
+
+  /// 生成 OA 自定义消息外层，按版本输出对应字段，避免把本地占位值发给对端。
+  Map<String, dynamic> toJson() {
+    final payload = _$GroupControlMessageToJson(this);
+    if (isDirect) {
+      final keys = kind == GroupControlMessageKind.peerRequest
+          ? _request
+          : _result;
+      payload.removeWhere((key, _) => !keys.contains(key));
+    }
+    return {
+      'businessID': GroupCallControlMessage.businessID,
+      'version': isDirect ? 2 : 1,
+      'payload': payload,
+    };
+  }
+
+  /// 多态外层决定字段集合，先校验原始整数和键，再交给生成器转换枚举。
+  static GroupControlMessage? _decodePeer(Map<String, dynamic> payload) {
+    final request = payload['kind'] == 'peerRequest';
+    if (!request && payload['kind'] != 'peerResult') return null;
+    final keys = request ? _request : _result;
+    if (payload.length != keys.length ||
+        !keys.every((key) => payload[key] != null)) {
+      return null;
+    }
+    final time = payload['sentAtMs'];
+    if (request && (time is! int || time <= 0 || time > 9007199254740991)) {
+      return null;
+    }
+    // 旧字段仅为共用生成器补齐，绝不接受外部传入的身份或策略版本。
+    final message = _$GroupControlMessageFromJson({
+      ...payload,
+      'senderSessionId': '',
+      'targetSessionId': '',
+      'hostEpoch': 0,
+      'revision': 0,
+    });
+    if (!Uuid.isValidUUID(fromString: message.commandId) ||
+        message.action == GroupControlAction.setAllowed ||
+        message.groupId != message.groupId.trim() ||
+        [
+          message.callId,
+          message.commandId,
+          message.targetUserId,
+        ].any((id) => id.isEmpty || id.trim() != id)) {
+      return null;
+    }
+    return message;
+  }
 
   /// 校验外层、整数精度和每种消息的必填字段，失败后直接丢弃。
   static GroupControlMessage? decode(String raw) {
@@ -155,11 +260,14 @@ class GroupControlMessage {
           envelope.length != 3 ||
           envelope['businessID'] != GroupCallControlMessage.businessID ||
           envelope['version'] is! int ||
-          envelope['version'] != 1 ||
           envelope['payload'] is! Map<String, dynamic>) {
         return null;
       }
       final payload = envelope['payload'] as Map<String, dynamic>;
+      if (envelope['version'] == 2) return _decodePeer(payload);
+      if (envelope['version'] != 1 || payload.containsKey('sentAtMs')) {
+        return null;
+      }
       // 生成器会把 JSON 浮点数转成整数，先限制精度和取值。
       for (final key in [
         'revision',
@@ -213,6 +321,8 @@ class GroupControlMessage {
           message.hostEpoch == 0 &&
           message.device != null;
       final valid = switch (message.kind) {
+        GroupControlMessageKind.peerRequest ||
+        GroupControlMessageKind.peerResult => false,
         GroupControlMessageKind.peerHello => peer &&
             !hasAction &&
             message.version == 0 &&
