@@ -790,7 +790,7 @@ void main() {
       'isEphemeralCall': false,
       'cloudRecordPolicy': 'followConsoleConfig',
       'offlinePushTitle': '',
-      'offlinePushDescription': '',
+      'offlinePushDescription': '有人邀请你语音通话',
     });
     await call();
     expect(requests, hasLength(2));
@@ -890,7 +890,8 @@ void main() {
       _TestLogger(),
       guard: ActionGuard(),
       channel: channel,
-      chatLoginStore: _ChatLoginStore(),
+      chatLoginStore: _ChatLoginStore()
+        ..profile = const UserProfile(userID: 'alice', nickname: ' 小张 '),
     );
 
     await bridge.login(sdkAppId: 123, userId: 'alice', userSig: 'sig');
@@ -923,7 +924,7 @@ void main() {
       'isEphemeralCall': false,
       'cloudRecordPolicy': 'followConsoleConfig',
       'offlinePushTitle': '',
-      'offlinePushDescription': '',
+      'offlinePushDescription': '小张邀请你视频通话',
     });
   });
 }
@@ -933,6 +934,12 @@ final class _ChatLoginStore extends LoginStore {
   _ChatLoginStore([this.events]);
 
   final List<String>? events;
+
+  /// 允许资料缺失或晚于登录到达，验证发起时读取的是当前邀请人。
+  UserProfile? profile;
+
+  @override
+  LoginState get loginState => LoginState(loginUserInfo: profile);
 
   @override
   Future<CompletionHandler> login({

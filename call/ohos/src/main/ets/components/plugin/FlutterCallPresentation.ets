@@ -332,7 +332,7 @@ export class FlutterCallPresentation {
 
   /** 向原多人场次发邀请，等待中的主叫也可提交；人数以原生最新状态复核。 */
   async invite(presentationId: string, callId: string, accountId: string, userIds: string[],
-    userData: string = ''): Promise<number> {
+    userData: string = '', offlinePushDescription: string = ''): Promise<number> {
     const store = CallStore.shared();
     const state = store.state;
     const self = state.selfInfo;
@@ -350,9 +350,12 @@ export class FlutterCallPresentation {
     const targets = Array.from(new Set<string>(userIds)).filter((id: string): boolean => !occupied.has(id));
     if (targets.length === 0) return 101002;
     if (occupied.size + targets.length > FlutterCallPresentation.maxParticipants) return 101010;
-    // 仅设置本批邀请的透传，群归属和通话场次仍取原生当前会话。
-    const params = userData ? new CallParams() : undefined;
-    if (params !== undefined) params.userData = userData;
+    // 旧端两个字段都缺失时仍传空参数，群归属和场次由原生当前会话确定。
+    const params = userData || offlinePushDescription ? new CallParams() : undefined;
+    if (params !== undefined) {
+      params.userData = userData;
+      params.offlinePushDescription = offlinePushDescription;
+    }
     await store.invite(targets, params);
     return 0;
   }

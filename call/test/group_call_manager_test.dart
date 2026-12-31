@@ -1745,6 +1745,16 @@ void main() {
     expect(params.timeout, 12);
     expect(store.lastParams!.cloudRecordPolicy, CloudRecordPolicy.enable);
     expect(store.lastParams!.offlinePushTitle, '来电');
+    expect(store.lastParams!.offlinePushDescription, '有人邀请你视频通话');
+    expect(params.offlinePushDescription, isEmpty);
+  });
+
+  test('单聊普通呼叫补齐离线正文，保留已有的自定义正文', () async {
+    await manager.calls(['peer'], CallMediaType.audio);
+    expect(store.lastParams!.offlinePushDescription, '有人邀请你语音通话');
+    await manager.calls(['peer'], CallMediaType.video,
+        CallParams(offlinePushDescription: '自定义邀请'));
+    expect(store.lastParams!.offlinePushDescription, '自定义邀请');
   });
 
   test('临时多人只选一人仍保留多人场景，无标识的两人通话继续单聊', () async {
@@ -1962,6 +1972,7 @@ void main() {
             .errorCode,
         0);
     expect(store.invitations.single, ['a']);
+    expect(store.lastInviteParams!.offlinePushDescription, '有人邀请你语音通话');
   });
 
   test('多人追加邀请同批共用新轮次，换场无整场标识时不沿用旧值', () async {
@@ -2100,6 +2111,7 @@ void main() {
     expect(GlobalState.instance.groupCall.value!.canRetry, isTrue);
     store.operation = null;
     expect((await manager.retryGroupCall()).errorCode, 0);
+    expect(store.lastParams!.offlinePushDescription, '有人邀请你语音通话');
     expect(GlobalState.instance.groupCall.value!.ended, isFalse);
   });
 

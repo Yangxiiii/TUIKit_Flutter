@@ -393,7 +393,12 @@ final class HarmonyCallBridge implements TUIObserver {
           outgoingParams.isEphemeralCall || outgoingUserData != userData,
       'cloudRecordPolicy': outgoingParams.cloudRecordPolicy.name,
       'offlinePushTitle': outgoingParams.offlinePushTitle,
-      'offlinePushDescription': outgoingParams.offlinePushDescription,
+      'offlinePushDescription': callPushDescription(
+        account,
+        mediaType,
+        description: outgoingParams.offlinePushDescription,
+        loginStore: _chatLoginStore,
+      ),
     };
     // 原生等待界面可能早于发起回包，此时追加邀请也必须使用本次呼叫的标识。
     final previous = _lastGroupCall;

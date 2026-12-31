@@ -377,9 +377,11 @@ test('群通话追加邀请复核实际账号、场次和等待成员占位', as
   };
   const requests = [];
   const payloads = [];
+  const descriptions = [];
   const store = { state, invite: async (ids, params) => {
     requests.push(Array.from(ids));
     payloads.push(params?.userData);
+    descriptions.push(params?.offlinePushDescription);
   } };
   const { FlutterCallPresentation } = load('components/plugin/FlutterCallPresentation.ets', {
     atomicxcore: {
@@ -413,16 +415,19 @@ test('群通话追加邀请复核实际账号、场次和等待成员占位', as
   const plugin = new Plugin();
   plugin.context = {};
   plugin.presentation = presentation;
-  const send = userData => new Promise((success, error) => {
-    const args = { id: 'full-view', callId: 'call', accountId: 'self', userIds: ['a', 'b'], userData };
+  const send = (userData, offlinePushDescription) => new Promise((success, error) => {
+    const args = { id: 'full-view', callId: 'call', accountId: 'self', userIds: ['a', 'b'], userData, offlinePushDescription };
     plugin.onMethodCall({ method: 'harmonyPresentationInvite', argument: key => args[key] }, { success, error });
   });
   const data = JSON.stringify({
     oaCallAttemptId: '0123456789abcdef0123456789abcdef', oaGroupInviteAttempt: 'Test_A-2',
   });
   assert.equal(await send(123), 101002);
+  assert.equal(await send(data, 123), 101002);
   assert.equal(await send(data), 0);
-  assert.deepEqual(payloads, [undefined, undefined, data]);
+  assert.equal(await send(data, '张三邀请你语音通话'), 0);
+  assert.deepEqual(payloads, [undefined, undefined, data, data]);
+  assert.deepEqual(descriptions, [undefined, undefined, '', '张三邀请你语音通话']);
   assert.deepEqual(requests.at(-1), ['a', 'b']);
 });
 
@@ -608,6 +613,16 @@ test('鸿蒙主动挂断无需回包，关闭采集与窗口，迟到错误和�
   assert.deepEqual(f.ops.slice(5), [['volume', 63]]);
   assert.equal(events.filter(([id, status]) => id === 'old' && status === 'groupResult').length, 1);
   f.call.end('next', 1, 1, 'peer');
+});
+
+test('鸿蒙首次呼叫把离线正文传给原生通话引擎', async () => {
+  const f = fixture();
+  f.state.selfInfo.status = 0;
+  const args = { userIds: ['peer'], mediaType: 'video', offlinePushDescription: '李四邀请你视频通话' };
+  let submitted;
+  await f.start(args, async (ids, media, params) => { submitted = params; });
+  assert.equal(submitted.offlinePushDescription, args.offlinePushDescription);
+  assert.equal(submitted.offlinePushTitle, '');
 });
 
 test('鸿蒙挂断无回包时可立即重拨，SDK 拒绝照常返回，旧通话不复活', async () => {

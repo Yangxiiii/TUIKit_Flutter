@@ -172,6 +172,9 @@ class FakeCallStore extends Fake implements CallStore {
   /// 按实际提交批次记录透传，失败的请求也消耗本轮标识。
   final List<String> inviteUserData = [];
 
+  /// 保留追加邀请的实际参数，供真实 SDK 转换器核对离线正文和透传。
+  CallParams? lastInviteParams;
+
   /// 所有实际发出的加入请求。
   final List<String> joins = [];
 
@@ -199,6 +202,7 @@ class FakeCallStore extends Fake implements CallStore {
   Future<CompletionHandler> invite(List<String> ids, CallParams? params) {
     invitations.add(ids);
     inviteUserData.add(params?.userData ?? '');
+    lastInviteParams = params;
     return operation?.call() ?? Future.value(CompletionHandler());
   }
 

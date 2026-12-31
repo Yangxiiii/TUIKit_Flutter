@@ -11,6 +11,7 @@ import '../common/utils/error_parser.dart';
 import '../control/harmony_group_control_media.dart';
 import '../manager/call_duration_limit.dart';
 import '../manager/call_manager.dart';
+import '../manager/call_push_channel.dart';
 import '../manager/group_control_lifecycle.dart';
 import '../state/global_state.dart';
 import '../state/group_call_metadata.dart';
@@ -929,6 +930,11 @@ class _HarmonyCallOverlayState extends State<HarmonyCallOverlay>
             'accountId': shown.self.id,
             'userIds': selected,
             'userData': GroupCallMetadata.newGroupInvite(attempt),
+            // 用本批发出者与原场次媒体生成正文，旧插件会忽略这个可选字段。
+            'offlinePushDescription': callPushDescription(
+              current.self.id,
+              current.video ? CallMediaType.video : CallMediaType.audio,
+            ),
           })
           .timeout(_inviteReplyTimeout);
       if (code == 0 || !context.mounted || !_isCurrentGroupCall(shown)) return;

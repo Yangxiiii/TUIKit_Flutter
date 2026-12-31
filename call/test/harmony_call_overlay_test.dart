@@ -168,11 +168,15 @@ void main() {
     final sdk = TencentImSDKPlugin.v2TIMManager;
     TencentImSDKPlugin.v2TIMManager = _TestTimManager();
     await LoginStore.shared.setSelfInfo(
-      userInfo: const UserProfile(userID: 'self'),
+      userInfo: const UserProfile(
+        userID: 'self',
+        customInfo: {'RealName': '张三'},
+        nickname: '小张',
+      ),
     );
     addTearDown(() async {
       await LoginStore.shared.setSelfInfo(
-        userInfo: const UserProfile(userID: ''),
+        userInfo: const UserProfile(userID: '', customInfo: {}, nickname: ''),
       );
       TencentImSDKPlugin.v2TIMManager = sdk;
     });
@@ -263,6 +267,7 @@ void main() {
         'callId': '',
         'accountId': 'self',
         'userIds': ['new-peer'],
+        'offlinePushDescription': '张三邀请你语音通话',
         'userData': isA<String>(),
       },
     ]);
@@ -285,6 +290,7 @@ void main() {
       'callId': '',
       'accountId': 'self',
       'userIds': ['new-peer-2'],
+      'offlinePushDescription': '张三邀请你语音通话',
       'userData': isA<String>(),
     });
     final rounds = invites.map((request) {

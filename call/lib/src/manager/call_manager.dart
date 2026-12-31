@@ -735,7 +735,8 @@ class CallManager {
         accountId: accountId,
         ids: List.unmodifiable(ids),
         mediaType: mediaType,
-        params: effectiveParams
+        // 重呼时重新读取邀请人的资料，不复用本次即将生成的离线正文。
+        params: _copyParams(effectiveParams)
       );
       history.begin(
           attemptId: attemptId,
@@ -813,6 +814,11 @@ class CallManager {
         }),
       );
     }
+    effectiveParams.offlinePushDescription = callPushDescription(
+      accountId,
+      mediaType,
+      description: effectiveParams.offlinePushDescription,
+    );
     return result;
   }
 
@@ -928,8 +934,11 @@ class CallManager {
     final call = _store.state.activeCall.value;
     final attempt =
         session.value?.callId == call.callId ? session.attemptId : null;
-    final params = CallParams()
-      ..userData = GroupCallMetadata.newGroupInvite(attempt);
+    // 追加邀请由当前操作人署名，媒体类型沿用原场次，不跟随摄像头开关。
+    final params = CallParams(
+      userData: GroupCallMetadata.newGroupInvite(attempt),
+      offlinePushDescription: callPushDescription(_accountId, call.mediaType!),
+    );
     final result = await _sdkResult(() => _store.invite(ids, params));
     return isCurrent() ? result : _failure(-1203, 'Call changed');
   }
