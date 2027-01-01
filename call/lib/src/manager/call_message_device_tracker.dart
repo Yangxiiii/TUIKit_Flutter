@@ -18,9 +18,24 @@ import 'package:tencent_chat_uikit/tencent_chat_uikit.dart'
 
 import 'group_call_participation_store.dart';
 
+/// 宿主按登录会话提供只读查询，交接完成时可复用已核验的空闲结果。
+abstract interface class RemoteCallOccupancy
+    implements ValueListenable<CallMessageDeviceState> {
+  /// 返回本轮查询的解绑函数，旧登录释放时不能覆盖新登录。
+  VoidCallback bindRemoteIdleCheck(
+    Future<bool?> Function(String account) check,
+  );
+
+  /// 只解除匹配的占用，聊天摘要和同场重入仍保留原接听代次。
+  bool confirmRemoteIdle(
+    ({String account, String callId, int revision}) remote,
+  );
+}
+
 /// 按登录会话跟踪本机展示和异端通话占用，仅持久化本机实际群参会事实。
 final class CallMessageDeviceTracker
-    extends ValueNotifier<CallMessageDeviceState> {
+    extends ValueNotifier<CallMessageDeviceState>
+    implements RemoteCallOccupancy {
   CallMessageDeviceTracker() : super(const CallMessageDeviceState());
 
   /// 按 SDK 场次保存邀请、单聊被叫身份及本机处理结果，迟到回调只影响同场。
@@ -44,6 +59,53 @@ final class CallMessageDeviceTracker
 
   /// 仅本轮异端接听占用账号，结束后保留接听代次供同场重入及历史展示。
   ({String? groupId, Duration Function() elapsed})? _remoteBusy;
+
+  /// 只在用户主动尝试加入另一场时查询本人，不触发清理或挂断。
+  Future<bool?> Function(String account)? _checkIdle;
+
+  @override
+  VoidCallback bindRemoteIdleCheck(
+    Future<bool?> Function(String account) check,
+  ) {
+    _checkIdle = check;
+    return () {
+      if (identical(_checkIdle, check)) _checkIdle = null;
+    };
+  }
+
+  /// 弱网下旧会话或上一轮接听的回包不得解除新占用。
+  Future<bool?> _recheckRemoteIdle(
+    ({String account, String callId, int revision}) remote,
+  ) async {
+    final check = _checkIdle;
+    final busy = _remoteBusy;
+    if (check == null || remote != _remoteAcceptance || busy == null) {
+      return null;
+    }
+    final idle = await check(remote.account);
+    if (!identical(check, _checkIdle) ||
+        remote != _remoteAcceptance ||
+        busy != _remoteBusy ||
+        value.connectedCallId != null) {
+      return null;
+    }
+    if (idle != true) return idle;
+    return confirmRemoteIdle(remote);
+  }
+
+  @override
+  bool confirmRemoteIdle(
+    ({String account, String callId, int revision}) remote,
+  ) {
+    if (_remoteAcceptance != remote || value.connectedCallId != null) {
+      return false;
+    }
+    if (_remoteBusy != null) {
+      _remoteBusy = null;
+      _publish(null);
+    }
+    return true;
+  }
 
   /// 本机可能先撤铃再收到异端接听，只保留最近一次群来电来源，不计为参会。
   ({String account, String callId, String groupId})? _incomingGroup;
@@ -605,6 +667,7 @@ final class CallMessageDeviceTracker
   @override
   void dispose() {
     // 释放监听不等于主动退出账号，允许已提交的保存完成。
+    _checkIdle = null;
     _participation = null;
     _unbindEndListeners();
     super.dispose();
@@ -691,9 +754,13 @@ final class CallMessageDeviceTracker
         setEquals(value.acceptedElsewhereAttempts, elsewhere)) {
       return;
     }
+    final remote = _remoteAcceptance;
     value = CallMessageDeviceState(
-      remoteAcceptance: _remoteAcceptance,
+      remoteAcceptance: remote,
       remoteBusy: _remoteBusy,
+      recheckRemoteIdle: remote == null || _remoteBusy == null
+          ? null
+          : () => _recheckRemoteIdle(remote),
       connectedCallId: connectedCallId,
       directRinging: _directRinging,
       directConnected: _directConnected,

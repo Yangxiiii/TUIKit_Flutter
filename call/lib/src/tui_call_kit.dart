@@ -17,6 +17,7 @@ import 'manager/outgoing_call_status.dart'
     show CallNetworkPrecheck, OutgoingCallStatus;
 
 export 'manager/group_call_recording.dart' show GroupCallRecordingHandler;
+export 'manager/call_message_device_tracker.dart' show RemoteCallOccupancy;
 export 'manager/outgoing_call_status.dart'
     show
         CallNetworkPrecheck,
@@ -51,20 +52,36 @@ abstract class TUICallKit {
     CallManager.instance.networkPrecheck = precheck;
   }
 
-  /// 只允许已接通的原群通话主动离场。结果表示本机已处理，服务端离场需另行核验。
+  /// 群聊和临时多人均按真实在房成员判断。邀请中、重复成员和空账号不能凑足三人。
+  static bool matchesTransferRoom(
+    CallState state, {
+    required String account,
+    required String callId,
+    required String roomId,
+  }) {
+    final call = state.activeCall.value;
+    final self = state.selfInfo.value;
+    if (account.isEmpty || callId.isEmpty || roomId.isEmpty ||
+        call.callId != callId || call.roomId != roomId ||
+        self.id != account || self.status != CallParticipantStatus.accept) {
+      return false;
+    }
+    return state.allParticipants.value
+        .where((user) => user.status == CallParticipantStatus.accept)
+        .map((user) => user.id)
+        .where((id) => id.isNotEmpty && id != account)
+        .toSet().length >= 2;
+  }
+
+  /// 只允许已接通的多人房间主动离场。服务端离场需另行核验。
   static Future<bool> leaveGroupForTransfer({
     required String account,
     required String callId,
     required String roomId,
   }) {
-    if (usesNativeHarmonyCallKit || account.isEmpty || callId.isEmpty || roomId.isEmpty) {
-      return Future.value(false);
-    }
-    final state = CallStore.shared.state;
-    final call = state.activeCall.value;
-    final self = state.selfInfo.value;
-    if (call.callId != callId || call.roomId != roomId || call.chatGroupId.isEmpty ||
-        self.id != account || self.status != CallParticipantStatus.accept) {
+    if (usesNativeHarmonyCallKit ||
+        !matchesTransferRoom(CallStore.shared.state,
+            account: account, callId: callId, roomId: roomId)) {
       return Future.value(false);
     }
     // 与用户按下退出按钮共用防重、主持交接和录制收尾。核验与提交之间不能异步等待。

@@ -89,6 +89,7 @@ final class CallMessageDeviceState {
     this.groupAcceptedElsewhere = const {},
     this.remoteAcceptance,
     this.remoteBusy,
+    this.recheckRemoteIdle,
     this.directRinging,
     this.directConnected,
     this.directResults = const {},
@@ -127,6 +128,9 @@ final class CallMessageDeviceState {
 
   /// 本轮异端接听尚未收到结束信令。按接听后的单调时长判断名单同步窗口与最长通话时间。
   final ({String? groupId, Duration Function() elapsed})? remoteBusy;
+
+  /// 无原群可查且疑似漏收挂断时，仅核验本轮占用。空值表示无法确认。
+  final Future<bool?> Function()? recheckRemoteIdle;
 
   /// 群来电在本机从未接通过也能核对原群，旧宿主仍可用同账号的参会记录定位。
   String? get remoteGroupId {

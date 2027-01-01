@@ -560,6 +560,73 @@ void main() {
     }
   });
 
+  testWidgets('挂断漏推先查本人，刚接听、断网、占用和迟到结果不放行，明确空闲仅加入一次', (tester) async {
+    final store = _CallStore();
+    final login = _LoginStore('guest');
+    const remote = (account: 'guest', callId: 'A', revision: 1);
+    final device = ValueNotifier(const CallMessageDeviceState());
+    final observer = _JoinObserver();
+    var elapsed = const Duration(seconds: 1);
+    var checks = 0;
+    var gate = Completer<bool?>();
+    final snapshot = CallMessageDeviceState(
+      remoteAcceptance: remote,
+      remoteBusy: (groupId: null, elapsed: () => elapsed),
+      recheckRemoteIdle: () async {
+        checks++;
+        final idle = await gate.future;
+        if (idle == true && device.value.remoteAcceptance == remote) {
+          device.value = const CallMessageDeviceState(remoteAcceptance: remote);
+        }
+        return idle;
+      },
+    );
+    device.value = snapshot;
+    TUIEventBus.shared.subscribe('call.startJoin', null, observer);
+    try {
+      await tester.pumpWidget(_host(JoinInGroupCallWidget(
+        userIDs: const ['a', 'b'],
+        mediaType: CallMediaType.video,
+        groupId: 'group',
+        callId: 'B',
+        previousParticipantId: 'guest',
+        callStore: store,
+        loginStore: login,
+        memberNameLoader: (_, __) async => '甲',
+        deviceState: device,
+      )));
+      await tester.pumpAndSettle();
+      final button = find.text('立即加入');
+      await tester.tap(button);
+      expect(checks, 0);
+      elapsed = const Duration(seconds: 8);
+      for (final result in <bool?>[null, false, true, true]) {
+        gate = Completer<bool?>();
+        await tester.pump(const Duration(seconds: 2));
+        await tester.tap(button);
+        await tester.tap(button);
+        expect(observer.calls, isEmpty);
+        if (checks == 3) {
+          device.value = const CallMessageDeviceState(
+            remoteAcceptance: (account: 'guest', callId: 'C', revision: 2),
+          );
+        }
+        gate.complete(result);
+        await tester.pumpAndSettle();
+        if (checks == 3) device.value = snapshot;
+      }
+      expect(checks, 4);
+      expect(observer.calls, ['B']);
+    } finally {
+      AppToast.dismiss();
+      TUIEventBus.shared.unsubscribe('call.startJoin', null, observer);
+      await tester.pumpWidget(const SizedBox.shrink());
+      device.dispose();
+      store.dispose();
+      login.dispose();
+    }
+  });
+
   testWidgets('点击时复查异场接通，结束后保留的历史接听记录不影响加入', (tester) async {
     final store = _CallStore();
     final login = _LoginStore('guest');

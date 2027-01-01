@@ -181,6 +181,11 @@ class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.groupId != widget.groupId ||
         oldWidget.callId != widget.callId ||
+        oldWidget.deviceState != widget.deviceState) {
+      _joinRevision++;
+    }
+    if (oldWidget.groupId != widget.groupId ||
+        oldWidget.callId != widget.callId ||
         oldWidget.userIDs.firstOrNull != widget.userIDs.firstOrNull ||
         oldWidget.memberNameLoader != widget.memberNameLoader) {
       _memberName = null;
@@ -315,7 +320,8 @@ class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
   }
 
   /// 点击和回查返回时都核对发起操作的账号、场次和原邀请。
-  bool _mayJoin(String account, String callId, int? revision) {
+  bool _mayJoin(String account, String callId, int? revision,
+      {bool checkingRemote = false}) {
     if (!mounted ||
         callId.isEmpty ||
         widget.visibleAccount != account ||
@@ -329,7 +335,7 @@ class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
     final connected = device?.connectedCallId;
     final state = widget._store?.state;
     final self = state?.selfInfo.value;
-    if (device?.blocksOtherCall(account, callId) == true ||
+    if ((!checkingRemote && device?.blocksOtherCall(account, callId) == true) ||
         (connected != null && connected.isNotEmpty && connected != callId) ||
         (self != null &&
             self.id == account &&
@@ -364,11 +370,39 @@ class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
     }
   }
 
-  /// 仅在有同账号、同场次的群来源时查询，不遍历群列表或把单聊历史当成占用。
+  /// 有原群时使用名单。无原群且漏收结束时，仅在用户点击后查询本人占用。
   void _join(String account, String callId, int? revision) {
-    if (!_mayJoin(account, callId, revision)) return;
     final device = widget.deviceState?.value;
     final remote = device?.remoteAcceptance;
+    final check = device?.recheckRemoteIdle;
+    final elapsed = device?.remoteBusy?.elapsed();
+    final verify = device?.blocksOtherCall(account, callId) == true &&
+        check != null &&
+        elapsed != null &&
+        elapsed >= const Duration(seconds: 2);
+    if (!_mayJoin(account, callId, revision, checkingRemote: verify)) return;
+    if (verify) {
+      final guard =
+          MessageActionsScope.maybeOf(context)?.actionGuard ?? _fallbackGuard;
+      // 查询期间连点只提交一次。等待中发生切号、换场或新接听时，丢弃旧结果。
+      final key = ('tim.groupCall.checkIdle', account, callId, remote);
+      guard.singleFlight(key, () async {
+        final request = ++_joinRevision;
+        final idle = await check();
+        if (!mounted ||
+            request != _joinRevision ||
+            widget.deviceState?.value.remoteAcceptance != remote ||
+            !_mayJoin(account, callId, revision, checkingRemote: idle != true)) {
+          return;
+        }
+        if (idle != true) {
+          AppToast.show(idle == false ? _busyText : '无法确认通话状态，请稍后重试');
+          return;
+        }
+        _publishJoin(account, callId, revision);
+      });
+      return;
+    }
     // 未在手机接通过的群来电也可通过原邀请确定群标识。
     final source = device?.remoteGroupId;
     if (remote == null ||
@@ -386,7 +420,6 @@ class _JoinInGroupCallWidgetState extends State<JoinInGroupCallWidget> {
       final groupId = widget.groupId;
       final request = ++_joinRevision;
       // 以发出查询的时刻为准，慢回包不能让接听初期的旧名单越过同步窗口。
-      final elapsed = device?.remoteBusy?.elapsed();
       final busy = await _stillInOtherCall(source, remote.callId, account);
       // 新邀请、切号或新的接听回调优先于旧名单。
       if (!mounted ||

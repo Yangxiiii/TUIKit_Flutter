@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:app_core/app_core.dart';
@@ -106,6 +107,64 @@ final class _Signals extends V2TIMSignalingManager {
 
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  test('漏收挂断后仅明确空闲可解除本轮占用，保留历史接听', () async {
+    final tracker = CallMessageDeviceTracker();
+    addTearDown(tracker.dispose);
+    tracker.invited('A', 'attempt', account: 'me');
+    tracker.handledElsewhere('A', DirectCallHandoff.accepted);
+    tracker.ended('A');
+    final remote = tracker.value.remoteAcceptance;
+    bool? idle;
+    final unbind = tracker.bindRemoteIdleCheck((account) async {
+      expect(account, 'me');
+      return idle;
+    });
+    final check = tracker.value.recheckRemoteIdle!;
+    expect(await check(), isNull);
+    idle = false;
+    expect(await check(), isFalse);
+    expect(tracker.value.blocksOtherCall('me', 'B'), isTrue);
+    idle = true;
+    expect(await check(), isTrue);
+    expect(tracker.value.recheckRemoteIdle, isNull);
+    expect(tracker.value.blocksOtherCall('me', 'B'), isFalse);
+    expect(tracker.value.remoteAcceptance, remote);
+    expect(tracker.value.acceptedElsewhereAttempts, contains('attempt'));
+    unbind();
+  });
+
+  test('旧空闲查询晚到，不解除新接听或同账号重新登录后的占用', () async {
+    final tracker = CallMessageDeviceTracker();
+    addTearDown(tracker.dispose);
+    tracker.handledElsewhere('A', DirectCallHandoff.accepted, account: 'me');
+    final gate = Completer<bool?>();
+    final unbind = tracker.bindRemoteIdleCheck((_) => gate.future);
+    final oldCheck = tracker.value.recheckRemoteIdle!;
+    final old = oldCheck();
+    tracker.handledElsewhere('C', DirectCallHandoff.accepted, account: 'me');
+    final previous = tracker.value.recheckRemoteIdle!();
+    tracker.bindRemoteIdleCheck((_) async => false);
+    unbind();
+    gate.complete(true);
+    expect(await old, isNull);
+    expect(await previous, isNull);
+    expect(await oldCheck(), isNull);
+    expect(await tracker.value.recheckRemoteIdle!(), isFalse);
+    expect(tracker.value.blocksOtherCall('me', 'B'), isTrue);
+  });
+
+  test('接管复核空闲只解除原场占用，重复结果不能解除后来接听的场次', () {
+    final tracker = CallMessageDeviceTracker();
+    addTearDown(tracker.dispose);
+    tracker.handledElsewhere('A', DirectCallHandoff.accepted, account: 'me');
+    final approved = tracker.value.remoteAcceptance!;
+    expect(tracker.confirmRemoteIdle(approved), isTrue);
+    expect(tracker.value.blocksOtherCall('me', 'B'), isFalse);
+    tracker.handledElsewhere('C', DirectCallHandoff.accepted, account: 'me');
+    expect(tracker.confirmRemoteIdle(approved), isFalse);
+    expect(tracker.value.blocksOtherCall('me', 'B'), isTrue);
+  });
 
   testWidgets('通话登录绑定实时监听，PC 挂断消息到达后立即允许提交另一场加入', (tester) async {
     const channel = MethodChannel('remote_end_join');

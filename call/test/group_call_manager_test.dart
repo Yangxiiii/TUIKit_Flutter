@@ -17,11 +17,48 @@ import 'package:tencent_calls_uikit/src/manager/group_control_controller.dart';
 import 'package:tencent_calls_uikit/src/state/global_state.dart';
 import 'package:tencent_calls_uikit/src/state/group_call_metadata.dart';
 import 'package:tencent_calls_uikit/src/state/group_control_state.dart';
+import 'package:tencent_calls_uikit/src/tui_call_kit.dart' show TUICallKit;
 import 'package:tuikit_atomic_x/atomicx.dart';
 import 'support/call_fakes.dart';
 
+/// 模拟服务端确认的群聊或没有群号的临时多人房间。
+class _TransferRoom extends FakeCallInfo {
+  _TransferRoom(String group, CallMediaType media)
+      : super(callId: 'B', chatGroupId: group, mediaType: media);
+
+  @override
+  String get roomId => '42';
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('群聊与临时多人换端均须同房且至少两位不同的他人已接通', () {
+    final state = FakeCallState();
+    FakeParticipant accepted(String id) =>
+        FakeParticipant(id, status: CallParticipantStatus.accept);
+    state.selfInfo.value = accepted('self');
+    bool matches() => TUICallKit.matchesTransferRoom(
+      state, account: 'self', callId: 'B', roomId: '42',
+    );
+    for (final group in ['', 'group']) {
+      for (final media in [CallMediaType.audio, CallMediaType.video]) {
+        state.activeCall.value = _TransferRoom(group, media);
+        state.allParticipants.value = [
+          accepted('self'), accepted('peer'), accepted('peer'),
+          FakeParticipant('waiting'), accepted(''),
+        ];
+        expect(matches(), isFalse);
+        state.allParticipants.value = [accepted('peer'), accepted('other')];
+        expect(matches(), isTrue);
+        expect(TUICallKit.matchesTransferRoom(
+          state, account: 'self', callId: 'B', roomId: '99',
+        ), isFalse);
+        state.selfInfo.value = accepted('new');
+        expect(matches(), isFalse);
+        state.selfInfo.value = accepted('self');
+      }
+    }
+  });
   late FakeCallStore store;
   late FakeCallGroupAttributes groupAttributes;
   late CallManager manager;
