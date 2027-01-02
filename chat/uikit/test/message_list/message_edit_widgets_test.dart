@@ -4,6 +4,7 @@ import 'package:tencent_cloud_chat_sdk/models/v2_tim_message.dart';
 import 'package:tencent_chat_uikit/src/message_input/widget/message_edit_limit_dialog.dart';
 import 'package:app_ui/app_ui.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/semantics.dart' show SemanticsAction;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tencent_chat_uikit/src/third_party/extended_text_field/extended_text_field.dart';
@@ -937,6 +938,71 @@ void main() {
       await tester.pumpAndSettle();
       expect(copy, findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+    }
+  }, variant: onlineMenu);
+
+  testWidgets('公告会话长按混合文本隐藏被禁止的转发和引用，在线离线仍能复制', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    const conversation = 'c2c_backend';
+    final online = onlineMenu.currentValue!;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const channel = SystemChannels.platform;
+    String? copied;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = call.arguments['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    // 每项权限独立控制可见性。普通聊天即使没有权限也继续展示灰态入口。
+    for (final (announcement, forward, quote) in [
+      (true, false, false),
+      (true, true, false),
+      (true, false, true),
+      (false, true, true),
+    ]) {
+      await tester.pumpWidget(_host(Center(
+        child: MessageBubble(
+          message: MessageInfo(
+            msgID: 'mixed',
+            status: MessageStatus.sendSuccess,
+            messageType: MessageType.text,
+            messagePayload: TextMessagePayload(text: '混合文本'),
+          ),
+          conversationID: conversation,
+          isSelf: false,
+          maxWidth: 310,
+          messageListStore: online
+              ? MessageListStore.create(conversationID: conversation)
+              : null,
+          config: ChatMessageListConfig(
+            isAnnouncementConversation: announcement,
+            isSupportCopy: true,
+            isSupportForward: forward,
+            isSupportQuote: quote,
+          ),
+        ),
+      )));
+      await tester.longPress(find.text('混合文本'));
+      await tester.pumpAndSettle();
+      for (final (id, permitted) in [('forward', forward), ('reply', quote)]) {
+        final action = find.bySemanticsIdentifier('tim.message.action.$id');
+        if (announcement && !permitted) {
+          expect(action, findsNothing);
+        } else {
+          expect(tester.widget<Semantics>(action).properties.enabled,
+              online && permitted);
+        }
+      }
+      copied = null;
+      await tester.tap(find.bySemanticsIdentifier('tim.message.action.copy'));
+      await tester.pumpAndSettle();
+      expect(copied, '混合文本');
+      await tester.pump(AppToast.defaultDuration);
       await tester.pumpAndSettle();
     }
   }, variant: onlineMenu);

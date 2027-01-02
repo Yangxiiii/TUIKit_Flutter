@@ -1266,7 +1266,7 @@ class _MessageBubbleState extends State<MessageBubble> {
     return _buildMenuItemsForMessageType(widget.message.messageType);
   }
 
-  /// 菜单固定展示转发、回复和复制，缺少操作权限时用空回调置灰。
+  /// 公告会话隐藏明确关闭的转发和引用，其他会话保留灰态入口。
   List<MessageMenuItem> _buildPrimaryMenuItems() {
     final isOnline = widget.messageListStore != null;
     final canUseOnlineActions =
@@ -1278,24 +1278,28 @@ class _MessageBubbleState extends State<MessageBubble> {
         widget.config.isSupportQuote &&
         !_disabledMenuActions.contains(ChatMessageMenuAction.reply);
     return [
-      MessageMenuItem(
-        title: atomicLocal.forward,
-        id: 'forward',
-        assetName: 'chat_assets/icon/forward.svg',
-        package: 'tencent_chat_uikit',
-        icon: Icons.shortcut,
-        onTap: canForward
-            ? () => _menuCallbacks?.onForwardMessage(widget.message)
-            : null,
-      ),
-      MessageMenuItem(
-        title: atomicLocal.quote,
-        id: 'reply',
-        icon: AppIcons.message,
-        onTap: canReply
-            ? () => _menuCallbacks?.onQuoteMessage(widget.message)
-            : null,
-      ),
+      if (!widget.config.isAnnouncementConversation ||
+          widget.config.isSupportForward)
+        MessageMenuItem(
+          title: atomicLocal.forward,
+          id: 'forward',
+          assetName: 'chat_assets/icon/forward.svg',
+          package: 'tencent_chat_uikit',
+          icon: Icons.shortcut,
+          onTap: canForward
+              ? () => _menuCallbacks?.onForwardMessage(widget.message)
+              : null,
+        ),
+      if (!widget.config.isAnnouncementConversation ||
+          widget.config.isSupportQuote)
+        MessageMenuItem(
+          title: atomicLocal.quote,
+          id: 'reply',
+          icon: AppIcons.message,
+          onTap: canReply
+              ? () => _menuCallbacks?.onQuoteMessage(widget.message)
+              : null,
+        ),
       _buildCopyMenuItem(
         isOnline
             ? () => _menuCallbacks?.onCopyMessage(widget.message)
